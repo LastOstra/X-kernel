@@ -25,7 +25,12 @@ impl SysCtrl {
         crate::peripherals::psci::cpu_on(raw_cpu_id, entry_paddr.as_usize(), 0).map_err(Into::into)
     }
 
-    fn shutdown() -> ! {
-        crate::peripherals::psci::shutdown()
+    fn halt() -> ! {
+        info!("System halted.");
+        karch::stop_cpu()
+    }
+
+    fn power_off() -> ! {
+        crate::peripherals::psci::power_off()
     }
 }

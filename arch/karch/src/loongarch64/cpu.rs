@@ -7,12 +7,17 @@
 use super::irq::disable_local_irq;
 
 /// Halt the current CPU.
+///
+/// Disables local interrupts and remains in the architected idle state until
+/// the CPU is reset. This is a terminal operation and never returns.
 #[inline]
-pub fn stop_cpu() {
+pub fn stop_cpu() -> ! {
     disable_local_irq();
-    // SAFETY: with local IRQs disabled, putting the current CPU into the
-    // LoongArch idle instruction is the intended terminal halt path.
-    unsafe { loongArch64::asm::idle() }
+    loop {
+        // SAFETY: local IRQs are disabled and this terminal loop never resumes
+        // ordinary execution; `idle` is the architected LoongArch halt state.
+        unsafe { loongArch64::asm::idle() }
+    }
 }
 
 /// Relaxes the current CPU and waits for interrupts.

@@ -7,10 +7,15 @@
 use super::irq::disable_local_irq;
 
 /// Halt the current CPU.
+///
+/// Disables local interrupts and remains in the architected wait state until
+/// the hart is reset. This is a terminal operation and never returns.
 #[inline]
-pub fn stop_cpu() {
+pub fn stop_cpu() -> ! {
     disable_local_irq();
-    riscv::asm::wfi(); // should never return
+    loop {
+        riscv::asm::wfi();
+    }
 }
 
 /// Relaxes the current CPU and waits for interrupts.

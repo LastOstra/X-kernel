@@ -196,10 +196,8 @@ pub fn sys_reboot(
         // CAD-state variable yet, so these are accepted as an intentional stub.
         LINUX_REBOOT_CMD_CAD_ON | LINUX_REBOOT_CMD_CAD_OFF => Ok(0),
         LINUX_REBOOT_CMD_HALT | LINUX_REBOOT_CMD_POWER_OFF => {
-            // TODO: flush/sync filesystems (e.g. sys_sync) before pulling the
-            // plug; `shutdown()` never returns, so cleanup must happen first.
-            warn!("reboot: initiating platform shutdown (command {command:#x})");
-            khal::power::shutdown()
+            warn!("reboot: initiating platform power-off (command {command:#x})");
+            khal::power::power_off()
         }
         _ => Err(KError::InvalidInput),
     }

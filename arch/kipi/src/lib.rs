@@ -6,8 +6,9 @@
 //!
 //! This module provides a lightweight abstraction for CPU-to-CPU communication
 //! using Inter-Processor Interrupts (IPI). It maintains per-CPU callback queues,
-//! dispatches generic callbacks from the shared IPI handler, and hosts the TLB
-//! shootdown protocol used by page-table updates.
+//! dispatches generic callbacks from the shared IPI handler, hosts the TLB
+//! shootdown protocol used by page-table updates, and coordinates confirmed
+//! stop requests for terminal system transitions.
 //!
 //! ## Safety
 //!
@@ -19,13 +20,14 @@
 extern crate log;
 extern crate alloc;
 
-use core::sync::atomic::{AtomicBool, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use kbuild_config::IPI_IRQ;
-use kcpu_id_map::{LogicalCpuId, for_each_present_logical_cpu, raw_cpu_id};
+use kcpu_id_map::{KCpuMask, KCpuMaskExt, LogicalCpuId, for_each_present_logical_cpu, raw_cpu_id};
 use khal::percpu::this_cpu_id;
 use kirq::TargetCpu as IpiTarget;
-use kspin::SpinNoIrq;
+use kspin::{NoPreempt, SpinNoIrq};
+use ktime_types::TimeSpan;
 use lazyinit::LazyInit;
 
 mod event;
@@ -69,6 +71,16 @@ static IPI_EVENT_QUEUE: LazyInit<SpinNoIrq<IpiEventQueue>> = LazyInit::new();
 static IPI_QUEUE_READY: [AtomicBool; kbuild_config::NR_CPUS] =
     [const { AtomicBool::new(false) }; kbuild_config::NR_CPUS];
 
+const CPU_STOP_NO_INITIATOR: usize = kbuild_config::NR_CPUS;
+const CPU_STOP_TIMEOUT: TimeSpan = TimeSpan::from_secs(1);
+
+/// The sole CPU allowed to coordinate the terminal stop protocol.
+///
+/// `CPU_STOP_NO_INITIATOR` means that the protocol has not started. Once a
+/// logical CPU ID is published, every other CPU treats the shared IPI as a
+/// stop request before processing ordinary IPI work.
+static CPU_STOP_INITIATOR: AtomicUsize = AtomicUsize::new(CPU_STOP_NO_INITIATOR);
+
 #[inline]
 fn is_ipi_queue_ready(cpu_id: LogicalCpuId) -> bool {
     IPI_QUEUE_READY[cpu_id.as_usize()].load(Ordering::Acquire)
@@ -84,6 +96,86 @@ pub fn init() {
         ipi_queue.init_once(SpinNoIrq::new(IpiEventQueue::default()));
     });
     IPI_QUEUE_READY[cpu_id.as_usize()].store(true, Ordering::Release);
+}
+
+/// Stops every initialized CPU except the caller and waits for confirmation.
+///
+/// This is the SMP terminal boundary used before a system halt or power-off.
+/// Each target acknowledges by withdrawing its IPI queue readiness before
+/// entering the architecture CPU-stop operation. The caller waits for those
+/// acknowledgments for up to one second and logs any target that remains
+/// active, matching Linux's best-effort `smp_send_stop()` contract.
+///
+/// The caller remains pinned to one CPU for the complete protocol. Targets
+/// observe the terminal request before TLB shootdowns or queued callbacks, so
+/// the stop path does not allocate or wait behind ordinary IPI work.
+///
+/// The operation is one-shot: after it starts, stopped CPUs cannot be brought
+/// back through `kipi`, and later callers return without sending another stop
+/// request. It must only be called from a terminal system-transition path after
+/// new cross-CPU work has been prevented. It does not stop the calling CPU.
+pub fn stop_other_cpus() {
+    let _no_preempt = NoPreempt::new();
+    let current_cpu_id = this_cpu_id();
+    if CPU_STOP_INITIATOR
+        .compare_exchange(
+            CPU_STOP_NO_INITIATOR,
+            current_cpu_id.as_usize(),
+            Ordering::AcqRel,
+            Ordering::Acquire,
+        )
+        .is_err()
+    {
+        return;
+    }
+
+    let mut target_cpus = KCpuMask::new();
+
+    for_each_present_logical_cpu(|_, cpu_id, _| {
+        if cpu_id == current_cpu_id || !is_ipi_queue_ready(cpu_id) {
+            return;
+        }
+
+        target_cpus.set_logical(cpu_id, true);
+    });
+
+    if target_cpus.is_empty() {
+        return;
+    }
+
+    info!("Stopping other CPUs");
+    for target_cpu in target_cpus.iter_logical() {
+        kirq::notify_cpu(IPI_IRQ, IpiTarget::Specific(target_cpu.as_usize()));
+    }
+
+    let deadline = khal::time::monotonic_time() + CPU_STOP_TIMEOUT;
+    while target_cpus.iter_logical().any(is_ipi_queue_ready) {
+        if khal::time::monotonic_time() >= deadline {
+            for target_cpu in target_cpus
+                .iter_logical()
+                .filter(|cpu_id| is_ipi_queue_ready(*cpu_id))
+            {
+                warn!(
+                    "CPU {} did not stop within one second",
+                    target_cpu.as_usize()
+                );
+            }
+            return;
+        }
+        core::hint::spin_loop();
+    }
+}
+
+fn stop_current_cpu() -> ! {
+    let current_cpu_id = this_cpu_id();
+    IPI_QUEUE_READY[current_cpu_id.as_usize()].store(false, Ordering::Release);
+    karch::stop_cpu()
+}
+
+#[inline]
+fn is_cpu_stop_requested(cpu_id: LogicalCpuId) -> bool {
+    let initiator = CPU_STOP_INITIATOR.load(Ordering::Acquire);
+    initiator != CPU_STOP_NO_INITIATOR && initiator != cpu_id.as_usize()
 }
 
 /// Executes a callback on the specified destination CPU via IPI.
@@ -261,12 +353,20 @@ fn enqueue_broadcast_to_others(current_cpu_id: LogicalCpuId, callback: &Multicas
 
 /// The handler for IPI events. Retrieves events from the queue and executes callbacks.
 ///
-/// This function is called in interrupt context. If a callback panics or fails,
-/// the error is logged but other pending callbacks will still be processed.
+/// This function is called in interrupt context. Callbacks must not sleep or
+/// panic; `kipi` does not attempt to recover a callback failure in hardirq
+/// context.
 ///
-/// TLB shootdowns are processed before generic queued callbacks so that page
-/// table coherency work is not delayed behind ordinary cross-CPU events.
+/// Terminal CPU-stop requests are handled before any recoverable IPI work.
+/// Otherwise, TLB shootdowns are processed before generic queued callbacks so
+/// that page-table coherency work is not delayed behind ordinary cross-CPU
+/// events.
 pub fn ipi_handler() {
+    // Stop is a terminal protocol and must not wait behind queued work.
+    if is_cpu_stop_requested(this_cpu_id()) {
+        stop_current_cpu();
+    }
+
     // Process TLB shootdown requests before handling generic callbacks.
     tlb::handle_shootdown();
 
@@ -278,10 +378,7 @@ pub fn ipi_handler() {
     {
         debug!("Received IPI event from CPU {}", src_cpu_id.as_usize());
 
-        // use logging instead of silent failure
         callback.call();
-
-        // If future needs to track failures, can add error handling inside Callback
     }
 }
 

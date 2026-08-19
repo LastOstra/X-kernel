@@ -20,6 +20,15 @@ pub trait SysCtrl {
     /// actual boot command.
     fn boot_ap(logical_cpu_id: LogicalCpuId, stack_top: usize) -> KResult;
 
-    /// Shuts down the system.
-    fn shutdown() -> !;
+    /// Halts the system while leaving platform power applied.
+    ///
+    /// The caller must stop other CPUs and quiesce system resources before
+    /// entering this terminal platform operation.
+    fn halt() -> !;
+
+    /// Requests platform power-off.
+    ///
+    /// The caller must stop other CPUs and quiesce system resources before
+    /// entering this terminal platform operation.
+    fn power_off() -> !;
 }

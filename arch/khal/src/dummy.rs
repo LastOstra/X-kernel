@@ -78,7 +78,11 @@ impl SysCtrl {
         Ok(())
     }
 
-    fn shutdown() -> ! {
+    fn halt() -> ! {
+        unimplemented!()
+    }
+
+    fn power_off() -> ! {
         unimplemented!()
     }
 }

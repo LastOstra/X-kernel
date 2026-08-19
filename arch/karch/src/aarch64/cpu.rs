@@ -4,16 +4,26 @@
 
 //! CPU control operations for AArch64.
 
-use super::irq::disable_local_irq;
+use core::arch::asm;
 
 /// Halt the current CPU.
 ///
-/// Disables interrupts then executes WFI. Since interrupts are disabled,
-/// this should stop execution until reset.
+/// Masks local exceptions and remains in the architected wait state until the
+/// CPU is reset. This is a terminal operation and never returns.
 #[inline]
-pub fn stop_cpu() {
-    disable_local_irq();
-    aarch64_cpu::asm::wfi();
+pub fn stop_cpu() -> ! {
+    // SAFETY: this is the terminal CPU-stop path. Masking all DAIF exception
+    // classes prevents a pseudo-NMI, SError, or debug exception from resuming
+    // normal execution after the CPU has published that it stopped.
+    unsafe {
+        asm!(
+            "msr daifset, #0xf",
+            options(nomem, nostack, preserves_flags)
+        )
+    };
+    loop {
+        aarch64_cpu::asm::wfi();
+    }
 }
 
 /// Relaxes the current CPU and waits for interrupts.

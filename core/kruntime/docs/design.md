@@ -81,7 +81,7 @@ kernel-boot (汇编 / MMU / BootInfo)
 | `mp::start_secondary_cpus` | 为 AP 准备栈、调用 `boot_ap`、等待 AP 进入 runtime |
 | `init_setup` | 执行链接段 `.init_array` 中的 `register_init` 回调 |
 | `dma_integration` | 将 DMA 页表属性更新委托给 `memspace::kernel_layout` |
-| `lang_items` | Panic 时打印 backtrace 并 `shutdown` |
+| `lang_items` | Panic 时打印 backtrace 并进入平台 `power_off` 终点 |
 
 ## 启动流程（主核）
 

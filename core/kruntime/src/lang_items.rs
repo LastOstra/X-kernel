@@ -9,5 +9,5 @@ use core::panic::PanicInfo;
 fn panic(info: &PanicInfo) -> ! {
     kprintln!("{}", info);
     kprintln!("{}", backtrace::Backtrace::capture());
-    khal::power::shutdown()
+    khal::power::power_off()
 }

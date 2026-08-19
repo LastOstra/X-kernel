@@ -9,10 +9,15 @@ use core::arch::asm;
 use super::irq::disable_local_irq;
 
 /// Halt the current CPU.
+///
+/// Disables maskable interrupts and remains in `hlt` until the CPU is reset.
+/// This is a terminal operation and never returns.
 #[inline]
-pub fn stop_cpu() {
+pub fn stop_cpu() -> ! {
     disable_local_irq();
-    await_interrupts(); // should never return
+    loop {
+        await_interrupts();
+    }
 }
 
 /// Relaxes the current CPU and waits for interrupts.

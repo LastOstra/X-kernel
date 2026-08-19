@@ -54,11 +54,15 @@ pub mod irq;
 pub mod paging;
 pub use firmware::cmdline;
 
-/// CPU power management.
+/// Platform CPU bring-up and terminal system operations.
+///
+/// [`halt`] and [`power_off`] are the final hardware operations only. Callers
+/// must complete system-transition, device, and SMP shutdown before entering
+/// either endpoint.
 pub mod power {
     #[cfg(feature = "smp")]
     pub use kplat::sys::boot_ap;
-    pub use kplat::sys::shutdown;
+    pub use kplat::sys::{halt, power_off};
 }
 
 /// Trap handling.

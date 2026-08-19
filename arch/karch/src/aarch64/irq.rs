@@ -11,12 +11,14 @@
 //! # PMR‑mode DAIF.I invariant
 //!
 //! Once `pmr::is_ready()` returns `true` on a CPU, **`DAIF.I` must always
-//! remain 0 (Unmasked)**.  Normal IRQ masking is performed exclusively by
-//! PMR; `DAIF.I` is held open so pseudo‑NMIs (whose priority exceeds
-//! `pmr::NMI_ONLY`) can preempt the current context.  Do **not** write
-//! `DAIF.I` directly via `asm!` or raw register access in PMR mode —
-//! [`disable_local_irq`] and [`enable_local_irq`] will silently overwrite
-//! the bit without restoring a caller‑set value.
+//! remain 0 (Unmasked)** during ordinary execution. Normal IRQ masking is
+//! performed exclusively by PMR; `DAIF.I` is held open so pseudo‑NMIs (whose
+//! priority exceeds `pmr::NMI_ONLY`) can preempt the current context. Do **not**
+//! write `DAIF.I` directly via `asm!` or raw register access in recoverable PMR
+//! mode — [`disable_local_irq`] and [`enable_local_irq`] will silently
+//! overwrite the bit without restoring a caller‑set value. The sole exception
+//! is terminal [`crate::stop_cpu()`], which masks every DAIF class and never
+//! resumes ordinary execution.
 
 use core::arch::asm;
 

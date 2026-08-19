@@ -35,12 +35,15 @@ impl SysCtrl {
         Ok(())
     }
 
-    fn shutdown() -> ! {
-        info!("Shutting down...");
+    fn halt() -> ! {
+        info!("System halted.");
+        karch::stop_cpu()
+    }
+
+    fn power_off() -> ! {
+        info!("Powering off...");
         sbi_rt::system_reset(sbi_rt::Shutdown, sbi_rt::NoReason);
-        warn!("It should shutdown!");
-        loop {
-            karch::stop_cpu();
-        }
+        warn!("SBI system reset returned; halting the current CPU");
+        karch::stop_cpu()
     }
 }
