@@ -279,7 +279,7 @@ static LOOP_DEVICES: Lazy<Vec<Arc<LoopDevice>>> = Lazy::new(|| {
                 Box::new(device.clone()),
             )
             .expect("valid loop gendisk");
-            block::add_disk(Arc::new(disk)).expect("loop device number must be unique");
+            block::add_disk(disk).expect("loop device number must be unique");
             device
         })
         .collect()

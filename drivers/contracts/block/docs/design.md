@@ -2,16 +2,19 @@
 
 ## 定位
 
-`block` 是 X-Kernel 的 block core。它定义 driver-private I/O operations、已发布的
-`Gendisk`、按 `dev_t` 标识的 `BlockDevice`，并拥有唯一 resident block-device registry。
+`block` 是 X-Kernel 的 block core。它定义 driver-private I/O operations、`Gendisk`、
+`RequestQueue/QueueLimits`、按 `dev_t` 标识的 `BlockDevice`，并拥有唯一 resident
+block-device registry。
 
 ## Linux 对象映射
 
 | Linux | X-Kernel | 所有权 |
 |---|---|---|
 | `struct block_device_operations` | `BlockDeviceOperations` | driver/backend algorithm、open mode callback |
-| `struct gendisk` | `Gendisk` | disk name、major/minor range、state、operations |
-| `struct block_device` | `BlockDevice` | `dev_t`、disk view、capacity |
+| `struct queue_limits` | `QueueLimits` | logical/physical block size、alignment、minimum/optimal I/O size |
+| `struct request_queue` | `RequestQueue` | canonical queue limits；request dispatch 在后续阶段加入 |
+| `struct gendisk` | `Gendisk` | disk identity、queue、`part0`、state、operations |
+| `struct block_device` | `BlockDevice` | `dev_t`、queue、sector range、capacity |
 | `bd_holder` / exclusive `bdev_open` | `BlockDeviceClaim` | exclusive holder lifetime |
 | `add_disk` / `del_gendisk` | 同名函数 | 显式 publish/unpublish |
 | `blkdev_get_no_open` | `lookup_block_device` | canonical `dev_t` lookup |
@@ -19,24 +22,33 @@
 | `set_disk_ro` / `get_disk_ro` | `BlockDevice::set_disk_read_only` / `is_read_only` | canonical disk state |
 
 `BlockDeviceOperations` 不继承通用 `Device`，因为 disk identity 属于 `Gendisk`；backend
-只表达 I/O 和 Linux block-device operations 层的 open/release/ioctl。`Gendisk` 组合该
-algorithm object，`BlockDevice` 再组合 `Gendisk`，不复制 driver identity。
+只表达 I/O 和 Linux block-device operations 层的 open/release/ioctl。`Gendisk` 持有该
+algorithm object 和 `RequestQueue`，但不实现 operations trait；只有 canonical
+`BlockDevice` 方法会调用 backend，从而不能绕过容量、边界和只读策略。PR5 完成 kext4
+Bio 迁移前，`BlockDevice` 对旧同步 operations trait 的实现只派生 block count 并委托这些
+同名方法，不保存第二份状态。`GendiskState` 是 crate-private 的 Rust 所有权载体：
+`Gendisk` 与 `part0` 共享 identity、queue、state 和 operations，但不形成强引用环，也不
+复制权威状态；它不构成新的公共 block 抽象。
 `BlockOpenMode` 对应 Linux `blk_mode_t`，从 KVFS 的 opened-file mode 传入 open/ioctl，
 不会在 loop 等具体驱动中另建一套打开语义。
 
-当前只创建 whole-disk `part0`。`BlockDevice` 已用 `start_block + capacity` 表达 view
-边界，后续 partition scan 可以发布更多 view，而不引入另一种设备对象。
+当前只创建 whole-disk `part0`。`BlockDevice` 使用 `start_sector + num_sectors` 表达 view
+边界；sector 固定为 512 bytes，与 Linux `sector_t` 语义一致。后续 partition scan 可以
+发布更多 view，而不引入另一种设备对象。
 
 ## 发布与查找
 
-driver probe 构造 `Gendisk` 并经 block class lifecycle 调用 `add_disk`。发布时校验 major
-非零和同 major 的完整 minor range 不重叠，然后创建 part0 并按 `DeviceNumber` 放入唯一
-registry。devfs、KVFS block-special open、filesystem mount 和 boot root selection 都读取
-该 registry，不各自维护映射。
+`Gendisk::new` 根据 backend 当前报告的 logical block size 建立 `QueueLimits` 和
+`RequestQueue`，把 backend block count 换算成 sector capacity，并同时构造 canonical
+`part0`。因此未发布 disk 已经可以用于 host test 和内部装配。driver probe 随后经 block
+class lifecycle 调用 `add_disk`；发布只校验 major 非零和同 major 的完整 minor range 不
+重叠，再把同一个 disk/part0 identity 放入 registry，不重新创建对象。devfs、KVFS
+block-special open、filesystem mount 和 boot root selection 都读取该 registry。
 
-`del_gendisk` 按 part0 `dev_t` 取得 owning disk，并删除所有指向它的 device views。已有
-`Arc<BlockDevice>` 维持对象内存生命周期；新 lookup 不再取得已撤销对象。相同 `dev_t`
-随后重新发布会产生新的 canonical `BlockDevice` 对象，使用者以对象 identity 区分介质代际。
+`del_gendisk` 按 part0 `dev_t` 删除 owning disk；已有 `Arc<BlockDevice>` 通过共享的
+`GendiskState` 维持 queue、identity、state 和 operations 生命周期，新 lookup 不再取得已
+撤销对象。新介质即使复用相同 `dev_t`，也必须构造新的 `Gendisk`，从而得到新的 canonical
+`BlockDevice` identity；重发同一个 `Gendisk` 仍使用它原有的 `part0`。
 
 `BlockDevice::claim_exclusive()` 返回 RAII `BlockDeviceClaim`，对应 Linux block holder
 所有权。一个 canonical device 同时只允许一个 holder；filesystem superblock 直接持有该
@@ -60,9 +72,18 @@ waiter 不跨任务共享；signals 可以在 IRQ 中调用且不保留 request/
 错误。VirtIO 实现在 `virtio::blk`，等待及 IRQ/softirq 接入由 `kdriver` 提供；
 其他驱动接入这些契约不需要修改文件系统。
 
-`BlockDevice` 在委托 backend 前校验 buffer 是 block-size 整数倍、完整 I/O extent 不越过
-capacity，并对 block offset 做 checked arithmetic。`Gendisk::new` 要求 block size 非零且
-初始容量的字节乘法可表示；`set_capacity` 对每次动态更新重复该边界校验。
+`QueueLimits` 是设备几何的唯一 block-core 来源。当前 backend 只报告 logical block size，
+所以 physical block size 和 minimum I/O size 按 Linux 默认值取 logical block size，optimal
+I/O size 与 alignment offset 为零。logical block size 必须至少 512 bytes、为 2 的幂且可由
+`u32` 表示，并受当前 4-KiB page 对应的 Linux `BLK_MAX_BLOCK_SIZE` 上限约束。
+
+`BlockDevice` 在委托 backend 前校验 buffer 是 logical-block-size 整数倍，把 legacy backend
+block ID 换算为 sector extent，检查完整 extent 不越过 `num_sectors`，再把加入
+`start_sector` 后的 sector 转回 backend block ID。全部乘法和加法使用 checked arithmetic。
+`Gendisk::new` 把初始 backend block count 换算为 sector；`set_capacity` 与 Linux 一样接收
+sector count。两条路径都要求 `num_sectors * 512` 可由 `u64` 表示。
+容量消费者直接读取 `num_sectors` 或 `size()`；legacy backend block count 只在构造边界换算
+一次，不作为第二套设备容量状态。
 
 backend 通过 `BlockDeviceOperations::is_inherently_read_only()` 报告设备生命周期内不可变的
 固有只读能力，`Gendisk::new` 在发布前保存该能力。`BLKROSET` 控制的管理只读状态单独保存在

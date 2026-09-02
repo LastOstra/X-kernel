@@ -43,7 +43,7 @@ impl DeviceDriver for RamdiskDriver {
 
         let name = dev.name().into();
         let disk = block::Gendisk::new(name, 1, 0, 1, Box::new(dev))?;
-        kclass::publish_block(device, Arc::new(disk)).map(drop)
+        kclass::publish_block(device, disk).map(drop)
     }
 }
 
