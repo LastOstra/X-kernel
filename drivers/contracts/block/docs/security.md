@@ -10,7 +10,10 @@ block-core 边界。
 
 - major 必须非零，minor range 非空且不能溢出或与已发布 disk 重叠；
 - logical block size 必须在 512..=4096 bytes 内且为 2 的幂；
-- `Gendisk` 构造时即拥有唯一 `part0` 和 `RequestQueue`，发布不能替换它们；
+- `Gendisk` 构造时即关联唯一 `part0` 和 `RequestQueue`，发布不能替换它们；
+- `GendiskRef` 经 part0 保活磁盘，`BlockDevice` 强持有完整 `Gendisk`；内部 disk Arc 不外露；
+- 磁盘只弱引用 part0，最后一个外部拥有引用释放后设备、磁盘和 backend 可完整回收；
+- 每个可借用的磁盘必有 live part0，`disk()` 不返回缺失状态，`part0()` 的 upgrade 必须成功；
 - `BlockDevice` 的 start/capacity 使用 512-byte sector，`num_sectors * 512` 在 `u64` 中可表示；
 - 一个 `dev_t` 在 resident registry 中只对应一个 `BlockDevice`；
 - 一个 canonical `BlockDevice` 同时至多有一个 exclusive holder，claim token 负责释放；

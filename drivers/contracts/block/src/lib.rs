@@ -23,7 +23,10 @@ use alloc::{
     sync::{Arc, Weak},
     vec::Vec,
 };
-use core::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use core::{
+    ops::Deref,
+    sync::atomic::{AtomicU64, AtomicUsize, Ordering},
+};
 
 use kdevice::DeviceNumber;
 use kerrno::{KError, KResult};
@@ -180,7 +183,12 @@ impl<T: BlockDeviceOperations + ?Sized> BlockDeviceOperations for Arc<T> {
     }
 }
 
-struct GendiskState {
+/// A generic disk and its whole-device view.
+///
+/// This is the counterpart of Linux `struct gendisk`: disk identity, queue,
+/// state and driver operations belong to this object. Its lifetime is owned
+/// through `part0`, just as Linux `disk_to_dev()` uses `part0->bd_device`.
+pub struct Gendisk {
     name: String,
     major: u32,
     first_minor: u32,
@@ -189,17 +197,38 @@ struct GendiskState {
     state: AtomicUsize,
     operations: Box<dyn BlockDeviceOperations + Send + Sync>,
     queue: Arc<RequestQueue>,
+    part0: Weak<BlockDevice>,
 }
 
-/// A generic disk and its whole-device view.
+/// An owning disk reference, counted through its canonical whole device.
 ///
-/// This is the object-oriented counterpart of Linux `struct gendisk`: it owns
-/// user-visible disk identity, a [`RequestQueue`], and `part0`, and delegates
-/// I/O to driver-private operations. Publication is a separate [`add_disk`]
-/// lifecycle step.
-pub struct Gendisk {
-    inner: Arc<GendiskState>,
-    part0: Arc<BlockDevice>,
+/// Cloning and dropping this reference correspond to acquiring and releasing
+/// the Linux `disk_to_dev()` reference. It contains no disk state or open/claim
+/// policy. Keeping the owning `Arc<Gendisk>` private prevents callers from
+/// retaining the disk independently of its canonical `part0`.
+#[derive(Clone)]
+pub struct GendiskRef(Arc<BlockDevice>);
+
+impl Deref for GendiskRef {
+    type Target = Gendisk;
+
+    fn deref(&self) -> &Gendisk {
+        self.0.disk()
+    }
+}
+
+impl Device for GendiskRef {
+    fn name(&self) -> &str {
+        self.deref().name()
+    }
+
+    fn device_kind(&self) -> DeviceKind {
+        DeviceKind::Block
+    }
+
+    fn irq(&self) -> Option<usize> {
+        None
+    }
 }
 
 impl Gendisk {
@@ -210,13 +239,13 @@ impl Gendisk {
     /// Returns [`DriverError::InvalidInput`] for an empty name, an invalid
     /// minor range, invalid queue geometry, or a byte capacity that overflows
     /// `u64`.
-    pub fn new(
+    pub fn alloc(
         name: String,
         major: u32,
         first_minor: u32,
         minors: u32,
         operations: Box<dyn BlockDeviceOperations + Send + Sync>,
-    ) -> DriverResult<Arc<Self>> {
+    ) -> DriverResult<GendiskRef> {
         let limits = QueueLimits::new(operations.block_size())?;
         let capacity_sectors = operations
             .num_blocks()
@@ -231,63 +260,64 @@ impl Gendisk {
         }
         let is_inherently_read_only = operations.is_inherently_read_only();
         let queue = Arc::new(RequestQueue::new(limits));
-        let inner = Arc::new(GendiskState {
-            name,
-            major,
-            first_minor,
-            minors,
-            is_inherently_read_only,
-            state: AtomicUsize::new(0),
-            operations,
-            queue,
+        let part0 = Arc::new_cyclic(move |part0| {
+            let disk = Arc::new(Self {
+                name,
+                major,
+                first_minor,
+                minors,
+                is_inherently_read_only,
+                state: AtomicUsize::new(0),
+                operations,
+                queue,
+                part0: part0.clone(),
+            });
+            BlockDevice::whole(disk, capacity_sectors)
         });
-        Ok(Arc::new_cyclic(move |disk| {
-            let part0 = Arc::new(BlockDevice::whole(
-                disk.clone(),
-                inner.clone(),
-                capacity_sectors,
-            ));
-            Self { inner, part0 }
-        }))
+        Ok(GendiskRef(part0))
     }
 
     /// Returns the block major assigned to this disk.
     pub fn major(&self) -> u32 {
-        self.inner.major
+        self.major
     }
 
     /// Returns the first minor assigned to this disk.
     pub fn first_minor(&self) -> u32 {
-        self.inner.first_minor
+        self.first_minor
     }
 
     /// Returns the number of consecutive minors owned by this disk.
     pub fn minors(&self) -> u32 {
-        self.inner.minors
+        self.minors
     }
 
     /// Returns the user-visible disk name (`disk_name`).
     pub fn name(&self) -> &str {
-        &self.inner.name
+        &self.name
     }
 
     /// Returns the request queue owned by this disk.
     pub fn queue(&self) -> &Arc<RequestQueue> {
-        &self.inner.queue
+        &self.queue
     }
 
     /// Returns the whole-disk block-device view.
     ///
     /// `part0` exists as soon as the disk is constructed; [`add_disk`] only
     /// publishes this same canonical object.
-    pub fn part0(&self) -> &Arc<BlockDevice> {
-        &self.part0
+    pub fn part0(&self) -> Arc<BlockDevice> {
+        // A disk borrow comes from either a live GendiskRef or its owning
+        // BlockDevice. Both keep part0 alive; no standalone disk Arc escapes.
+        self.part0
+            .upgrade()
+            .expect("a borrowed disk has a live part0")
     }
 }
 
 impl Device for Gendisk {
     fn name(&self) -> &str {
-        &self.inner.name
+        &self.name
     }
 
     fn device_kind(&self) -> DeviceKind {
@@ -305,8 +335,7 @@ impl Device for Gendisk {
 /// creates the whole-disk view (`part0`); its start and length use the same
 /// fixed 512-byte sector unit as Linux `bd_start_sect` and `bd_nr_sectors`.
 pub struct BlockDevice {
-    disk: Weak<Gendisk>,
-    disk_state: Arc<GendiskState>,
+    disk: Arc<Gendisk>,
     queue: Arc<RequestQueue>,
     device_number: DeviceNumber,
     start_sector: u64,
@@ -353,12 +382,11 @@ impl Drop for BlockDeviceClaim {
 }
 
 impl BlockDevice {
-    fn whole(disk: Weak<Gendisk>, disk_state: Arc<GendiskState>, capacity_sectors: u64) -> Self {
-        let device_number = DeviceNumber::new(disk_state.major, disk_state.first_minor);
+    fn whole(disk: Arc<Gendisk>, capacity_sectors: u64) -> Self {
+        let device_number = disk.device_number();
         Self {
-            queue: disk_state.queue.clone(),
+            queue: disk.queue.clone(),
             disk,
-            disk_state,
             device_number,
             start_sector: 0,
             num_sectors: AtomicU64::new(capacity_sectors),
@@ -392,12 +420,12 @@ impl BlockDevice {
         self.device_number
     }
 
-    /// Returns the owning generic disk (`bd_disk`) while it remains resident.
+    /// Returns this device's owning generic disk (`bd_disk`).
     ///
-    /// An unpublished device view can outlive the `Gendisk` wrapper that
-    /// created it; its queue and driver state remain available in that case.
-    pub fn disk(&self) -> Option<Arc<Gendisk>> {
-        self.disk.upgrade()
+    /// The disk remains alive for this device's entire lifetime, including
+    /// before publication and after removal from the registry.
+    pub fn disk(&self) -> &Gendisk {
+        &self.disk
     }
 
     /// Returns the request queue used by this block-device view (`bd_queue`).
@@ -444,8 +472,8 @@ impl BlockDevice {
 
     /// Returns whether inherent or administrative policy prohibits writes.
     pub fn is_read_only(&self) -> bool {
-        self.disk_state.is_inherently_read_only
-            || self.disk_state.state.load(Ordering::Acquire) & DISK_STATE_ADMIN_READ_ONLY != 0
+        self.disk.is_inherently_read_only
+            || self.disk.state.load(Ordering::Acquire) & DISK_STATE_ADMIN_READ_ONLY != 0
     }
 
     /// Changes this disk's canonical read-only state.
@@ -459,18 +487,16 @@ impl BlockDevice {
     /// inherently read-only disk writable. Returns a driver callback error
     /// without changing the administrative state.
     pub fn set_disk_read_only(&self, is_read_only: bool) -> KResult<()> {
-        if !is_read_only && self.disk_state.is_inherently_read_only {
+        if !is_read_only && self.disk.is_inherently_read_only {
             return Err(KError::ReadOnlyFilesystem);
         }
-        self.disk_state
-            .operations
-            .set_read_only(self, is_read_only)?;
+        self.disk.operations.set_read_only(self, is_read_only)?;
         if is_read_only {
-            self.disk_state
+            self.disk
                 .state
                 .fetch_or(DISK_STATE_ADMIN_READ_ONLY, Ordering::AcqRel);
         } else {
-            self.disk_state
+            self.disk
                 .state
                 .fetch_and(!DISK_STATE_ADMIN_READ_ONLY, Ordering::AcqRel);
         }
@@ -479,7 +505,7 @@ impl BlockDevice {
 
     /// Returns the user-visible disk name through the owning `gendisk`.
     pub fn name(&self) -> &str {
-        &self.disk_state.name
+        &self.disk.name
     }
 
     /// Reads one or more contiguous logical blocks from this device view.
@@ -490,7 +516,7 @@ impl BlockDevice {
     /// request. Backend failures are propagated unchanged.
     pub fn read_block(&self, block_id: u64, buf: &mut [u8]) -> DriverResult {
         let backend_block = self.backend_block(block_id, buf.len())?;
-        self.disk_state.operations.read_block(backend_block, buf)
+        self.disk.operations.read_block(backend_block, buf)
     }
 
     /// Writes one or more contiguous logical blocks to this device view.
@@ -505,7 +531,7 @@ impl BlockDevice {
             return Err(DriverError::ReadOnly);
         }
         let backend_block = self.backend_block(block_id, buf.len())?;
-        self.disk_state.operations.write_block(backend_block, buf)
+        self.disk.operations.write_block(backend_block, buf)
     }
 
     /// Flushes pending writes through the driver operations table.
@@ -514,7 +540,7 @@ impl BlockDevice {
     ///
     /// Propagates the backend flush error unchanged.
     pub fn flush(&self) -> DriverResult {
-        self.disk_state.operations.flush()
+        self.disk.operations.flush()
     }
 
     /// Opens this block-device view with the requested access mode.
@@ -523,12 +549,12 @@ impl BlockDevice {
     ///
     /// Propagates the driver open error unchanged.
     pub fn open(&self, mode: BlockOpenMode) -> KResult<()> {
-        self.disk_state.operations.open(self, mode)
+        self.disk.operations.open(self, mode)
     }
 
     /// Releases a previously opened block-device view.
     pub fn release(&self) {
-        self.disk_state.operations.release(self);
+        self.disk.operations.release(self);
     }
 
     /// Passes a device-specific ioctl to the driver operations table.
@@ -539,7 +565,7 @@ impl BlockDevice {
     ///
     /// Propagates the driver ioctl error unchanged.
     pub fn driver_ioctl(&self, mode: BlockOpenMode, cmd: u32, arg: usize) -> KResult<usize> {
-        self.disk_state.operations.ioctl(self, mode, cmd, arg)
+        self.disk.operations.ioctl(self, mode, cmd, arg)
     }
 
     fn backend_block(&self, block_id: u64, len: usize) -> DriverResult<u64> {
@@ -573,7 +599,7 @@ impl BlockDevice {
 
 impl Device for BlockDevice {
     fn name(&self) -> &str {
-        &self.disk_state.name
+        &self.disk.name
     }
 
     fn device_kind(&self) -> DeviceKind {
@@ -598,7 +624,7 @@ impl BlockDeviceOperations for BlockDevice {
     }
 
     fn is_inherently_read_only(&self) -> bool {
-        self.disk_state.is_inherently_read_only
+        self.disk.is_inherently_read_only
     }
 
     fn read_block(&self, block_id: u64, buf: &mut [u8]) -> DriverResult {
@@ -639,11 +665,11 @@ impl BlockDeviceOperations for BlockDevice {
 impl Gendisk {
     /// Returns the device number assigned to the whole disk.
     pub fn device_number(&self) -> DeviceNumber {
-        DeviceNumber::new(self.inner.major, self.inner.first_minor)
+        DeviceNumber::new(self.major, self.first_minor)
     }
 }
 
-static BLOCK_DEVICES: Lazy<Mutex<BTreeMap<DeviceNumber, Arc<Gendisk>>>> =
+static BLOCK_DEVICES: Lazy<Mutex<BTreeMap<DeviceNumber, GendiskRef>>> =
     Lazy::new(|| Mutex::new(BTreeMap::new()));
 
 /// Publishes a generic disk's existing whole-device `part0` view.
@@ -653,7 +679,7 @@ static BLOCK_DEVICES: Lazy<Mutex<BTreeMap<DeviceNumber, Arc<Gendisk>>>> =
 /// Returns [`DriverError::InvalidInput`] when no major has been assigned, or
 /// [`DriverError::AlreadyExists`] when the device-number range conflicts with
 /// an existing disk.
-pub fn add_disk(disk: Arc<Gendisk>) -> DriverResult<Arc<BlockDevice>> {
+pub fn add_disk(disk: GendiskRef) -> DriverResult<Arc<BlockDevice>> {
     if disk.major() == 0 {
         return Err(DriverError::InvalidInput);
     }
@@ -673,11 +699,11 @@ pub fn add_disk(disk: Arc<Gendisk>) -> DriverResult<Arc<BlockDevice>> {
         return Err(DriverError::AlreadyExists);
     }
     devices.insert(device_number, disk.clone());
-    Ok(disk.part0().clone())
+    Ok(disk.part0())
 }
 
 /// Removes a generic disk and its block-device views.
-pub fn del_gendisk(device_number: DeviceNumber) -> Option<Arc<Gendisk>> {
+pub fn del_gendisk(device_number: DeviceNumber) -> Option<GendiskRef> {
     BLOCK_DEVICES.lock().remove(&device_number)
 }
 
@@ -686,7 +712,7 @@ pub fn lookup_block_device(device_number: DeviceNumber) -> Option<Arc<BlockDevic
     BLOCK_DEVICES
         .lock()
         .get(&device_number)
-        .map(|disk| disk.part0().clone())
+        .map(|disk| disk.part0())
 }
 
 /// Returns a snapshot of all registered block-device views.
@@ -694,7 +720,7 @@ pub fn block_devices() -> Vec<Arc<BlockDevice>> {
     BLOCK_DEVICES
         .lock()
         .values()
-        .map(|disk| disk.part0().clone())
+        .map(|disk| disk.part0())
         .collect()
 }
 
@@ -830,8 +856,8 @@ mod tests {
         }
     }
 
-    fn disk(name: &str, major: u32, first_minor: u32, minors: u32) -> Arc<Gendisk> {
-        Gendisk::new(
+    fn disk(name: &str, major: u32, first_minor: u32, minors: u32) -> GendiskRef {
+        Gendisk::alloc(
             String::from(name),
             major,
             first_minor,
@@ -842,16 +868,69 @@ mod tests {
     }
 
     #[def_test]
-    fn unpublished_gendisk_owns_usable_part0_and_queue() {
-        let disk = disk("test-unpublished", 239, 0, 1);
+    fn unpublished_part0_keeps_its_complete_disk_alive() {
+        let backend = Arc::new(MemoryDisk::new(8));
+        let backend_weak = Arc::downgrade(&backend);
+        let disk = Gendisk::alloc(
+            String::from("test-unpublished"),
+            239,
+            0,
+            1,
+            Box::new(backend),
+        )
+        .expect("valid unpublished disk");
         let part0 = disk.part0();
+        let disk_weak = Arc::downgrade(&part0.disk);
+        let part0_weak = Arc::downgrade(&part0);
+        let queue_weak = Arc::downgrade(disk.queue());
+        let disk_identity = part0.disk() as *const Gendisk;
 
         assert_eq!(part0.device_number(), DeviceNumber::new(239, 0));
         assert_eq!(part0.start_sector(), 0);
         assert_eq!(part0.num_sectors(), 8);
         assert!(Arc::ptr_eq(disk.queue(), part0.queue()));
-        assert!(Arc::ptr_eq(&part0.disk().expect("resident gendisk"), &disk));
+        assert!(core::ptr::eq(part0.disk(), &*disk));
         assert!(lookup_block_device(part0.device_number()).is_none());
+        drop(disk);
+
+        assert!(core::ptr::eq(part0.disk(), disk_identity));
+        assert_eq!(part0.disk().name(), "test-unpublished");
+        assert!(Arc::ptr_eq(&part0.disk().part0(), &part0));
+        part0
+            .write_block(0, &[0x5a; BLOCK_SIZE])
+            .expect("write unpublished disk");
+        let mut data = [0; BLOCK_SIZE];
+        part0
+            .read_block(0, &mut data)
+            .expect("read unpublished disk");
+        assert_eq!(data, [0x5a; BLOCK_SIZE]);
+        assert!(backend_weak.upgrade().is_some());
+        drop(part0);
+
+        assert!(part0_weak.upgrade().is_none());
+        assert!(disk_weak.upgrade().is_none());
+        assert!(queue_weak.upgrade().is_none());
+        assert!(backend_weak.upgrade().is_none());
+    }
+
+    #[def_test]
+    fn cloned_disk_reference_keeps_canonical_part0_alive() {
+        let disk = disk("test-disk-reference", 249, 0, 1);
+        let part0 = disk.part0();
+        let part0_weak = Arc::downgrade(&part0);
+        let disk_weak = Arc::downgrade(&part0.disk);
+        let retained = disk.clone();
+        drop(part0);
+        drop(disk);
+
+        assert!(Arc::ptr_eq(
+            &retained.part0(),
+            &part0_weak.upgrade().expect("retained part0"),
+        ));
+        assert!(core::ptr::eq(retained.part0().disk(), &*retained));
+        drop(retained);
+        assert!(part0_weak.upgrade().is_none());
+        assert!(disk_weak.upgrade().is_none());
     }
 
     #[def_test(serial)]
@@ -862,7 +941,7 @@ mod tests {
             &part0,
             &lookup_block_device(DeviceNumber::new(240, 64)).expect("lookup part0")
         ));
-        assert!(Arc::ptr_eq(&part0, first.part0()));
+        assert!(Arc::ptr_eq(&part0, &first.part0()));
 
         let overlap = disk("test-range-overlap", 240, 70, 1);
         assert!(matches!(add_disk(overlap), Err(DriverError::AlreadyExists)));
@@ -903,7 +982,7 @@ mod tests {
 
     #[def_test]
     fn gendisk_rejects_invalid_capacity_geometry() {
-        let zero_block_size = Gendisk::new(
+        let zero_block_size = Gendisk::alloc(
             String::from("zero-block-size"),
             245,
             0,
@@ -915,7 +994,7 @@ mod tests {
         );
         assert!(matches!(zero_block_size, Err(DriverError::InvalidInput)));
 
-        let overflowing_size = Gendisk::new(
+        let overflowing_size = Gendisk::alloc(
             String::from("overflowing-size"),
             245,
             0,
@@ -927,7 +1006,7 @@ mod tests {
         );
         assert!(matches!(overflowing_size, Err(DriverError::InvalidInput)));
 
-        let oversized_block = Gendisk::new(
+        let oversized_block = Gendisk::alloc(
             String::from("oversized-logical-block"),
             245,
             0,
@@ -942,7 +1021,7 @@ mod tests {
 
     #[def_test]
     fn four_kib_logical_io_uses_sector_capacity() {
-        let disk = Gendisk::new(
+        let disk = Gendisk::alloc(
             String::from("four-k-logical-blocks"),
             247,
             0,
@@ -988,13 +1067,31 @@ mod tests {
     fn existing_part0_outlives_unpublication() {
         let disk = disk("test-unpublished-lifetime", 248, 0, 1);
         let device = add_disk(disk.clone()).expect("publish lifetime test disk");
-        del_gendisk(disk.device_number()).expect("unpublish lifetime test disk");
+        let disk_weak = Arc::downgrade(&device.disk);
+        let part0_weak = Arc::downgrade(&device);
+        let queue_weak = Arc::downgrade(device.queue());
+        let disk_identity = device.disk() as *const Gendisk;
+        let removed = del_gendisk(disk.device_number()).expect("unpublish lifetime test disk");
+        assert!(core::ptr::eq(&*removed, &*disk));
+        drop(removed);
         drop(disk);
 
+        assert!(lookup_block_device(device.device_number()).is_none());
+        assert!(core::ptr::eq(device.disk(), disk_identity));
+        assert!(Arc::ptr_eq(&device.disk().part0(), &device));
+        assert!(Arc::ptr_eq(device.disk().queue(), device.queue()));
         let mut data = vec![0; BLOCK_SIZE];
         device
             .read_block(0, &mut data)
-            .expect("existing part0 keeps driver state alive");
+            .expect("existing part0 keeps its disk alive");
+        device
+            .set_disk_read_only(true)
+            .expect("disk state is still available");
+        assert_eq!(device.write_block(0, &data), Err(DriverError::ReadOnly));
+        drop(device);
+        assert!(part0_weak.upgrade().is_none());
+        assert!(disk_weak.upgrade().is_none());
+        assert!(queue_weak.upgrade().is_none());
     }
 
     #[def_test(serial)]
@@ -1018,7 +1115,7 @@ mod tests {
 
     #[def_test(serial)]
     fn inherently_read_only_disk_cannot_be_made_writable() {
-        let disk = Gendisk::new(
+        let disk = Gendisk::alloc(
             String::from("test-inherently-read-only"),
             246,
             0,

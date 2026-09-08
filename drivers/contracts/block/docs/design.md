@@ -26,9 +26,8 @@ block-device registry。
 algorithm object 和 `RequestQueue`，但不实现 operations trait；只有 canonical
 `BlockDevice` 方法会调用 backend，从而不能绕过容量、边界和只读策略。PR5 完成 kext4
 Bio 迁移前，`BlockDevice` 对旧同步 operations trait 的实现只派生 block count 并委托这些
-同名方法，不保存第二份状态。`GendiskState` 是 crate-private 的 Rust 所有权载体：
-`Gendisk` 与 `part0` 共享 identity、queue、state 和 operations，但不形成强引用环，也不
-复制权威状态；它不构成新的公共 block 抽象。
+同名方法，不保存第二份状态。disk identity、queue、state 和 operations 直接由 `Gendisk`
+保存，不拆出另一个磁盘状态对象。
 `BlockOpenMode` 对应 Linux `blk_mode_t`，从 KVFS 的 opened-file mode 传入 open/ioctl，
 不会在 loop 等具体驱动中另建一套打开语义。
 
@@ -38,17 +37,50 @@ Bio 迁移前，`BlockDevice` 对旧同步 operations trait 的实现只派生 b
 
 ## 发布与查找
 
-`Gendisk::new` 根据 backend 当前报告的 logical block size 建立 `QueueLimits` 和
+`Gendisk::alloc` 根据 backend 当前报告的 logical block size 建立 `QueueLimits` 和
 `RequestQueue`，把 backend block count 换算成 sector capacity，并同时构造 canonical
-`part0`。因此未发布 disk 已经可以用于 host test 和内部装配。driver probe 随后经 block
+`part0`。因此未发布 disk 已经可以用于不依赖 registry 的测试和内部装配。driver probe 随后经 block
 class lifecycle 调用 `add_disk`；发布只校验 major 非零和同 major 的完整 minor range 不
 重叠，再把同一个 disk/part0 identity 放入 registry，不重新创建对象。devfs、KVFS
 block-special open、filesystem mount 和 boot root selection 都读取该 registry。
 
-`del_gendisk` 按 part0 `dev_t` 删除 owning disk；已有 `Arc<BlockDevice>` 通过共享的
-`GendiskState` 维持 queue、identity、state 和 operations 生命周期，新 lookup 不再取得已
-撤销对象。新介质即使复用相同 `dev_t`，也必须构造新的 `Gendisk`，从而得到新的 canonical
+`del_gendisk` 按 part0 `dev_t` 删除 registry 持有的磁盘引用；已有 `Arc<BlockDevice>`
+继续持有完整 `Gendisk`，`disk()` 始终返回同一对象，新 lookup 不再取得已撤销对象。
+新介质即使复用相同 `dev_t`，也必须构造新的 `Gendisk`，从而得到新的 canonical
 `BlockDevice` identity；重发同一个 `Gendisk` 仍使用它原有的 `part0`。
+
+## 所有权与最终释放
+
+Linux `include/linux/blkdev.h` 的 `disk_to_dev()` 使用 `part0->bd_device`，明确由 whole
+block_device 对 gendisk 引用计数；`block/bdev.c:bdev_free_inode()` 在释放 whole device 时
+释放 gendisk。这里按照同一生命周期表达：
+
+```text
+GendiskRef / registry ──strong──> canonical part0 (BlockDevice)
+                                        │
+                                      strong
+                                        ▼
+                                     Gendisk
+                                        │
+                                      weak
+                                        └────────> 同一 part0
+```
+
+`GendiskRef` 只封装一个 `Arc<BlockDevice>`，通过 `Deref` 借用完整磁盘，不保存身份、容量、
+队列、打开模式或 holder 状态。它替代公开的 `Arc<Gendisk>`，对应 Linux 经 `disk_to_dev()`
+获取/释放磁盘引用。该拥有引用是必要的：若直接公开内部 `Arc<Gendisk>`，调用方可以单独
+保留磁盘而释放 part0，破坏 canonical whole-device 生命周期。
+
+`Gendisk::alloc` 返回 `GendiskRef`，通过 `Arc::new_cyclic` 一次建立全部关联后才返回。
+内部 `Arc<Gendisk>` 不对外暴露；`BlockDevice::disk()` 仅返回借用。因此每次对磁盘的借用
+都由 live part0 保活，`Gendisk::part0()` 的 weak upgrade 必须成功，不是可恢复的设备缺失。
+最后一个磁盘拥有引用、设备引用或 claim 释放后，part0 释放磁盘；磁盘的弱回指不形成环。
+整个构造、借用和回收过程不需要 unsafe。
+
+当前仅构造 whole device。未来加入分区时，分区的所有权也必须保活 canonical part0，
+不能直接暴露内部 disk Arc 或独立构造可逃逸的 `Gendisk`。
+
+## 独占持有
 
 `BlockDevice::claim_exclusive()` 返回 RAII `BlockDeviceClaim`，对应 Linux block holder
 所有权。一个 canonical device 同时只允许一个 holder；filesystem superblock 直接持有该
@@ -80,13 +112,13 @@ I/O size 与 alignment offset 为零。logical block size 必须至少 512 bytes
 `BlockDevice` 在委托 backend 前校验 buffer 是 logical-block-size 整数倍，把 legacy backend
 block ID 换算为 sector extent，检查完整 extent 不越过 `num_sectors`，再把加入
 `start_sector` 后的 sector 转回 backend block ID。全部乘法和加法使用 checked arithmetic。
-`Gendisk::new` 把初始 backend block count 换算为 sector；`set_capacity` 与 Linux 一样接收
+`Gendisk::alloc` 把初始 backend block count 换算为 sector；`set_capacity` 与 Linux 一样接收
 sector count。两条路径都要求 `num_sectors * 512` 可由 `u64` 表示。
 容量消费者直接读取 `num_sectors` 或 `size()`；legacy backend block count 只在构造边界换算
 一次，不作为第二套设备容量状态。
 
 backend 通过 `BlockDeviceOperations::is_inherently_read_only()` 报告设备生命周期内不可变的
-固有只读能力，`Gendisk::new` 在发布前保存该能力。`BLKROSET` 控制的管理只读状态单独保存在
+固有只读能力，`Gendisk::alloc` 在发布前保存该能力。`BLKROSET` 控制的管理只读状态单独保存在
 `Gendisk` 的原子状态中；有效只读状态是“固有只读或管理只读”。因此 `BLKROSET 0` 只能清除
 管理状态，不能把固有只读介质变为可写。`BlockDevice::write_block` 在进入 backend 前统一拒绝
 有效只读设备的写入。
@@ -229,3 +261,19 @@ owning hardware tokens or scheduler objects. Filesystem callers use
 
 - [VirtIO transactions and resource lifetime](../../../devices/virtio/docs/design.md)
 - [Host waiting, IRQ dispatch and removal](../../../integration/kdriver/docs/design.md)
+
+
+## 分阶段迁移与测试边界
+
+PR1 只收敛磁盘生命周期、sector 容量和队列几何，不建立第二条请求提交路径。
+main 已有的 virtio 请求等待、IRQ 完成回收和关闭排空契约继续生效；后续 Bio/Request
+迁移应复用并收敛这些完成机制，而不是并行保留两套请求所有权和完成状态。
+
+未发布磁盘可构造表示测试不必注册全局设备，不等于整个文件系统 crate 已经能够在
+宿主进程独立运行。当前 `block -> ksync -> ktask` 以及
+`kext4 -> kvfs -> ksignal/memspace` 等依赖仍会引入内核运行环境。直接执行
+`cargo test -p kext4` 的分配器配置、链接和运行时依赖问题，需要单独明确测试层次：
+纯磁盘格式/算法测试可以在宿主执行，涉及真实块层、VFS、调度和页缓存的集成测试
+通过配置后的内核单测路径执行。若要让同一套存储算法支持宿主测试，应在已有的
+能力与集成边界上隔离运行环境；不能为测试新增平行设备模型、伪造内核链接符号，
+或只跳过无法链接的测试来宣称宿主测试通过。

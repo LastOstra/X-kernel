@@ -187,6 +187,8 @@ drivers/contracts/kclass/
 需要由消费者直接持有 class handle 的 `ClassDevice<T>` 实现对应操作 trait，委托到 inner
 runtime。block class 是生命周期发布入口；I/O 消费者从 block core 取得 canonical
 `BlockDevice`，因此不再为 `ClassDevice<BlockDeviceImpl>` 重复实现整套 block operations。
+`BlockDeviceImpl` 使用 `block::GendiskRef`，经 canonical part0 保活磁盘；class 的发布和
+撤销只登记或移除同一拥有引用，设备引用可以在 class 撤销后继续保活完整磁盘。
 
 ```rust
 impl NetDevice for ClassDevice<NetDeviceImpl> {

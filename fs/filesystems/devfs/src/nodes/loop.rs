@@ -271,7 +271,7 @@ static LOOP_DEVICES: Lazy<Vec<Arc<LoopDevice>>> = Lazy::new(|| {
     (0..16)
         .map(|number| {
             let device = Arc::new(LoopDevice::new(number));
-            let disk = block::Gendisk::new(
+            let disk = block::Gendisk::alloc(
                 format!("loop{number}"),
                 7,
                 number,

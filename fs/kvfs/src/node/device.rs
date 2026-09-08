@@ -692,7 +692,7 @@ mod tests {
         let reads = Arc::new(core::sync::atomic::AtomicUsize::new(0));
         let writes = Arc::new(core::sync::atomic::AtomicUsize::new(0));
         let fail_io = Arc::new(core::sync::atomic::AtomicBool::new(false));
-        let disk = block::Gendisk::new(
+        let disk = block::Gendisk::alloc(
             String::from("kvfs-block-test"),
             243,
             0,
@@ -805,16 +805,14 @@ mod tests {
                 fail_io: Arc::new(AtomicBool::new(false)),
                 fail_after_write_bytes: AtomicUsize::new(usize::MAX),
             });
-            let disk = Arc::new(
-                block::Gendisk::new(
-                    String::from("kvfs-extent-test"),
-                    244,
-                    0,
-                    1,
-                    Box::new(backend.clone()),
-                )
-                .expect("valid extent test disk"),
-            );
+            let disk = block::Gendisk::alloc(
+                String::from("kvfs-extent-test"),
+                244,
+                0,
+                1,
+                Box::new(backend.clone()),
+            )
+            .expect("valid extent test disk");
             let device = block::add_disk(disk).expect("publish extent test disk");
             Self { device, backend }
         }
