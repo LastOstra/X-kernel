@@ -14,7 +14,6 @@ use smoltcp::{
     wire::Ipv6Packet,
 };
 
-use super::ipv4::{self, Ipv4Error, Ipv4Header};
 pub(crate) use crate::netlink::{
     RT_SCOPE_HOST as ROUTE_SCOPE_HOST, RT_SCOPE_LINK as ROUTE_SCOPE_LINK,
     RT_SCOPE_UNIVERSE as ROUTE_SCOPE_UNIVERSE, RT_TABLE_MAIN as ROUTE_TABLE_MAIN,
@@ -29,6 +28,7 @@ use crate::{
     },
     ip::{IpAddress, IpCidr, Ipv4Address, Ipv4Cidr},
     runtime::tx_queue::DataTxQueue,
+    network::ipv4::{self, Ipv4Error, Ipv4Header},
 };
 
 const CONTROL_TX_QUEUE_SIZE: usize = SOCKET_BUFFER_SIZE;

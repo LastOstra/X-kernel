@@ -27,7 +27,7 @@ use crate::{
     LISTEN_TABLE, SOCKET_SET,
     buf::PacketBuf,
     device::{LinkConfigUpdate, LinkSendSnapshot, LinkSnapshot, NeighborUpdate},
-    ip::IpAddress,
+    ip::{self, IpAddress},
     poller::{PollBudget, PollProgress},
     router::{NeighborUpdatePolicy, Router, Rule},
     stack::ingress::{IngressProcessor, prepare_smoltcp_ingress},
@@ -528,11 +528,11 @@ impl Service {
         &self,
         dst_addr: &SmoltcpIpAddress,
     ) -> KResult<SmoltcpIpAddress> {
-        let dst_addr = super::from_smoltcp_ip_address(*dst_addr);
+        let dst_addr = ip::from_smoltcp_ip_address(*dst_addr);
         self.router
             .lock()
             .output_route_source(&dst_addr, 0)
-            .map(super::to_smoltcp_ip_address)
+            .map(ip::to_smoltcp_ip_address)
     }
 
     pub fn get_source_address(&self, dst_addr: &IpAddress) -> KResult<IpAddress> {
@@ -1112,8 +1112,8 @@ mod tests {
         buf::PacketOwner,
         device::LoopbackDevice,
         ip::{Ipv4Address, Ipv4Cidr},
+        network::ipv4,
         router::{Ipv4AddrEntry, ROUTE_SCOPE_HOST},
-        stack::ipv4,
     };
 
     const TEST_POLL_BUDGET: PollBudget = PollBudget {

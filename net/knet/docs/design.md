@@ -37,6 +37,10 @@ net/knet/
     ├── runtime/
     │   ├── mod.rs
     │   └── tx_queue.rs
+    ├── network/
+    │   ├── mod.rs
+    │   ├── ipv4.rs
+    │   └── fragment.rs
     ├── socket/
     │   ├── file.rs
     │   ├── general.rs
@@ -46,15 +50,13 @@ net/knet/
     │   ├── test_options.rs
     │   └── test_state.rs
     ├── stack/
-    │   ├── fragment.rs
     │   ├── ingress.rs
-    │   ├── ipv4.rs
-    │   ├── listen_table.rs
     │   ├── mod.rs
     │   ├── router.rs
     │   ├── service.rs
-    │   └── wrapper.rs
+    │   └── socket_set.rs
     ├── transport/
+    │   ├── listen_table.rs
     │   ├── udp/
     │   │   ├── input.rs
     │   │   ├── mod.rs
@@ -177,6 +179,7 @@ virtio-vsock driver")
 
 Solid arrows show the main API and packet-path relationships; the dotted arrow
 shows rtnetlink configuration through `control` and the owning components.
+`ip` provides address conversions at the smoltcp boundary.
 `Service` coordinates IP processing and `Router`; `poller` advances RX, protocol
 timers, and TX through kwork or socket-assist polling. AF_PACKET receives frame
 subscriptions from `EthernetDevice`, while Unix and vsock use their own transports.
