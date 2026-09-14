@@ -23,10 +23,10 @@ use crate::{
     SERVICE, control,
     device::{
         LINK_FLAG_UP, LINK_FLAG_VOLATILE, LinkConfigUpdate, LinkKind, LinkSnapshot, NeighborState,
-        NeighborUpdate,
+        NeighborUpdate, NeighborUpdatePolicy, interfaces::Ipv4AddrEntry,
     },
     ip::{IpAddress as KernelIpAddress, IpCidr, Ipv4Cidr},
-    router::{Ipv4AddrEntry, NeighborUpdatePolicy, RouteAttrs as RouterRouteAttrs, Rule},
+    router::{RouteAttrs as RouterRouteAttrs, Rule},
     service::ExistingIpv4AddrAction,
 };
 

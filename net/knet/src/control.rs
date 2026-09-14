@@ -12,11 +12,14 @@ use ksync::{Mutex, MutexGuard, static_lock};
 
 use crate::{
     SERVICE,
-    device::{ARPHRD_ETHER, ARPHRD_LOOPBACK, LINK_FLAG_UP, LinkConfigUpdate, LinkKind},
+    device::{
+        ARPHRD_ETHER, ARPHRD_LOOPBACK, LINK_FLAG_UP, LinkConfigUpdate, LinkKind,
+        interfaces::Ipv4AddrEntry,
+    },
     ip::{IpAddress, IpCidr, Ipv4Address, Ipv4Cidr},
     router::{
-        Ipv4AddrEntry, ROUTE_PROTOCOL_BOOT, ROUTE_SCOPE_LINK, ROUTE_SCOPE_UNIVERSE,
-        ROUTE_TABLE_MAIN, ROUTE_TYPE_UNICAST, RouteAttrs, Rule,
+        ROUTE_PROTOCOL_BOOT, ROUTE_SCOPE_LINK, ROUTE_SCOPE_UNIVERSE, ROUTE_TABLE_MAIN,
+        ROUTE_TYPE_UNICAST, RouteAttrs, Rule,
     },
 };
 
