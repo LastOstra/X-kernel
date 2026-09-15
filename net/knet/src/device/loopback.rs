@@ -26,7 +26,7 @@ use crate::{
 /// RX wakeups use a single stored [`Waker`], not a multi-waiter [`kpoll::PollSet`].
 /// That is intentional and not a multi-task regression:
 ///
-/// 1. [`crate::stack::service::Service::register_rx_waker`] registers each
+/// 1. [`crate::service::Service::register_rx_waker`] registers each
 ///    waiting **task** on the shared `timeout_poll` [`kpoll::PollSet`] (true
 ///    multi-waiter fan-out, including edge-triggered rechecks).
 /// 2. It then installs one `timeout_poll`-backed **source** waker on this
@@ -124,7 +124,7 @@ impl NetDevice for LoopbackDevice {
         // Task-context fallback when NetRx did not run (unit tests, or the
         // vector is owned by another action). Stamped UDP is consumed first.
         // A true result is a bounded-progress hint, not a missing packet:
-        // `has_rx_work` is checked again by PacketIo after this poll, and the
+        // `has_rx_work` is checked again by NetIo after this poll, and the
         // next round continues draining remaining work. Retrying here would make
         // device polling unbounded while producers keep enqueueing packets.
         net_rx::drain_pending();
