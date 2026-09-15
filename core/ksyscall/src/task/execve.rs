@@ -163,22 +163,24 @@ fn run_exec(uctx: &mut UserContext, request: ExecRequest) -> KResult<isize> {
 
     let aspace_ref = process.address_space()?;
     let mut aspace = aspace_ref.lock();
-    let (entry_point, user_stack_base) = match load_user_app_request(&mut aspace, request) {
-        Ok(image) => image,
-        Err(ExecFailure::BeforeCommit(error)) => return Err(error),
-        Err(ExecFailure::AfterCommit(error)) => {
-            drop(aspace);
-            error!("sys_execve: image commit failed; terminating current process: {error}");
-            posix_process::do_exit(ksignal::Signo::SIGSEGV as i32, true);
-            return Ok(0);
-        }
-    };
+    let (entry_point, user_stack_base, exe_file) =
+        match load_user_app_request(&mut aspace, request) {
+            Ok(image) => image,
+            Err(ExecFailure::BeforeCommit(error)) => return Err(error),
+            Err(ExecFailure::AfterCommit(error)) => {
+                drop(aspace);
+                error!("sys_execve: image commit failed; terminating current process: {error}");
+                posix_process::do_exit(ksignal::Signo::SIGSEGV as i32, true);
+                return Ok(0);
+            }
+        };
     drop(aspace);
 
     curr.set_name(entry_name.as_str());
 
     let exec_update =
-        kprocess::ProcessExecUpdate::new(display_path.clone(), Arc::new(args), USER_HEAP_BASE);
+        kprocess::ProcessExecUpdate::new(display_path.clone(), Arc::new(args), USER_HEAP_BASE)
+            .with_exe_file(exe_file);
 
     #[cfg(feature = "tee")]
     let exec_update = {

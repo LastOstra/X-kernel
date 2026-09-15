@@ -597,7 +597,7 @@ pub fn clear_elf_cache() {
 ///
 /// # Returns
 ///
-/// Returns `(entry_point, initial_stack_pointer)` after mapping the executable,
+/// Returns `(entry_point, initial_stack_pointer, executable_file)` after mapping the executable,
 /// optional interpreter, signal trampoline, stack, and heap.
 ///
 /// # Errors
@@ -619,7 +619,7 @@ pub fn clear_elf_cache() {
 pub fn load_user_app_request(
     uspace: &mut MmSpace,
     request: ExecRequest,
-) -> Result<(VirtAddr, VirtAddr), ExecFailure> {
+) -> Result<(VirtAddr, VirtAddr, Arc<VfsFile>), ExecFailure> {
     load_user_app_request_inner(uspace, request, 0)
 }
 
@@ -645,7 +645,7 @@ fn load_user_app_request_inner(
     uspace: &mut MmSpace,
     request: ExecRequest,
     script_depth: usize,
-) -> Result<(VirtAddr, VirtAddr), ExecFailure> {
+) -> Result<(VirtAddr, VirtAddr, Arc<VfsFile>), ExecFailure> {
     let prepared =
         prepare_user_app_request(request, script_depth).map_err(ExecFailure::BeforeCommit)?;
     let entry = exec_entry(&prepared).map_err(ExecFailure::BeforeCommit)?;
@@ -680,7 +680,8 @@ fn load_user_app_request_inner(
     )
     .map_err(ExecFailure::AfterCommit)?;
 
-    Ok((entry, user_sp))
+    let exe_file = prepared.binprm.executable().clone();
+    Ok((entry, user_sp, exe_file))
 }
 
 fn prepare_user_app_request(
