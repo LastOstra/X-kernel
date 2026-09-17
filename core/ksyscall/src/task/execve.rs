@@ -24,6 +24,7 @@ use ktask::current;
 use kuaccess::vm_load_string;
 use kvfs::{Filename, LookupFlags, LookupIntent};
 use osvm::load_vec_until_null;
+use posix_process::exec_de_thread;
 
 pub fn sys_execve(
     uctx: &mut UserContext,
@@ -138,9 +139,9 @@ fn run_exec(uctx: &mut UserContext, request: ExecRequest) -> KResult<isize> {
     let process = thread.process().clone();
 
     if kprocess::scheduler::process_task_count(process.as_ref()) > 1 {
-        // TODO: dispatch_irq multi-thread case
-        error!("exec: multi-thread not supported");
-        return Err(KError::WouldBlock);
+        // Linux `de_thread()`: execve replaces the whole thread group. Go
+        // runtimes (runc init) always have helper threads alive at exec time.
+        exec_de_thread();
     }
 
     // The display path drives process metadata (argv[0] rewrite target,
