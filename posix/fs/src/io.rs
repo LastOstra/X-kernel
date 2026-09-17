@@ -18,7 +18,9 @@ use iov_iter::{IovSink, IovSource, iov_iter_dest, iov_iter_source};
 use kerrno::{KError, KResult, LinuxError};
 use kio::prelude::*;
 use kpoll::IoEvents;
-use kvfs::{FMode, Filename, LookupFlags, LookupIntent, OpenFlags, VfsFile, pipe::PipeObject};
+use kvfs::{
+    FMode, Filename, LookupFlags, LookupIntent, NodeType, OpenFlags, VfsFile, pipe::PipeObject,
+};
 use linux_raw_sys::general::__kernel_off_t;
 use linux_sysno::Sysno;
 use osvm::{VirtPtr, VmBytes, VmBytesMut};
@@ -670,8 +672,52 @@ pub fn sys_sendfile(
     do_send(src, dst, len).map(|n| n as _)
 }
 
+/// Checks the Linux `copy_file_range(2)` preconditions that do not depend on
+/// the user-supplied offsets.
+///
+/// Linux rejects pipes, sockets, devices and directories before attempting the
+/// copy (`generic_copy_file_checks` + the early `EISDIR` gate), and a pair of
+/// files that do not share a superblock. Rejecting the same cases here is what
+/// lets a synchronous kernel stay safe for the Go runtime: runc relays
+/// container stdio pipes with `copy_file_range`, and a blocking pipe forwarding
+/// would park the whole M-thread. Go treats `EINVAL`/`EXDEV` as "not
+/// supported" and falls back to netpoll-registered `read`+`write`, which never
+/// blocks a thread in the synchronous model.
+///
+/// # Errors
+///
+/// - [`EISDIR`]: either descriptor names a directory;
+/// - [`EINVAL`]: either descriptor is not a regular file;
+/// - [`EXDEV`]: the two files do not share a superblock (Linux pre-5.3
+///   semantics; KVFS has no cross-filesystem splice fallback).
+///
+/// [`EISDIR`]: LinuxError::EISDIR
+/// [`EINVAL`]: LinuxError::EINVAL
+/// [`EXDEV`]: LinuxError::EXDEV
+fn verify_copy_file_range(in_file: &VfsFile, out_file: &VfsFile) -> KResult<()> {
+    let in_inode = in_file.inode();
+    let out_inode = out_file.inode();
+    if in_inode.node_type() == NodeType::Directory || out_inode.node_type() == NodeType::Directory {
+        return Err(LinuxError::EISDIR.into());
+    }
+    if in_inode.node_type() != NodeType::RegularFile
+        || out_inode.node_type() != NodeType::RegularFile
+    {
+        return Err(LinuxError::EINVAL.into());
+    }
+    if !Arc::ptr_eq(&in_inode.super_block()?, &out_inode.super_block()?) {
+        return Err(LinuxError::EXDEV.into());
+    }
+    Ok(())
+}
+
 /// Copy data from one file to another, both with optional fixed offsets
 /// Copies a range of bytes between two file descriptors.
+///
+/// Aligns the accepted descriptor pair with Linux: both descriptors must name
+/// regular files on the same filesystem (`flags == 0`), otherwise the call
+/// fails without touching the offsets, so a blocking source can never stall a
+/// synchronous thread and force a user-space fallback.
 pub fn sys_copy_file_range(
     fd_in: c_int,
     off_in: UserPtr<u64>,
@@ -691,24 +737,26 @@ pub fn sys_copy_file_range(
     );
 
     if flags != 0 {
-        return Err(KError::InvalidInput);
+        return Err(LinuxError::EINVAL.into());
     }
-    // TODO: check both regular files
-    // TODO: check same file and overlap
 
-    // Source can use fixed offset or current file position
     let resources = kprocess::current_resources();
+    let in_file = resources.get_file(fd_in)?;
+    let out_file = resources.get_file(fd_out)?;
+    verify_copy_file_range(&in_file, &out_file)?;
+
+    // Source can use fixed offset or current file position.
     let src = if !off_in.is_null() {
-        SendFile::Offset(resources.get_file(fd_in)?, off_in)
+        SendFile::Offset(in_file, off_in)
     } else {
-        SendFile::Direct(resources.get_file(fd_in)?)
+        SendFile::Direct(in_file)
     };
 
-    // Destination can also use fixed offset or current file position
+    // Destination can also use fixed offset or current file position.
     let dst = if !off_out.is_null() {
-        SendFile::Offset(resources.get_file(fd_out)?, off_out)
+        SendFile::Offset(out_file, off_out)
     } else {
-        SendFile::Direct(resources.get_file(fd_out)?)
+        SendFile::Direct(out_file)
     };
 
     do_send(src, dst, len).map(|n| n as _)
@@ -788,4 +836,119 @@ pub fn sys_splice(
     }
 
     do_send(src, dst, len).map(|n| n as _)
+}
+
+#[cfg(unittest)]
+mod tests {
+    use alloc::sync::Arc;
+
+    use kcred::initial_cred;
+    use kvfs::{
+        DentryOperations, FMode, FileOperations, FileSystemType, Mount, NodeFlags, NodePermission,
+        NodeType, OpenFlags, Umode, VfsInode, VfsInodeInit, VfsResult, empty_inode_operations,
+        get_next_ino, libfs::new_pseudo_super_block,
+    };
+    use unittest::{assert, assert_eq, def_test};
+
+    use super::*;
+
+    struct TestDentryOperations;
+    static TEST_DENTRY_OPERATIONS: TestDentryOperations = TestDentryOperations;
+    impl DentryOperations for TestDentryOperations {}
+
+    static CFR_TEST_FS_A: FileSystemType = FileSystemType::internal("cfr-test-a");
+    static CFR_TEST_FS_B: FileSystemType = FileSystemType::internal("cfr-test-b");
+
+    /// A file-operation table that never performs real I/O; the precondition
+    /// checks under test only inspect the inode type and superblock.
+    struct NoopFileOperations;
+    impl FileOperations for NoopFileOperations {}
+
+    fn test_mount(fs_type: &'static FileSystemType) -> Arc<Mount> {
+        let super_block = new_pseudo_super_block(fs_type, 0x4346_5254, &TEST_DENTRY_OPERATIONS);
+        Mount::new_root(&super_block)
+    }
+
+    fn pseudo_file(mount: &Arc<Mount>, node_type: NodeType, name: &str) -> VfsResult<Arc<VfsFile>> {
+        let mode = match node_type {
+            NodeType::Directory => NodePermission::from_bits_truncate(0o555),
+            _ => NodePermission::OWNER_READ | NodePermission::OWNER_WRITE,
+        };
+        let init = VfsInodeInit::new(get_next_ino(), 0, Umode::new(node_type, mode));
+        let inode = VfsInode::new_file_with_operations(
+            Arc::new(()),
+            empty_inode_operations(),
+            Arc::new(NoopFileOperations),
+            NodeFlags::empty(),
+            init,
+        );
+        mount.alloc_file_pseudo(
+            inode,
+            name,
+            FMode::READ | FMode::WRITE,
+            OpenFlags::empty(),
+            Arc::new(NoopFileOperations),
+            initial_cred(),
+        )
+    }
+
+    #[def_test]
+    fn copy_file_range_rejects_non_regular_files_with_einval() {
+        let mount = test_mount(&CFR_TEST_FS_A);
+        let pipe = pseudo_file(&mount, NodeType::Fifo, "stdio").expect("pipe file opens");
+        let regular = pseudo_file(&mount, NodeType::RegularFile, "out").expect("file opens");
+
+        assert_eq!(
+            verify_copy_file_range(&pipe, &regular),
+            Err(LinuxError::EINVAL.into())
+        );
+        assert_eq!(
+            verify_copy_file_range(&regular, &pipe),
+            Err(LinuxError::EINVAL.into())
+        );
+        assert_eq!(
+            verify_copy_file_range(&pipe, &pipe),
+            Err(LinuxError::EINVAL.into())
+        );
+    }
+
+    #[def_test]
+    fn copy_file_range_rejects_directories_with_eisdir() {
+        let mount = test_mount(&CFR_TEST_FS_A);
+        let dir = pseudo_file(&mount, NodeType::Directory, "dir").expect("dir file opens");
+        let regular = pseudo_file(&mount, NodeType::RegularFile, "out").expect("file opens");
+
+        assert_eq!(
+            verify_copy_file_range(&dir, &regular),
+            Err(LinuxError::EISDIR.into())
+        );
+        assert_eq!(
+            verify_copy_file_range(&regular, &dir),
+            Err(LinuxError::EISDIR.into())
+        );
+    }
+
+    #[def_test]
+    fn copy_file_range_rejects_cross_superblock_with_exdev() {
+        let first_mount = test_mount(&CFR_TEST_FS_A);
+        let second_mount = test_mount(&CFR_TEST_FS_B);
+        let in_file = pseudo_file(&first_mount, NodeType::RegularFile, "in").expect("file opens");
+        let out_file =
+            pseudo_file(&second_mount, NodeType::RegularFile, "out").expect("file opens");
+
+        assert_eq!(
+            verify_copy_file_range(&in_file, &out_file),
+            Err(LinuxError::EXDEV.into())
+        );
+    }
+
+    #[def_test]
+    fn copy_file_range_accepts_regular_files_on_one_superblock() {
+        let mount = test_mount(&CFR_TEST_FS_A);
+        let in_file = pseudo_file(&mount, NodeType::RegularFile, "in").expect("file opens");
+        let out_file = pseudo_file(&mount, NodeType::RegularFile, "out").expect("file opens");
+
+        assert!(verify_copy_file_range(&in_file, &out_file).is_ok());
+        assert!(verify_copy_file_range(&out_file, &in_file).is_ok());
+    }
 }
