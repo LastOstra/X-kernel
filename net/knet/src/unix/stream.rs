@@ -225,8 +225,12 @@ impl UnixTransportOps for StreamTransport {
         if options.to.is_some() {
             return Err(KError::InvalidInput);
         }
+        let has_ancillary = !options.ancillary.is_empty();
         let size = src.remaining();
         let mut total = 0;
+        // 1-based position of the first byte this `send` publishes; the
+        // delivery point of the control batch attached to it.
+        let mut first_byte: Option<usize> = None;
         let non_blocking = self.options.nonblocking() || options.flags.nonblocking();
         self.options
             .send_poller_with_nonblocking(self, non_blocking, || {
@@ -245,6 +249,19 @@ impl UnixTransportOps for StreamTransport {
                     {
                         return finish_send_on_error(total, KError::BrokenPipe);
                     }
+                }
+
+                // Register the byte-marked control batch before publishing the
+                // bytes it attaches to. A concurrent reader that observes the
+                // published bytes then always sees the boundary and stops
+                // instead of over-reading. The batch is rolled back when this
+                // send publishes nothing, so later sends cannot inherit stale
+                // control data at the same position.
+                if has_ancillary && first_byte.is_none() {
+                    let first = chan.tx_control.written_total() + 1;
+                    chan.tx_control
+                        .enqueue_batch(first, options.ancillary.clone());
+                    first_byte = Some(first);
                 }
 
                 let count = {
@@ -276,7 +293,15 @@ impl UnixTransportOps for StreamTransport {
                 }
                 total += count;
                 if count > 0 {
+                    chan.tx_control.note_written(count);
                     chan.peer_endpoint.polls.readable.wake();
+                } else if total == 0
+                    && let Some(registered) = first_byte
+                {
+                    // No byte of this send was published; discard its pending
+                    // batch so a later send cannot inherit it.
+                    chan.tx_control.remove_batch(registered);
+                    first_byte = None;
                 }
 
                 if total == size || (non_blocking && total > 0) {
@@ -287,8 +312,9 @@ impl UnixTransportOps for StreamTransport {
             })
     }
 
-    fn recv(&self, mut dst: impl Write + IoBufMut, options: RecvOptions) -> KResult<usize> {
+    fn recv(&self, mut dst: impl Write + IoBufMut, mut options: RecvOptions) -> KResult<usize> {
         let is_zero_length = dst.remaining_mut() == 0;
+        let is_peek = options.flags.contains(crate::RecvFlags::PEEK);
         self.options
             .recv_poller_with_nonblocking(self, options.flags.nonblocking(), || {
                 let mut guard = self.channel.lock();
@@ -296,34 +322,66 @@ impl UnixTransportOps for StreamTransport {
                     return Err(KError::NotConnected);
                 };
 
-                let occupied_before = chan.rx.occupied_len();
+                let occupied_before = chan.rx_occupied_len();
                 if is_zero_length && occupied_before > 0 {
                     return Ok(0);
                 }
+
+                // Stop the read at the next byte-marked control boundary so
+                // each `recvmsg` consumes at most one batch. The limit keeps
+                // the boundary byte, which is the batch's delivery point.
+                let (consumed_before, read_limit) = chan.rx_control.recv_window(occupied_before);
+                let max_read = core::cmp::min(read_limit, dst.remaining_mut());
+
                 let count = {
                     let (left, right) = chan.rx.as_slices();
-                    let mut count = dst.write(left)?;
-                    if count >= left.len() {
-                        count += dst.write(right)?;
+                    let mut count = 0;
+                    let take = core::cmp::min(left.len(), max_read);
+                    count += dst.write(&left[..take])?;
+                    if count == take && count < max_read && !right.is_empty() {
+                        let take = core::cmp::min(right.len(), max_read - count);
+                        count += dst.write(&right[..take])?;
                     }
-                    // SAFETY: `count` is the sum of bytes copied out of the
-                    // occupied slices returned by `as_slices`, so advancing by this
-                    // amount stays within the consumer's readable region.
-                    unsafe { chan.rx.advance_read_index(count) };
+                    if !is_peek {
+                        // SAFETY: `count` is the sum of bytes copied out of the
+                        // occupied slices returned by `as_slices`, bounded by
+                        // `read_limit` below the next control boundary, so
+                        // advancing by this amount stays within the consumer's
+                        // readable region.
+                        unsafe { chan.rx.advance_read_index(count) };
+                        chan.rx_control.note_consumed(count);
+                    }
                     count
                 };
+
+                if count > 0 || is_peek {
+                    // Deliver the batch whose first byte this call reached: a
+                    // peek duplicates the control data and keeps the batch for
+                    // the later consuming `recv`, while a consuming `recv`
+                    // retires it (or drops it when no control buffer is
+                    // provided).
+                    let consumed_after = consumed_before + count;
+                    chan.rx_control.reach_batch(
+                        consumed_after,
+                        is_peek,
+                        options.ancillary.as_deref_mut(),
+                    );
+                }
+
                 if count > 0 {
-                    let occupied_after = occupied_before - count;
-                    if !channel::is_stream_writable(occupied_before)
-                        && channel::is_stream_writable(occupied_after)
-                    {
-                        chan.peer_endpoint.polls.writable.wake();
+                    if !is_peek {
+                        let occupied_after = occupied_before - count;
+                        if !channel::is_stream_writable(occupied_before)
+                            && channel::is_stream_writable(occupied_after)
+                        {
+                            chan.peer_endpoint.polls.writable.wake();
+                        }
                     }
                     return Ok(count);
                 }
                 {
                     let _tx_order = chan.peer_endpoint.tx_order.lock();
-                    if chan.rx.occupied_len() == 0 {
+                    if chan.rx_occupied_len() == 0 {
                         let error = self.endpoint.socket_error.swap(0, Ordering::AcqRel);
                         if error != 0 {
                             return Err(KError::from(LinuxError::new(error)).canonicalize());
@@ -424,7 +482,7 @@ impl Pollable for StreamTransport {
                     self.endpoint.rx_closed.load(Ordering::Acquire),
                     chan.peer_endpoint.tx_closed.load(Ordering::Acquire)
                         || !chan.rx.write_is_held(),
-                    chan.rx.occupied_len() > 0,
+                    chan.rx_occupied_len() > 0,
                 )
             };
             let (is_tx_closed, is_peer_rx_closed, is_writable) = {
@@ -432,7 +490,7 @@ impl Pollable for StreamTransport {
                 (
                     self.endpoint.tx_closed.load(Ordering::Acquire),
                     chan.peer_endpoint.rx_closed.load(Ordering::Acquire) || !chan.tx.read_is_held(),
-                    !chan.tx.read_is_held() || channel::is_stream_writable(chan.tx.occupied_len()),
+                    !chan.tx.read_is_held() || channel::is_stream_writable(chan.tx_occupied_len()),
                 )
             };
             let is_receive_shutdown = is_rx_closed || is_peer_tx_closed;
@@ -510,7 +568,6 @@ mod tests {
     use ksync::Mutex;
     use ktask::future::block_on;
     use ktime_types::TimeSpan;
-    use ringbuf::traits::Observer;
     use unittest::{assert, assert_eq, def_test};
 
     use super::{
@@ -518,7 +575,7 @@ mod tests {
         channel::{STREAM_BUF_BYTES, STREAM_WRITABLE_MAX_OCCUPIED_BYTES},
     };
     use crate::{
-        ConnectOptions, RecvFlags, RecvOptions, SendFlags, SendOptions, Shutdown,
+        AncillaryData, ConnectOptions, RecvFlags, RecvOptions, SendFlags, SendOptions, Shutdown,
         options::{Configurable, GetSocketOption, SetSocketOption},
         unix::{BindEntry, UnixAddr},
     };
@@ -917,7 +974,7 @@ mod tests {
                 .channel
                 .lock()
                 .as_ref()
-                .is_some_and(|channel| channel.rx.occupied_len() == STREAM_BUF_BYTES)
+                .is_some_and(|channel| channel.rx_occupied_len() == STREAM_BUF_BYTES)
         });
         if !buffer_is_full {
             left.shutdown(Shutdown::Write).unwrap();
@@ -1278,5 +1335,232 @@ mod tests {
 
         listener.endpoint.polls.readable.wake();
         assert_eq!(listener_read.0.load(Ordering::SeqCst), 1);
+    }
+
+    /// Opaque control payload for the byte-marked cmsg tests. The transport
+    /// treats `AncillaryData` as type-erased; tests downcast to verify that a
+    /// batch was delivered rather than dropped or duplicated.
+    #[derive(Debug, Clone, PartialEq)]
+    struct TestControl(u32);
+
+    fn control(id: u32) -> AncillaryData {
+        Arc::new(TestControl(id)) as AncillaryData
+    }
+
+    fn received_controls(ancillary: &[AncillaryData]) -> Vec<u32> {
+        ancillary
+            .iter()
+            .filter_map(|item| {
+                item.clone()
+                    .downcast::<TestControl>()
+                    .ok()
+                    .map(|control| control.0)
+            })
+            .collect()
+    }
+
+    fn recv_with(
+        socket: &StreamTransport,
+        dst: &mut [u8],
+        flags: RecvFlags,
+        ancillary: Option<&mut Vec<AncillaryData>>,
+    ) -> KResult<usize> {
+        socket.recv(
+            dst,
+            RecvOptions {
+                flags,
+                ancillary,
+                ..RecvOptions::default()
+            },
+        )
+    }
+
+    #[def_test]
+    fn unix_stream_cmsg_is_delivered_at_its_first_byte() {
+        let (left, right) = StreamTransport::new_pair(1);
+
+        assert_eq!(left.send(&b"abc"[..], SendOptions::default()), Ok(3));
+        assert_eq!(
+            left.send(
+                &b"def"[..],
+                SendOptions {
+                    ancillary: vec![control(1)],
+                    ..SendOptions::default()
+                },
+            ),
+            Ok(3)
+        );
+
+        let nonblocking = RecvFlags::DONT_WAIT;
+        let mut data = [0_u8; 6];
+        let mut ancillary = Vec::new();
+        assert_eq!(
+            recv_with(&right, &mut data, nonblocking, Some(&mut ancillary)),
+            Ok(4)
+        );
+        assert_eq!(&data[..4], b"abcd");
+        assert_eq!(received_controls(&ancillary), vec![1]);
+
+        // The next recv resumes after the consumed batch boundary.
+        let mut tail = [0_u8; 6];
+        assert_eq!(recv_with(&right, &mut tail, nonblocking, None), Ok(2));
+        assert_eq!(&tail[..2], b"ef");
+        assert_eq!(
+            recv_with(&right, &mut tail, nonblocking, None),
+            Err(KError::WouldBlock)
+        );
+    }
+
+    #[def_test]
+    fn unix_stream_recv_stops_at_the_next_cmsg_boundary() {
+        let (left, right) = StreamTransport::new_pair(1);
+
+        assert_eq!(left.send(&b"ab"[..], SendOptions::default()), Ok(2));
+        assert_eq!(
+            left.send(
+                &b"cd"[..],
+                SendOptions {
+                    ancillary: vec![control(1)],
+                    ..SendOptions::default()
+                }
+            ),
+            Ok(2)
+        );
+        assert_eq!(
+            left.send(
+                &b"ef"[..],
+                SendOptions {
+                    ancillary: vec![control(2)],
+                    ..SendOptions::default()
+                }
+            ),
+            Ok(2)
+        );
+
+        let nonblocking = RecvFlags::DONT_WAIT;
+        // The first recv stops at (and includes) the first byte of the first
+        // batch, so it consumes at most one batch and returns it with the data
+        // read so far.
+        let mut data = [0_u8; 12];
+        let mut ancillary = Vec::new();
+        assert_eq!(
+            recv_with(&right, &mut data[..6], nonblocking, Some(&mut ancillary)),
+            Ok(3)
+        );
+        assert_eq!(&data[..3], b"abc");
+        assert_eq!(received_controls(&ancillary), vec![1]);
+
+        // The second recv starts after the consumed boundary, reaching the
+        // next batch's first byte.
+        let mut ancillary = Vec::new();
+        assert_eq!(
+            recv_with(&right, &mut data, nonblocking, Some(&mut ancillary)),
+            Ok(2)
+        );
+        assert_eq!(&data[..2], b"de");
+        assert_eq!(received_controls(&ancillary), vec![2]);
+
+        // The trailing bytes carry no control data.
+        let mut ancillary = Vec::new();
+        assert_eq!(
+            recv_with(&right, &mut data, nonblocking, Some(&mut ancillary)),
+            Ok(1)
+        );
+        assert_eq!(&data[..1], b"f");
+        assert!(received_controls(&ancillary).is_empty());
+    }
+
+    #[def_test]
+    fn unix_stream_peek_duplicates_control_data_and_preserves_data() {
+        let (left, right) = StreamTransport::new_pair(1);
+
+        assert_eq!(left.send(&b"abc"[..], SendOptions::default()), Ok(3));
+        assert_eq!(
+            left.send(
+                &b"def"[..],
+                SendOptions {
+                    ancillary: vec![control(7)],
+                    ..SendOptions::default()
+                }
+            ),
+            Ok(3)
+        );
+
+        let peek = RecvFlags::PEEK | RecvFlags::DONT_WAIT;
+        let mut data = [0_u8; 6];
+        let mut ancillary = Vec::new();
+        // PEEK reaches the batch first byte: it duplicates the open file
+        // description references without consuming the batch or the data.
+        assert_eq!(
+            recv_with(&right, &mut data, peek, Some(&mut ancillary)),
+            Ok(4)
+        );
+        assert_eq!(&data[..4], b"abcd");
+        assert_eq!(received_controls(&ancillary), vec![7]);
+
+        // A second PEEK duplicates the same control data again.
+        let mut ancillary = Vec::new();
+        assert_eq!(
+            recv_with(&right, &mut data, peek, Some(&mut ancillary)),
+            Ok(4)
+        );
+        assert_eq!(received_controls(&ancillary), vec![7]);
+
+        // A consuming recv still receives both the data and the batch.
+        let nonblocking = RecvFlags::DONT_WAIT;
+        let mut ancillary = Vec::new();
+        assert_eq!(
+            recv_with(&right, &mut data, nonblocking, Some(&mut ancillary)),
+            Ok(4)
+        );
+        assert_eq!(&data[..4], b"abcd");
+        assert_eq!(received_controls(&ancillary), vec![7]);
+
+        // The batch is retired after the consuming recv; the remaining bytes
+        // carry plain data, and the stream is then empty.
+        let mut ancillary = Vec::new();
+        assert_eq!(
+            recv_with(&right, &mut data, nonblocking, Some(&mut ancillary)),
+            Ok(2)
+        );
+        assert_eq!(&data[..2], b"ef");
+        assert!(received_controls(&ancillary).is_empty());
+        assert_eq!(
+            recv_with(&right, &mut data, nonblocking, Some(&mut ancillary)),
+            Err(KError::WouldBlock)
+        );
+    }
+
+    #[def_test]
+    fn unix_stream_recv_without_control_buffer_discards_the_batch() {
+        let (left, right) = StreamTransport::new_pair(1);
+
+        assert_eq!(
+            left.send(
+                &b"abc"[..],
+                SendOptions {
+                    ancillary: vec![control(9)],
+                    ..SendOptions::default()
+                }
+            ),
+            Ok(3)
+        );
+
+        // The first byte is consumed without a msg_control buffer: the batch
+        // is dropped, not held for a later recvmsg.
+        let nonblocking = RecvFlags::DONT_WAIT;
+        let mut data = [0_u8; 3];
+        assert_eq!(recv_with(&right, &mut data, nonblocking, None), Ok(1));
+        assert_eq!(&data[..1], b"a");
+        assert_eq!(recv_with(&right, &mut data, nonblocking, None), Ok(2));
+        assert_eq!(&data[..2], b"bc");
+
+        let mut page = [0_u8; 4];
+        let mut ancillary = Vec::new();
+        assert_eq!(
+            recv_with(&right, &mut page, nonblocking, Some(&mut ancillary)),
+            Err(KError::WouldBlock)
+        );
+        assert!(received_controls(&ancillary).is_empty());
     }
 }

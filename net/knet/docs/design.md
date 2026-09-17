@@ -732,6 +732,38 @@ IPv4 limited broadcast is replicated subject to interface binding. Other IPv4 de
 
 Sources: [`UDP send`](../src/transport/udp/socket.rs), [`Service::prepare_and_send_ipv4_packet`](../src/runtime/service.rs), [`Router`](../src/stack/router.rs), and [`EthernetDevice::send_ip_packet`](../src/device/ethernet.rs).
 
+### Unix Stream Control Data Delivery
+
+Unix stream control data (SCM_RIGHTS) is attached to **byte ranges**, not to
+datagram boundaries. A send that carries `SendOptions.ancillary` registers a
+`CmsgBatch` marked with `first_byte`: the 1-based index of the first byte it
+writes in the direction's written-byte stream. The consumer delivers the batch
+when the `recv` that consumes that byte completes, and the read limit stops at
+the next batch boundary so a single `recvmsg` consumes at most one batch.
+
+**Algorithm 4. Byte-marked control delivery**
+
+| Line | Operation |
+|---:|:---|
+| 1 | **send** registers `CmsgBatch { first_byte = written_total + 1, ancillary }` in `StreamControlPlane` before publishing the first byte. |
+| 2 | **send** publishes bytes through `advance_write_index` and then `note_written(count)`. |
+| 3 | If a send call publishes no byte, its registration is rolled back so a later send cannot inherit stale control data at the same position. |
+| 4 | **recv** computes the cumulative `consumed_before` and caps its copy at `min(occupied, next_batch.first_byte - consumed_before)` (the boundary byte included). |
+| 5 | **recv** copies up to that limit, then `reach_batch` delivers the batch whose `first_byte <= consumed_after`. |
+| 6 | On `MSG_PEEK`, control data is **duplicated** (Arc handles shared with the peer's open file descriptions) and the batch is kept for the later consuming recv; the ring is not advanced. |
+| 7 | On a consuming recv with a control buffer, the batch is retired into `RecvOptions.ancillary`. |
+| 8 | On a consuming recv **without** a control buffer, the reached batch is dropped instead of being inherited by a later `recvmsg`. |
+
+The registration-before-publish ordering at line 1 guarantees that a
+concurrently reading consumer which observes the published bytes always sees
+the registered boundary and therefore never over-reads past a batch. Each
+`AncillaryData` is an `Arc`, so `MSG_PEEK` duplicates the handle references
+(`scm_fp_dup`) without reopening the files, and the later consuming `recv`
+redeploys the same open file descriptions.
+
+Sources: [`unix/stream.rs`](../src/unix/stream.rs) and
+[`unix/stream/channel.rs`](../src/unix/stream/channel.rs).
+
 ## Concurrency Model
 
 Concurrency is organized around a single owner for protocol progress, with finer-grained locks protecting socket, queue, and control-plane state.
@@ -875,9 +907,42 @@ Read events register with the readable set, write events with the writable set, 
 
 Each `StreamEndpoint` uses `tx_order` to coordinate data publication and shutdown in its send direction. Send commits the write index under this lock, shutdown publishes closure under the corresponding direction lock, and peer recv uses the same lock for its final empty-queue and EOF checks. This ordering ensures that the receiver observes published data before EOF. If shutdown acquires the direction lock first, subsequent sends return `BrokenPipe`.
 
+Byte-marked control state for one direction lives in a `StreamControlPlane`
+shared by the two endpoints: a `SpinNoPreempt`-guarded `BatchState` holding the
+ascending `first_byte`-ordered `CmsgBatch` list plus the producer-written and
+consumer-consumed byte totals. The producer takes the guard to register a
+batch before its bytes are published, so a consumer that observes the bytes
+always sees the boundary; the consumer takes the guard to compute its read
+window, to deliver or discard the reached batch, and to advance its consumed
+total. Critical sections are short and never wrap a socket operation, and the
+lock is never acquired while holding both direction `tx_order` locks.
+
 A blocking send that encounters shutdown after making progress returns the number of bytes sent. A nonblocking send also returns a partial count after making progress, and returns `WouldBlock` only when no data has been sent and the ring buffer is full. A zero-length send returns 0 when the connection exists and the corresponding directions remain open at both ends.
 
 Bind records the Unix address, and `listen` enables connection reception. The listener queue is capped at `LISTEN_QUEUE_SIZE`; each request allocates its ring buffers only after reserving queue capacity. Shutting down the listener's read direction rejects new connections while preserving queued connections for `accept`.
+
+### Unix Stream Byte-Marked Control Data
+
+Unix stream `SCM_RIGHTS` is delivered by attaching a batch to a byte range
+(`first_byte` of the sending `sendmsg`) and stopping each `recv` at the next
+boundary. Packet-mode control delivery cannot work on a stream because the
+receiver has no message boundary to consume. This follows StarryOS's
+`unix_stream` model and matches Linux's `scm_fp_dup` delivery point, with one
+deliberate divergence: Linux coalesces multiple adjacent control messages into
+one `recvmsg`, while this design consumes at most one batch per `recvmsg` so
+each call has a single `SCM_RIGHTS` control block.
+
+`AncillaryData` is transported as `Arc<dyn Any + Send + Sync>` instead of
+`Box<dyn Any + Send + Sync>` so a `MSG_PEEK` can duplicate an opaque control
+payload without knowing its concrete type and without reopening the received
+files. The peer's open file description stays shared because the receiver
+installs the same `Arc<VfsFile>` reference into its descriptor table on every
+delivery.
+
+A no-control-buffer `recv` that consumes a batch's first byte drops the batch.
+This avoids the stale-inheritance bug class where a later `recvmsg` that does
+provide a buffer silently receives control data from a byte the receiver
+already consumed.
 
 ### Ethernet ARP Pending Queue
 
@@ -934,6 +999,9 @@ With `vsock_tipc_bridge` enabled, `bind()` rejects explicit binding to ports in 
 | Netlink sockets | Route sockets reject multicast subscriptions, userspace-peer destinations, and mixed query/mutation batches. Kobject-uevent sockets support group delivery, `SO_PASSCRED`, and validated no-op classic-BPF attach/detach compatibility. Connect, peer queries, and shutdown are unsupported. |
 | Socket options | Options unhandled by the selected protocol return `ENOPROTOOPT`. |
 | Unix datagrams | Receive queues use unbounded `async_channel` queues. |
+| Unix stream control data | Byte-marked `SCM_RIGHTS` delivery with boundary-stop and `MSG_PEEK` duplication. Each `recvmsg` consumes at most one control batch, so adjacent batches are delivered in separate calls rather than being coalesced like Linux. Zero-length `sendmsg` with ancillary drops the control data because there is no byte to attach it to. |
+| Unix stream `MSG_PEEK` | `MSG_PEEK` preserves the byte stream and duplicates control data (shared open file descriptions). It still stops at the next control boundary, so a peek limited by that boundary returns fewer bytes than the destination buffer size. |
+| Network namespaces | Socket, route, interface, and netlink tables are global, not per-network-namespace. `kns::NetNamespace` is a placeholder id, and `CLONE_NEWNET` / `setns` are not wired into `knet`. Pathname sockets already resolve through KVFS per operation, so cross-mount-namespace path views are consistent with the active mount namespace even though the binding registry itself is global. per-process netns isolation is tracked in the namespace subsystem, not here. |
 | vsock / TIPC bridge | Stream transport only; the bridge forwards bytes, excluding TIPC handles and memory references. |
 | Ethernet progress | Failed RX-scheduler attachment falls back to timeout polling. ARP pending traffic is subject to head-of-line blocking. |
 | Device attachment | Initialization attaches at most one NIC. vsock accepts one raw transport; a second registration returns `AlreadyExists`. |
@@ -947,7 +1015,7 @@ Implementation details: [packet.rs](../src/link/packet.rs), [rtnetlink.rs](../sr
 | TCP file close | Removes a `Closed` handle immediately when no reset is pending. Unread RX data causes abort, with the handle retained until RST is sent. Other handles remain in deferred close while the poller completes transmission and closure. Detached connections receive a 60-second reclamation deadline only in `FIN_WAIT_2`. |
 | TCP listener close | Marks the listener closed, drains child handles, and removes them from `SOCKET_SET`. |
 | Unix stream listener drop | Closes the listener queue, wakes waiters, clears the binding slot, and releases pending requests and ring buffers. |
-| Unix stream shutdown / channel drop | Publishes directional closure and wakes affected waiters; channel drop closes both directions before releasing buffers. Peer recv drains published data before EOF, and poll reports `RDHUP`. Discarded unread data records one peer `ConnectionReset`, consumed by recv or `SO_ERROR`. |
+| Unix stream shutdown / channel drop | Publishes directional closure and wakes affected waiters; channel drop closes both directions before releasing buffers. Pending byte-marked control batches are dropped with the channel (received file references are released; no descriptor is installed). Peer recv drains published data before EOF, and poll reports `RDHUP`. Discarded unread data records one peer `ConnectionReset`, consumed by recv or `SO_ERROR`. |
 | UDP socket / PCB drop | Unregisters the socket from the PCB registry; PCB destruction releases receive and asynchronous-error queues. |
 | Raw socket drop | Shuts down both directions and removes the smoltcp handle. |
 | Packet socket drop | Releases queues and decrements the active-handler count. Later registration or publication prunes expired weak entries. |
