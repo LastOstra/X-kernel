@@ -13,7 +13,7 @@ use klazy::Once;
 use kvfs::MntNamespace;
 
 use crate::{
-    error::CloneNsError, ipc::IpcNamespace, net::NetNamespace, pid::PidNamespace,
+    error::CloneNsError, ipc::IpcNamespace, net::NetNamespace, nsfd::NsFd, pid::PidNamespace,
     time::TimeNamespace, types::NamespaceFlags, uts::UtsNamespace,
 };
 
@@ -44,6 +44,78 @@ pub struct NsProxy {
     pub(crate) cgroup_ns: Arc<CgroupNamespace>,
     pub(crate) time_ns: Arc<TimeNamespace>,
     pub(crate) time_ns_for_children: Arc<TimeNamespace>,
+}
+
+/// Errors reported by [`NsProxy::prepare_unshare`] and [`NsProxy::with_namespace`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UnshareError {
+    /// A namespace creation flag was requested without the required
+    /// capability (`CAP_SYS_ADMIN` in the absence of user namespaces).
+    NotPermitted,
+    /// A Linux unshare rule rejected the flag combination (e.g. `NEWNS` while
+    /// the `fs_struct` is shared with another task and `CLONE_FS` was not
+    /// given) or the flag set is otherwise invalid.
+    InvalidArgument,
+    /// The requested namespace kind is not implemented yet and must not fall
+    /// back to pseudo-isolation (`NEWNET`, `NEWUSER`, `NEWCGROUP`, `NEWTIME`).
+    Unsupported,
+    /// Mount-namespace copy or filesystem-context retargeting failed.
+    Mount(kvfs::VfsError),
+}
+
+/// Permission and sharing facts the process layer supplies to [`unshare`].
+///
+/// `kns` deliberately stays free of a process-runtime dependency, so the caller
+/// resolves privilege and fs-sharing state before calling
+/// [`NsProxy::prepare_unshare`].
+///
+/// [`unshare`]: NsProxy::prepare_unshare
+#[derive(Clone, Copy, Debug)]
+pub struct UnshareContext {
+    /// Whether the caller holds `CAP_SYS_ADMIN`. X-Kernel currently uses
+    /// effective-uid-zero as the capability proxy (see `kcred::Cred::is_privileged`).
+    pub privileged: bool,
+    /// Whether the current `fs_struct` is shared with another task (a thread of
+    /// the same process or another process forked with `CLONE_FS`).
+    pub fs_shared_with_others: bool,
+    /// Whether the caller also requested `CLONE_FS`.
+    pub unshare_fs: bool,
+    /// Whether the caller also requested `CLONE_FILES`.
+    pub unshare_files: bool,
+}
+
+/// Validated, ready-to-commit unshare result produced by
+/// [`NsProxy::prepare_unshare`].
+///
+/// Construction performs every Linux acl/combination check; the process layer
+/// commits the bundle by replacing its stored namespace proxy (and filesystem
+/// context when [`Self::new_fs`] is present) and, when requested, unsharing the
+/// file-descriptor table.
+pub struct PreparedUnshare {
+    /// Namespace bundle with the requested references copied.
+    pub(crate) nsproxy: Arc<NsProxy>,
+    /// Private filesystem context to install when `NEWNS` or `CLONE_FS` was
+    /// requested. `None` when the process keeps its current context.
+    pub(crate) new_fs: Option<FsStruct>,
+    /// Whether the file-descriptor table must be unshared on commit.
+    pub(crate) unshare_files: bool,
+}
+
+impl PreparedUnshare {
+    /// Returns the namespace bundle to commit.
+    pub fn nsproxy(&self) -> &Arc<NsProxy> {
+        &self.nsproxy
+    }
+
+    /// Returns the private filesystem context to install, if one was prepared.
+    pub fn new_fs(&self) -> Option<&FsStruct> {
+        self.new_fs.as_ref()
+    }
+
+    /// Returns whether the commit must also unshare the file-descriptor table.
+    pub fn unshare_files(&self) -> bool {
+        self.unshare_files
+    }
 }
 
 impl NsProxy {
@@ -123,6 +195,9 @@ impl NsProxy {
     /// - With `CLONE_NEWNS`, a new mount namespace is cloned from the parent.
     /// - With `CLONE_NEWUTS`, a new `UtsNamespace` is cloned from the parent.
     /// - With `CLONE_NEWIPC`, a new empty `IpcNamespace` is created.
+    /// - With `CLONE_NEWPID`, a child PID namespace is created below the parent
+    ///   and installed as `pid_ns_for_children`; the child task identity is
+    ///   allocated in it by the process layer.
     /// - Unimplemented flags (`CLONE_NEWCGROUP`, `CLONE_NEWNET`, etc.) return an
     ///   error so the caller can translate it to the appropriate errno.
     ///
@@ -163,7 +238,6 @@ impl NsProxy {
         let unimplemented = NamespaceFlags::NEWNET
             | NamespaceFlags::NEWUSER
             | NamespaceFlags::NEWCGROUP
-            | NamespaceFlags::NEWPID
             | NamespaceFlags::NEWTIME;
         if flags.intersects(unimplemented) {
             return Err(CloneNsError::Unimplemented);
@@ -198,11 +272,165 @@ impl NsProxy {
             self.ipc_ns.clone()
         };
 
+        let pid_ns_for_children = if flags.contains(NamespaceFlags::NEWPID) {
+            PidNamespace::new_child(&self.pid_ns_for_children)
+        } else {
+            self.pid_ns_for_children.clone()
+        };
+
         Ok(Arc::new(Self {
             mnt_ns,
             uts_ns,
             ipc_ns,
-            pid_ns_for_children: self.pid_ns_for_children.clone(),
+            pid_ns_for_children,
+            net_ns: self.net_ns.clone(),
+            cgroup_ns: self.cgroup_ns.clone(),
+            time_ns: self.time_ns.clone(),
+            time_ns_for_children: self.time_ns_for_children.clone(),
+        }))
+    }
+
+    /// Two-phase `unshare(2)` preparation: validates and builds the replacement
+    /// namespace bundle without touching the running process.
+    ///
+    /// Every Linux rule that can fail is checked here so the commit phase only
+    /// installs precomputed state:
+    ///
+    /// - `NEWNET`, `NEWUSER`, `NEWCGROUP`, and `NEWTIME` are rejected with
+    ///   [`UnshareError::Unsupported`]. The X-Kernel container plan forbids
+    ///   creating namespace objects that only change an ID without isolating
+    ///   the underlying tables.
+    /// - Any `NEW*` flag requires [`UnshareContext::privileged`]
+    ///   (`CAP_SYS_ADMIN` in the absence of user namespaces).
+    /// - `NEWNS` while the `fs_struct` is shared with another task and
+    ///   `CLONE_FS` was not also requested is `EINVAL`, matching Linux
+    ///   `check_fs_flag()`.
+    /// - `NEWNS` clones the mount tree at the current root/pwd and builds a
+    ///   private `FsStruct` retargeted into the clone.
+    ///
+    /// `CLONE_FS` without `NEWNS` still detaches a private `FsStruct` copy;
+    /// `CLONE_FILES` is recorded in [`PreparedUnshare::unshare_files`] and
+    /// applied by the commit phase.
+    ///
+    /// # Errors
+    ///
+    /// See [`UnshareError`] for the error contract; mount-tree copy and path
+    /// retarget failures are wrapped in [`UnshareError::Mount`].
+    pub fn prepare_unshare(
+        &self,
+        flags: NamespaceFlags,
+        context: UnshareContext,
+        fs_context: &FsStruct,
+    ) -> Result<PreparedUnshare, UnshareError> {
+        let unsupported = NamespaceFlags::NEWNET
+            | NamespaceFlags::NEWUSER
+            | NamespaceFlags::NEWCGROUP
+            | NamespaceFlags::NEWTIME;
+        if flags.intersects(unsupported) {
+            return Err(UnshareError::Unsupported);
+        }
+
+        if !flags.is_empty() && !context.privileged {
+            return Err(UnshareError::NotPermitted);
+        }
+
+        if flags.contains(NamespaceFlags::NEWNS)
+            && context.fs_shared_with_others
+            && !context.unshare_fs
+        {
+            return Err(UnshareError::InvalidArgument);
+        }
+
+        let (mnt_ns, new_fs) = if flags.contains(NamespaceFlags::NEWNS) {
+            let (root, pwd) = fs_context.root_and_pwd();
+            let cloned = self
+                .mnt_ns
+                .clone_with_root_and_pwd(&root, &pwd)
+                .map_err(UnshareError::Mount)?;
+            let mut fs = fs_context.clone_for_process();
+            fs.replace_root_and_pwd(cloned.root, cloned.pwd)
+                .map_err(UnshareError::Mount)?;
+            (cloned.namespace, Some(fs))
+        } else {
+            (self.mnt_ns.clone(), None)
+        };
+
+        let uts_ns = if flags.contains(NamespaceFlags::NEWUTS) {
+            Arc::new(UtsNamespace::clone_from(&self.uts_ns))
+        } else {
+            self.uts_ns.clone()
+        };
+
+        let ipc_ns = if flags.contains(NamespaceFlags::NEWIPC) {
+            Arc::new(IpcNamespace::new())
+        } else {
+            self.ipc_ns.clone()
+        };
+
+        let pid_ns_for_children = if flags.contains(NamespaceFlags::NEWPID) {
+            PidNamespace::new_child(&self.pid_ns_for_children)
+        } else {
+            self.pid_ns_for_children.clone()
+        };
+
+        let nsproxy = Arc::new(Self {
+            mnt_ns,
+            uts_ns,
+            ipc_ns,
+            pid_ns_for_children,
+            net_ns: self.net_ns.clone(),
+            cgroup_ns: self.cgroup_ns.clone(),
+            time_ns: self.time_ns.clone(),
+            time_ns_for_children: self.time_ns_for_children.clone(),
+        });
+
+        let new_fs = new_fs.or_else(|| context.unshare_fs.then(|| fs_context.clone_for_process()));
+
+        Ok(PreparedUnshare {
+            nsproxy,
+            new_fs,
+            unshare_files: context.unshare_files,
+        })
+    }
+
+    /// Builds a proxy with the namespace pinned by `replacement` swapped into
+    /// the matching slot, used by `setns(2)`.
+    ///
+    /// Only the namespace field whose type matches [`NsFd::ns_type`] is
+    /// replaced; every other reference is shared with the current proxy.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`UnshareError::Unsupported`] for `Net`, `User`, and `Cgroup`
+    /// namespaces, whose underlying tables are not isolated yet; switching only
+    /// the namespace reference would create pseudo-isolation.
+    pub fn with_namespace(&self, replacement: &NsFd) -> Result<Arc<Self>, UnshareError> {
+        if matches!(replacement, NsFd::Net(_) | NsFd::User(_) | NsFd::Cgroup(_)) {
+            return Err(UnshareError::Unsupported);
+        }
+
+        let mnt_ns = match replacement {
+            NsFd::Mnt(ns) => ns.clone(),
+            _ => self.mnt_ns.clone(),
+        };
+        let uts_ns = match replacement {
+            NsFd::Uts(ns) => ns.clone(),
+            _ => self.uts_ns.clone(),
+        };
+        let ipc_ns = match replacement {
+            NsFd::Ipc(ns) => ns.clone(),
+            _ => self.ipc_ns.clone(),
+        };
+        let pid_ns_for_children = match replacement {
+            NsFd::Pid(ns) => ns.clone(),
+            _ => self.pid_ns_for_children.clone(),
+        };
+
+        Ok(Arc::new(Self {
+            mnt_ns,
+            uts_ns,
+            ipc_ns,
+            pid_ns_for_children,
             net_ns: self.net_ns.clone(),
             cgroup_ns: self.cgroup_ns.clone(),
             time_ns: self.time_ns.clone(),
@@ -350,14 +578,221 @@ mod tests_nsproxy {
         );
         assert!(
             parent
-                .clone_for_child(NamespaceFlags::NEWPID, NamespaceFsContext::Shared)
-                .is_err()
-        );
-        assert!(
-            parent
                 .clone_for_child(NamespaceFlags::NEWCGROUP, NamespaceFsContext::Shared)
                 .is_err()
         );
+    }
+
+    #[def_test]
+    fn test_nsproxy_clone_newpid_creates_child_pid_namespace() {
+        let parent = make_nsproxy();
+        let child = parent
+            .clone_for_child(NamespaceFlags::NEWPID, NamespaceFsContext::Shared)
+            .unwrap();
+
+        assert!(!Arc::ptr_eq(
+            &parent.pid_ns_for_children,
+            &child.pid_ns_for_children
+        ));
+        // The child namespace descends from the parent's current pid namespace.
+        let parent_of_child = child
+            .pid_ns_for_children
+            .parent()
+            .expect("child ns has parent");
+        assert!(Arc::ptr_eq(parent_of_child, &parent.pid_ns_for_children));
+        // Everything else is shared.
+        assert!(Arc::ptr_eq(&parent.mnt_ns, &child.mnt_ns));
+        assert!(Arc::ptr_eq(&parent.uts_ns, &child.uts_ns));
+    }
+
+    #[def_test]
+    fn test_unshare_prepare_rejects_unsupported_and_unprivileged() {
+        let proxy = make_nsproxy();
+        let fs = make_fs(&proxy);
+        let context = UnshareContext {
+            privileged: true,
+            fs_shared_with_others: false,
+            unshare_fs: false,
+            unshare_files: false,
+        };
+
+        for flags in [
+            NamespaceFlags::NEWNET,
+            NamespaceFlags::NEWUSER,
+            NamespaceFlags::NEWCGROUP,
+            NamespaceFlags::NEWTIME,
+        ] {
+            assert!(
+                matches!(
+                    proxy.prepare_unshare(flags, context, &fs),
+                    Err(UnshareError::Unsupported)
+                ),
+                "{flags:?} must stay explicitly unsupported, not pseudo-isolated"
+            );
+        }
+
+        // Without privilege, namespace creation is rejected with EPERM.
+        assert!(matches!(
+            proxy.prepare_unshare(
+                NamespaceFlags::NEWUTS,
+                UnshareContext {
+                    privileged: false,
+                    ..context
+                },
+                &fs
+            ),
+            Err(UnshareError::NotPermitted)
+        ));
+        // CLONE_FS / CLONE_FILES alone do not need privilege.
+        assert!(
+            proxy
+                .prepare_unshare(
+                    NamespaceFlags::empty(),
+                    UnshareContext {
+                        privileged: false,
+                        unshare_fs: true,
+                        unshare_files: true,
+                        ..context
+                    },
+                    &fs
+                )
+                .is_ok()
+        );
+    }
+
+    #[def_test]
+    fn test_unshare_prepare_newns_rejects_shared_fs_without_clone_fs() {
+        let proxy = make_nsproxy();
+        let fs = make_fs(&proxy);
+        assert!(matches!(
+            proxy.prepare_unshare(
+                NamespaceFlags::NEWNS,
+                UnshareContext {
+                    privileged: true,
+                    fs_shared_with_others: true,
+                    unshare_fs: false,
+                    unshare_files: false,
+                },
+                &fs
+            ),
+            Err(UnshareError::InvalidArgument)
+        ));
+
+        // CLONE_FS lifts the shared-fs restriction.
+        let prepared = proxy
+            .prepare_unshare(
+                NamespaceFlags::NEWNS,
+                UnshareContext {
+                    privileged: true,
+                    fs_shared_with_others: true,
+                    unshare_fs: true,
+                    unshare_files: false,
+                },
+                &fs,
+            )
+            .unwrap();
+        assert!(!Arc::ptr_eq(&proxy.mnt_ns, &prepared.nsproxy.mnt_ns));
+        assert!(prepared.new_fs.is_some());
+    }
+
+    #[def_test]
+    fn test_unshare_prepare_copies_requested_namespaces() {
+        let proxy = make_nsproxy();
+        let fs = make_fs(&proxy);
+        let prepared = proxy
+            .prepare_unshare(
+                NamespaceFlags::NEWUTS | NamespaceFlags::NEWIPC | NamespaceFlags::NEWPID,
+                UnshareContext {
+                    privileged: true,
+                    fs_shared_with_others: false,
+                    unshare_fs: false,
+                    unshare_files: true,
+                },
+                &fs,
+            )
+            .unwrap();
+
+        assert!(!Arc::ptr_eq(&proxy.uts_ns, &prepared.nsproxy.uts_ns));
+        assert!(!Arc::ptr_eq(&proxy.ipc_ns, &prepared.nsproxy.ipc_ns));
+        assert!(!Arc::ptr_eq(
+            &proxy.pid_ns_for_children,
+            &prepared.nsproxy.pid_ns_for_children
+        ));
+        // Unselected references stay shared.
+        assert!(Arc::ptr_eq(&proxy.mnt_ns, &prepared.nsproxy.mnt_ns));
+        assert!(Arc::ptr_eq(&proxy.cgroup_ns, &prepared.nsproxy.cgroup_ns));
+        // CLONE_FILES is recorded for the commit phase; no fs copy was drafted.
+        assert!(prepared.unshare_files());
+        assert!(prepared.new_fs().is_none());
+    }
+
+    #[def_test]
+    fn test_unshare_prepare_clone_fs_without_newns_detaches_fs_struct() {
+        let proxy = make_nsproxy();
+        let fs = make_fs(&proxy);
+        let prepared = proxy
+            .prepare_unshare(
+                NamespaceFlags::empty(),
+                UnshareContext {
+                    privileged: false,
+                    fs_shared_with_others: false,
+                    unshare_fs: true,
+                    unshare_files: false,
+                },
+                &fs,
+            )
+            .unwrap();
+
+        // The mount namespace is shared; a private fs copy is drafted.
+        assert!(Arc::ptr_eq(&proxy.mnt_ns, &prepared.nsproxy.mnt_ns));
+        assert!(prepared.new_fs().is_some());
+    }
+
+    #[def_test]
+    fn test_with_namespace_swaps_only_requested_slot() {
+        let proxy = make_nsproxy();
+        let other_uts = Arc::new(UtsNamespace::new());
+        other_uts.set_nodename(b"other").unwrap();
+
+        let mut fs = make_fs(&proxy);
+        let child_proxy = proxy
+            .clone_for_child(NamespaceFlags::NEWPID, NamespaceFsContext::Private(&mut fs))
+            .unwrap();
+
+        // Re-enter the ORIGINAL pid namespace via an NsFd pinned to the parent.
+        let swapped = child_proxy
+            .with_namespace(&NsFd::Pid(proxy.pid_ns_for_children().clone()))
+            .unwrap();
+        assert!(Arc::ptr_eq(
+            swapped.pid_ns_for_children(),
+            &proxy.pid_ns_for_children
+        ));
+        assert!(Arc::ptr_eq(&swapped.mnt_ns, &child_proxy.mnt_ns));
+
+        // UTS swap keeps the pid slot.
+        let uts_swapped = child_proxy
+            .with_namespace(&NsFd::Uts(other_uts.clone()))
+            .unwrap();
+        assert!(Arc::ptr_eq(&uts_swapped.uts_ns, &other_uts));
+        assert!(Arc::ptr_eq(
+            &uts_swapped.pid_ns_for_children,
+            &child_proxy.pid_ns_for_children
+        ));
+    }
+
+    #[def_test]
+    fn test_with_namespace_rejects_pseudo_isolation_kinds() {
+        let proxy = make_nsproxy();
+        for nsfd in [
+            NsFd::Net(Arc::new(crate::NetNamespace::new())),
+            NsFd::User(kcred::initial_user_namespace()),
+            NsFd::Cgroup(kcgroup::CgroupNamespace::initial()),
+        ] {
+            assert!(matches!(
+                proxy.with_namespace(&nsfd),
+                Err(UnshareError::Unsupported)
+            ));
+        }
     }
 
     #[def_test]
