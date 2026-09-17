@@ -41,6 +41,7 @@ pipefs type、operation tables 和 boot wiring 是受信任内核代码。status
 | T-03 | inode owner 固定 root | 中 | 忽略调用 credential | inode init 使用传入 `Cred::fsuid/fsgid()` |
 | T-04 | 未初始化 pipefs 被 syscall 使用 | 高 | boot wiring 缺失 | `global()` panic，使错误在启动/测试期显式失败 |
 | T-05 | dentry 名称泄漏错误 identity | 低 | 使用固定 `[pipe]` 或 anon dname | 静态 pipefs dentry table 从唯一 inode number 生成 `pipe:[ino]` |
+| T-06 | `metadata_only_inode_operations` 绕过 owner/mode 授权 | 中 | 直接调用 inode `setattr` 而绕过 `Path::chown/chmod/set_times` | 该表只放行已授权的 `MetadataUpdate`；授权仍在 VFS `Path` 层执行，resident setter 不重复执行 policy |
 
 ## 故障模式与影响分析（FMEA）
 
@@ -66,6 +67,7 @@ number，不包含 pipe payload、credential 或用户地址。
 - 尚未支持 Linux notification pipe 与 `O_DIRECT` packet mode。
 - hidden pipefs 不支持运行期卸载。
 - pipe resource accounting/limits 仍由当前 `kvfs::pipe` 能力决定。
+- pipe inode 的 owner/mode/times 修改只更新 resident 属性，不会持久化（没有后端存储）。
 
 ## 审计清单
 
@@ -74,3 +76,4 @@ number，不包含 pipe payload、credential 或用户地址。
 - owner 是否来自调用 credential，而不是固定 root 或重新读取 current task？
 - dentry 是否显示 `pipe:[ino]`，且 operation table 来自 superblock 默认 `s_d_op`？
 - 新错误路径是否在返回 fd 前完整释放局部 file/inode/pipe state？
+- pipe inode 是否仍使用 `metadata_only_inode_operations()`，且元数据授权未从 `Path` 层流出？

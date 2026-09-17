@@ -452,6 +452,40 @@ impl InodeOperations for EmptyInodeOperations {}
 static EMPTY_INODE_OPERATIONS: Lazy<Arc<EmptyInodeOperations>> =
     Lazy::new(|| Arc::new(EmptyInodeOperations));
 
+/// Inode operations for pseudo inodes whose metadata is owned solely by the
+/// resident [`VfsInode`] and has no backing filesystem to persist updates.
+///
+/// This is the KVFS counterpart of Linux `simple_setattr`: `Path` performs the
+/// owner/group/write authorization and the VFS publishes the accepted update,
+/// so the operation table only acknowledges it. Anonymous pipes and similar
+/// in-memory special inodes need this so that `fchownat(fd, NULL, ..., AT_EMPTY_PATH)`,
+/// `fchmod` and `utimensat` reach the resident attributes instead of failing
+/// with `EOPNOTSUPP`.
+struct MetadataOnlyInodeOperations;
+
+impl InodeOperations for MetadataOnlyInodeOperations {
+    fn setattr(
+        &self,
+        _idmap: &MountIdmap,
+        _dentry: &Dentry,
+        update: MetadataUpdate,
+    ) -> VfsResult<MetadataUpdate> {
+        Ok(update)
+    }
+}
+
+static METADATA_ONLY_INODE_OPERATIONS: Lazy<Arc<MetadataOnlyInodeOperations>> =
+    Lazy::new(|| Arc::new(MetadataOnlyInodeOperations));
+
+/// Returns the shared metadata-only inode operation table.
+///
+/// The table accepts [`MetadataUpdate`] without persisting it, letting
+/// [`VfsInode::update_metadata`] publish the update to the resident attributes
+/// for inodes that have no backing filesystem (for example anonymous pipes).
+pub fn metadata_only_inode_operations() -> Arc<dyn InodeOperations> {
+    METADATA_ONLY_INODE_OPERATIONS.clone()
+}
+
 #[derive(Clone, Copy, Debug)]
 struct InodeTimestamp {
     sec: i64,

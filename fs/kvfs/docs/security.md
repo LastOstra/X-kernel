@@ -94,6 +94,9 @@ namespace 状态前校验 name、mount relationship、类型、topology 和 oper
   `inode_init_owner()` 给新子目录重新添加 set-group-ID。
 - metadata 更新必须先通过 `Path::chown/chmod/set_times` 授权；后端 `setattr` callback
   只执行已授权的 mutation，不能作为 syscall 层的公开绕过入口。
+- 无后端持久化的伪 inode（匿名 pipe 等）通过 `metadata_only_inode_operations()`
+  接受由 `Path` 授权后的 `MetadataUpdate`，由 resident inode 发布；
+  `setattr` 原样放行不等于绕过授权——授权仍在 `Path` 层完成。
 - timestamp 授权必须区分 touch 与显式 times 数组；单个 `UTIME_NOW` 与
   `UTIME_OMIT` 的组合仍属于显式请求。
 - `TimestampLimits` 构造时必须拒绝零值、超过一秒的粒度和反向范围；通用 superblock

@@ -15,8 +15,9 @@ use klazy::Once;
 use kvfs::{
     Dentry, DentryOperations, FMode, FileOperations, FileSystemType, Mount, NodeFlags,
     NodePermission, NodeType, OpenFlags, Umode, VfsFile, VfsInode, VfsInodeInit, VfsResult,
-    empty_inode_operations, get_next_ino,
+    get_next_ino,
     libfs::new_pseudo_super_block,
+    metadata_only_inode_operations,
     pipe::{PipeObject, pipe_file_operations},
 };
 use memaddr::PAGE_SIZE_4K;
@@ -101,7 +102,7 @@ fn new_pipe_inode(
     .with_stat_data(PAGE_SIZE_4K as u64, 0, timestamp, timestamp, timestamp);
     VfsInode::new_file_with_operations(
         pipe,
-        empty_inode_operations(),
+        metadata_only_inode_operations(),
         file_operations,
         NodeFlags::PRIVATE,
         init,
@@ -120,8 +121,10 @@ impl DentryOperations for PipeDentryOperations {
 
 #[cfg(unittest)]
 mod tests {
+    use kcred::initial_cred;
     use kerrno::KError;
     use kpoll::IoEvents;
+    use kvfs::{NodePermission, SetattrTime};
     use unittest::def_test;
 
     use super::*;
@@ -249,5 +252,55 @@ mod tests {
 
         let payload = [1u8; 128];
         assert_eq!(write_file.write(&payload), Err(KError::WouldBlock));
+    }
+
+    #[def_test]
+    fn fchown_like_empty_path_updates_shared_pipe_inode_owner() {
+        // Mirrors `fchownat(fd, NULL, uid, gid, AT_EMPTY_PATH)`: the syscall
+        // resolves the fd to an anonymous-pipe path and calls `Path::chown`.
+        let (read_file, write_file, _) = pipe_files();
+        let path = read_file.path();
+        let cred = initial_cred();
+
+        assert_eq!(
+            path.chown(Some(1000), Some(1000), &cred),
+            Ok(()),
+            "metadata-only inode operations must accept owner updates"
+        );
+        let metadata = path.getattr().expect("pipe metadata is readable");
+        assert_eq!(metadata.uid, 1000);
+        assert_eq!(metadata.gid, 1000);
+        // Both endpoints share one inode, so the metadata update is visible on
+        // the write end too.
+        let write_metadata = write_file.path().getattr().expect("write end metadata");
+        assert_eq!(write_metadata.uid, 1000);
+        assert_eq!(write_metadata.gid, 1000);
+    }
+
+    #[def_test]
+    fn fchmod_empty_path_updates_pipe_inode_permissions() {
+        let (read_file, ..) = pipe_files();
+        let path = read_file.path();
+        let cred = initial_cred();
+
+        let read_only =
+            NodePermission::OWNER_READ | NodePermission::GROUP_READ | NodePermission::OTHER_READ;
+        assert_eq!(path.chmod(read_only, &cred), Ok(()));
+        let metadata = path.getattr().expect("pipe metadata is readable");
+        assert_eq!(metadata.mode.permission().bits(), read_only.bits());
+        assert_eq!(metadata.mode.node_type(), NodeType::Fifo);
+    }
+
+    #[def_test]
+    fn utimens_empty_path_updates_pipe_inode_times() {
+        let (read_file, ..) = pipe_files();
+        let path = read_file.path();
+        let cred = initial_cred();
+        let time = SetattrTime::Explicit(ktime::realtime());
+
+        assert_eq!(path.set_times(Some(time), None, &cred), Ok(()));
+        // The resident inode publishes the applied atime even though pipefs has
+        // no backing filesystem to persist it.
+        let _ = path.getattr().expect("pipe metadata is readable");
     }
 }

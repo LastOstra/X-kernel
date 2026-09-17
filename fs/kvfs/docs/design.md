@@ -424,6 +424,13 @@ atime/mtime/ctime 比较之前使用。callback 返回实际生效的 `MetadataU
 setter 只发布返回字段及其最终值，因而后端可以降低字段精度、联动多个时间字段或明确忽略
 无法持久化的字段，setter 本身不再重复执行 capability policy。
 
+没有后端文件系统可持久化的伪 inode（匿名 pipe、anon_inodefs 文件等）使用
+`metadata_only_inode_operations()`：`setattr` 原样接受更新，由
+`VfsInode::update_metadata` 发布到 resident attributes。这对应 Linux 对
+匿名特殊文件使用 `simple_*_inode_operations` 的做法，使
+`fchownat(fd, NULL, ..., AT_EMPTY_PATH)`、`fchmod` 和 `utimensat` 等 fd 元数据路径
+不再依赖具体文件系统是否实现 `setattr`。
+
 Xattr 也由 `Path` 统一承载 mount、namespace 和 DAC 策略，再进入
 `InodeOperations::{get,list,set,remove}_xattr`。get/set/remove 输入名称以受检的内核
 `Vec<u8>` 保存；list 通过 `XattrNameRef` 与 `XattrNameSink` 逐项传递可分片借用的完整名称，
