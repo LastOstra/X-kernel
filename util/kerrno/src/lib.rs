@@ -476,6 +476,28 @@ impl KError {
     pub fn canonicalize(self) -> Self {
         KErrorKind::try_from(self).map_or_else(Into::into, Into::into)
     }
+
+    /// Encodes this error as the raw return value a syscall dispatch layer
+    /// stores in the user trap context: the negated Linux errno.
+    ///
+    /// The error is first converted through [`LinuxError`], so kernel
+    /// [`KErrorKind`]s are canonicalized to a Linux-compatible errno before the
+    /// sign is applied. This is the syscall ABI boundary: ordinary kernel
+    /// callers should propagate [`KError`] and let the dispatch layer encode it
+    /// exactly once.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// # use kerrno::{KError, KErrorKind, LinuxError};
+    /// assert_eq!(
+    ///     KError::from(KErrorKind::Unsupported).into_syscall_return(),
+    ///     -LinuxError::ENOSYS.into_raw() as isize,
+    /// );
+    /// ```
+    pub fn into_syscall_return(self) -> isize {
+        -LinuxError::from(self).into_raw() as isize
+    }
 }
 
 impl<E: Into<KErrorKind>> From<E> for KError {
@@ -920,5 +942,45 @@ mod tests_unittest {
         );
         assert_eq!(KError::WouldBlock.code(), KErrorKind::WouldBlock.code());
         assert_eq!(KError::try_from_i32(-123456), Err(-123456));
+    }
+
+    #[def_test]
+    fn syscall_return_negates_linux_errno() {
+        assert_eq!(
+            KError::from(LinuxError::EINVAL).into_syscall_return(),
+            -LinuxError::EINVAL.into_raw() as isize
+        );
+        assert_eq!(
+            KError::from(LinuxError::EXDEV).into_syscall_return(),
+            -LinuxError::EXDEV.into_raw() as isize
+        );
+        assert_eq!(
+            KError::from(LinuxError::EISDIR).into_syscall_return(),
+            -LinuxError::EISDIR.into_raw() as isize
+        );
+        assert_eq!(
+            KError::from(LinuxError::ENOSYS).into_syscall_return(),
+            -LinuxError::ENOSYS.into_raw() as isize
+        );
+    }
+
+    #[def_test]
+    fn syscall_return_canonicalizes_kernel_kinds_before_negation() {
+        assert_eq!(
+            KError::from(KErrorKind::Unsupported).into_syscall_return(),
+            -LinuxError::ENOSYS.into_raw() as isize
+        );
+        assert_eq!(
+            KError::from(KErrorKind::CrossesDevices).into_syscall_return(),
+            -LinuxError::EXDEV.into_raw() as isize
+        );
+        assert_eq!(
+            KError::from(KErrorKind::IsADirectory).into_syscall_return(),
+            -LinuxError::EISDIR.into_raw() as isize
+        );
+        assert_eq!(
+            KError::from(KErrorKind::InvalidInput).into_syscall_return(),
+            -LinuxError::EINVAL.into_raw() as isize
+        );
     }
 }

@@ -861,7 +861,7 @@ pub fn dispatch_irq_syscall(uctx: &mut UserContext) -> UserThreadRuntimeAction {
 
     debug!("Syscall {sysno} return {result:?}");
 
-    uctx.set_retval(result.unwrap_or_else(|err| -LinuxError::from(err).into_raw() as _) as _);
+    uctx.set_retval(result.unwrap_or_else(|err| err.into_syscall_return()) as _);
 
     // rt_sigreturn restores the saved context from before the signal handler ran.
     // If we allow the normal post-syscall signal check to run, it may immediately
