@@ -7,6 +7,9 @@
 //! Use [`PidHandle::allocate_in`] for a namespace or
 //! [`allocate_root_pid_handle`] for the global root. Allocation does not publish
 //! or schedule a task, and dropping a handle does not recycle its numbers.
+//! Each handle also carries a [`PidLifecycleState`] that gates observer
+//! visibility: a reserved identity is not lookup-visible until the task owner
+//! marks it published, and an exiting identity remains visible until reaped.
 //!
 //! # Example
 //!
@@ -18,8 +21,13 @@
 //! let root = Arc::new(PidNamespace::new_root());
 //! let child = PidNamespace::new_child(&root);
 //! let handle = PidHandle::allocate_in(&child).unwrap();
-//! assert_eq!(handle.nr_in(&child), Some(1));
-//! assert_eq!(handle.nr_in(&root), Some(handle.root_nr()));
+//! assert!(!handle.is_lookup_visible());
+//! handle.mark_published();
+//! assert!(handle.is_lookup_visible());
+//! // A process in the root namespace observes the root projection; a process
+//! // in the child namespace observes the child-side number.
+//! assert_eq!(handle.visible_number(&child), Some(1));
+//! assert_eq!(handle.visible_number(&root), Some(handle.root_nr()));
 //! ```
 
 #![cfg_attr(not(test), no_std)]
@@ -27,7 +35,7 @@
 extern crate alloc;
 
 use alloc::{sync::Arc, vec::Vec};
-use core::sync::atomic::{AtomicU32, Ordering};
+use core::sync::atomic::{AtomicU8, AtomicU32, Ordering};
 
 use kerrno::{KError, KResult};
 use lazyinit::LazyInit;
@@ -83,6 +91,78 @@ impl PidNamespace {
     }
 }
 
+/// Lifecycle phase of a [`PidHandle`] identity.
+///
+/// The phases mirror Linux's pid lifecycle discipline: a number is reserved
+/// from the allocator before the task is published (so the number cannot be
+/// observed half-configured), stays lookup-visible through its exit path until
+/// every waiter has been satisfied, and only then is recycled. X-Kernel's
+/// allocator is monotonically increasing, so numbers are never reused while the
+/// handle is alive; this state only controls *observer visibility*.
+///
+/// | state | lookup-visible | meaning |
+/// | --- | --- | --- |
+/// | `Reserved` | no | allocated, task not yet published |
+/// | `Published` | yes | task live, number is authoritative |
+/// | `Retiring` | yes | exit in progress; waiters may still resolve it |
+/// | `Reclaimed` | no | reaped; identity no longer resolvable |
+///
+/// The transition table is closed: any other transition is rejected by
+/// [`PidLifecycleState::try_transition`].
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[repr(u8)]
+pub enum PidLifecycleState {
+    /// Number allocated but not yet published.
+    Reserved  = 0,
+    /// Task is live and the number is authoritative.
+    Published = 1,
+    /// Exit has begun; waiters may still resolve the identity.
+    Retiring  = 2,
+    /// Reaped; the identity is no longer lookup-visible.
+    Reclaimed = 3,
+}
+
+impl PidLifecycleState {
+    /// Returns `true` when lookups may observe an identity in this state.
+    ///
+    /// Both `Published` and `Retiring` remain resolvable, aligning with Linux's
+    /// `pid_allocated` semantics that keep an exiting task findable until its
+    /// exit has fully completed.
+    pub const fn is_lookup_visible(self) -> bool {
+        matches!(self, Self::Published | Self::Retiring)
+    }
+
+    /// Returns the valid successor state for `target`, if the transition is legal.
+    ///
+    /// Valid transitions:
+    /// - `Reserved -> Published` (publication commits);
+    /// - `Reserved -> Reclaimed` (allocation aborted before publication);
+    /// - `Published -> Retiring` (exit begins);
+    /// - `Published -> Reclaimed` (reaped with no waiters);
+    /// - `Retiring -> Reclaimed` (exit completes for all waiters).
+    pub const fn try_transition(self, target: Self) -> Option<Self> {
+        // `target` is used below; the explicit arm list keeps the allowed
+        // transition graph auditable in one place.
+        match (self, target) {
+            (Self::Reserved, Self::Published | Self::Reclaimed) => Some(target),
+            (Self::Published, Self::Retiring | Self::Reclaimed) => Some(target),
+            (Self::Retiring, Self::Reclaimed) => Some(target),
+            _ => None,
+        }
+    }
+}
+
+/// State encoded in the `u8` that backs [`PidHandle`]'s lifecycle atomic.
+fn state_from_u8(value: u8) -> Option<PidLifecycleState> {
+    match value {
+        0 => Some(PidLifecycleState::Reserved),
+        1 => Some(PidLifecycleState::Published),
+        2 => Some(PidLifecycleState::Retiring),
+        3 => Some(PidLifecycleState::Reclaimed),
+        _ => None,
+    }
+}
+
 /// A namespace-scoped task number.
 #[derive(Debug, Clone)]
 pub struct Upid {
@@ -106,10 +186,15 @@ impl Upid {
 #[derive(Debug)]
 pub struct PidHandle {
     numbers: Vec<Upid>,
+    lifecycle: AtomicU8,
 }
 
 impl PidHandle {
     /// Allocates a new handle visible in `active_ns` and all its ancestors.
+    ///
+    /// The handle starts in the [`PidLifecycleState::Reserved`] state and must
+    /// be transitioned to `Published` by the task owner before it becomes
+    /// lookup-visible.
     ///
     /// # Errors
     ///
@@ -131,19 +216,26 @@ impl PidHandle {
             });
         }
 
-        Ok(Arc::new(Self { numbers }))
+        Ok(Arc::new(Self {
+            numbers,
+            lifecycle: AtomicU8::new(PidLifecycleState::Reserved as u8),
+        }))
     }
 
     /// Creates a root-only handle with a fixed number.
     ///
     /// This does not reserve the number in the root allocator or check uniqueness.
-    /// The caller must prevent conflicting numeric registrations.
+    /// The caller must prevent conflicting numeric registrations. The resulting
+    /// identity is immediately [`PidLifecycleState::Published`]; fixed identities
+    /// model pre-existing or kernel-owned tasks (init, test fixtures) that are
+    /// live from construction.
     pub fn fixed_root(nr: u32) -> Arc<Self> {
         Arc::new(Self {
             numbers: alloc::vec![Upid {
                 nr,
                 ns: root_pid_namespace().clone(),
             }],
+            lifecycle: AtomicU8::new(PidLifecycleState::Published as u8),
         })
     }
 
@@ -172,6 +264,96 @@ impl PidHandle {
             .find(|upid| Arc::ptr_eq(upid.ns(), ns))
             .map(Upid::nr)
             .or_else(|| ns.is_root().then(|| self.root_nr()))
+    }
+
+    /// Returns the number an observer in `observer` sees for this identity.
+    ///
+    /// The observer walk starts at `observer` and climbs to its root, returning
+    /// the number at the deepest-common ancestor namespace that holds a
+    /// projection for this identity. Because every handle carries a root
+    /// projection and every namespace's ancestor chain reaches the root, an
+    /// observer inside the identity's own namespace hierarchy always sees a
+    /// number. An observer rooted in an unrelated namespace tree receives
+    /// `None`, matching Linux's out-of-hierarchy invisibility.
+    pub fn visible_number(&self, observer: &Arc<PidNamespace>) -> Option<u32> {
+        let mut cursor = Some(observer.clone());
+        while let Some(ns) = cursor {
+            if let Some(upid) = self.numbers.iter().find(|upid| Arc::ptr_eq(upid.ns(), &ns)) {
+                return Some(upid.nr());
+            }
+            cursor = ns.parent().cloned();
+        }
+        None
+    }
+
+    /// Returns the number this identity holds in exactly `observer`.
+    ///
+    /// Unlike [`Self::visible_number`], the projection is not walked to an
+    /// ancestor namespace: `None` is returned when the identity has no number
+    /// allocated in `observer` itself.
+    pub fn number_in(&self, observer: &Arc<PidNamespace>) -> Option<u32> {
+        self.numbers
+            .iter()
+            .find(|upid| Arc::ptr_eq(upid.ns(), observer))
+            .map(Upid::nr)
+    }
+
+    /// Returns the current lifecycle state.
+    pub fn lifecycle_state(&self) -> PidLifecycleState {
+        state_from_u8(self.lifecycle.load(Ordering::Acquire)).unwrap_or(PidLifecycleState::Reserved)
+    }
+
+    /// Returns `true` when lookups may resolve this identity.
+    ///
+    /// Reserved and reclaimed identities are filtered out, preventing a
+    /// half-published or already-recycled task from being discovered.
+    pub fn is_lookup_visible(&self) -> bool {
+        self.lifecycle_state().is_lookup_visible()
+    }
+
+    /// Marks this identity as published; returns `false` if the current state
+    /// does not permit publication.
+    pub fn mark_published(&self) -> bool {
+        self.transition(PidLifecycleState::Published)
+    }
+
+    /// Marks this identity as entering its exit path; returns `false` if the
+    /// current state does not permit retiring.
+    pub fn mark_retiring(&self) -> bool {
+        self.transition(PidLifecycleState::Retiring)
+    }
+
+    /// Marks this identity as reclaimed; returns `false` if the current state
+    /// does not permit reclamation.
+    pub fn mark_reclaimed(&self) -> bool {
+        self.transition(PidLifecycleState::Reclaimed)
+    }
+
+    /// Attempts a single lifecycle transition.
+    ///
+    /// The compare-exchange is ordered (`AcqRel`/`Acquire`) so the visible
+    /// "published" observation synchronizes with the publication writes that
+    /// precede it, and the "reclaimed" observation synchronizes with the exit
+    /// completion writes that precede it.
+    fn transition(&self, target: PidLifecycleState) -> bool {
+        let mut current = self.lifecycle.load(Ordering::Acquire);
+        loop {
+            let Some(from) = state_from_u8(current) else {
+                return false;
+            };
+            let Some(next) = PidLifecycleState::try_transition(from, target) else {
+                return false;
+            };
+            match self.lifecycle.compare_exchange_weak(
+                current,
+                next as u8,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => return true,
+                Err(observed) => current = observed,
+            }
+        }
     }
 
     /// Returns the namespace-number vector.
@@ -209,7 +391,7 @@ mod tests {
 
     use unittest::{assert, assert_eq, def_test};
 
-    use super::{PidHandle, PidNamespace, root_pid_namespace};
+    use super::{PidHandle, PidLifecycleState, PidNamespace, root_pid_namespace};
 
     #[def_test]
     fn root_pid_handle_starts_at_one() {
@@ -227,7 +409,7 @@ mod tests {
         let child = PidNamespace::new_child(&root);
         let handle = PidHandle::allocate_in(&child).unwrap();
 
-        assert_eq!(handle.nr_in(&child), Some(1));
+        assert_eq!(handle.number_in(&child), Some(1));
         assert!(handle.root_nr() >= 2);
     }
 
@@ -236,5 +418,140 @@ mod tests {
         let other_root = Arc::new(PidNamespace::new_root());
         let handle = PidHandle::fixed_root(42);
         assert_eq!(handle.nr_in(&other_root), Some(42));
+    }
+
+    #[def_test]
+    fn allocated_handle_projects_to_observer_in_ancestor_and_descendant() {
+        let root = Arc::new(PidNamespace::new_root());
+        let child = PidNamespace::new_child(&root);
+        let grandchild = PidNamespace::new_child(&child);
+        let handle = PidHandle::allocate_in(&grandchild).unwrap();
+
+        // Observer inside the identity's namespace sees the local number.
+        assert_eq!(
+            handle.visible_number(&grandchild),
+            handle.number_in(&grandchild)
+        );
+        // An ancestor observer falls back to the nearest ancestor projection.
+        assert_eq!(handle.visible_number(&child), handle.number_in(&child));
+        assert_eq!(handle.visible_number(&root), Some(handle.root_nr()));
+        // A third unrelated root namespace never sees this hierarchy.
+        let unrelated_root = Arc::new(PidNamespace::new_root());
+        assert_eq!(handle.visible_number(&unrelated_root), None);
+    }
+
+    #[def_test]
+    fn observer_projection_matches_inside_hierarchy_and_handles_sibling_children() {
+        let root = Arc::new(PidNamespace::new_root());
+        let left = PidNamespace::new_child(&root);
+        let right = PidNamespace::new_child(&root);
+        let handle = PidHandle::allocate_in(&left).unwrap();
+
+        assert_eq!(handle.visible_number(&left), handle.number_in(&left));
+        // A sibling namespace below the same root is visible at the root level.
+        assert_eq!(handle.visible_number(&right), Some(handle.root_nr()));
+    }
+
+    #[def_test]
+    fn pid_lifecycle_state_machine_rules_hold() {
+        // Valid transitions close the intended graph.
+        assert_eq!(
+            PidLifecycleState::try_transition(
+                PidLifecycleState::Reserved,
+                PidLifecycleState::Published
+            ),
+            Some(PidLifecycleState::Published)
+        );
+        assert_eq!(
+            PidLifecycleState::try_transition(
+                PidLifecycleState::Reserved,
+                PidLifecycleState::Reclaimed
+            ),
+            Some(PidLifecycleState::Reclaimed)
+        );
+        assert_eq!(
+            PidLifecycleState::try_transition(
+                PidLifecycleState::Published,
+                PidLifecycleState::Retiring
+            ),
+            Some(PidLifecycleState::Retiring)
+        );
+        assert_eq!(
+            PidLifecycleState::try_transition(
+                PidLifecycleState::Published,
+                PidLifecycleState::Reclaimed
+            ),
+            Some(PidLifecycleState::Reclaimed)
+        );
+        assert_eq!(
+            PidLifecycleState::try_transition(
+                PidLifecycleState::Retiring,
+                PidLifecycleState::Reclaimed
+            ),
+            Some(PidLifecycleState::Reclaimed)
+        );
+
+        // Every other transition is rejected.
+        for (from, to) in [
+            (PidLifecycleState::Reserved, PidLifecycleState::Reserved),
+            (PidLifecycleState::Published, PidLifecycleState::Reserved),
+            (PidLifecycleState::Published, PidLifecycleState::Published),
+            (PidLifecycleState::Retiring, PidLifecycleState::Reserved),
+            (PidLifecycleState::Retiring, PidLifecycleState::Published),
+            (PidLifecycleState::Retiring, PidLifecycleState::Retiring),
+            (PidLifecycleState::Reclaimed, PidLifecycleState::Reclaimed),
+            (PidLifecycleState::Reclaimed, PidLifecycleState::Reserved),
+            (PidLifecycleState::Reclaimed, PidLifecycleState::Published),
+            (PidLifecycleState::Reclaimed, PidLifecycleState::Retiring),
+        ] {
+            assert!(
+                PidLifecycleState::try_transition(from, to).is_none(),
+                "illegal transition {from:?} -> {to:?} must be rejected"
+            );
+        }
+
+        // Lookup visibility follows the state machine.
+        assert!(!PidLifecycleState::Reserved.is_lookup_visible());
+        assert!(PidLifecycleState::Published.is_lookup_visible());
+        assert!(PidLifecycleState::Retiring.is_lookup_visible());
+        assert!(!PidLifecycleState::Reclaimed.is_lookup_visible());
+    }
+
+    #[def_test]
+    fn pid_handle_lifecycle_state_machine_is_enforced() {
+        let ns = Arc::new(PidNamespace::new_root());
+        let handle = PidHandle::allocate_in(&ns).unwrap();
+
+        // Reserved: not lookup-visible, cannot retire or reclaim before publish.
+        assert_eq!(handle.lifecycle_state(), PidLifecycleState::Reserved);
+        assert!(!handle.is_lookup_visible());
+        assert!(!handle.mark_retiring());
+        assert!(!handle.mark_reclaimed());
+
+        // Publish: transition legal, identity becomes visible.
+        assert!(handle.mark_published());
+        assert_eq!(handle.lifecycle_state(), PidLifecycleState::Published);
+        assert!(handle.is_lookup_visible());
+        // Republishing is not a valid transition.
+        assert!(!handle.mark_published());
+
+        // Exit path: stays visible while retiring.
+        assert!(handle.mark_retiring());
+        assert_eq!(handle.lifecycle_state(), PidLifecycleState::Retiring);
+        assert!(handle.is_lookup_visible());
+
+        // Reap: identity no longer resolvable and cannot be resurrected.
+        assert!(handle.mark_reclaimed());
+        assert_eq!(handle.lifecycle_state(), PidLifecycleState::Reclaimed);
+        assert!(!handle.is_lookup_visible());
+        assert!(!handle.mark_reclaimed());
+        assert!(!handle.mark_published());
+    }
+
+    #[def_test]
+    fn fixed_root_handle_is_published_from_construction() {
+        let handle = PidHandle::fixed_root(1);
+        assert_eq!(handle.lifecycle_state(), PidLifecycleState::Published);
+        assert!(handle.is_lookup_visible());
     }
 }
