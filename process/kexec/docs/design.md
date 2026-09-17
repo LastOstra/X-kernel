@@ -152,7 +152,11 @@ present.
 The outer flow builds argc/argv/env/aux data with `app_stack_region` and checks
 its configured stack capacity before commit. It then maps an anonymous stack,
 populates/writes its pages, and maps an anonymous heap. The returned tuple is
-entry address and user SP.
+entry address, user SP, and the opened backing executable
+(`Arc<kvfs::VfsFile>`). The executable file is what `/proc/<pid>/exe` follows
+to after the exec: it is derived from the same `BinPrm::executable` that pinned
+the image, so the magic-link target always matches the loaded image even for
+`execveat(AT_EMPTY_PATH)` on a memfd.
 
 ## Commit boundary and error handling
 
@@ -198,4 +202,7 @@ ownership. Stack and heap use normal anonymous MM APIs. Metadata and stack bytes
 are prepared before destructive commit; fallible MM operations remain after it
 and are phase-tagged. Known constraints include stale cache contents, fixed
 rather than randomized load hints, missing `AT_HWCAP`/`AT_PLATFORM`, and no
-complete exec credential/namespace transaction within this crate.
+complete exec credential/namespace transaction within this crate. The init
+process bootstrap discards the backing executable (`_exe_file`) because the
+low-level `build_process_thread` path does not install `ExecMetadata`;
+`/proc/1/exe` is therefore not backed by a followable file until a follow-up.

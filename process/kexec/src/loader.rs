@@ -597,8 +597,10 @@ pub fn clear_elf_cache() {
 ///
 /// # Returns
 ///
-/// Returns `(entry_point, initial_stack_pointer, executable_file)` after mapping the executable,
-/// optional interpreter, signal trampoline, stack, and heap.
+/// Returns `(entry_point, initial_stack_pointer, executable_file)` after mapping
+/// the executable, optional interpreter, signal trampoline, stack, and heap.
+/// `executable_file` is the opened backing executable (`BinPrm::executable`),
+/// which `/proc/<pid>/exe` follows to after the exec.
 ///
 /// # Errors
 ///
