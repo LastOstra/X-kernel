@@ -80,6 +80,8 @@ copy wrappers.
 | T-11 | `riscv_hwprobe` consumes unvalidated user cpusets/pairs | Medium | bad pointers, oversized masks or pair counts causing huge kernel allocations (DoS) or corrupt ABI results | Pairs stream one by one (`read_vm`/`write_vm`, no bulk `Vec` allocation; an oversized `pair_count` only walks into unmapped pages and returns `EFAULT`); `cpusetsize` is clamped to `cpumask_size()` on both load and write; non-`0`/`WHICH_CPUS` `flags` return `EINVAL`; in value mode an empty intersection of the user cpuset with online CPUs returns `EINVAL`; `cpus == NULL && cpusetsize != 0` returns `EFAULT`; in WHICH_CPUS mode an empty cpuset means all online CPUs, unknown keys write `key=-1,value=0` and clear the output cpuset; key semantics live in the `kcpu` hwprobe helper |
 | T-12 | Syscall hot path reads unreliable RISC-V hardware state | Medium | S-mode reads of M-mode CSRs faulting, or capability divergence across CPUs | The source of truth is the FDT-initialized snapshot in `kcpu`; `ksyscall` only aggregates over the selected CPU mask |
 | T-13 | `get_robust_list` leaks another process's user addresses | High | target resolution | After resolving the target thread, `kprocess::ptrace::check_read_real_creds_access()` applies the uniform policy: same-thread-group exemption, asymmetric matching of caller real UID/GID against target real/effective/saved IDs, and the euid-0 approximation of `CAP_SYS_PTRACE`; otherwise `EPERM` |
+| T-14 | Unprivileged caller creates namespaces | High | `unshare` with any `NEW*` bit | The ns owner checks `UnshareContext::privileged` (euid-0 `CAP_SYS_ADMIN` approximation) and returns `EPERM`; plain `CLONE_FS`/`CLONE_FILES` need no privilege |
+| T-15 | `setns` enters a mismatched or unsupported namespace | High | fd type / `nstype` mismatch or net/user/cgroup swap | NsFd channel rejects type mismatches with `EINVAL`; pidfd channel requires exactly one `CLONE_NEW*` bit; net/user/cgroup swaps are `EOPNOTSUPP`; `CLONE_NEWPID` requires a single-threaded caller |
 
 ## Signal-wait reliability
 
@@ -105,12 +107,19 @@ registered wakeups rather than polling or a timer.
   `sock_ioctl` shape.
 - Capability, seccomp, and `no_new_privileges` security ABIs must not
   return success inconsistent with actual enforcement (currently `ENOSYS`).
+- `unshare`'s privilege and `NEWNS`-shared-fs checks are the euid-0 /
+  published-thread approximations documented in `kns`; cross-process
+  `CLONE_FS` sharing is not counted, and PID-namespace setns does not model
+  the Linux ancestor-reachability rule.
 
 ## Audit checklist
 
 - cgroup/namespace flags may leave the `ENOSYS` list only when fully
-  implemented; adapters do not create a second membership or namespace-view
-  state.
+  implemented (currently `CLONE_NEWNET`/`CLONE_NEWCGROUP`/`CLONE_NEWUSER`/
+  `CLONE_NEWTIME`); adapters do not create a second membership or
+  namespace-view state.
+- `unshare`/`setns` never create a fake namespace switch: unsupported kinds
+  stay `EOPNOTSUPP`/`ENOSYS`, never a reference swap.
 - Does a new syscall implementation only adapt the ABI instead of copying
   an owner state machine?
 - Is a new adapter placed near its owner rather than in a historical
