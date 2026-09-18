@@ -167,6 +167,7 @@ pub struct Thread {
     is_exiting: AtomicBool,
     accessing_user_memory: AtomicBool,
     no_new_privileges: AtomicBool,
+    seccomp: super::SeccompContext,
     cgroup: TaskMembership,
     #[cfg(feature = "tee")]
     tee_session_ctx: Mutex<Option<Box<dyn TeeSessionCtxTrait>>>,
@@ -216,6 +217,7 @@ impl Thread {
             is_exiting: AtomicBool::new(false),
             accessing_user_memory: AtomicBool::new(false),
             no_new_privileges: AtomicBool::new(no_new_privileges),
+            seccomp: super::SeccompContext::new(),
             cgroup,
             #[cfg(feature = "tee")]
             tee_session_ctx: Mutex::new(None),
@@ -254,6 +256,7 @@ impl Thread {
             charge,
             self.no_new_privileges(),
         )?;
+        thread.seccomp.inherit_from(&self.seccomp);
         Ok(PreparedUserClone {
             thread,
             task_number,
@@ -288,6 +291,7 @@ impl Thread {
             charge,
             self.no_new_privileges(),
         )?;
+        thread.seccomp.inherit_from(&self.seccomp);
         Ok(PreparedUserClone {
             thread,
             task_number,
@@ -330,6 +334,11 @@ impl Thread {
 
     pub(crate) fn cgroup_membership(&self) -> &TaskMembership {
         &self.cgroup
+    }
+
+    /// Returns the thread-local seccomp filter state.
+    pub fn seccomp(&self) -> &super::SeccompContext {
+        &self.seccomp
     }
 
     /// Returns the `clear_child_tid` user pointer for this thread.

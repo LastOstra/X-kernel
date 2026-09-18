@@ -137,6 +137,13 @@ are separately published atomic flags. Group/session changes create or select a
 group and publish group/session identity together; existing-group movement
 requires the same session. The syscall owner checks additional leader/ID rules.
 
+Each `Thread` also carries a seccomp `SeccompContext` (mode + classic-BPF
+filter chain). It is installed only through `seccomp(2)` on the owning thread
+(or a `TSYNC` broadcast to published siblings) and evaluated at syscall entry
+by `ksyscall`. `fork`/`clone` copy the parent chain so children inherit the
+restriction; seccomp state survives exec (filters only ever remove allowlist
+membership).
+
 ## Critical flows
 
 Fork takes the process cgroup gate, reserves a child charge, clones/shares fs and

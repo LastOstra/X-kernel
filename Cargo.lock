@@ -2808,6 +2808,7 @@ dependencies = [
  "kns",
  "kpoll",
  "kresources",
+ "kseccomp",
  "ksignal",
  "kspin",
  "ksync",
@@ -2817,6 +2818,8 @@ dependencies = [
  "kvfs",
  "lazyinit",
  "linked_list_r4l",
+ "linux-raw-sys",
+ "linux_sysno",
  "memaddr",
  "memspace",
  "posix-types",
@@ -2897,6 +2900,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "kseccomp"
+version = "0.3.0-dev"
+dependencies = [
+ "linux-raw-sys",
+]
+
+[[package]]
 name = "ksignal"
 version = "0.3.0-dev"
 dependencies = [
@@ -2968,6 +2978,7 @@ dependencies = [
  "kns",
  "kpoll",
  "kprocess",
+ "kseccomp",
  "ksignal",
  "ktask",
  "ktime",

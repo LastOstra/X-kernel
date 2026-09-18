@@ -24,6 +24,7 @@ mod limits;
 mod pidfd;
 mod rusage;
 mod sched;
+mod seccomp;
 mod signal;
 mod thread;
 mod umask;
@@ -31,5 +32,5 @@ mod wait;
 
 pub use self::{
     clone::*, clone3::*, cpu_time::*, credentials::*, ctl::*, execve::*, exit::*, ids::*, job::*,
-    limits::*, pidfd::*, rusage::*, sched::*, signal::*, thread::*, umask::*, wait::*,
+    limits::*, pidfd::*, rusage::*, sched::*, seccomp::*, signal::*, thread::*, umask::*, wait::*,
 };

@@ -80,6 +80,9 @@ copy wrappers.
 | T-11 | `riscv_hwprobe` consumes unvalidated user cpusets/pairs | Medium | bad pointers, oversized masks or pair counts causing huge kernel allocations (DoS) or corrupt ABI results | Pairs stream one by one (`read_vm`/`write_vm`, no bulk `Vec` allocation; an oversized `pair_count` only walks into unmapped pages and returns `EFAULT`); `cpusetsize` is clamped to `cpumask_size()` on both load and write; non-`0`/`WHICH_CPUS` `flags` return `EINVAL`; in value mode an empty intersection of the user cpuset with online CPUs returns `EINVAL`; `cpus == NULL && cpusetsize != 0` returns `EFAULT`; in WHICH_CPUS mode an empty cpuset means all online CPUs, unknown keys write `key=-1,value=0` and clear the output cpuset; key semantics live in the `kcpu` hwprobe helper |
 | T-12 | Syscall hot path reads unreliable RISC-V hardware state | Medium | S-mode reads of M-mode CSRs faulting, or capability divergence across CPUs | The source of truth is the FDT-initialized snapshot in `kcpu`; `ksyscall` only aggregates over the selected CPU mask |
 | T-13 | `get_robust_list` leaks another process's user addresses | High | target resolution | After resolving the target thread, `kprocess::ptrace::check_read_real_creds_access()` applies the uniform policy: same-thread-group exemption, asymmetric matching of caller real UID/GID against target real/effective/saved IDs, and the euid-0 approximation of `CAP_SYS_PTRACE`; otherwise `EPERM` |
+| T-14 | Seccomp filter install silently accepts unsupported flags or skips privilege gating | High | `seccomp(2)` flags / privilege check | `SECCOMP_ALLOWED_FLAGS` whitelist rejects unknown flags with `EINVAL`; both strict and filter install require `no_new_privileges` or an effective root credential, otherwise `EPERM` |
+| T-15 | A seccomp filter is not evaluated before dispatch, letting a denied syscall run | High | any syscall | `dispatch_irq_syscall` runs `evaluate_seccomp` before the `Sysno` match; the decision is applied to the context (`Errno` → retval, `Kill*` → `do_exit(SIGSYS)`, unsupported → `ENOSYS`) before any handler runs |
+| T-16 | User `sock_fprog`/`sock_filter` copy garbles the kernel or over-allocates | Medium | `seccomp(2)` buffer handling | Reads go through the `osvm` byte-copy wrappers with a `BPF_MAXINSNS` bound checked before allocation; latent padding in `sock_filter` is fully copied per instruction |
 
 ## Signal-wait reliability
 
@@ -103,8 +106,12 @@ registered wakeups rather than polling or a timer.
   falls back to file `ioctl`. Socket file vtables do not yet implement
   `ioctl`, so SIOC* still hangs on the syscall adapter instead of the Linux
   `sock_ioctl` shape.
-- Capability, seccomp, and `no_new_privileges` security ABIs must not
-  return success inconsistent with actual enforcement (currently `ENOSYS`).
+- seccomp supports `STRICT` and `FILTER` (with `TSYNC`) plus action queries;
+  `USER_NOTIF`, `TRACE`, and `GET_NOTIF_SIZES` still return `ENOSYS`, and a
+  filter that selects them fails closed instead of silently allowing.
+- `no_new_privileges` gates seccomp install; the full file-capability exec
+  transition semantics are still a `${kcred}` future step. The mount path
+  now requires the root-credential approximation of `CAP_SYS_ADMIN`.
 
 ## Audit checklist
 

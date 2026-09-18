@@ -40,7 +40,7 @@ core/ksyscall/
 │   ├── arch/         (mod, riscv_hwprobe)
 │   ├── task/         (clone, clone3, cpu_time, credentials, ctl, execve,
 │   │                  exit, ids, job, limits, pidfd, rusage, sched,
-│   │                  signal, thread, umask, wait)
+│   │                  seccomp, signal, thread, umask, wait)
 │   ├── time/         (itimer, posix_timer, queries, sleep, timerfd)
 │   └── vfs/
 └── docs/             (design.md, security.md)
@@ -62,6 +62,13 @@ ksyscall::dispatch_irq_syscall
     ├─ sync adapter ───────────> kfutex / kprocess
     └─ misc adapter ───────────> posix-mm / posix-net / ...
 ```
+
+The dispatch entry runs `evaluate_seccomp` before the `match` on `Sysno`: the
+current thread's seccomp chain (owned by `kprocess::Thread.seccomp()`) either
+allows the syscall, forces an errno, kills the process/thread with `SIGSYS`,
+or (for unimplemented actions like `USER_NOTIF`) fails closed with `ENOSYS`.
+The `sys_seccomp` adapter reads the user `sock_fprog`, builds a
+`kseccomp::SeccompFilter`, and installs it on the thread.
 
 ## Design principles
 

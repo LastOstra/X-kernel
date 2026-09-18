@@ -87,6 +87,13 @@ pub fn dispatch_irq_syscall(uctx: &mut UserContext) -> UserThreadRuntimeAction {
 
     trace!("Syscall {sysno:?}");
 
+    // seccomp filters run before dispatch (Linux evaluates seccomp before
+    // the syscall handler). The current thread's mode/chain decides whether
+    // the syscall is allowed, gets an errno, or kills the process/thread.
+    if let Some(seccomp_decision) = evaluate_seccomp(sysno, uctx) {
+        return seccomp_decision;
+    }
+
     let result = match sysno {
         // fs ctl
         Sysno::ioctl => {
@@ -874,5 +881,73 @@ pub fn dispatch_irq_syscall(uctx: &mut UserContext) -> UserThreadRuntimeAction {
         UserThreadRuntimeAction::SkipSignalCheckOnce
     } else {
         UserThreadRuntimeAction::Continue
+    }
+}
+
+/// Evaluates the current thread's seccomp filters and, if a decision was
+/// reached, applies it to `uctx`.
+///
+/// Returns `Some(action)` when seccomp decided the syscall must not be
+/// dispatched normally: an errno was forced, or the process/thread was
+/// killed. Returns `None` when the syscall is allowed to proceed.
+fn evaluate_seccomp(
+    _sysno: linux_sysno::Sysno,
+    uctx: &mut UserContext,
+) -> Option<UserThreadRuntimeAction> {
+    use kseccomp::Decision;
+    use linux_raw_sys::ptrace::SECCOMP_RET_KILL_PROCESS;
+
+    let thread = kprocess::current_user_thread();
+    let data = kseccomp::SeccompData::new(
+        uctx.sysno() as i32,
+        audit_arch(),
+        uctx.ip() as u64,
+        [
+            uctx.arg0() as u64,
+            uctx.arg1() as u64,
+            uctx.arg2() as u64,
+            uctx.arg3() as u64,
+            uctx.arg4() as u64,
+            uctx.arg5() as u64,
+        ],
+    );
+    let decision = thread.seccomp().evaluate(&data);
+
+    match decision {
+        Decision::Allow => None,
+        Decision::Errno(errno) => {
+            uctx.set_retval(-(errno as i32) as usize);
+            Some(UserThreadRuntimeAction::Continue)
+        }
+        Decision::KillProcess => {
+            // Linux kills the whole process with SIGSYS (SECCOMP_RET_KILL_PROCESS).
+            let _ = SECCOMP_RET_KILL_PROCESS;
+            posix_process::do_exit(ksignal::Signo::SIGSYS as i32, true);
+            Some(UserThreadRuntimeAction::Continue)
+        }
+        Decision::KillThread => {
+            // Kill only the current thread with SIGSYS.
+            posix_process::do_exit(ksignal::Signo::SIGSYS as i32, false);
+            Some(UserThreadRuntimeAction::Continue)
+        }
+        Decision::UserNotif | Decision::Trace | Decision::Unsupported => {
+            // The filter asked for a facility this kernel does not implement;
+            // fail closed with ENOSYS rather than silently allowing.
+            uctx.set_retval(-LinuxError::ENOSYS.into_raw() as _);
+            Some(UserThreadRuntimeAction::Continue)
+        }
+    }
+}
+
+/// Returns the Linux audit architecture for the current build.
+fn audit_arch() -> u32 {
+    #[cfg(target_arch = "aarch64")]
+    {
+        kseccomp::AUDIT_ARCH_AARCH64
+    }
+    #[cfg(not(target_arch = "aarch64"))]
+    {
+        // Fall back to x86-64 audit arch on non-aarch64 builds.
+        kseccomp::AUDIT_ARCH_X86_64
     }
 }

@@ -186,6 +186,30 @@ impl Cred {
         self.euid == 0
     }
 
+    /// Reports whether the effective identity holds Linux `CAP_SYS_ADMIN`
+    /// (mount, namespace, and privileged VFS operations).
+    ///
+    /// This is the capability-style spelling of the root credential model:
+    /// `CAP_SYS_ADMIN` is granted exactly when [`Self::is_privileged`]
+    /// holds, matching the current pre-capabilities design while keeping the
+    /// check points semantically named after the Linux capabilities they
+    /// gate.
+    pub fn has_cap_sys_admin(&self) -> bool {
+        self.is_privileged()
+    }
+
+    /// Reports whether the effective identity holds Linux `CAP_CHOWN`
+    /// (changing file ownership regardless of file/组 ownership).
+    pub fn has_cap_chown(&self) -> bool {
+        self.is_privileged()
+    }
+
+    /// Reports whether the effective identity holds Linux `CAP_FOWNER`
+    /// (bypassing owner checks for metadata changes).
+    pub fn has_cap_fowner(&self) -> bool {
+        self.is_privileged()
+    }
+
     /// Returns whether this credential's real, effective, and saved IDs all
     /// match the real user and group IDs of `caller`.
     ///
