@@ -389,8 +389,10 @@ impl Router {
         let mut connected = Vec::new();
         for entry in entries {
             if let Some(loopback_dev) = loopback_dev {
+                let local_addr =
+                    Ipv4Cidr::new(entry.addr.address(), 32).expect("IPv4 /32 prefix is valid");
                 self.table.add_rule(Rule::for_ipv4_address(
-                    Ipv4Cidr::new(entry.addr.address(), 32),
+                    local_addr,
                     loopback_dev,
                     entry,
                     Ipv4AddressRouteKind::Local,
