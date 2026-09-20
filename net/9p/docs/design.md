@@ -58,7 +58,7 @@ attach / complete walk
 
 - zero-name `walk()` 为同一远端对象建立独立 fid；非空 walk 只接受单个协议 name component；
 - partial walk 不发布新对象，已经由服务端建立的 fid 会被 clunk；
-- open 通过原子状态只允许成功一次，失败会恢复 unopened 状态；
+- open 在 client mutex 内检查 unopened、发送请求并提交结果；失败保持 unopened，不增加 opening 状态；
 - `TREMOVE` 提交后 fid 按 Linux 语义失效，即使请求返回错误也不再发送第二次 clunk；
 - 最后一个 `Arc<P9Fid>` 释放时同步发送 `TCLUNK`，并在完成前保持 client/transport 存活。
 

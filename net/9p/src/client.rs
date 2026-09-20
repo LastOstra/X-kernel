@@ -18,8 +18,7 @@ use crate::{
 };
 
 const FID_MODE_UNOPENED: u32 = u32::MAX;
-const FID_MODE_OPENING: u32 = u32::MAX - 1;
-const FID_MODE_INVALID: u32 = u32::MAX - 2;
+const FID_MODE_INVALID: u32 = u32::MAX - 1;
 const P9_DIRENT_NAME_MAX: usize = 255;
 
 /// Access mode used to open a 9P fid.
@@ -336,22 +335,15 @@ impl P9Fid {
     /// the server rejects the request.
     pub fn open(&self, mode: P9OpenMode, flags: P9OpenFlags) -> KResult<()> {
         let mut state = self.client.state.lock();
-        self.ensure_live()?;
-        self.begin_open()?;
-        let result = state.lopen(self.fid, mode, flags);
-        match result {
-            Ok((qid, iounit)) => {
-                *self.qid.lock() = qid;
-                self.iounit.store(iounit, Ordering::Release);
-                self.mode
-                    .store(mode.flags() | flags.bits(), Ordering::Release);
-                Ok(())
-            }
-            Err(error) => {
-                self.mode.store(FID_MODE_UNOPENED, Ordering::Release);
-                Err(error)
-            }
-        }
+        // The client lock serializes the check, RPC, and publication, as one
+        // transition; a separate opening state would duplicate that exclusion.
+        self.ensure_unopened()?;
+        let (qid, iounit) = state.lopen(self.fid, mode, flags)?;
+        *self.qid.lock() = qid;
+        self.iounit.store(iounit, Ordering::Release);
+        self.mode
+            .store(mode.flags() | flags.bits(), Ordering::Release);
+        Ok(())
     }
 
     /// Creates a child directory and returns its qid.
@@ -588,18 +580,6 @@ impl P9Fid {
             0 => max_data,
             iounit => iounit.min(max_data),
         }
-    }
-
-    fn begin_open(&self) -> KResult<()> {
-        self.mode
-            .compare_exchange(
-                FID_MODE_UNOPENED,
-                FID_MODE_OPENING,
-                Ordering::AcqRel,
-                Ordering::Acquire,
-            )
-            .map(|_| ())
-            .map_err(|_| KError::BadState)
     }
 
     fn ensure_live(&self) -> KResult<()> {

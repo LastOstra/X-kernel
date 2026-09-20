@@ -58,7 +58,7 @@ client 的 sleepable mutex 串行化 transport request、dialect/msize 和 tag/f
 
 协议和 transport failure 通过 `KResult` 传播。只有 Drop 无法返回 clunk error，因此记录
 warning；不会把失败当作成功的 filesystem operation。partial walk 和 open failure 分别清理
-新 fid、恢复 unopened state。
+新 fid、保持 unopened state。
 
 ## 隐私分析
 
