@@ -509,10 +509,9 @@ impl P9Fid {
     ///
     /// Returns an error if the fid is not open or the response is malformed.
     pub fn read(&self, offset: u64, count: u32) -> KResult<Vec<u8>> {
-        let max_count = self.max_io_count();
-        let count = count.min(max_count);
         let mut state = self.client.state.lock();
         self.ensure_opened()?;
+        let count = count.min(self.max_io_count(&state));
         if count == 0 {
             return Ok(Vec::new());
         }
@@ -529,9 +528,9 @@ impl P9Fid {
     /// Returns an error if the fid is not open, the request fails, or the
     /// server reports writing more data than was sent.
     pub fn write(&self, offset: u64, data: &[u8]) -> KResult<usize> {
-        let max_count = self.max_io_count() as usize;
         let mut state = self.client.state.lock();
         self.ensure_opened()?;
+        let max_count = self.max_io_count(&state) as usize;
         if data.is_empty() {
             return Ok(0);
         }
@@ -545,9 +544,9 @@ impl P9Fid {
     /// Returns an error if the fid is not open or any returned entry is
     /// malformed.
     pub fn read_dir(&self, offset: u64) -> KResult<Vec<P9DirEntry>> {
-        let count = self.max_io_count();
         let mut state = self.client.state.lock();
         self.ensure_opened()?;
+        let count = self.max_io_count(&state);
         state.read_dir(self.fid, offset, count)
     }
 
@@ -574,8 +573,8 @@ impl P9Fid {
         state.statfs(self.fid)
     }
 
-    fn max_io_count(&self) -> u32 {
-        let max_data = self.client.max_data_size();
+    fn max_io_count(&self, state: &P9ClientState) -> u32 {
+        let max_data = state.msize.saturating_sub(P9_IOHDRSZ);
         match self.iounit.load(Ordering::Acquire) {
             0 => max_data,
             iounit => iounit.min(max_data),
@@ -1249,13 +1248,20 @@ mod tests {
     impl P9Transport for RecordingOpenTransport {
         fn request(&mut self, request: &[u8], response: &mut [u8]) -> KResult<usize> {
             *self.request.lock() = request.to_vec();
+            if matches!(request[4], TREAD | TWRITE | TREADDIR) {
+                response[..4].copy_from_slice(&11u32.to_le_bytes());
+                response[4] = request[4] + 1;
+                response[5..7].copy_from_slice(&request[5..7]);
+                response[7..11].copy_from_slice(&0u32.to_le_bytes());
+                return Ok(11);
+            }
             response[..4].copy_from_slice(&24u32.to_le_bytes());
             response[4] = RLOPEN;
             response[5..7].copy_from_slice(&request[5..7]);
             response[7] = 0;
             response[8..12].copy_from_slice(&0u32.to_le_bytes());
             response[12..20].copy_from_slice(&1u64.to_le_bytes());
-            response[20..24].copy_from_slice(&0u32.to_le_bytes());
+            response[20..24].copy_from_slice(&8u32.to_le_bytes());
             Ok(24)
         }
     }
@@ -1559,6 +1565,56 @@ mod tests {
                 | P9OpenFlags::EXCLUSIVE.bits()
                 | P9OpenFlags::TRUNCATE.bits()
                 | P9OpenFlags::APPEND.bits()
+        );
+        fid.mode.store(FID_MODE_INVALID, Ordering::Release);
+    }
+
+    #[def_test]
+    fn test_open_failure_can_retry_and_io_obeys_server_iounit() {
+        let client = test_client(Vec::new(), 0);
+        let fid = P9Fid::new(
+            client.clone(),
+            41,
+            Qid {
+                type_: 0,
+                version: 0,
+                path: 1,
+            },
+        );
+        assert_eq!(
+            fid.open(P9OpenMode::ReadWrite, P9OpenFlags::empty())
+                .is_err(),
+            true
+        );
+
+        let request = Arc::new(Mutex::new(Vec::new()));
+        {
+            let mut state = client.state.lock();
+            state.msize = 4096;
+            state.transport = Box::new(RecordingOpenTransport {
+                request: request.clone(),
+            });
+        }
+        fid.open(P9OpenMode::ReadWrite, P9OpenFlags::empty())
+            .unwrap();
+        assert_eq!(
+            fid.open(P9OpenMode::Read, P9OpenFlags::empty()),
+            Err(KError::BadState)
+        );
+        fid.read(0, 32).unwrap();
+        assert_eq!(
+            u32::from_le_bytes(request.lock()[19..23].try_into().unwrap()),
+            8
+        );
+        fid.write(0, &[0; 32]).unwrap();
+        assert_eq!(
+            u32::from_le_bytes(request.lock()[19..23].try_into().unwrap()),
+            8
+        );
+        fid.read_dir(0).unwrap();
+        assert_eq!(
+            u32::from_le_bytes(request.lock()[19..23].try_into().unwrap()),
+            8
         );
         fid.mode.store(FID_MODE_INVALID, Ordering::Release);
     }

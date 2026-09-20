@@ -32,7 +32,8 @@ transport 对这些边界的处理不属于 `p9`。
 
 client 的 sleepable mutex 串行化 transport request、dialect/msize 和 tag/fid allocator。fid
 的 qid 使用 mutex，open mode、iounit 与 live state 使用 atomic。锁顺序始终为 client state
-后进入 fid qid；不存在反向路径。所有这些锁只允许在可睡眠 task context 使用。
+后进入 fid qid；不存在反向路径。open 和 I/O 的状态检查、iounit 读取、请求发送都在同一个
+client 临界区完成，不依赖额外的 opening 标志。所有这些锁只允许在可睡眠 task context 使用。
 
 ## 威胁分析
 

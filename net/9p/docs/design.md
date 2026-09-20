@@ -93,7 +93,8 @@ context 执行；不要求 current userspace process，但不得从 IRQ context 
 
 client mutex 同时保护 negotiated state、tag/fid allocator 和 mutable transport request。
 qid 使用 mutex，open mode、iounit 和 live lifecycle 使用原子状态，使共享 fid 的检查与最后
-释放保持一致。
+释放保持一致。open 的状态检查、响应提交及 I/O 的 iounit 上限计算位于同一个 client
+临界区，避免在等待 open 时使用旧的 I/O 上限。
 
 ## 设计决策
 
