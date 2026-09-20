@@ -61,3 +61,5 @@ target/kbuild/
 CLAUDE.md
 
 /uapps/memfd-test/out/
+/fs/filesystems/linux/
+/fs/filesystems/kext4/ext4_cve_retest_kit/

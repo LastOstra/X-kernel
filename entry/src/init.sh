@@ -12,6 +12,43 @@ echo
 
 # Do your initialization here!
 
+# === UBSAN shift-out-of-bounds in ext4_fill_super retest (345b75652b1d24227443) START ===
+# Upstream bug: fs/ext4/super.c:4190 does BLOCK_SIZE << s_log_block_size with
+# s_log_block_size = 589825 -> UBSAN shift-out-of-bounds (fix c9200760da8a).
+# KExt4 equivalent defense: superblock.rs decode() uses 1024u32.checked_shl(..)
+# plus a 1024..=65536 range check, so the shift can never be performed.
+echo "=== CVE_RETEST_START ==="
+
+echo "--- step1: block devices ---"
+ls -l /dev/vd*
+
+echo "--- step2: check mount cmd ---"
+command -v mount
+
+echo "--- step3: mkdir /mnt ---"
+mkdir -p /mnt
+echo "MKDIR_RET=$?"
+
+echo "--- step4: VARIANT_A faithful 2048B image (s_rev_level=0), no options ---"
+mount -t ext4 /dev/vdb /mnt
+echo "MOUNT_A_RET=$?"
+ls -la /mnt
+
+echo "--- step5: VARIANT_B diagnostic image (s_rev_level=1), no options ---"
+mount -t ext4 /dev/vdc /mnt
+echo "MOUNT_B_RET=$?"
+ls -la /mnt
+
+echo "--- step6: VARIANT_C faithful image + repro.c auto option errors=continue ---"
+mount -t ext4 -o errors=continue /dev/vdb /mnt
+echo "MOUNT_C_RET=$?"
+
+echo "--- step7: dmesg tail (kext4 kernel messages) ---"
+dmesg | tail -n 40
+
+echo "=== CVE_RETEST_END ==="
+# === UBSAN shift-out-of-bounds in ext4_fill_super retest (345b75652b1d24227443) END ===
+
 cd ~
 
 # Hand off to a real init only when an init system is actually installed.
