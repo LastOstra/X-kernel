@@ -622,7 +622,97 @@ pub fn load_user_app_request(
     uspace: &mut MmSpace,
     request: ExecRequest,
 ) -> Result<(VirtAddr, VirtAddr, Arc<VfsFile>), ExecFailure> {
-    load_user_app_request_inner(uspace, request, 0)
+    let prepared = prepare_user_app(request).map_err(ExecFailure::BeforeCommit)?;
+    commit_user_app(uspace, &prepared).map_err(ExecFailure::AfterCommit)
+}
+
+/// A fully validated exec image: parsing, segment checks, address planning,
+/// auxiliary vector, and initial stack bytes are all complete. [`Self::commit`]
+/// is the only remaining fallible stage and it destroys the old user image.
+pub struct PreparedExec {
+    inner: PreparedExecImage,
+    entry: VirtAddr,
+    user_sp: VirtAddr,
+    ustack_start: VirtAddr,
+    ustack_top: VirtAddr,
+    stack_data: Vec<u8>,
+}
+
+impl PreparedExec {
+    /// Replaces the old user image with the prepared one.
+    ///
+    /// This is the destructive stage: once it runs, the previous image cannot
+    /// be resumed. Callers must terminate the task on `Err` instead of
+    /// returning an error to the old program.
+    pub fn commit(&self, uspace: &mut MmSpace) -> KResult<(VirtAddr, VirtAddr, Arc<VfsFile>)> {
+        commit_user_app_image(
+            uspace,
+            &self.inner,
+            self.ustack_start,
+            self.ustack_top,
+            self.user_sp,
+            &self.stack_data,
+        )?;
+        let exe_file = self.inner.binprm.executable().clone();
+        Ok((self.entry, self.user_sp, exe_file))
+    }
+}
+
+/// Validates the request and prepares the complete replacement image without
+/// touching the target address space. All fallible work that must not observe
+/// a torn-down image (ELF/script validation, interpreter resolution, address
+/// planning, initial stack construction) happens here.
+///
+/// # Errors
+///
+/// Same validation errors as [`load_user_app_request`], reported as plain
+/// `KError` because the old image is always still intact.
+pub fn prepare_user_app(request: ExecRequest) -> KResult<PreparedExec> {
+    let prepared = prepare_user_app_request(request, 0)?;
+    let entry = exec_entry(&prepared)?;
+    let auxv = initial_aux_vector(&prepared)?;
+
+    let ustack_top = VirtAddr::from_usize(kaddr_layout::USER_STACK_TOP);
+    let ustack_size = kaddr_layout::USER_STACK_SIZE;
+    let ustack_start = ustack_top - ustack_size;
+    let mut random_bytes = [0_u8; 16];
+    entropy::fill_random(&mut random_bytes);
+    let stack_data = app_stack_region(
+        prepared.binprm.args(),
+        prepared.binprm.envs(),
+        &auxv,
+        ustack_top.into(),
+        &random_bytes,
+        &prepared.execfn,
+    )
+    .map_err(|_| KError::ArgumentListTooLong)?;
+    if stack_data.len() > ustack_size {
+        return Err(KError::ArgumentListTooLong);
+    }
+    let user_sp = ustack_top - stack_data.len();
+
+    Ok(PreparedExec {
+        inner: prepared,
+        entry,
+        user_sp,
+        ustack_start,
+        ustack_top,
+        stack_data,
+    })
+}
+
+/// Commits a prepared image: clears the old user image, maps the signal
+/// trampoline, executable, optional interpreter, stack, and heap.
+///
+/// # Errors
+///
+/// Propagates MM mapping/population/write errors. On any error the previous
+/// user image is already destroyed and the caller must terminate the task.
+fn commit_user_app(
+    uspace: &mut MmSpace,
+    prepared: &PreparedExec,
+) -> KResult<(VirtAddr, VirtAddr, Arc<VfsFile>)> {
+    prepared.commit(uspace)
 }
 
 fn script_interpreter_args(
@@ -641,49 +731,6 @@ fn script_interpreter_args(
         return Err(KError::InvalidInput);
     }
     Ok(args)
-}
-
-fn load_user_app_request_inner(
-    uspace: &mut MmSpace,
-    request: ExecRequest,
-    script_depth: usize,
-) -> Result<(VirtAddr, VirtAddr, Arc<VfsFile>), ExecFailure> {
-    let prepared =
-        prepare_user_app_request(request, script_depth).map_err(ExecFailure::BeforeCommit)?;
-    let entry = exec_entry(&prepared).map_err(ExecFailure::BeforeCommit)?;
-    let auxv = initial_aux_vector(&prepared).map_err(ExecFailure::BeforeCommit)?;
-
-    let ustack_top = VirtAddr::from_usize(kaddr_layout::USER_STACK_TOP);
-    let ustack_size = kaddr_layout::USER_STACK_SIZE;
-    let ustack_start = ustack_top - ustack_size;
-    let mut random_bytes = [0_u8; 16];
-    entropy::fill_random(&mut random_bytes);
-    let stack_data = app_stack_region(
-        prepared.binprm.args(),
-        prepared.binprm.envs(),
-        &auxv,
-        ustack_top.into(),
-        &random_bytes,
-        &prepared.execfn,
-    )
-    .map_err(|_| ExecFailure::BeforeCommit(KError::ArgumentListTooLong))?;
-    if stack_data.len() > ustack_size {
-        return Err(ExecFailure::BeforeCommit(KError::ArgumentListTooLong));
-    }
-    let user_sp = ustack_top - stack_data.len();
-
-    commit_user_app_image(
-        uspace,
-        &prepared,
-        ustack_start,
-        ustack_top,
-        user_sp,
-        &stack_data,
-    )
-    .map_err(ExecFailure::AfterCommit)?;
-
-    let exe_file = prepared.binprm.executable().clone();
-    Ok((entry, user_sp, exe_file))
 }
 
 fn prepare_user_app_request(

@@ -34,7 +34,8 @@ credential commit, and post-exec policy belong to callers.
 ## Source scope and architecture
 
 `src/lib.rs` re-exports `ExecSource`, `ExecRequest`, `BinPrm`, `ExecFailure`,
-`load_user_app_request`, and `clear_elf_cache`. `src/elf_image.rs` validates ELF
+`load_user_app_request`, `PreparedExec`, `prepare_user_app`, and
+`clear_elf_cache`. `src/elf_image.rs` validates ELF
 metadata, normalizes load segments, and plans executable/interpreter addresses.
 `src/loader.rs` contains VFS loading, request preparation, the global `ElfLoader`,
 and `ElfCacheEntry`.
@@ -162,13 +163,20 @@ the image, so the magic-link target always matches the loaded image even for
 
 ELF parsing, segment validation, interpreter resolution, address planning,
 auxiliary-vector scalar computation, random-byte generation, and initial-stack
-construction happen before destructive commit. `MmSpace::clear` is the point
-after which the old image is gone. Mapping, population, and writes can still
-fail after that point. `load_user_app_request` reports pre-clear failures as
+construction happen before destructive commit. `prepare_user_app` produces a
+`PreparedExec` covering exactly that phase; `PreparedExec::commit` is the
+destructive stage. `MmSpace::clear` is the point after which the old image is
+gone. Mapping, population, and writes can still fail after that point.
+`load_user_app_request` reports pre-clear failures as
 `ExecFailure::BeforeCommit` and post-clear failures as
 `ExecFailure::AfterCommit`. The syscall layer returns the former as errno and
 terminates the process with `SIGSEGV` for the latter. The init-process caller
 panics on either class because it has no prior user image to resume.
+
+`core/ksyscall` splits the two phases around `exec_de_thread`: validation runs
+while every sibling thread is intact, the thread group is joined only after the
+format is confirmed, and a commit failure after that join terminates the caller
+instead of returning an errno for a destroyed image.
 
 The loader does not roll back a partial commit. Callers outside the existing
 syscall and init paths must preserve the same phase-aware policy.

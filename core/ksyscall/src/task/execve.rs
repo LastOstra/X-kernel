@@ -18,7 +18,7 @@ use core::ffi::{c_char, c_int};
 
 use kaddr_layout::USER_HEAP_BASE;
 use kerrno::{KError, KResult, LinuxError};
-use kexec::{ExecFailure, ExecRequest, ExecSource, load_user_app_request};
+use kexec::{ExecRequest, ExecSource, prepare_user_app};
 use khal::uspace::UserContext;
 use ktask::current;
 use kuaccess::vm_load_string;
@@ -138,12 +138,6 @@ fn run_exec(uctx: &mut UserContext, request: ExecRequest) -> KResult<isize> {
     let thread = kprocess::current_user_thread();
     let process = thread.process().clone();
 
-    if kprocess::scheduler::process_task_count(process.as_ref()) > 1 {
-        // Linux `de_thread()`: execve replaces the whole thread group. Go
-        // runtimes (runc init) always have helper threads alive at exec time.
-        exec_de_thread();
-    }
-
     // The display path drives process metadata (argv[0] rewrite target,
     // /proc/self/exe). For `AT_EMPTY_PATH` exec the caller already supplied
     // `/proc/self/fd/<n>`; for a pathname exec it is the supplied path.
@@ -162,19 +156,32 @@ fn run_exec(uctx: &mut UserContext, request: ExecRequest) -> KResult<isize> {
         .unwrap_or(&display_path)
         .to_string();
 
+    // Validate and prepare the whole image before joining the thread group:
+    // like Linux, which only reaches `de_thread` inside `begin_new_exec` after
+    // the binary format is confirmed, a failed exec here returns errno with
+    // every sibling thread intact.
+    let prepared = prepare_user_app(request)?;
+
+    if kprocess::scheduler::process_task_count(process.as_ref()) > 1 {
+        // Linux `de_thread()`: execve replaces the whole thread group. Go
+        // runtimes (runc init) always have helper threads alive at exec time.
+        exec_de_thread();
+    }
+
+    // Past this point the thread group has been reduced to the caller; commit
+    // failures must terminate the process instead of returning an errno that
+    // would imply the old image is still resumable.
     let aspace_ref = process.address_space()?;
     let mut aspace = aspace_ref.lock();
-    let (entry_point, user_stack_base, exe_file) =
-        match load_user_app_request(&mut aspace, request) {
-            Ok(image) => image,
-            Err(ExecFailure::BeforeCommit(error)) => return Err(error),
-            Err(ExecFailure::AfterCommit(error)) => {
-                drop(aspace);
-                error!("sys_execve: image commit failed; terminating current process: {error}");
-                posix_process::do_exit(ksignal::Signo::SIGSEGV as i32, true);
-                return Ok(0);
-            }
-        };
+    let (entry_point, user_stack_base, exe_file) = match prepared.commit(&mut aspace) {
+        Ok(image) => image,
+        Err(error) => {
+            drop(aspace);
+            error!("sys_execve: image commit failed; terminating current process: {error}");
+            posix_process::do_exit(ksignal::Signo::SIGSEGV as i32, true);
+            return Ok(0);
+        }
+    };
     drop(aspace);
 
     curr.set_name(entry_name.as_str());
