@@ -12,7 +12,7 @@ byte allocator、全局 page buddy 以及相应的 per-CPU cache。
 - 页表、用户虚拟内存、page cache 和通用连续页使用者；
 - `kdma` 等需要 DMA32 物理地址的子系统；
 - 使用 [`GlobalPage`](../src/page.rs) 管理连续页生命周期的内核组件；
-- 可选的 allocation tracking 和 TEE/DICE C ABI 兼容层。
+- 可选的 allocation tracking。
 
 ## 背景
 
@@ -374,5 +374,3 @@ usage、`used_bytes()` 和 `used_pages()` 分别反映不同层次，且读取�
 - PCP 和 slab cache 在达到各自水位时批量归还，但没有 shutdown、CPU-offline 或全局
   pressure flush。
 - 直接 page API 的 caller 必须显式成对 deallocate；`GlobalPage` 通过 `Drop` 自动完成。
-- C `malloc`/`calloc` allocation 必须由同模块的 `free` 释放；其 size header 与用户地址
-  具有相同生命周期。
