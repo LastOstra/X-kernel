@@ -100,7 +100,7 @@ impl AddressSpace {
         Ok(read)
     }
 
-    fn read_from_page_cache(
+    pub(super) fn read_from_page_cache(
         self: &Arc<Self>,
         iter: &mut IovIterDest<'_>,
         mut offset: u64,
@@ -258,7 +258,3 @@ impl AddressSpace {
         Ok(written)
     }
 }
-
-#[cfg(unittest)]
-#[path = "tests/read.rs"]
-mod tests;
