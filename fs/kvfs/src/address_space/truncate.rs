@@ -38,6 +38,62 @@ impl AddressSpace {
         self.truncate_setsize(len)
     }
 
+    /// Drops cached folio coverage for `[start, end)` without changing the
+    /// visible file length, mirroring Linux `truncate_pagecache_range()`.
+    ///
+    /// Fully covered folios are discarded, with dirty data dropped because
+    /// the punch operation owns the discard. Boundary folios keep their
+    /// uncovered bytes with the covered span zeroed and marked dirty, so a
+    /// later writeback persists the zeros to the still-mapped boundary
+    /// blocks.
+    ///
+    /// User mappings overlapping the range are invalidated before and after
+    /// the cache mutation: the first pass clears shared-view PTEs so they
+    /// do not outlive the folios being dropped, and the second pass clears
+    /// PTEs faulted in during the window. A private COW copy installed in
+    /// that window survives the punch — the mm-side anon object retains
+    /// the page and refaults remap it — matching Linux, whose hole-punch
+    /// unmap runs with `even_cows = 0` precisely so private COWed pages
+    /// stay in the hole.
+    ///
+    /// Invalidation is page-granular: the head boundary page is skipped
+    /// (hits round their start up to the next page), but an unaligned
+    /// tail extends to the end of its page, so the tail boundary folio's
+    /// PTEs are zapped where Linux contracts its punch unmap inward. The
+    /// boundary folio survives with its covered span zeroed in place, so
+    /// the wider zap costs only refaults, never data.
+    ///
+    /// # Caller contract
+    ///
+    /// Call this before the filesystem releases the hole's backing blocks
+    /// (the ordering Linux documents for `truncate_pagecache_range()`):
+    /// read faults are not excluded by the invalidate lock and may refill
+    /// a folio mid-punch, which stays coherent only while those blocks are
+    /// still allocated. The caller must also serialize the punch against
+    /// buffered writers itself, as ext4 does with `inode_lock`; the
+    /// invalidate lock taken here excludes only writeback and shared
+    /// write faults.
+    ///
+    /// # Block granularity
+    ///
+    /// This operation is folio-granular. When the backing filesystem's
+    /// block size is smaller than the page size, a folio kept as a
+    /// boundary folio may contain blocks the filesystem frees within the
+    /// same punch; this path cannot express such mid-folio block
+    /// boundaries, so the filesystem must zero those blocks itself (the
+    /// role of ext4's buffer-head path) and must expect writeback of the
+    /// kept folio to re-allocate its freed blocks.
+    pub fn truncate_pagecache_range(&self, start: u64, end: u64) -> VfsResult<()> {
+        if end <= start {
+            return Ok(());
+        }
+        let _invalidate_guard = self.invalidate_lock.write();
+        self.invalidate_mappings_range(start, end);
+        self.i_pages.punch_cached_folios(start, end);
+        self.invalidate_mappings_range(start, end);
+        Ok(())
+    }
+
     /// Publishes the size accepted by `AddressSpaceOperations::write_end`.
     ///
     /// The caller must be the generic write path, which holds the inode data
