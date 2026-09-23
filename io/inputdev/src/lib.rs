@@ -62,8 +62,9 @@ fn subscribe_input_unregister() {
         if !INPUT_DEVICES.is_inited() {
             return;
         }
+        let class_id = kclass::ClassDeviceId::from_device(id);
         let mut devs = INPUT_DEVICES.lock();
-        if let Some(pos) = devs.iter().position(|h| h.id() == id) {
+        if let Some(pos) = devs.iter().position(|h| h.id() == class_id) {
             devs.swap_remove(pos);
             info!("input: unregistered removed device {:?}", id);
         }

@@ -14,17 +14,17 @@ use alloc::{sync::Arc, vec::Vec};
 
 use driver_base::{DriverError, DriverResult};
 use kclass::{
-    CharDevice, CharDeviceImpl, ClassDevice, char_devices, find_char_device, publish_char,
-    subscribe_char_available,
+    CharDevice, CharDeviceImpl, ClassDevice, ClassDeviceId, char_devices, find_char_device,
+    publish_char, subscribe_char_available,
 };
-use kdevice::{DeviceId, DeviceObject, subscribe_device_removed};
+use kdevice::{DeviceObject, subscribe_device_removed};
 use kspin::{SpinNoIrq, SpinNoPreempt};
 use lazyinit::LazyInit;
 
 struct ConsoleSubsystem {
     devices: Vec<ClassDevice<CharDeviceImpl>>,
-    default: Option<DeviceId>,
-    active: Option<DeviceId>,
+    default: Option<ClassDeviceId>,
+    active: Option<ClassDeviceId>,
 }
 
 impl ConsoleSubsystem {
@@ -55,7 +55,7 @@ impl ConsoleSubsystem {
         self.devices.push(handle);
     }
 
-    fn remove(&mut self, id: DeviceId) -> Option<ClassDevice<CharDeviceImpl>> {
+    fn remove(&mut self, id: ClassDeviceId) -> Option<ClassDevice<CharDeviceImpl>> {
         let removed = self
             .devices
             .iter()
@@ -75,7 +75,7 @@ impl ConsoleSubsystem {
         removed
     }
 
-    fn set_active(&mut self, id: DeviceId) -> DriverResult<()> {
+    fn set_active(&mut self, id: ClassDeviceId) -> DriverResult<()> {
         if self.devices.iter().any(|device| device.id() == id) {
             self.active = Some(id);
             Ok(())
@@ -84,7 +84,7 @@ impl ConsoleSubsystem {
         }
     }
 
-    fn active_id(&self) -> Option<DeviceId> {
+    fn active_id(&self) -> Option<ClassDeviceId> {
         self.active
     }
 
@@ -140,7 +140,7 @@ fn ensure_console_bridge() {
         }
         subscribe_char_available(Arc::new(add_console_device));
         subscribe_device_removed(Arc::new(|id| {
-            let _ = unregister_console_device(id);
+            let _ = unregister_console_device(ClassDeviceId::from_device(id));
         }));
     });
 }
@@ -156,7 +156,7 @@ pub fn register_console_runtime(
     runtime: CharDeviceImpl,
 ) -> DriverResult<()> {
     ensure_console_bridge();
-    let id = parent.id();
+    let id = ClassDeviceId::from_device(parent.id());
     publish_char(parent, runtime)?;
     // This runs inside the driver's `probe_device`, so the device is usually
     // not active yet and `find_char_device()` (which filters on availability)
@@ -173,12 +173,12 @@ pub fn register_console_runtime(
 /// The stdout device id that was registered before the device became active,
 /// waiting for its activation notification so it can be adopted into the
 /// console subsystem.
-static PENDING_STDOUT: SpinNoIrq<Option<DeviceId>> = SpinNoIrq::new(None);
+static PENDING_STDOUT: SpinNoIrq<Option<ClassDeviceId>> = SpinNoIrq::new(None);
 static STDOUT_ADOPTION_BRIDGE: LazyInit<()> = LazyInit::new();
 
 /// Remember `id` as the future stdout console and subscribe (once) so that when
 /// the device activates it is added to the console subsystem.
-fn adopt_stdout_on_activation(id: DeviceId) {
+fn adopt_stdout_on_activation(id: ClassDeviceId) {
     *PENDING_STDOUT.lock() = Some(id);
     STDOUT_ADOPTION_BRIDGE.call_once(|| {
         subscribe_char_available(Arc::new(|handle: ClassDevice<CharDeviceImpl>| {
@@ -194,17 +194,17 @@ fn adopt_stdout_on_activation(id: DeviceId) {
 }
 
 /// Remove a runtime console from the console subsystem.
-pub fn unregister_console_device(id: DeviceId) -> Option<ClassDevice<CharDeviceImpl>> {
+pub fn unregister_console_device(id: ClassDeviceId) -> Option<ClassDevice<CharDeviceImpl>> {
     console_subsystem().lock().remove(id)
 }
 
 /// Select the active runtime console.
-pub fn set_active_console(id: DeviceId) -> DriverResult<()> {
+pub fn set_active_console(id: ClassDeviceId) -> DriverResult<()> {
     console_subsystem().lock().set_active(id)
 }
 
 /// Current active runtime console ID.
-pub fn active_console_id() -> Option<DeviceId> {
+pub fn active_console_id() -> Option<ClassDeviceId> {
     console_subsystem().lock().active_id()
 }
 
@@ -227,4 +227,23 @@ pub fn read_active_console(buf: &mut [u8]) -> Option<DriverResult<usize>> {
 pub fn write_active_console(buf: &[u8]) -> Option<DriverResult<usize>> {
     let handle = console_subsystem().lock().active_handle()?;
     Some(handle.write(buf))
+}
+
+/// [`register_console_runtime`] for driver-core (new-model) publishers: the
+/// parent is a class identity snapshot instead of a legacy `DeviceObject`.
+pub fn register_console_parented(
+    parent: kclass::ClassParent,
+    runtime: CharDeviceImpl,
+) -> DriverResult<()> {
+    ensure_console_bridge();
+    let id = parent.id();
+    publish_char(parent, runtime)?;
+    // Detached publications are immediately available (the domain manages
+    // their lifetime), so adopt right away.
+    if let Some(handle) = find_char_device(id) {
+        console_subsystem().lock().add(handle);
+        return Ok(());
+    }
+    adopt_stdout_on_activation(id);
+    Ok(())
 }

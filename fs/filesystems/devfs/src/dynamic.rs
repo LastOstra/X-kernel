@@ -6,12 +6,10 @@
 
 use alloc::{borrow::Cow, boxed::Box, collections::BTreeMap, string::String, sync::Arc, vec::Vec};
 
-use kclass::find_display_device;
 #[cfg(feature = "input")]
 use kclass::find_input_device;
-use kdevice::{
-    DeviceId as CoreDeviceId, DeviceNode, DeviceNodeEvent, DeviceNodeKind, subscribe_device_nodes,
-};
+use kclass::{ClassDeviceId, find_display_device};
+use kdevice::{DeviceNode, DeviceNodeEvent, DeviceNodeKind, subscribe_device_nodes};
 use klazy::Once;
 use ksync::Mutex;
 use kvfs::{
@@ -33,7 +31,7 @@ struct DeviceNodeRecord {
 
 struct DeviceProjection {
     fs: Arc<SimpleFs>,
-    records: BTreeMap<CoreDeviceId, DeviceNodeRecord>,
+    records: BTreeMap<ClassDeviceId, DeviceNodeRecord>,
 }
 
 impl DeviceProjection {
@@ -58,7 +56,7 @@ fn projection() -> &'static Mutex<DeviceProjection> {
 fn input_file(
     fs: Arc<SimpleFs>,
     number: DeviceId,
-    id: CoreDeviceId,
+    id: ClassDeviceId,
 ) -> Option<(Arc<DeviceFile>, DeviceRemovalCallback)> {
     let device = find_input_device(id)?;
     let event = Arc::new(EventDev::new(device));
@@ -74,7 +72,7 @@ fn input_file(
 fn display_file(
     fs: Arc<SimpleFs>,
     number: DeviceId,
-    id: CoreDeviceId,
+    id: ClassDeviceId,
 ) -> Option<(Arc<DeviceFile>, DeviceRemovalCallback)> {
     let device = find_display_device(id)?;
     let card = drmdevice::DrmCard::new(device);
@@ -88,27 +86,38 @@ fn display_file(
 }
 
 fn add_device(projection: &mut DeviceProjection, node: DeviceNode) {
-    if projection.records.contains_key(&node.core_id()) {
+    if projection
+        .records
+        .contains_key(&ClassDeviceId::from_device(node.core_id()))
+    {
         return;
     }
     let number = node.device_number();
     let number = DeviceId::new(number.major(), number.minor());
     let file = match node.kind() {
         #[cfg(feature = "input")]
-        DeviceNodeKind::Input => input_file(projection.fs.clone(), number, node.core_id()),
+        DeviceNodeKind::Input => input_file(
+            projection.fs.clone(),
+            number,
+            ClassDeviceId::from_device(node.core_id()),
+        ),
         #[cfg(not(feature = "input"))]
         DeviceNodeKind::Input => None,
-        DeviceNodeKind::Drm => display_file(projection.fs.clone(), number, node.core_id()),
+        DeviceNodeKind::Drm => display_file(
+            projection.fs.clone(),
+            number,
+            ClassDeviceId::from_device(node.core_id()),
+        ),
     };
     let Some((file, on_remove)) = file else {
         warn!(
             "devtmpfs: class device for node {:?} is unavailable",
-            node.core_id()
+            ClassDeviceId::from_device(node.core_id())
         );
         return;
     };
     projection.records.insert(
-        node.core_id(),
+        ClassDeviceId::from_device(node.core_id()),
         DeviceNodeRecord {
             node,
             file,
@@ -120,7 +129,10 @@ fn add_device(projection: &mut DeviceProjection, node: DeviceNode) {
 fn remove_device(node: &DeviceNode) {
     let record = {
         let mut projection = projection().lock();
-        let Some(record) = projection.records.get(&node.core_id()) else {
+        let Some(record) = projection
+            .records
+            .get(&ClassDeviceId::from_device(node.core_id()))
+        else {
             return;
         };
         if record.node != *node {
@@ -128,7 +140,7 @@ fn remove_device(node: &DeviceNode) {
         }
         projection
             .records
-            .remove(&node.core_id())
+            .remove(&ClassDeviceId::from_device(node.core_id()))
             .expect("checked device projection must remain present")
     };
     (record.on_remove)();

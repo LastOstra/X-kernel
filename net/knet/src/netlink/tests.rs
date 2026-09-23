@@ -97,8 +97,8 @@ impl NetDevice for TestDevice {
         }
     }
 
-    fn device_id(&self) -> Option<kdevice::DeviceId> {
-        self.device_id
+    fn device_id(&self) -> Option<kclass::ClassDeviceId> {
+        self.device_id.map(kclass::ClassDeviceId::from_device)
     }
 
     fn poll_rx(&mut self, _ifindex: i32, _timestamp: MonotonicInstant) -> Option<PacketBuf> {
@@ -510,7 +510,9 @@ fn test_device_removal_refreshes_views() {
     )
     .unwrap();
 
-    assert!(crate::unregister_netdev(kdevice::DeviceId::new(2)));
+    assert!(crate::unregister_netdev(
+        kclass::ClassDeviceId::from_device(kdevice::DeviceId::new(2))
+    ));
     assert_eq!(service.rebuild_count_for_tests(), rebuild_count + 1);
     assert_eq!(service.link_snapshots().len(), 1);
     assert_eq!(
@@ -1332,7 +1334,9 @@ fn test_interface_ipv4_addr_survives_middle_device_removal() {
 
     // Removing eth0 renumbers eth1 from slot 2 to slot 1; the lookup must
     // still resolve eth1 by name and never return eth0's address.
-    assert!(crate::unregister_netdev(kdevice::DeviceId::new(2)));
+    assert!(crate::unregister_netdev(
+        kclass::ClassDeviceId::from_device(kdevice::DeviceId::new(2))
+    ));
     assert_eq!(
         crate::interface_ipv4_addr("eth1"),
         Ok(core::net::Ipv4Addr::new(10, 0, 0, 2))

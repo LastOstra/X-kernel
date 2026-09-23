@@ -441,7 +441,7 @@ impl Router {
         self.devices.len() - 1
     }
 
-    pub(crate) fn remove_device_by_model_id(&mut self, id: kdevice::DeviceId) -> Option<()> {
+    pub(crate) fn remove_device_by_model_id(&mut self, id: kclass::ClassDeviceId) -> Option<()> {
         let pos = self
             .devices
             .iter()
