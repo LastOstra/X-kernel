@@ -550,8 +550,13 @@ superblock publish 时继承该静态 table；已有 parent/superblock 的新 de
 
 `VfsInode` 的 data lock 串行化 buffered write 与 truncate。shared-file write fault 不取得
 该独占锁；`AddressSpace::page_mkwrite()` 取得 address-space invalidate shared lock，再在
-folio lock 内重新检查 EOF、调用文件系统 mapping-prepare callback、标脏 folio并完成 PTE
-更新。`AddressSpace::writepages_control()` 同样在 address-space invalidate shared lock 下完成
+folio lock 内重新检查 EOF、调用文件系统 mapping-prepare callback、标脏 folio，并把当前
+cached folio 的 handle（`&Arc<Mutex<Folio>>`）连同 `&mut Folio` 交给调用方闭包完成 PTE
+更新。handle 是 pin 契约的一部分：调用方（filemap shared runtime）必须把它存入自己的
+pin 表（替换被 remap 移走的旧 pin），并在旧 pin 引用的帧可释放前完成 TLB flush；
+`page_mkwrite` 重新 fetch 当前 cached folio，因此 PTE 的重绑定必须使用闭包拿到的
+folio 的帧，而不是 fault 前查询到的旧 paddr。`AddressSpace::writepages_control()` 同样在 address-space
+invalidate shared lock 下完成
 整次 writeback，包括 backing-store I/O；因此 set-length 不会在已选中的 folio 写回期间发布
 新 EOF 或移除该 folio。文件系统 `AddressSpaceOperations::set_len()` 在 address-space
 invalidate exclusive lock 下执行，并在 backing prepare 后、释放 block 前调用一次
@@ -569,7 +574,11 @@ libfs helper。
 `AddressSpace` 自己持有 object-id、mapped views、静态共享的 `AddressSpaceOperations` 和
 `i_pages: MappingPages`。该字段直接组合缓存容器，不单独分配 `Arc`，对应 Linux
 `address_space::i_pages`；Folio 自身仍用 `Arc<Mutex<Folio>>` 保持引用和页锁生命周期。
-`MappingPages` 不保存 length、object-id、views 或 invalidation
+folio 访问入口有三个：`with_folio`（仅查询）、`with_folio_or_create`（materialize 后
+给 `&mut Folio`）和 `with_folio_arc_or_create`（同时把该 `Arc<Mutex<Folio>>` handle
+交给闭包）。最后一个入口服务安装 PTE 的调用方：handle 可在 entry 被
+punch/truncate 移除后继续保活 folio 帧，由调用方作为 PTE pin 持有；不安装 PTE 的
+调用方应使用 `with_folio_or_create`。`MappingPages` 不保存 length、object-id、views 或 invalidation
 lifecycle；writeback 的 EOF 也由 `AddressSpace` 从 inode 读取后传入。
 构造 API 只接受 `&'static dyn AddressSpaceOperations`，因此 aops 不是 inode private object。
 Backing-store callbacks 只从当前 `AddressSpace` 的 `mapping->host` 借用唯一 filesystem-private

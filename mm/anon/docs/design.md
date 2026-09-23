@@ -83,3 +83,20 @@ COW replacement contract:
   fault instead of overwriting the competing slot.
 - the runtime-provided commit closure performs the page-table compare/replace
   step; object publication happens only after that closure succeeds.
+
+Shared-page retention boundary:
+
+- `AnonSharedObject` content pages live in `memspace`'s `SharedPages` as a
+  fixed `Vec<PhysAddr>`, held through `Arc<SharedPages>` by every runtime of
+  the mapping. That structure is itself the PTE-frame discipline: while any
+  runtime — and therefore any installed PTE — exists, the `Arc` keeps every
+  frame of the object allocated, and no individual page can be removed from
+  it.
+- the file-shared runtime's per-PTE folio pin table therefore has no
+  anon-shared counterpart today, by structure rather than by omission.
+- introducing page-granular removal into shared anonymous memory — swap,
+  reclaim, or hole-punch style discard — must first convert `phys_pages`
+  into per-page `Arc` ownership (or an equivalent per-page pin discipline),
+  otherwise it reproduces the punch-hole defect class the filemap pin model
+  exists to close: a PTE, or a stale TLB entry, referencing a frame the
+  owner has already released.

@@ -7,6 +7,8 @@
 - `page_table` 正确执行 PTE 修改和 TLB finalization；
 - KVFS file address-space、anon 与 vmobj crate 正确维护各自 object lifetime；
   `pagecache` 只维护其私有 folio storage；
+- `mm/filemap` 的 shared-file runtime 为每个已安装 PTE 持有 folio pin，并在
+  `drop_pinned_folios` 返回后不再引用该 folio 帧；
 - 调用方通过外层锁保证同一 `MmSpace` 的独占可变访问。
 
 `memspace` 负责：
@@ -54,6 +56,13 @@
 - private-anon page state 必须由 `AnonPrivateObject` 持有，runtime 不能拥有独立
   private frame table。
 - detach frame、unmap PTE、TLB finalization、frame release 必须保持顺序。
+- `VmRuntimeOps::drop_pinned_folios()` 必须在覆盖被拆除 PTE 的页表批次
+  `finish()` 之后调用：最后一个 pin 释放可能归还物理帧，早于 flush 调用
+  会让其他 CPU 的陈旧 TLB entry 指向已复用帧。`apply_invalidate_request`、
+  `invalidate_present`、`remove_mapping_range` 三个调用点必须维持该顺序。
+- `InvalidateHandle::submit()` 的返回值不得把 `Deferred` 当作已应用：调用方
+  需要"PTE 已清除"语义时必须依据 `Applied`/`TargetGone` 判断，deferred 的
+  PTE 清除发生在目标下一个 drain 边界。
 - `mremap` move-style source retirement must not call ordinary runtime
   `unmap()` on the moved source range.
 - `resolve_futex_backing()` 对 shared VMA 必须返回 object-relative offset；
@@ -97,7 +106,14 @@
    - 防护：COW path 同时比较 object slot 和 `PteSnapshot`，变化时返回 retry。
 
 6. TLB stale entry 访问已释放 frame。
-   - 防护：释放 detached frame 前显式完成 `PageTableMut::finish()`。
+   - 防护：释放 detached frame 前显式完成 `PageTableMut::finish()`；
+     runtime pin 的释放进一步推迟到 `drop_pinned_folios()`（flush 之后），
+     覆盖 object-side 摘缓存（punch/truncate）与 deferred invalidate 的场景。
+
+6a. Deferred invalidate 期间旧 folio 帧被释放复用，旧 PTE 变成跨映射 UAF。
+   - 防护：`InvalidateOutcome::Deferred` 只表示请求排队，目标 mm 的
+     runtime pin 在 PTE 拆除前持续保活旧帧；目标 drain 时先 flush 再
+     `drop_pinned_folios()`，帧复用不可能早于 flush。
 
 7. 调度切换时过早把当前 CPU 从旧 mm 的目标集合移除。
    - 防护：切入路径先把 CPU 发布到新 mm，待硬件页表切换完成后再从旧 mm 清除。
@@ -116,7 +132,7 @@
 |---|---|---|---|
 | VMA overlap | 插入路径未校验 | `VmAreaSet::try_insert()` 拒绝 | 避免地址空间歧义 |
 | Runtime/backing mismatch | runtime 与 VMA metadata 不一致 | 返回 `BadAddress` 并记录 warning | fault/map 操作失败 |
-| Invalidate apply failure | runtime unmap 或 page-table path 失败 | request 回队，本轮 drain 停止 | stale PTE 延迟清除 |
+| Invalidate apply failure | runtime unmap 或 page-table path 失败 | 记录 warning 并丢弃 request；`submit()` 同步失败同样出队并返回错误 | 该范围的 stale PTE 由 runtime pin 保活帧，等待下一 request 收敛 |
 | COW conflict | object slot 或 PTE 变化 | 返回 retry-class outcome | fault retry |
 | OOM | frame 或页表分配失败 | 返回 `OutOfMemory` / `NoMemory` | syscall 或 fault 失败 |
 | File EOF fault | file object 拒绝越界页 | `BusError` outcome | 上层映射为 SIGBUS-class 行为 |
@@ -139,7 +155,9 @@
   `memspace` 当前路径实现。
 - `MS_INVALIDATE`、locked-page `EBUSY` 和释放 `MmSpace` 锁后再执行慢速
   provider sync 未实现。
-- Invalidate sink 是 queue/drain 模型，不提供 Linux 同步 rmap 树的强同步语义。
+- Invalidate sink 是 queue/drain 模型，不提供 Linux 同步 rmap 树的强同步语义；
+  deferred 窗口内目标 mm 可能继续读到旧数据（帧由 pin 保活，不会被复用），
+  "punch 返回即读零"不在当前模型内。
 
 ## 审计清单
 
@@ -148,6 +166,8 @@
 - [ ] Fault path 是否先做 VMA permission check，再调用 runtime。
 - [ ] File-private path 是否同时保留 file object 和 anon object identity。
 - [ ] Private-anon frame release 是否发生在 TLB finalization 之后。
+- [ ] `drop_pinned_folios` 调用是否都位于覆盖同批 PTE 的 `finish()` 之后；
+      新增的 runtime 拆除路径是否遵守同一顺序或由 runtime Drop 兜底。
 - [ ] Invalidate request 是否通过 `vmobj` object/view language 进入 `MmSpace`。
 - [ ] `InvalidateSink` spinlock 内是否只做队列操作。
 - [ ] Unsupported Linux semantics 是否显式返回错误而不是静默降级。

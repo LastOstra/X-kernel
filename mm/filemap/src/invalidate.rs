@@ -6,7 +6,7 @@ use alloc::sync::Arc;
 
 use khal::paging::PageSize;
 use memaddr::VirtAddr;
-use memspace::InvalidateHandle;
+use memspace::{InvalidateHandle, InvalidateOutcome};
 use vmobj::{MappingViewNotifier, ObjectInvalidateWork, ObjectViewHit};
 
 /// Reverse-mapping notifier for one file-backed VMA view.
@@ -36,7 +36,15 @@ impl MappingViewNotifier for MmSpaceInvalidate {
             return;
         };
         match self.handle.submit(request) {
-            Ok(_) => {}
+            Ok(InvalidateOutcome::Deferred) => {
+                debug!(
+                    "Deferred invalidate of view {} at {:?} (len={}) until the target drains it",
+                    hit.view().id().raw(),
+                    unmap_start,
+                    unmap_len
+                );
+            }
+            Ok(InvalidateOutcome::Applied | InvalidateOutcome::TargetGone) => {}
             Err(err) => {
                 warn!(
                     "Failed to invalidate mapping view {} at {:?} (len={}): {err}",

@@ -58,7 +58,12 @@ impl MappingPages {
     /// the whole call — concurrent writeback takes its read side and must
     /// not observe folios being dropped or re-dirtied mid-flight — and
     /// must invalidate views overlapping the range before and after the
-    /// call, so no shared mapping keeps a PTE to a dropped folio. A
+    /// call. Frame safety does not depend on that notification: mapping
+    /// runtimes pin the folios behind installed PTEs, so a dropped entry
+    /// whose folio is still mapped stays allocated until the PTE is
+    /// unmapped and flushed. The two invalidation passes instead narrow
+    /// how long mappings may keep reading the pre-punch folio, converging
+    /// each target mm at its next drain boundary. A
     /// private COW copy installed during that window is allowed to
     /// survive the punch: the mm-side anon object retains it and refaults
     /// restore it, as under Linux's `even_cows = 0` punch unmap.

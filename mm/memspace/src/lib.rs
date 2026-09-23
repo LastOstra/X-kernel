@@ -34,7 +34,10 @@ pub use vmobj::{ObjectInvalidateRequest, VmObjectId};
 #[cfg(target_arch = "aarch64")]
 pub use self::aarch64_asid::Aarch64UserAsidContext;
 pub use self::{
-    aspace::{AddrPolicy, AddrSpace, FutexBacking, InvalidateHandle, MmSpace, MremapSource},
+    aspace::{
+        AddrPolicy, AddrSpace, FutexBacking, InvalidateHandle, InvalidateOutcome, MmSpace,
+        MremapSource,
+    },
     cpu_residency::{MmCpuResidency, MmCpuResidencyRef},
     fault::{FaultContext, FaultInput, FaultOutcome, PageFaultOutcome},
     iomap::{

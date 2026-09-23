@@ -154,11 +154,13 @@ FaultInput
 ```text
 kvfs::AddressSpace / anon object
   -> vmobj::ObjectInvalidateRequest
-  -> InvalidateHandle
+  -> InvalidateHandle::submit() -> InvalidateOutcome
   -> MmSpace invalidate sink
   -> drain_pending_invalidations()
   -> apply_invalidate_request()
-  -> runtime.unmap()
+  -> runtime.unmap() / zap present PTEs
+  -> flushed page-table batch
+  -> runtime.drop_pinned_folios(overlap)
 ```
 
 `MmSpace` 收到 object-side invalidate 后，重新按当前 VMA metadata 检查：
@@ -170,7 +172,33 @@ kvfs::AddressSpace / anon object
 
 匹配后只 zap present PTE，保留 VMA metadata。下一次 fault 重新按当前 object 状态裁决。
 
-若单个 request 应用失败，`MmSpace` 将其放回队列尾部并结束本轮 drain，避免同一边界无限重试。
+`InvalidateHandle::submit()` 返回三态 `InvalidateOutcome`：
+
+- `Applied`：目标 `MmSpace` 锁空闲，request 已同步应用，PTE 已清除并 flush；
+- `Deferred`：目标锁竞争，request 留在目标队列，由其下一个 VM 边界
+  （fault/mprotect/unmap/exit）drain；
+- `TargetGone`：目标 `MmSpace` 已不存在，其页表随之销毁，request 无需应用。
+
+zap 与 pin 释放的顺序：`apply_invalidate_request()` / `invalidate_present()` /
+`remove_mapping_range()` 都先完成覆盖被清 PTE 的页表批次 flush
+（`PageTableMut::finish()`），再对每个 overlap 的 runtime 调
+`VmRuntimeOps::drop_pinned_folios()`。最后一个 pin 释放可能归还物理帧，
+因此该 hook 必须晚于 flush；三个调用点均满足此约束。部分 unmap 必须显式
+调用 hook；整段 teardown（`clear_all_mappings`）由 runtime Drop 兜底，
+Drop 同样晚于 flush。
+
+drain 语义的正确性：PTE 安装（fault 路径）与 drain 都在目标 `MmSpace`
+互斥锁上串行。目标 mm drain 完某条 request 后，它不再存在指向旧 folio 的
+PTE——旧 folio 的 PTE 只可能在 punch 摘缓存之前安装（安装后 cache 侧不再
+提供旧 folio，新 fault 只会 fetch 新 folio 并装新 pin），而这条 request 的
+drain 在锁内 zap 掉这些仍 present 的旧 PTE；drain 之后开始的 fault 只能看到
+摘除后的缓存状态。因此"已 drain"蕴含"旧 folio 的 PTE 已清除"，deferred
+窗口内旧 PTE 由 runtime pin 保活旧帧（见 filemap pin 模型），不会悬空。
+
+单个 request 应用失败时（`apply_invalidate_request` 返回错误），`MmSpace`
+记录 warning 并丢弃该 request：同一 request 的每次重试都会以相同方式失败，
+保留它只会让坏 entry 在队列中永久循环并饿死其余 request。`submit()` 路径
+同样在失败时移除队列 entry 并向调用方返回错误。
 
 ### Private anonymous discard / COW
 
@@ -266,5 +294,8 @@ dirty tracking.
 
 - `MmSpace::clear()` 通过 runtime unmap 清理全部 VMA 的 present PTE。
 - `PageTableMut::finish()` 是释放 detached frames 前的 TLB finalization boundary。
+- runtime 通过 `VmRuntimeOps::drop_pinned_folios()` 释放为已拆除 PTE 持有的
+  backing pin（file-shared 的 folio pin）：调用点必须晚于覆盖该批 PTE 的
+  flush；无 range-unmap 的 teardown 由 runtime Drop 兜底释放。
 - `VmAreaSet` 清空后，VMA metadata 和 runtime references 一起释放。
 - File/anon object view guards 随 runtime/object 引用释放并注销 view。

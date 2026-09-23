@@ -146,6 +146,23 @@ pub struct InvalidateHandle {
     aspace: Weak<Mutex<MmSpace>>,
 }
 
+/// Outcome of submitting one invalidation request to a target address space.
+///
+/// Callers that must know when the target's PTEs are actually gone cannot
+/// treat `Ok` as "applied": a contended target leaves the request queued and
+/// the owning address space drains it on its next VM operation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum InvalidateOutcome {
+    /// The request was applied synchronously; its PTEs are gone and flushed.
+    Applied,
+    /// The request is queued on the target; it is applied when the target
+    /// next drains pending invalidations.
+    Deferred,
+    /// The target address space no longer exists, so its PTEs are gone with
+    /// its page table and the request needs no application.
+    TargetGone,
+}
+
 impl InvalidateHandle {
     pub fn enqueue(&self, request: ObjectInvalidateRequest) -> bool {
         let Some(sink) = self.sink.upgrade() else {
@@ -166,17 +183,17 @@ impl InvalidateHandle {
         Ok(true)
     }
 
-    pub fn submit(&self, request: ObjectInvalidateRequest) -> KResult<bool> {
+    pub fn submit(&self, request: ObjectInvalidateRequest) -> KResult<InvalidateOutcome> {
         let Some(sink) = self.sink.upgrade() else {
-            return Ok(false);
+            return Ok(InvalidateOutcome::TargetGone);
         };
         let id = sink.enqueue(request.clone());
         match self.try_apply(&request) {
             Ok(true) => {
                 let _ = sink.remove(id);
-                Ok(true)
+                Ok(InvalidateOutcome::Applied)
             }
-            Ok(false) => Ok(false),
+            Ok(false) => Ok(InvalidateOutcome::Deferred),
             // A request that failed one application attempt fails every
             // later retry identically; remove it instead of leaving a dead
             // entry cycling through the drain queue.
@@ -375,11 +392,23 @@ impl MmSpace {
                 if overlap.is_empty() || !self.overlap_matches_invalidate(&vma, overlap, request) {
                     return None;
                 }
-                Some((overlap, page_size))
+                Some((overlap, page_size, vma.runtime().cloned()))
             })
             .collect::<Vec<_>>();
 
-        self.zap_present_ranges(overlaps)
+        let zap_ranges = overlaps
+            .iter()
+            .map(|(overlap, page_size, _)| (*overlap, *page_size))
+            .collect::<Vec<_>>();
+        self.zap_present_ranges(zap_ranges)?;
+        // `zap_present_ranges` already flushed the cleared entries, so the
+        // pins behind them can release without racing stale TLB entries.
+        for (overlap, _, runtime) in &overlaps {
+            if let Some(runtime) = runtime {
+                runtime.drop_pinned_folios(*overlap);
+            }
+        }
+        Ok(())
     }
 
     fn drain_pending_invalidations(&mut self) {
@@ -464,6 +493,13 @@ impl MmSpace {
                 runtime.unmap(*overlap, &mut modify)?;
             }
             modify.finish();
+        }
+        // The unmap batch flushed inside the block above, so the pins behind
+        // the unmapped entries can release without racing stale TLB entries;
+        // entries belonging to fully torn-down VMAs release through the
+        // runtime drop below, which also runs after the flush.
+        for (overlap, runtime) in &operations {
+            runtime.drop_pinned_folios(*overlap);
         }
         self.vmas.unmap(start, size);
         Ok(())
@@ -1162,10 +1198,22 @@ impl MmSpace {
             .collect::<Vec<_>>();
         let operations = overlaps
             .iter()
-            .map(|(vma, overlap)| Ok((*overlap, vma.backing().page_size())))
+            .map(|(vma, overlap)| Ok((*overlap, vma.backing().page_size(), vma.runtime().cloned())))
             .collect::<KResult<Vec<_>>>()?;
 
-        self.zap_present_ranges(operations)
+        let zap_ranges = operations
+            .iter()
+            .map(|(overlap, page_size, _)| (*overlap, *page_size))
+            .collect::<Vec<_>>();
+        self.zap_present_ranges(zap_ranges)?;
+        // The zap batch flushed inside `zap_present_ranges`, so the pins
+        // behind the zapped entries can release now.
+        for (overlap, _, runtime) in &operations {
+            if let Some(runtime) = runtime {
+                runtime.drop_pinned_folios(*overlap);
+            }
+        }
+        Ok(())
     }
 
     /// To process data in this area with the given function.

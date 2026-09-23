@@ -42,3 +42,9 @@ Invariants:
 - runtime code must not infer anonymous object identity or private page
   ownership from ad hoc runtime-local frame tables when an explicit
   `Anon*Object` is available.
+- shared-anon frames must remain owned by the whole-object `Arc<SharedPages>`
+  until every runtime of the object is gone: `phys_pages` is a fixed
+  `Vec<PhysAddr>` with no page-granular removal. Page-granular removal
+  (swap, reclaim, discard) requires converting to per-page ownership first;
+  removing frames underneath live PTEs would reintroduce the stale-PTE
+  frame-reuse defect that the file-shared pin model exists to close.

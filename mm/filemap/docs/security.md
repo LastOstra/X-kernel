@@ -37,6 +37,23 @@ to `posix/mm`.
   `F_SEAL_WRITE` also rejects shared write faults.
 - `FileSharedRuntime::msync` must sync only the inode-owned source mapping; it
   must not touch private anonymous COW state.
+- Every shared-file PTE must have a matching pin-table entry: the read-fault
+  path inserts the pin while still holding the folio lock inside
+  `with_folio_arc_or_create`, and the write-fault path inserts the pin for the
+  folio `page_mkwrite` re-fetched. A PTE referencing a folio frame without a
+  pin is a frame-lifetime bug, because punch/truncate can drop the folio from
+  the cache at any time.
+- Pin removal must follow TLB finalization: `drop_pinned_folios` and the
+  write-fault replacement of an existing pin must run only after the
+  page-table batch covering the removed PTE finished flushing
+  (`PageTableMut::finish()`), never before. Dropping the last pin releases
+  the frame, so dropping it early lets another CPU's stale TLB entry address
+  a freed and possibly reused frame.
+- The pin table must move with the PTEs it protects: `mremap` relocation
+  shares the table with the relocated runtime, and fork starts the child on a
+  fresh empty table. Sharing across fork would let the parent's zaps release
+  pins still backing child PTEs; splitting across mremap would let the source
+  teardown release pins still backing moved PTEs.
 
 ## Failure Handling
 
@@ -47,8 +64,10 @@ to `posix/mm`.
   COW state, so truncate's second PTE invalidation cannot be refaulted past EOF.
 - COW races return retry-class outcomes instead of corrupting object or PTE
   state.
-- Object invalidation apply failures are requeued by `MmSpace` rather than
-  silently dropped.
+- Object invalidation apply failures are reported by
+  `InvalidateHandle::submit()` as errors rather than silently dropped;
+  deferred applications are logged at debug level and remain queued on the
+  target.
 - Shmem seal policy failures are returned as permission errors before the VMA
   permission or PTE state is upgraded.
 
@@ -56,7 +75,11 @@ to `posix/mm`.
 
 - `FileSharedRuntime` and `FilePrivateRuntime` live as VMA runtime references.
 - Both file runtimes keep an `Arc<VfsFile>` and reach the source only through
-  `VfsFile::mapping()`; neither runtime keeps a direct page-cache reference.
+  `VfsFile::mapping()`; neither runtime keeps a reference to the page-cache
+  container. `FileSharedRuntime` additionally holds one `Arc<Mutex<Folio>>`
+  per installed PTE in its pin table — a frame-lifetime reference, not a
+  content-ownership claim: it keeps the frame allocated but confers no cache
+  residency, dirty accounting, or visibility rights.
 - `SharedFileSourceAdapter` keeps an `AddressSpaceViewGuard`; dropping the
   runtime unregisters the object view. The guard weakly references the owning
   `AddressSpace` and is not a second content owner.
@@ -78,6 +101,13 @@ to `posix/mm`.
 - Private anon publication and fork/COW state use `AnonPrivateObject`
   prepare/commit contracts.
 
+## Threat Analysis
+
+| ID | Threat | Impact | Trigger | Mitigation |
+|----|--------|--------|---------|------------|
+| T-01 | Shared-file PTE outlives its folio's cache residency: punch/truncate drops the folio, the frame is freed and reused, and the stale PTE or another CPU's stale TLB entry turns into a cross-mapping physical-frame UAF | High | Deferred invalidation under `MmSpace` lock contention; punch while another process maps the file | Pin table: PTE installation pins the folio handle, the frame cannot return to the allocator while any PTE maps it, and pin removal strictly follows the flush of the batch that removed the PTE |
+| T-02 | Deferred invalidation leaves stale reads visible after punch returns | Low | Target `MmSpace` contended during punch | The pin keeps the old frame alive and unreused, so the residual window exposes only stale bytes from the punched mapping, never another mapping's data; the window closes at the target's next drain boundary |
+
 ## Known Limitations
 
 - `MS_INVALIDATE`, exact range fsync, and locked-page `EBUSY`
@@ -85,5 +115,12 @@ to `posix/mm`.
 - Linux-style refusal to add `F_SEAL_WRITE` while writable shared mappings are
   already active is implemented through KFS shmem writable-shared-page
   accounting and filemap runtime registration.
+- The punch residual window is a semantic limitation, not a safety one: a
+  deferred target may keep serving stale bytes until it drains; reads do not
+  observe zeroes as soon as punch returns.
+- Block-size-below-page boundary folios are not coordinated with the
+  filesystem: a kept boundary folio may contain blocks the filesystem freed
+  in the same punch. Fixing this needs an invalidate-folio-style filesystem
+  participation point and is out of scope.
 - Advanced Linux behavior such as DAX, THP, readahead, reclaim, swap, memcg,
   and NUMA is out of scope.

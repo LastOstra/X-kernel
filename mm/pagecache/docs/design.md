@@ -7,8 +7,10 @@ Linux `address_space::i_pages` 一侧的实现细节。它不是 file object，�
 `struct address_space`。
 
 `MappingPages` 不拥有 inode、可见文件长度、VM object identity、`i_mmap` views 或
-mmap invalidation 生命周期。当前只有 `kvfs` 直接依赖本 crate；MM 和 open-file
-runtime 不能直接引用它。
+mmap invalidation 生命周期。直接依赖本 crate 的仍是 `kvfs`（owner）与
+`mm/filemap`（shared-file runtime）。后者只使用 folio handle 类型
+（`with_folio_arc_or_create` 交出的 `Arc<Mutex<Folio>>`）为已安装 PTE 持有
+帧引用，不允许触碰缓存容器算法、dirty 索引或 truncate 语义。
 
 ## 范围
 
@@ -30,7 +32,8 @@ runtime 不能直接引用它。
 - `mapping_pages.rs`：容器、锁内 resident tree/dirty marks 与 dirty reconciliation；
 - `folio.rs`：页分配、数据访问、dirty/writeback 状态和释放；
 - `folio_batch.rs`：有界、有序的 folio 引用集合；
-- `filemap.rs`：lookup、materialize 和 insert-if-absent；
+- `filemap.rs`：lookup、materialize、insert-if-absent 及向调用方交出 folio
+  handle 的 `with_folio_arc_or_create`；
 - `readahead.rs`：连续 cached run 查询；
 - `truncate.rs`：尺寸变化时的页移除、尾页清零和 final teardown；
 - `writeback.rs`：dirty candidate、batch helper、开始/完成协议与结果类型；
@@ -70,6 +73,14 @@ writeback 候选，不提供写回许可，也不引入第二份 folio 状态。
 2. 命中时复用现有 folio。
 3. 缺失时调用 owner 提供的 materialize closure。
 4. 在同一 index 已被并发插入时保留先到达的 folio。
+
+`with_folio_or_create` 与 `with_folio_arc_or_create` 共用上述算法；后者把
+resident `Arc<Mutex<Folio>>` handle 一并交给闭包，供安装 PTE 的调用方
+（filemap shared runtime）在闭包内把该 handle 存入自己的 pin 表。handle
+脱离 resident tree 后仍然有效：punch/truncate 从 `entries` 删除该 index 只
+移除缓存侧引用，已交出的 `Arc` 继续保活 folio 及其帧，直到最后一个 pin
+释放。容器不追踪交出的 handle，也不负责其释放时序——PTE 拆除与 TLB flush
+的顺序由持有 pin 的 runtime 和 memspace 保证。
 
 ### Resize cached folios
 
@@ -166,7 +177,9 @@ mutex 下才能保持索引一致性。Folio 的数据与 flags 仍封装在 `fo
 
 `AddressSpace` 直接拥有 `MappingPages`，不单独分配或引用计数缓存容器。
 AddressSpace 销毁时容器随字段释放；entries 持有的 folio 引用随之释放，已有
-folio 引用仍通过 `Arc` 保活页数据。
+folio 引用仍通过 `Arc` 保活页数据。punch/shrink 从 entries 移除 folio 时，
+runtime pin 表持有的 handle 是独立引用：帧的实际释放发生在最后一个引用
+（缓存或 pin）drop 时，与缓存侧移除解耦。
 `truncate_final()` 是 inode final teardown 的显式丢弃路径；普通 writeback 失败仍保留
 dirty 状态。shrink 和 final teardown 会同时删除 resident folio 与对应 dirty index；
 surviving truncated tail 被清零并重新加入 dirty index。

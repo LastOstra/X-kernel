@@ -46,6 +46,25 @@ impl MappingPages {
         instantiate_folio: impl FnOnce(PageIndex) -> KResult<Folio>,
         f: impl FnOnce(&mut Folio) -> KResult<R>,
     ) -> KResult<R> {
+        self.with_folio_arc_or_create(index, instantiate_folio, |_arc, folio| f(folio))
+    }
+
+    /// Runs `f` with the folio at `index` plus the handle owning that folio,
+    /// materializing one on demand.
+    ///
+    /// The handle exists for callers that install page-table entries
+    /// referencing the folio's frame and must therefore keep a reference
+    /// alive for the entry's lifetime; everyone else should prefer
+    /// [`Self::with_folio_or_create`].
+    ///
+    /// Dirty-state changes made by `f` are reflected in the cache's writeback
+    /// index before this method returns.
+    pub fn with_folio_arc_or_create<R>(
+        &self,
+        index: PageIndex,
+        instantiate_folio: impl FnOnce(PageIndex) -> KResult<Folio>,
+        f: impl FnOnce(&Arc<Mutex<Folio>>, &mut Folio) -> KResult<R>,
+    ) -> KResult<R> {
         let folio = {
             let mut state = self.state.lock();
             if let Some(folio) = state.entries.get(&index) {
@@ -61,7 +80,7 @@ impl MappingPages {
         let (result, needs_dirty_reconciliation) = {
             let mut locked = folio.lock();
             let was_dirty = locked.is_dirty();
-            let result = f(&mut locked);
+            let result = f(&folio, &mut locked);
             let is_dirty = locked.is_dirty();
             (result, was_dirty != is_dirty)
         };

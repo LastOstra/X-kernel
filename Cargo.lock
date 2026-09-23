@@ -1532,6 +1532,7 @@ dependencies = [
  "memaddr",
  "memfs",
  "memspace",
+ "pagecache",
  "unittest",
  "vmobj",
 ]

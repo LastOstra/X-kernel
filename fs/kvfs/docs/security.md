@@ -195,7 +195,12 @@ regular-file inode 的 data lock 覆盖 generic buffered write 和整个 set-len
 address-space invalidate lock 的 shared 侧保护 `page_mkwrite` 和完整 writeback，exclusive
 侧保护 truncate、mapped-view invalidation 与 page-cache truncate；目标 folio lock 串行化
 fault preparation、dirty 与 PTE publish。具体文件系统的 mapping/reservation lock 在这些
-边界内获取。writeback callback 不得升级为 invalidate exclusive lock。
+边界内获取。writeback callback 不得升级为 invalidate exclusive lock。mapped-view
+invalidation 通知是异步的（queue/drain，`InvalidateOutcome::Deferred`）：truncate/punch
+返回不代表目标 mm 的 PTE 已清除。物理帧安全由 MM 侧 pin 契约保证——filemap shared
+runtime 为每个已安装 PTE 持有 folio pin，PTE 拆除且 TLB flush 完成后才释放——kvfs 不
+得依赖"invalidation 通知返回即无 PTE"的同步假设，两轮通知的作用是把陈旧 PTE 的
+清除收敛到目标 mm 的下一个 drain 边界。
 
 所有 namespace lock 都是 sleepable lock。mount tree 操作先取 mount-namespace registry
 mutex；其后全局顺序为 superblock topology、父目录、子目录、非目录 inode，最后才是
@@ -248,6 +253,7 @@ KVFS 返回映射后的错误，不伪造成功字节数，也不重试可能已
 | T-25 | 一个 mount 卸载破坏同一 superblock 的其它 mount | 高 | bind root 与源路径共享 dentry，却按 mount 创建来源选择性清理 dcache | mount 不保存 bind 来源标记；每个 `VfsMount` 持有 active 引用，只有计数归零才执行一次 superblock shutdown |
 | T-15 | core mutation result 污染错误的 live inode identity | 高 | bridge 把一个 inode 的 metadata 写入另一个 `VfsInode` | cached metadata refresh 校验 identity、node type、block geometry 和 `rdev` |
 | T-16 | truncate 窗口内 private mmap 在新 EOF 后重新 fault，或 shrink-regrow 暴露旧缓存数据 | 高 | i_size 晚于 cache truncate 发布、backing prepare 提前覆盖旧 i_size，或只执行一次 unmap | inode data lock 串行化 write/truncate；backing prepare 不修改 i_size；`truncate_setsize()` 执行 i_size publish -> unmap -> cache truncate/EOF zero -> unmap |
+| T-34 | punch/truncate 摘除 cached folio 后，共享 PTE（或其陈旧 TLB entry）仍指向旧帧，帧被释放复用形成跨映射物理帧 UAF | 高 | 目标 `MmSpace` 锁竞争导致 invalidation deferred | `with_folio_arc_or_create` 向 MM 交出 folio handle，runtime pin 保活帧直到 PTE 拆除且 flush 完成（`drop_pinned_folios`）；两轮 mapped-view 通知把陈旧 PTE 清除收敛到目标下一个 drain 边界 |
 | T-17 | unlink 时过早触发磁盘 inode 回收 | 高 | dentry removal 与最后 open-file 引用混为一谈 | `Arc` inode identity 延迟 final teardown，磁盘回收只在 superblock `evict_inode()` hook 中执行 |
 | T-18 | 并发 rename 创建目录环 | 高 | cross-directory rename 未序列化 topology 或未在锁内检查祖先关系 | topology mutex、稳定 parent lock 和 ancestry check 拒绝该操作 |
 | T-19 | create、link 或 symlink 与 lookup、删除或 replacement 竞争 | 高 | final lookup、对象校验和 mutation 分离持锁 | final lookup、validator、participant lock 和 callback 位于同一父目录 exclusive transaction；create-like callback 复用最终 negative dentry，create-only 错误仅在该对象仍为 negative 时返回 |
@@ -317,6 +323,11 @@ slot 在 callback 前已经存在，commit 只交换 location 和原位替换 sl
   等 namespace 删除路径和最后 active mount shutdown 主动驱逐。
 - KVFS 提供 AddressSpace view invalidation 通知，但各文件系统仍需用 live mmap/truncate
   case 验证自身接线。
+- punch 的 mapped-view invalidation 是异步语义：目标 mm 可能延迟到下一个 drain 边界才
+  清除陈旧 PTE（帧由 MM pin 保活，不存在悬空引用），"punch 返回即读零"不在当前
+  模型内。
+- block size 小于 page size 的边界 folio 未与文件系统协调：punch 保留的边界 folio 可能
+  包含同一 punch 已释放的 block，需要文件系统侧 invalidate-folio 风格的参与点（未实现）。
 - fast lookup 仍是 mutex-based，没有 RCU 或 rename sequence validation；同名 slow lookup
   通过 hashed candidate 的 owner/waiter 协议合并。
 - layered filesystem 的 lock ordering 尚未建模。
@@ -384,3 +395,6 @@ slot 在 callback 前已经存在，commit 只交换 location 和原位替换 sl
 - shared-file write fault 是否在 address-space invalidate shared lock 和 folio lock 内完成
   filesystem `page_mkwrite` prepare、folio dirty 和 writable PTE publish，且不取得 inode
   exclusive data lock。
+- punch/truncate 是否依赖 MM 侧 pin 契约保证帧生命周期，而不是依赖 invalidation 通知的
+  同步性；安装 PTE 的调用方是否通过 `with_folio_arc_or_create` 取得并持有 folio handle，
+  并在释放被替换 pin 前完成 TLB flush。

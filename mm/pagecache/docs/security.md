@@ -37,7 +37,11 @@ visible `i_size`。它不执行访问控制，也不拥有文件长度或 VM 生
 - writeback 完成时必须按相同锁序重新校验 mapping identity；失败只重新标脏当前
   resident folio，已脱离 mapping 的 folio 只结束 writeback；
 - `MappingPages` 中不存在可与 inode `i_size` 分歧的 length 字段；
-- VM object-id、views 和 notifier 不进入本 crate。
+- VM object-id、views 和 notifier 不进入本 crate；
+- `with_folio_arc_or_create` 交出的 `Arc<Mutex<Folio>>` 允许在对应 entry
+  被移除后继续存活（PTE pin）：entry 移除只释放缓存侧引用，不得使仍被 pin
+  的 folio 提前释放；容器也不得假设自己持有一个 entry 的最后引用。pin 的
+  释放时序（PTE 拆除、TLB flush 之后）由持有方保证，不在本 crate 边界内。
 
 ## 线程安全
 
@@ -63,6 +67,7 @@ callback，该 callback 不得重入同一个 `MappingPages`；batch writeback �
 | T-08 | truncate/replace 后写回已脱离 mapping 的旧 folio | 开始与完成写回时均在固定锁序下校验当前 `Arc` identity；失败不重新标脏旧 folio |
 | T-10 | 大映射写回或 truncate 整段收集引用耗尽临时内存 | 固定容量 FolioBatch；dirty 游标前进；删除后复用 batch |
 | T-09 | 文件增长后 cached tail 的清零结果未进入 writeback | growth 在 state lock → folio lock 下同时设置 dirty bit 和 dirty tag |
+| T-11 | punch 移除 entry 后，已交出的 folio handle（PTE pin）继续存活，读侧经旧 PTE 观察到旧数据 | `Arc` 语义保证帧不复用；该窗口是 filemap/memspace 层的语义限制，本 crate 无需额外防护 |
 
 ## 故障模式与影响分析（FMEA）
 

@@ -48,9 +48,13 @@ impl AddressSpace {
     /// blocks.
     ///
     /// User mappings overlapping the range are invalidated before and after
-    /// the cache mutation: the first pass clears shared-view PTEs so they
-    /// do not outlive the folios being dropped, and the second pass clears
-    /// PTEs faulted in during the window. A private COW copy installed in
+    /// the cache mutation. This is a coherence measure, not a lifetime one:
+    /// frames behind mapped PTEs are kept alive by the mm-side folio pins,
+    /// so a PTE may safely outlive its folio's cache residency. The first
+    /// pass narrows the window in which mappings still read the pre-punch
+    /// folio, and the second pass clears PTEs faulted in during the window,
+    /// converging each target mm to the punched state at its next drain
+    /// boundary. A private COW copy installed in
     /// that window survives the punch — the mm-side anon object retains
     /// the page and refaults remap it — matching Linux, whose hole-punch
     /// unmap runs with `even_cows = 0` precisely so private COWed pages
@@ -66,13 +70,15 @@ impl AddressSpace {
     /// # Caller contract
     ///
     /// Call this before the filesystem releases the hole's backing blocks
-    /// (the ordering Linux documents for `truncate_pagecache_range()`):
-    /// read faults are not excluded by the invalidate lock and may refill
-    /// a folio mid-punch, which stays coherent only while those blocks are
-    /// still allocated. The caller must also serialize the punch against
-    /// buffered writers itself, as ext4 does with `inode_lock`; the
-    /// invalidate lock taken here excludes only writeback and shared
-    /// write faults.
+    /// (the ordering Linux documents for `truncate_pagecache_range()`).
+    /// That ordering preserves data coherence, not memory safety: read
+    /// faults are not excluded by the invalidate lock and may refill a
+    /// folio mid-punch, which reads the hole's blocks while they are still
+    /// allocated; frame lifetime is covered by the mm-side folio pins
+    /// regardless of this ordering. The caller must also serialize the
+    /// punch against buffered writers itself, as ext4 does with
+    /// `inode_lock`; the invalidate lock taken here excludes only
+    /// writeback and shared write faults.
     ///
     /// # Block granularity
     ///

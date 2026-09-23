@@ -8,6 +8,7 @@ use alloc::sync::Arc;
 
 use iov_iter::{IovIterDest, IovIterSource};
 use kerrno::KResult;
+use ksync::Mutex;
 use memaddr::PAGE_SIZE_4K;
 use pagecache::{Folio, PageIndex};
 
@@ -37,11 +38,36 @@ impl AddressSpace {
         )
     }
 
+    /// Runs `f` with the folio at `index` and the handle owning that folio,
+    /// materializing it when absent.
+    ///
+    /// The handle lets mapping runtimes pin the folio for the lifetime of a
+    /// page-table entry that references the folio's frame; callers that do
+    /// not install such entries should prefer
+    /// [`Self::with_folio_or_create`].
+    pub fn with_folio_arc_or_create<R>(
+        &self,
+        index: PageIndex,
+        f: impl FnOnce(&Arc<Mutex<Folio>>, &mut Folio) -> KResult<R>,
+    ) -> KResult<R> {
+        self.i_pages.with_folio_arc_or_create(
+            index,
+            |index| {
+                let mut folio = Folio::new_zeroed()?;
+                self.read_folio(&mut folio, index)?;
+                Ok(folio)
+            },
+            f,
+        )
+    }
+
     /// Prepares and dirties a cached folio for a shared write fault.
     ///
     /// The address-space invalidate lock excludes truncate and cache
     /// invalidation, while the folio lock covers the EOF recheck, filesystem
-    /// preparation, dirtying, and the caller's PTE update.
+    /// preparation, dirtying, and the caller's PTE update. The folio's owner
+    /// handle is passed to `f` so the caller can re-pin the frame it remaps
+    /// the PTE onto.
     ///
     /// # Errors
     ///
@@ -50,14 +76,14 @@ impl AddressSpace {
     pub fn page_mkwrite<R>(
         &self,
         index: PageIndex,
-        f: impl FnOnce(&mut Folio) -> VfsResult<R>,
+        f: impl FnOnce(&Arc<Mutex<Folio>>, &mut Folio) -> VfsResult<R>,
     ) -> VfsResult<R> {
         let inode = self.inode().ok_or(VfsError::InvalidInput)?;
         let pos = index
             .checked_mul(PAGE_SIZE_4K as u64)
             .ok_or(VfsError::InvalidInput)?;
         let _invalidate_guard = self.invalidate_lock.read();
-        self.with_folio_or_create(index, |folio| {
+        self.with_folio_arc_or_create(index, |arc, folio| {
             let file_len = inode.size();
             if pos >= file_len {
                 return Err(VfsError::BadAddress);
@@ -67,7 +93,7 @@ impl AddressSpace {
             self.ops
                 .page_mkwrite(self, PageMkwriteRequest::new(pos, len))?;
             self.dirty_folio(folio)?;
-            f(folio)
+            f(arc, folio)
         })
     }
 

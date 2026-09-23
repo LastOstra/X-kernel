@@ -38,6 +38,14 @@ pub trait VmRuntimeOps: Send + Sync {
     fn backing_info(&self) -> VmBackingInfo;
     fn map(&self, range: VirtAddrRange, flags: MappingFlags, pgtbl: &mut PageTableMut) -> KResult;
     fn unmap(&self, range: VirtAddrRange, pgtbl: &mut PageTableMut) -> KResult;
+    /// Releases backing pages pinned for PTEs in `range` that the caller just
+    /// unmapped.
+    ///
+    /// The last released pin may return a frame to its allocator, so callers
+    /// must invoke this only after the page-table batch covering the unmapped
+    /// entries finished flushing. Backends whose PTEs never reference pages
+    /// without the backend itself holding a reference keep the default no-op.
+    fn drop_pinned_folios(&self, _range: VirtAddrRange) {}
     fn on_protect(
         &self,
         range: VirtAddrRange,
@@ -270,6 +278,16 @@ impl VmRuntimeRef {
             Self::AnonPrivate(inner) => VmRuntimeOps::unmap(inner, range, pgtbl),
             Self::FileShared(inner) => inner.unmap(range, pgtbl),
             Self::FilePrivate(inner) => inner.unmap(range, pgtbl),
+        }
+    }
+
+    pub(crate) fn drop_pinned_folios(&self, range: VirtAddrRange) {
+        match self {
+            Self::Linear(inner) => inner.drop_pinned_folios(range),
+            Self::AnonShared(inner) => inner.drop_pinned_folios(range),
+            Self::AnonPrivate(inner) => inner.drop_pinned_folios(range),
+            Self::FileShared(inner) => inner.drop_pinned_folios(range),
+            Self::FilePrivate(inner) => inner.drop_pinned_folios(range),
         }
     }
 
