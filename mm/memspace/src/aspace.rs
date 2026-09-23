@@ -434,6 +434,15 @@ impl MmSpace {
     }
 
     fn install_runtime_mapping(&mut self, mut vma: VmArea, runtime: VmRuntimeRef) -> KResult {
+        // Refuse an overlapping range before the page table is touched and
+        // before object views are registered, so a rejected mapping leaves no
+        // partial state behind. Callers reach this from syscall paths (`brk`,
+        // `mmap`, `mremap`), where an overlap depends on the address-space
+        // state a user process drove it into, so it is a recoverable error and
+        // not a kernel invariant worth panicking over.
+        if self.vmas.overlaps(vma.range()) {
+            return Err(KError::AlreadyExists);
+        }
         runtime.map(vma.range(), vma.flags(), &mut self.pgtbl.modify())?;
         vma.set_runtime(runtime.register_object_views(
             self.mm_id,

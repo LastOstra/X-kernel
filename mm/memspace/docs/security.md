@@ -114,7 +114,7 @@
 
 | 故障 | 条件 | 处理 | 影响 |
 |---|---|---|---|
-| VMA overlap | 插入路径未校验 | `VmAreaSet::try_insert()` 拒绝 | 避免地址空间歧义 |
+| VMA overlap | 插入路径未校验 | `install_runtime_mapping` 在改页表和注册 object view 之前先用 `VmAreaSet::overlaps()` 预检并返回 `AlreadyExists`，`VmAreaSet::try_insert()` 再拒绝一次 | 避免地址空间歧义；用户态 syscall 序列能触发的重叠退化为可恢复错误，不再 panic 整机 |
 | Runtime/backing mismatch | runtime 与 VMA metadata 不一致 | 返回 `BadAddress` 并记录 warning | fault/map 操作失败 |
 | Invalidate apply failure | runtime unmap 或 page-table path 失败 | request 回队，本轮 drain 停止 | stale PTE 延迟清除 |
 | COW conflict | object slot 或 PTE 变化 | 返回 retry-class outcome | fault retry |
