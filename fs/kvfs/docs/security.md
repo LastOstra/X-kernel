@@ -384,5 +384,5 @@ slot 在 callback 前已经存在，commit 只交换 location 和原位替换 sl
 - FIEMAP 后端是否只调用 `fill_next_extent()`，并在返回 `false` 后立即停止。
 - FIEMAP 后端是否在 VFS 持有的 inode data read lock 内完成请求的 `SYNC` 写回，再开始遍历。
 - shared-file write fault 是否在 address-space invalidate shared lock 和 folio lock 内完成
-  filesystem `page_mkwrite` prepare、folio dirty 和 writable PTE publish，且不取得 inode
+  `FileMappingOperations::page_mkwrite` prepare、folio dirty 和 writable PTE publish，且不取得 inode
   exclusive data lock。
