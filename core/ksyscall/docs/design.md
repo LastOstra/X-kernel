@@ -206,3 +206,7 @@ unset. seccomp likewise has no execution engine yet: `seccomp(2)` and
 - implement path resolution, signal state machines, timer state machines,
   or pipe buffer behavior;
 - provide a convenient catch-all owner abstraction.
+
+## Scheduler syscall thread targets
+
+Scheduler parameter queries and updates use the same TID-first lookup as affinity syscalls. This allows pthread APIs to address non-leader threads; zero still selects the caller, negative IDs are rejected, and the existing process representative fallback is retained.

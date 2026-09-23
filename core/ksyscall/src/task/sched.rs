@@ -289,7 +289,8 @@ pub fn sys_setpriority(which: u32, who: u32, prio: i32) -> KResult<isize> {
 }
 
 fn scheduler_target(pid: i32) -> KResult<ktask::KtaskRef> {
-    kprocess::scheduler::target_task(pid)
+    // pthread scheduler APIs pass a TID, including non-leader threads.
+    affinity_target(pid)
 }
 
 fn configured_scheduler_policy() -> u32 {
