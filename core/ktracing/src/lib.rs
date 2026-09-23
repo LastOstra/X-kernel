@@ -7,6 +7,8 @@
 extern crate alloc;
 
 use alloc::{
+    collections::VecDeque,
+    format,
     string::{String, ToString},
     vec::Vec,
 };
@@ -17,15 +19,21 @@ use klazy::Once;
 use kspin::{SpinNoIrq, SpinRaw};
 use ktask::current;
 use ktracepoint::{
-    KernelTraceOps, TraceCmdLineCache, TraceEntryParser, TracePipeOps, TracePipeRaw,
-    TracingEventsManager, global_init_events,
+    KernelTraceOps, TraceCmdLineCache, TraceEntryParser, TracingEventsManager, global_init_events,
 };
 use memaddr::{PAGE_SIZE_4K, VirtAddr};
 
-static TRACE_RAW_PIPE: SpinNoIrq<TracePipeRaw> = SpinNoIrq::new(TracePipeRaw::new(4096));
+const TRACE_RECORD_CAPACITY: usize = 4096;
+// Reserve before registering hooks; retention evicts in O(1), without moving
+// thousands of records on every scheduler event.
+kspin::static_lock! {
+    static TRACE_RAW_PIPE: SpinNoIrq<VecDeque<Vec<u8>>> = SpinNoIrq::new(VecDeque::new());
+}
 
-static TRACE_CMDLINE_CACHE: SpinNoIrq<TraceCmdLineCache> =
-    SpinNoIrq::new(TraceCmdLineCache::new(1024));
+kspin::static_lock! {
+    static TRACE_CMDLINE_CACHE: SpinNoIrq<TraceCmdLineCache> =
+        SpinNoIrq::new(TraceCmdLineCache::new(1024));
+}
 
 static TRACE_MANAGER: Once<TracingEventsManager<TraceRawLock, Kops>> = Once::new();
 
@@ -93,22 +101,25 @@ ktracepoint::define_event_trace!(
     TP_lock(crate::TraceRawLock),
     TP_kops(crate::Kops),
     TP_system(sched),
-    TP_PROTO(prev_tid: u64, next_tid: u64),
+    TP_PROTO(prev_tid: u64, next_tid: u64, prev_state: u64),
     TP_STRUCT__entry {
         prev_tid: u64,
         next_tid: u64,
+        prev_state: u64,
         ts_ns: u64,
     },
     TP_fast_assign {
         prev_tid: prev_tid,
         next_tid: next_tid,
+        prev_state: prev_state,
         ts_ns: khal::time::monotonic_time().as_nanos_u64_saturating(),
     },
     TP_ident(__entry),
     TP_printk(format_args!(
-        "prev_tid={} next_tid={} ts_ns={}",
+        "prev_tid={} next_tid={} prev_state={} ts_ns={}",
         __entry.prev_tid,
         __entry.next_tid,
+        __entry.prev_state,
         __entry.ts_ns
     ))
 );
@@ -116,6 +127,7 @@ ktracepoint::define_event_trace!(
 /// Initialize global tracepoint manager once.
 pub fn trace_point_manager() -> &'static TracingEventsManager<TraceRawLock, Kops> {
     TRACE_MANAGER.call_once(|| {
+        TRACE_RAW_PIPE.lock().reserve(TRACE_RECORD_CAPACITY);
         static_keys::global_init();
         let manager =
             global_init_events::<TraceRawLock, Kops>().expect("failed to initialize trace events");
@@ -128,13 +140,16 @@ pub fn trace_point_manager() -> &'static TracingEventsManager<TraceRawLock, Kops
 pub fn dump_trace_records() -> String {
     let manager = trace_point_manager();
     let map = manager.tracepoint_map();
-    let cmdline = TRACE_CMDLINE_CACHE.lock();
-    let mut snapshot = TRACE_RAW_PIPE.lock().snapshot();
-    let mut out = String::new();
-    out.push_str(&snapshot.default_fmt_str());
-    while let Some(event) = snapshot.peek() {
-        out.push_str(&TraceEntryParser::parse::<Kops, _>(&map, &cmdline, event));
-        snapshot.pop();
+    let records: Vec<_> = TRACE_RAW_PIPE.lock().iter().cloned().collect();
+    let mut out = format!(
+        "# tracer: nop\n# entries-in-buffer: {}\n# TASK-PID CPU# FLAGS READ_TIMESTAMP FUNCTION\n",
+        records.len()
+    );
+    // Consuming a Vec by iteration is linear. The third-party snapshot's pop()
+    // removes index zero and would otherwise make every read quadratic.
+    for event in records {
+        let cmdline = TRACE_CMDLINE_CACHE.lock();
+        out.push_str(&TraceEntryParser::parse::<Kops, _>(&map, &cmdline, &event));
     }
     out
 }
@@ -219,7 +234,11 @@ impl KernelTraceOps for Kops {
     }
 
     fn trace_pipe_push_raw_record(buf: &[u8]) {
-        TRACE_RAW_PIPE.lock().push_event(buf.to_vec());
+        let mut records = TRACE_RAW_PIPE.lock();
+        if records.len() == TRACE_RECORD_CAPACITY {
+            records.pop_front();
+        }
+        records.push_back(buf.to_vec());
     }
 
     fn trace_cmdline_push(pid: u32) {

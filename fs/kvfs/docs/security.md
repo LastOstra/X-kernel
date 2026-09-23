@@ -384,3 +384,7 @@ slot 在 callback 前已经存在，commit 只交换 location 和原位替换 sl
 - shared-file write fault 是否在 address-space invalidate shared lock 和 folio lock 内完成
   filesystem `page_mkwrite` prepare、folio dirty 和 writable PTE publish，且不取得 inode
   exclusive data lock。
+
+## Snapshot resource bounds
+
+Snapshot generation may allocate and fail during open. The caller must bound generated data; each open retains its own buffer until close. No borrowed producer pointers escape. Read offsets are checked against the buffer length before conversion and slicing.

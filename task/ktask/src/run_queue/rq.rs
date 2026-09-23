@@ -891,7 +891,11 @@ impl RunQueue {
         // Fire the context switch tracepoint.
         #[cfg(feature = "sched_stat")]
         sched_stat_inc(&sched_stat_cpu(cpu_id).switch);
-        fire_context_switch(prev_task.trace_id(), next_task.trace_id());
+        fire_context_switch(
+            prev_task.trace_id(),
+            next_task.trace_id(),
+            prev_task.state() as u64,
+        );
 
         // Claim the task as running, we do this before switching to it
         // such that any running task will have this set.

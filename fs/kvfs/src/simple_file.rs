@@ -117,7 +117,10 @@ where
 pub struct SimpleFile {
     node: SimpleFsNode,
     ops: Arc<dyn SimpleFileOps>,
+    snapshot_on_open: bool,
 }
+
+struct SimpleFileSnapshot(Vec<u8>);
 
 impl SimpleFile {
     /// Creates a simple file from given file operations.
@@ -126,12 +129,25 @@ impl SimpleFile {
         Arc::new(Self {
             node,
             ops: Arc::new(ops),
+            snapshot_on_open: false,
         })
     }
 
     /// Creates a simple file from given file operations.
     pub fn new_regular(fs: Arc<SimpleFs>, ops: impl SimpleFileOps) -> Arc<Self> {
         Self::new(fs, NodeType::RegularFile, ops)
+    }
+
+    /// Creates a read-only diagnostic file whose content is frozen per open.
+    ///
+    /// Each open collects one owned snapshot. Partial reads and seeks on that
+    /// descriptor see the same bytes even while the underlying data changes.
+    pub fn new_snapshot(fs: Arc<SimpleFs>, ops: impl SimpleFileOps) -> Arc<Self> {
+        Arc::new(Self {
+            node: SimpleFsNode::new(fs, NodeType::RegularFile, NodePermission::default()),
+            ops: Arc::new(ops),
+            snapshot_on_open: true,
+        })
     }
 
     /// Creates a regular file with an explicit permission mode.
@@ -144,6 +160,7 @@ impl SimpleFile {
         Arc::new(Self {
             node,
             ops: Arc::new(ops),
+            snapshot_on_open: false,
         })
     }
 
@@ -207,15 +224,36 @@ impl crate::InodeSymlinkOperations for SimpleFile {
 }
 
 impl FileOperations for SimpleFile {
+    fn open(self: Arc<Self>, _inode: &VfsInode, file: &mut crate::VfsFileBuilder) -> VfsResult<()> {
+        if self.snapshot_on_open {
+            file.set_private_data(Arc::new(SimpleFileSnapshot(
+                self.ops.read_all()?.into_owned(),
+            )));
+        }
+        Ok(())
+    }
+
     fn supports_read(&self) -> bool {
         true
     }
 
     fn supports_write(&self) -> bool {
-        true
+        !self.snapshot_on_open
     }
 
-    fn read(&self, _file: &VfsFile, buf: &mut [u8], offset: u64) -> VfsResult<usize> {
+    fn read(&self, file: &VfsFile, buf: &mut [u8], offset: u64) -> VfsResult<usize> {
+        if self.snapshot_on_open {
+            let snapshot = file
+                .private_data_get::<SimpleFileSnapshot>()
+                .ok_or(VfsError::InvalidData)?;
+            if offset >= snapshot.0.len() as u64 {
+                return Ok(0);
+            }
+            let data = &snapshot.0[offset as usize..];
+            let read = data.len().min(buf.len());
+            buf[..read].copy_from_slice(&data[..read]);
+            return Ok(read);
+        }
         let data = self.ops.read_all()?;
         if offset >= data.len() as u64 {
             return Ok(0);
@@ -294,6 +332,44 @@ mod tests {
     use crate::{DirMapping, FileSystemType, Filename, Mount, NodePermission, SimpleDir, SimpleFs};
 
     static TEST_FILE_SYSTEM_TYPE: FileSystemType = FileSystemType::internal("simple-file-test");
+
+    #[def_test]
+    fn snapshot_partial_reads_are_stable_across_source_changes() {
+        let source = Arc::new(crate::Mutex::new(b"abcdefgh".to_vec()));
+        let observed = source.clone();
+        let super_block = SimpleFs::new_with(&TEST_FILE_SYSTEM_TYPE, 0, move |fs| {
+            let mut root = DirMapping::new();
+            root.add(
+                "snapshot",
+                SimpleFile::new_snapshot(fs.clone(), move || Ok(observed.lock().clone())),
+            );
+            SimpleDir::new_maker(fs, Arc::new(root))
+        });
+        let root = Mount::new_root(&super_block).root_path();
+        let open = || {
+            Filename::new("/snapshot")
+                .open_with_flags_at(
+                    &root,
+                    &root,
+                    linux_raw_sys::general::O_RDONLY,
+                    NodePermission::empty(),
+                    NodePermission::empty(),
+                    kcred::initial_cred(),
+                )
+                .unwrap()
+        };
+        let first = open();
+        let mut prefix = [0; 3];
+        assert_eq!(first.read(&mut prefix), Ok(3));
+        assert_eq!(&prefix, b"abc");
+        *source.lock() = b"CHANGED!".to_vec();
+        let mut tail = [0; 5];
+        assert_eq!(first.read(&mut tail), Ok(5));
+        assert_eq!(&tail, b"defgh");
+        let mut next = [0; 8];
+        assert_eq!(open().read(&mut next), Ok(8));
+        assert_eq!(&next, b"CHANGED!");
+    }
 
     #[def_test]
     fn command_file_consumes_each_write_independently_of_offset() {
