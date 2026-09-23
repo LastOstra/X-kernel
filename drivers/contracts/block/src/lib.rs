@@ -26,7 +26,6 @@ use klazy::Lazy;
 use ksync::Mutex;
 
 // #[cfg(feature = "bcm2835-sdhci")]
-// pub mod bcm2835sdhci;
 
 #[cfg(feature = "ramdisk")]
 pub mod ramdisk;
@@ -38,9 +37,7 @@ pub mod ramdisk_static;
 pub mod ramdisk_image;
 
 // #[cfg(feature = "ahci")]
-// pub mod ahci;
 // #[cfg(feature = "sdmmc")]
-// pub mod sdmmc;
 
 #[doc(no_inline)]
 pub use driver_base::{Device, DeviceKind, DriverError, DriverResult};
