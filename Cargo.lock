@@ -355,21 +355,12 @@ name = "block"
 version = "0.3.0-dev"
 dependencies = [
  "bitflags 2.13.2",
- "device-res",
- "devnode",
  "driver_base",
- "kbuild_config",
- "kcpu_id_map",
  "kdevice",
  "kerrno",
- "khal",
- "kirq",
  "klazy",
- "kpoll",
  "kspin",
  "ksync",
- "ktask",
- "linked_list_r4l",
  "log",
  "unittest",
 ]
@@ -1210,15 +1201,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "devnode"
-version = "0.3.0-dev"
-dependencies = [
- "kspin",
- "log",
- "unittest",
-]
-
-[[package]]
 name = "dice-driver"
 version = "0.3.0-dev"
 dependencies = [
@@ -1257,52 +1239,6 @@ version = "0.3.0-dev"
 dependencies = [
  "driver_base",
  "unittest",
-]
-
-[[package]]
-name = "driver-compose"
-version = "0.3.0-dev"
-dependencies = [
- "block",
- "console-driver",
- "driver-core",
- "driver-runtime",
- "fixed-clock",
- "kclass",
- "khal",
- "log",
- "of",
- "pci",
- "ramdisk-core",
- "serial-pl011",
- "virtio-blk-core",
- "virtio-net-core",
- "virtio-rng-core",
-]
-
-[[package]]
-name = "driver-core"
-version = "0.3.0-dev"
-dependencies = [
- "kspin",
- "lazyinit",
- "log",
- "unittest",
-]
-
-[[package]]
-name = "driver-runtime"
-version = "0.3.0-dev"
-dependencies = [
- "device-res",
- "device-res-xkernel",
- "driver-core",
- "kclk",
- "kspin",
- "log",
- "memaddr",
- "unittest",
- "virtio",
 ]
 
 [[package]]
@@ -1433,8 +1369,6 @@ dependencies = [
 name = "entry"
 version = "0.3.0-dev"
 dependencies = [
- "driver-core",
- "driver-runtime",
  "fs_context",
  "kbuild_config",
  "kcpu_id_map",
@@ -1611,16 +1545,6 @@ checksum = "ef25905e51abafe4dcea6c15fec58c57b601cdbd0ee53d22ea1d3016c587d39b"
 [[package]]
 name = "firmware-handoff"
 version = "0.3.0-dev"
-
-[[package]]
-name = "fixed-clock"
-version = "0.3.0-dev"
-dependencies = [
- "driver-core",
- "driver-runtime",
- "kclk",
- "log",
-]
 
 [[package]]
 name = "flagset"
@@ -2195,17 +2119,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "kclk"
-version = "0.3.0-dev"
-dependencies = [
- "bitflags 2.13.2",
- "kspin",
- "ksync",
- "ktask",
- "unittest",
-]
-
-[[package]]
 name = "kcpu"
 version = "0.3.0-dev"
 dependencies = [
@@ -2273,7 +2186,6 @@ name = "kdevice"
 version = "0.3.0-dev"
 dependencies = [
  "device-res",
- "devnode",
  "driver_base",
  "kspin",
  "lazyinit",
@@ -2319,7 +2231,6 @@ dependencies = [
  "device-res",
  "device-res-xkernel",
  "display",
- "driver-compose",
  "driver_base",
  "input",
  "kalloc",
@@ -2491,11 +2402,9 @@ dependencies = [
  "alloc-engine",
  "backtrace",
  "devfs",
- "driver-compose",
  "entropy",
  "fat",
  "fbdevice",
- "fixed-clock",
  "inputdev",
  "kalloc",
  "kbpf",
@@ -2520,13 +2429,8 @@ dependencies = [
  "linux_sysno",
  "memspace",
  "procfs",
- "ramdisk-core",
- "serial-pl011",
  "tee_kernel",
  "tee_task_iface",
- "virtio-blk-core",
- "virtio-net-core",
- "virtio-rng-core",
 ]
 
 [[package]]
@@ -3850,12 +3754,9 @@ dependencies = [
 name = "pci"
 version = "0.3.0-dev"
 dependencies = [
- "driver_base",
  "kbuild_config",
  "khal",
- "kspin",
  "kvirtiodrivers",
- "lazyinit",
  "log",
  "memspace",
  "tock-registers 0.10.1",
@@ -4289,17 +4190,6 @@ name = "radium"
 version = "0.7.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "dc33ff2d4973d518d823d61aa239014831e521c75da58e3df4840d3f47749d09"
-
-[[package]]
-name = "ramdisk-core"
-version = "0.3.0-dev"
-dependencies = [
- "block",
- "driver-core",
- "driver_base",
- "kclass",
- "kdevice",
-]
 
 [[package]]
 name = "rand"
@@ -4789,21 +4679,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "serial-pl011"
-version = "0.3.0-dev"
-dependencies = [
- "char_driver",
- "console-driver",
- "driver-core",
- "driver-runtime",
- "driver_base",
- "kclass",
- "kdevice",
- "khal",
- "log",
-]
-
-[[package]]
 name = "sha1"
 version = "0.11.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -5063,7 +4938,6 @@ dependencies = [
 name = "sysfs"
 version = "0.3.0-dev"
 dependencies = [
- "devnode",
  "kdevice",
  "kdevice-uevent",
  "klazy",
@@ -5667,50 +5541,6 @@ dependencies = [
  "unittest",
  "vsock",
  "zerocopy",
-]
-
-[[package]]
-name = "virtio-blk-core"
-version = "0.3.0-dev"
-dependencies = [
- "block",
- "device-res",
- "devnode",
- "driver-core",
- "driver-runtime",
- "driver_base",
- "kclass",
- "kdevice",
- "log",
- "memaddr",
- "pci",
- "virtio",
-]
-
-[[package]]
-name = "virtio-net-core"
-version = "0.3.0-dev"
-dependencies = [
- "driver-core",
- "driver-runtime",
- "driver_base",
- "kclass",
- "kdevice",
- "pci",
- "virtio",
-]
-
-[[package]]
-name = "virtio-rng-core"
-version = "0.3.0-dev"
-dependencies = [
- "driver-core",
- "driver-runtime",
- "driver_base",
- "kclass",
- "kdevice",
- "pci",
- "virtio",
 ]
 
 [[package]]

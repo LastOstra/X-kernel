@@ -14,7 +14,6 @@ use alloc::{sync::Arc, vec::Vec};
 use kclass::{
     ClassDevice, InputDeviceImpl, input_devices as class_input_devices, subscribe_input_available,
 };
-use kdevice::subscribe_device_removed;
 use ksync::Mutex;
 use lazyinit::LazyInit;
 
@@ -26,10 +25,24 @@ pub fn init_input() {
 
     INPUT_DEVICES.init_once(Mutex::new(Vec::new()));
 
+    log::info!("inputdev: pre-scan");
     register_input_devices(class_input_devices());
+    log::info!("inputdev: pre-subscribe-available");
     subscribe_input_available(Arc::new(register_input_device));
-
-    subscribe_input_unregister();
+    log::info!("inputdev: pre-subscribe-removed");
+    {
+        use kclass::ClassDevice;
+        let _probe: Option<()> = None;
+        log::info!("inputdev: calling kclass subscribe");
+        kclass::subscribe_input_removed(Arc::new(|_removed: ClassDevice<InputDeviceImpl>| {}));
+        log::info!("inputdev: subscribe returned");
+    }
+    {
+        log::info!("inputdev: second subscribe probe");
+        kclass::subscribe_input_removed(Arc::new(|_removed: ClassDevice<InputDeviceImpl>| {}));
+        log::info!("inputdev: second subscribe ok");
+    }
+    log::info!("inputdev: init done");
 }
 
 fn register_input_devices(devices: Vec<ClassDevice<InputDeviceImpl>>) {
@@ -58,15 +71,15 @@ fn register_input_device(handle: ClassDevice<InputDeviceImpl>) {
 }
 
 fn subscribe_input_unregister() {
-    subscribe_device_removed(Arc::new(|id| {
+    kclass::subscribe_input_removed(Arc::new(|removed| {
         if !INPUT_DEVICES.is_inited() {
             return;
         }
-        let class_id = kclass::ClassDeviceId::from_device(id);
+        let class_id = removed.id();
         let mut devs = INPUT_DEVICES.lock();
         if let Some(pos) = devs.iter().position(|h| h.id() == class_id) {
             devs.swap_remove(pos);
-            info!("input: unregistered removed device {:?}", id);
+            info!("input: unregistered removed device {:?}", class_id);
         }
     }));
 }

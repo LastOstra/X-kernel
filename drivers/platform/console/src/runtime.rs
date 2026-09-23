@@ -17,7 +17,6 @@ use kclass::{
     CharDevice, CharDeviceImpl, ClassDevice, ClassDeviceId, char_devices, find_char_device,
     publish_char, subscribe_char_available,
 };
-use kdevice::{DeviceObject, subscribe_device_removed};
 use kspin::{SpinNoIrq, SpinNoPreempt};
 use lazyinit::LazyInit;
 
@@ -139,35 +138,7 @@ fn ensure_console_bridge() {
             add_console_device(handle);
         }
         subscribe_char_available(Arc::new(add_console_device));
-        subscribe_device_removed(Arc::new(|id| {
-            let _ = unregister_console_device(ClassDeviceId::from_device(id));
-        }));
     });
-}
-
-/// Publish a runtime console instance and mirror it into the local console view.
-///
-/// Only the caller's device is adopted as a console — the serial driver uses
-/// this for its stdout port. Auxiliary serial ports are published via
-/// `publish_char` and ignored by the char-availability bridge, so they can
-/// never become the active console.
-pub fn register_console_runtime(
-    parent: Arc<DeviceObject>,
-    runtime: CharDeviceImpl,
-) -> DriverResult<()> {
-    ensure_console_bridge();
-    let id = ClassDeviceId::from_device(parent.id());
-    publish_char(parent, runtime)?;
-    // This runs inside the driver's `probe_device`, so the device is usually
-    // not active yet and `find_char_device()` (which filters on availability)
-    // cannot see it. Adopt immediately when already active; otherwise remember
-    // the id and adopt when the device activates.
-    if let Some(handle) = find_char_device(id) {
-        console_subsystem().lock().add(handle);
-        return Ok(());
-    }
-    adopt_stdout_on_activation(id);
-    Ok(())
 }
 
 /// The stdout device id that was registered before the device became active,

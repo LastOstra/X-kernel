@@ -20,7 +20,7 @@ pub mod dispatch;
 use alloc::{boxed::Box, collections::BTreeMap, string::String, sync::Arc, vec::Vec};
 use core::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
-use kdevice::DeviceNumber;
+use devnode::DeviceNumber;
 use kerrno::{KError, KResult};
 use klazy::Lazy;
 use ksync::Mutex;

@@ -19,7 +19,7 @@ use alloc::{
     vec::Vec,
 };
 
-use kdevice::{DeviceNode, DeviceNodeLifecycleEvent, install_device_node_lifecycle_publisher};
+use devnode::{DevNode, DevNodeEvent, install_lifecycle_publisher};
 use klazy::Once;
 
 const UEVENT_GROUP: u32 = 1;
@@ -87,30 +87,30 @@ impl TryFrom<&str> for UeventAction {
 /// late installation so boot cannot silently omit earlier add events.
 pub fn init() {
     INITIALIZATION.call_once(|| {
-        install_device_node_lifecycle_publisher(Arc::new(handle_lifecycle_event))
+        install_lifecycle_publisher(Arc::new(handle_lifecycle_event))
             .expect("device-node uevent publisher must initialize before device discovery");
     });
 }
 
-fn handle_lifecycle_event(event: DeviceNodeLifecycleEvent) {
+fn handle_lifecycle_event(event: DevNodeEvent) {
     match event {
-        DeviceNodeLifecycleEvent::Added(node) => publish_add(&node),
-        DeviceNodeLifecycleEvent::Removed(node) => publish_remove(&node),
-        DeviceNodeLifecycleEvent::Removing(_) => {}
+        DevNodeEvent::Added(node) => publish_add(&node),
+        DevNodeEvent::Removed(node) => publish_remove(&node),
+        DevNodeEvent::Removing(_) => {}
     }
 }
 
 /// Returns the canonical sysfs physical path for a device node.
-pub fn physical_device_path(node: &DeviceNode) -> String {
+pub fn physical_device_path(node: &DevNode) -> String {
     String::from(node.physical_path())
 }
 
-fn uevent_path(node: &DeviceNode) -> String {
+fn uevent_path(node: &DevNode) -> String {
     format!("devices/{}/{}", node.physical_path(), node.devname())
 }
 
 /// Returns the Linux subsystem name for a projected device node.
-pub fn subsystem_name(node: &DeviceNode) -> &'static str {
+pub fn subsystem_name(node: &DevNode) -> &'static str {
     node.subsystem()
 }
 
@@ -158,7 +158,7 @@ pub fn bitmap_value(bytes: &[u8]) -> String {
 /// Subsystem-generic: MAJOR/MINOR/DEVNAME plus the node's class-carried
 /// properties and `MODALIAS` when the device model derived one from its
 /// id-table match.
-pub fn uevent_properties(node: &DeviceNode) -> Vec<(String, String)> {
+pub fn uevent_properties(node: &DevNode) -> Vec<(String, String)> {
     let number = node.device_number();
     let mut properties = alloc::vec![
         ("MAJOR".to_string(), number.major().to_string()),
@@ -173,7 +173,7 @@ pub fn uevent_properties(node: &DeviceNode) -> Vec<(String, String)> {
 }
 
 /// Renders the newline-delimited contents of a sysfs `uevent` attribute.
-pub fn uevent_file_contents(node: &DeviceNode) -> Vec<u8> {
+pub fn uevent_file_contents(node: &DevNode) -> Vec<u8> {
     let mut contents = String::new();
     for (key, value) in uevent_properties(node) {
         contents.push_str(&key);
@@ -188,7 +188,7 @@ pub fn uevent_file_contents(node: &DeviceNode) -> Vec<u8> {
 ///
 /// Lifecycle add/remove actions are generated internally by [`init`]. An
 /// input-parent scope for a non-input device is ignored.
-pub fn publish(action: UeventAction, node: &DeviceNode) {
+pub fn publish(action: UeventAction, node: &DevNode) {
     let action = action.as_str();
     let devpath = format!("/{}", uevent_path(node));
     let mut payload = format!("{action}@{devpath}\0ACTION={action}\0DEVPATH={devpath}\0");
@@ -204,11 +204,11 @@ pub fn publish(action: UeventAction, node: &DeviceNode) {
     knet::netlink::publish_kobject_uevent(UEVENT_GROUP, payload.as_bytes());
 }
 
-fn publish_add(node: &DeviceNode) {
+fn publish_add(node: &DevNode) {
     publish(UeventAction::Add, node);
 }
 
-fn publish_remove(node: &DeviceNode) {
+fn publish_remove(node: &DevNode) {
     publish(UeventAction::Remove, node);
 }
 
