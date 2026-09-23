@@ -14,6 +14,8 @@ unittest = [
     "dep:kworkqueue",
     "dep:unittest",
     "dep:unittest_support",
+    "dep:driver-core",
+    "dep:driver-runtime",
     "ktask/execution-accounting",
 ]
 dma-trace = ["kfeat/dma-trace"]
@@ -41,6 +43,8 @@ kwork = { workspace = true, optional = true }
 kworkerpool = { workspace = true, optional = true }
 kworkqueue = { workspace = true, optional = true }
 unittest = { workspace = true, optional = true }
+driver-core = { workspace = true, optional = true }
+driver-runtime = { workspace = true, optional = true }
 unittest_support = { workspace = true, optional = true }
 
 [target.'cfg(any(target_arch = "aarch64", target_arch = "x86_64"))'.dependencies]
