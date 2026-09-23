@@ -15,6 +15,7 @@ use memaddr::PAGE_SIZE_4K;
 pub struct Folio {
     addr: VirtAddr,
     dirty: bool,
+    is_invalidated: bool,
     writeback: bool,
     warn_on_dirty_drop: bool,
 }
@@ -32,9 +33,20 @@ impl Folio {
         Ok(Self {
             addr,
             dirty: false,
+            is_invalidated: false,
             writeback: false,
             warn_on_dirty_drop: false,
         })
+    }
+
+    /// Marks a removed cache entry unusable by previously collected readers.
+    pub(crate) fn invalidate(&mut self) {
+        self.is_invalidated = true;
+        self.clear_dirty();
+    }
+
+    pub(crate) fn is_invalidated(&self) -> bool {
+        self.is_invalidated
     }
 
     /// Returns the physical address of this folio.

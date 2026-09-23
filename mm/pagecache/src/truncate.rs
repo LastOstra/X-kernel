@@ -63,9 +63,10 @@ impl MappingPages {
                 break;
             }
             // The state lock preserves identity throughout each removal. The
-            // owner authorizes discarding data, so clear dirty before eviction.
+            // owner authorizes discarding data. Invalidate under the folio lock
+            // before removal so collected readers cannot consume detached data.
             for (index, folio) in batch.iter() {
-                folio.lock().clear_dirty();
+                folio.lock().invalidate();
                 state.entries.remove(index);
                 state.dirty_marks.remove(index);
             }

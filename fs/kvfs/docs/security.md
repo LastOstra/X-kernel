@@ -384,3 +384,19 @@ slot 在 callback 前已经存在，commit 只交换 location 和原位替换 sl
 - shared-file write fault 是否在 address-space invalidate shared lock 和 folio lock 内完成
   filesystem `page_mkwrite` prepare、folio dirty 和 writable PTE publish，且不取得 inode
   exclusive data lock。
+
+
+## Buffered-read resident reference batches
+
+Multi-page reads collect at most 32 contiguous 4 KiB folio references under one
+mapping mutex acquisition, then release it before per-folio locking and user
+copy. Single-page reads retain direct lookup. This does not reuse prepared
+readahead windows: prepare_read_window keeps its original per-page invocation
+and VfsResult<()> contract. The batch only amortizes resident index/reference
+acquisition; it does not authorize bypassing readahead or missing-page handling.
+
+Removal marks a folio invalidated under its content lock before unlinking it.
+Batch access checks that marker under the same lock and falls back to normal
+lookup/materialization for removed entries. Arc preserves allocation lifetime,
+not residency. No mapping or invalidate lock spans a user copy. EOF, short-copy
+and error handling release references through normal ownership cleanup.

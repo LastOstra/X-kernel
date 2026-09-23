@@ -40,6 +40,7 @@ impl MappingPages {
     ///
     /// Dirty-state changes made by `f` are reflected in the cache's writeback
     /// index before this method returns.
+    #[inline(never)]
     pub fn with_folio_or_create<R>(
         &self,
         index: PageIndex,

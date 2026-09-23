@@ -763,3 +763,19 @@ FIFO 最后一个 open file 关闭时清空 inode pipe slot，`Arc<PipeObject>` 
   `unregister_filesystem()` 生命周期。
 - `FsContext` 只传递一页 opaque mount data；具体 binary/text format 和支持的 option 集合属于
   各 filesystem type。
+
+
+## Buffered-read resident reference batches
+
+Multi-page reads collect at most 32 contiguous 4 KiB folio references under one
+mapping mutex acquisition, then release it before per-folio locking and user
+copy. Single-page reads retain direct lookup. This does not reuse prepared
+readahead windows: prepare_read_window keeps its original per-page invocation
+and VfsResult<()> contract. The batch only amortizes resident index/reference
+acquisition; it does not authorize bypassing readahead or missing-page handling.
+
+Removal marks a folio invalidated under its content lock before unlinking it.
+Batch access checks that marker under the same lock and falls back to normal
+lookup/materialization for removed entries. Arc preserves allocation lifetime,
+not residency. No mapping or invalidate lock spans a user copy. EOF, short-copy
+and error handling release references through normal ownership cleanup.

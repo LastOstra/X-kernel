@@ -12,6 +12,7 @@ use memaddr::PAGE_SIZE_4K;
 use crate::{Folio, MappingPages, PageCacheKind, PageIndex};
 
 mod mapping_pages;
+mod read_batch;
 mod truncate;
 mod writeback;
 

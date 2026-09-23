@@ -15,6 +15,7 @@ mod filemap;
 mod folio;
 mod folio_batch;
 mod mapping_pages;
+mod read_batch;
 mod readahead;
 mod truncate;
 mod writeback;
@@ -22,6 +23,7 @@ mod writeback;
 pub use folio::Folio;
 pub(crate) use folio_batch::FolioBatch;
 pub use mapping_pages::{MappingPages, PageCacheKind};
+pub use read_batch::ReadFolioBatch;
 pub use writeback::WritebackRangeResult;
 
 /// Page index within a mapping.

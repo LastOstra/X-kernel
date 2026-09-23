@@ -99,23 +99,50 @@ impl AddressSpace {
         Ok(read)
     }
 
-    fn read_from_page_cache(
+    pub(super) fn read_from_page_cache(
         self: &Arc<Self>,
         iter: &mut IovIterDest<'_>,
         mut offset: u64,
         file_len: u64,
     ) -> VfsResult<usize> {
+        if iter.count() == 0 || offset >= file_len {
+            return Ok(0);
+        }
+        // Keep single-page reads on their existing direct lookup path.
+        if iter.count() <= PAGE_SIZE_4K - (offset % PAGE_SIZE_4K as u64) as usize {
+            self.prepare_read_window(offset, iter.count(), file_len)?;
+            return self.copy_folio_to_iter(iter, offset, file_len);
+        }
         let mut total = 0usize;
         while iter.count() != 0 && offset < file_len {
             self.prepare_read_window(offset, iter.count(), file_len)?;
-            let copied = self.copy_folio_to_iter(iter, offset, file_len)?;
-            if copied == 0 {
-                break;
-            }
-            offset += copied as u64;
-            total += copied;
-            if copied < Self::copy_len(offset - copied as u64, file_len)? {
-                break;
+            let start = offset / PAGE_SIZE_4K as u64;
+            let end = offset.saturating_add(iter.count() as u64).min(file_len);
+            let count = (end.div_ceil(PAGE_SIZE_4K as u64) - start)
+                .min(pagecache::ReadFolioBatch::CAPACITY as u64) as usize;
+            let batch = self.i_pages.read_batch(start, count);
+            // A hole uses the normal materialization path. Removed references
+            // are rejected under the folio lock and resolved again the same way.
+            for page in 0..batch.len().max(1) {
+                // Keep the existing per-page readahead policy independent of
+                // the batch that only amortizes resident reference acquisition.
+                if page != 0 {
+                    self.prepare_read_window(offset, iter.count(), file_len)?;
+                }
+                let index = offset / PAGE_SIZE_4K as u64;
+                let page_off = (offset % PAGE_SIZE_4K as u64) as usize;
+                let step = Self::copy_len(offset, file_len)?;
+                let copied = match batch.with_folio(index, |data| {
+                    iter.copy_to_iter(&data[page_off..page_off + step])
+                }) {
+                    Some(result) => result?,
+                    None => self.copy_folio_to_iter(iter, offset, file_len)?,
+                };
+                offset += copied as u64;
+                total += copied;
+                if copied < step || iter.count() == 0 || offset >= file_len {
+                    return Ok(total);
+                }
             }
         }
         Ok(total)

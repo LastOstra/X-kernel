@@ -100,3 +100,21 @@ callback，该 callback 不得重入同一个 `MappingPages`；batch writeback �
 - `writeback_until` backend callback 是否避免重入同一个 `MappingPages`；
 - writeback 是否在 tree lock 外调用 backend，materialize closure 是否避免重入；
 - `MappingPagesState` 是否保持 crate 内部可见，容器是否始终由 AddressSpace 直接持有。
+
+
+## Buffered-read reference batches
+
+Multi-page buffered reads collect at most 32 contiguous 4 KiB folio references
+under one mapping-state mutex acquisition. Single-page reads retain the direct
+lookup path. The mapping mutex is released before any folio lock or user copy;
+references preserve allocation lifetime only. ReadFolioBatch exposes immutable
+bytes under the individual folio lock and cannot modify dirty state.
+
+All cache removal paths mark the folio invalidated while holding its content
+lock, before removing the index entry. This flag never becomes false again;
+reinsertion creates a fresh folio. A collected read checks the flag under the
+same lock and falls back to ordinary lookup/materialization when invalidated.
+Thus removal either completes before validation or waits for the current copy;
+future pages removed after window preparation are not read through stale Arcs.
+The batch implementation never reacquires the index lock under a folio lock. Short
+copies and errors release the batch through ordinary ownership cleanup.

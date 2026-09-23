@@ -170,3 +170,21 @@ folio 引用仍通过 `Arc` 保活页数据。
 `truncate_final()` 是 inode final teardown 的显式丢弃路径；普通 writeback 失败仍保留
 dirty 状态。shrink 和 final teardown 会同时删除 resident folio 与对应 dirty index；
 surviving truncated tail 被清零并重新加入 dirty index。
+
+
+## Buffered-read reference batches
+
+Multi-page buffered reads collect at most 32 contiguous 4 KiB folio references
+under one mapping-state mutex acquisition. Single-page reads retain the direct
+lookup path. The mapping mutex is released before any folio lock or user copy;
+references preserve allocation lifetime only. ReadFolioBatch exposes immutable
+bytes under the individual folio lock and cannot modify dirty state.
+
+All cache removal paths mark the folio invalidated while holding its content
+lock, before removing the index entry. This flag never becomes false again;
+reinsertion creates a fresh folio. A collected read checks the flag under the
+same lock and falls back to ordinary lookup/materialization when invalidated.
+Thus removal either completes before validation or waits for the current copy;
+future pages removed after window preparation are not read through stale Arcs.
+The batch implementation never reacquires the index lock under a folio lock. Short
+copies and errors release the batch through ordinary ownership cleanup.
