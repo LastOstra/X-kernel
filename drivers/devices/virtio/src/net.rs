@@ -3,10 +3,9 @@
 // See LICENSES for license details.
 
 //! VirtIO network driver adapter.
-use alloc::{collections::BTreeSet, sync::Arc, vec::Vec};
-use core::sync::atomic::{AtomicUsize, Ordering};
+use alloc::{sync::Arc, vec::Vec};
+use core::sync::atomic::Ordering;
 
-use device_res::{Irq, IrqEvent, IrqEventSource, IrqOp, IrqResource, IrqTrigger};
 use driver_base::{Device, DeviceKind, DriverError, DriverResult};
 use driver_net::{
     MacAddress, NetBuf, NetBufBox, NetBufHandle, NetBufPool, NetDevice, NetRxScheduler,
@@ -18,133 +17,35 @@ use crate::as_driver_error;
 
 const NET_BUF_LEN: usize = 1526;
 
-static NEXT_IRQ_HANDLE_ID: AtomicUsize = AtomicUsize::new(0);
-
-trait VirtIoNetIrqAck: Send + Sync {
-    fn ack_interrupt(&self) -> bool;
-    fn handle_id(&self) -> usize;
-    fn irq(&self) -> usize;
-    fn schedule_rx(&self);
+/// Per-device interrupt worker: acknowledges this device's virtqueues and
+/// schedules RX if a scheduler has been installed.
+///
+/// Captures only shared internals (`Arc`s of the inner device and the RX
+/// scheduler slot), so it stays valid independently of who owns the
+/// published device. The caller registers it with the device's interrupt
+/// through its own device model — there is no global IRQ routing here.
+pub struct VirtIoNetIrqWorker {
+    service: Arc<dyn Fn() -> bool + Send + Sync>,
 }
 
-struct VirtIoNetIrqHandle<H: Hal, T: Transport, const QS: usize> {
+/// The worker's captured share of the device: the lock-protected inner
+/// device and the RX scheduler slot.
+struct IrqWorkerCore<H: Hal, T: Transport, const QS: usize> {
     inner: Arc<SpinNoIrq<InnerDev<H, T, QS>>>,
     rx_scheduler: Arc<SpinNoIrq<Option<Arc<dyn NetRxScheduler>>>>,
-    id: usize,
-    irq: usize,
 }
 
-// SAFETY: VirtIoNetIrqHandle only accesses the device through SpinNoIrq,
-// which provides mutual exclusion. The inner InnerDev is safe to share
-// across threads when protected by a lock.
-unsafe impl<H: Hal, T: Transport, const QS: usize> Send for VirtIoNetIrqHandle<H, T, QS> {}
-// SAFETY: VirtIoNetIrqHandle only accesses the device through SpinNoIrq,
-// which provides mutual exclusion for shared references as well.
-unsafe impl<H: Hal, T: Transport, const QS: usize> Sync for VirtIoNetIrqHandle<H, T, QS> {}
+// SAFETY: every access to `inner` is serialized by its SpinNoIrq (IRQ context
+// excluded), and the scheduler slot likewise; sharing across threads is the
+// same guarantee `VirtIoNetDev` itself documents.
+unsafe impl<H: Hal, T: Transport, const QS: usize> Send for IrqWorkerCore<H, T, QS> {}
+// SAFETY: see the `Send` impl.
+unsafe impl<H: Hal, T: Transport, const QS: usize> Sync for IrqWorkerCore<H, T, QS> {}
 
-impl<H: Hal, T: Transport, const QS: usize> VirtIoNetIrqAck for VirtIoNetIrqHandle<H, T, QS> {
-    fn ack_interrupt(&self) -> bool {
-        !self.inner.lock().ack_interrupt().is_empty()
-    }
-
-    fn handle_id(&self) -> usize {
-        self.id
-    }
-
-    fn irq(&self) -> usize {
-        self.irq
-    }
-
-    fn schedule_rx(&self) {
-        let scheduler = self.rx_scheduler.lock().clone();
-        if let Some(scheduler) = scheduler {
-            scheduler.schedule_rx();
-        }
-    }
-}
-
-static NET_IRQ_HANDLES: SpinNoIrq<Vec<Arc<dyn VirtIoNetIrqAck>>> = SpinNoIrq::new(Vec::new());
-static REGISTERED_NET_IRQS: SpinNoIrq<BTreeSet<usize>> = SpinNoIrq::new(BTreeSet::new());
-/// Keeps the network interrupt registrations alive for the lifetime of the
-/// kernel; dropping an [`Irq`] guard would release the handler.
-static NET_IRQ_GUARDS: SpinNoIrq<Vec<Irq>> = SpinNoIrq::new(Vec::new());
-
-/// Event source bits reported by the virtio-net IRQ handler. The regular
-/// handler only acks; these bits are advisory for future multi-queue routing
-/// (the rx-task wake path does not read them).
-const RX_SRC: IrqEventSource = 0;
-const TX_SRC: IrqEventSource = 1;
-
-fn remove_virtio_net_irq_handle(handle_id: usize) {
-    NET_IRQ_HANDLES
-        .lock()
-        .retain(|handle| handle.handle_id() != handle_id);
-}
-
-fn handle_virtio_net_irq(irq: usize) -> IrqEvent {
-    let handles = NET_IRQ_HANDLES.lock();
-    let mut sources = 0;
-    for irq_handle in handles.iter() {
-        if irq_handle.irq() != irq {
-            continue;
-        }
-        if irq_handle.ack_interrupt() {
-            irq_handle.schedule_rx();
-            sources |= (1 << RX_SRC) | (1 << TX_SRC);
-        }
-    }
-    if sources == 0 {
-        IrqEvent::NOT_HANDLED
-    } else {
-        IrqEvent::from_sources(sources)
-    }
-}
-
-fn register_virtio_net_irq<H: Hal + 'static, T: Transport + 'static, const QS: usize>(
-    irq_provider: &'static dyn IrqOp,
-    irq: usize,
-    inner: &Arc<SpinNoIrq<InnerDev<H, T, QS>>>,
-    rx_scheduler: &Arc<SpinNoIrq<Option<Arc<dyn NetRxScheduler>>>>,
-) -> DriverResult<usize> {
-    let handle_id = NEXT_IRQ_HANDLE_ID.fetch_add(1, Ordering::Relaxed);
-    NET_IRQ_HANDLES
-        .lock()
-        .push(Arc::new(VirtIoNetIrqHandle::<H, T, QS> {
-            inner: inner.clone(),
-            rx_scheduler: rx_scheduler.clone(),
-            id: handle_id,
-            irq,
-        }));
-
-    if REGISTERED_NET_IRQS.lock().insert(irq) {
-        let resource = IrqResource::new(irq, IrqTrigger::Unknown(0));
-        match Irq::request_with(irq_provider, resource, Arc::new(handle_virtio_net_irq)) {
-            Ok(guard) => NET_IRQ_GUARDS.lock().push(guard),
-            Err(_) => {
-                remove_virtio_net_irq_handle(handle_id);
-                REGISTERED_NET_IRQS.lock().remove(&irq);
-                return Err(DriverError::ResourceBusy);
-            }
-        }
-    }
-
-    Ok(handle_id)
-}
-
-fn unregister_virtio_net_irq(irq: usize, handle_id: usize) {
-    remove_virtio_net_irq_handle(handle_id);
-
-    let irq_still_used = NET_IRQ_HANDLES.lock().iter().any(|h| h.irq() == irq);
-    if !irq_still_used {
-        REGISTERED_NET_IRQS.lock().remove(&irq);
-        let guard = {
-            let mut guards = NET_IRQ_GUARDS.lock();
-            guards
-                .iter()
-                .position(|guard| guard.number() == irq)
-                .map(|index| guards.swap_remove(index))
-        };
-        drop(guard);
+impl VirtIoNetIrqWorker {
+    /// Acknowledge and schedule; returns whether the interrupt was ours.
+    pub fn service(&self) -> bool {
+        (self.service)()
     }
 }
 
@@ -186,9 +87,10 @@ pub struct VirtIoNetDev<H: Hal, T: Transport, const QS: usize> {
     buf_pool: Arc<NetBufPool>,
     inner: Arc<SpinNoIrq<InnerDev<H, T, QS>>>,
     mac: MacAddress,
-    irq: Option<usize>,
-    irq_handle_id: Option<usize>,
     rx_scheduler: Arc<SpinNoIrq<Option<Arc<dyn NetRxScheduler>>>>,
+    /// Set once an interrupt worker has been handed out, so `recv()` knows
+    /// the ISR is serviced from interrupt context.
+    irq_backed: core::sync::atomic::AtomicBool,
 }
 
 /// Buffer bookkeeping for in-flight and free network buffers.
@@ -209,14 +111,6 @@ unsafe impl<H: Hal, T: Transport, const QS: usize> Send for VirtIoNetDev<H, T, Q
 // SAFETY: VirtIoNetDev's device state (InnerDev) is protected by SpinNoIrq and
 // its buffer bookkeeping by SpinNoPreempt, so shared references remain synchronized.
 unsafe impl<H: Hal, T: Transport, const QS: usize> Sync for VirtIoNetDev<H, T, QS> {}
-
-impl<H: Hal, T: Transport, const QS: usize> Drop for VirtIoNetDev<H, T, QS> {
-    fn drop(&mut self) {
-        if let (Some(irq), Some(handle_id)) = (self.irq, self.irq_handle_id) {
-            unregister_virtio_net_irq(irq, handle_id);
-        }
-    }
-}
 
 impl<H: Hal + 'static, T: Transport + 'static, const QS: usize> VirtIoNetDev<H, T, QS> {
     /// Creates a new driver instance and initializes the device, or returns
@@ -240,11 +134,7 @@ impl<H: Hal + 'static, T: Transport + 'static, const QS: usize> VirtIoNetDev<H, 
     ///
     /// Panics if `receive_begin` returns a token that does not match the
     /// expected sequential index (asserts internal consistency).
-    pub fn try_new(
-        transport: T,
-        irq: Option<usize>,
-        irq_provider: Option<&'static dyn IrqOp>,
-    ) -> DriverResult<Self> {
+    pub fn try_new(transport: T) -> DriverResult<Self> {
         // 0. Create a new driver instance.
         const NONE_BUF: Option<NetBufBox> = None;
         let inner = Arc::new(SpinNoIrq::new(
@@ -284,17 +174,7 @@ impl<H: Hal + 'static, T: Transport + 'static, const QS: usize> VirtIoNetDev<H, 
             free_tx_bufs.push(tx_buf);
         }
 
-        let mut irq_handle_id = None;
         let rx_scheduler = Arc::new(SpinNoIrq::new(None));
-        if let Some(irq) = irq {
-            let irq_provider = irq_provider.ok_or(DriverError::InvalidInput)?;
-            irq_handle_id = Some(register_virtio_net_irq(
-                irq_provider,
-                irq,
-                &inner,
-                &rx_scheduler,
-            )?);
-        }
 
         // 3. Cache immutable device properties.
         let mac = MacAddress(inner.lock().mac_address());
@@ -309,10 +189,34 @@ impl<H: Hal + 'static, T: Transport + 'static, const QS: usize> VirtIoNetDev<H, 
             buf_pool,
             inner,
             mac,
-            irq,
-            irq_handle_id,
             rx_scheduler,
+            irq_backed: core::sync::atomic::AtomicBool::new(false),
         })
+    }
+
+    /// Build this device's interrupt worker (see [`VirtIoNetIrqWorker`]).
+    ///
+    /// The worker acknowledges only this device's queues and kicks the RX
+    /// scheduler when one is installed; callers wire it to the device's
+    /// interrupt through their device model.
+    pub fn irq_worker(self: &Arc<Self>) -> VirtIoNetIrqWorker {
+        self.irq_backed.store(true, Ordering::Release);
+        let core = Arc::new(IrqWorkerCore {
+            inner: self.inner.clone(),
+            rx_scheduler: self.rx_scheduler.clone(),
+        });
+        VirtIoNetIrqWorker {
+            service: Arc::new(move || {
+                let handled = !core.inner.lock().ack_interrupt().is_empty();
+                if handled {
+                    let scheduler = core.rx_scheduler.lock().clone();
+                    if let Some(scheduler) = scheduler {
+                        scheduler.schedule_rx();
+                    }
+                }
+                handled
+            }),
+        }
     }
 }
 
@@ -326,7 +230,7 @@ impl<H: Hal, T: Transport, const QS: usize> Device for VirtIoNetDev<H, T, QS> {
     }
 
     fn irq(&self) -> Option<usize> {
-        self.irq
+        None
     }
 }
 
@@ -433,7 +337,7 @@ impl<H: Hal, T: Transport, const QS: usize> NetDevice for VirtIoNetDev<H, T, QS>
     }
 
     fn recv(&self) -> DriverResult<NetBufHandle> {
-        if self.irq.is_none() {
+        if !self.irq_backed.load(Ordering::Acquire) {
             // Task context owns ISR acknowledgment when no IRQ handler exists.
             self.inner.lock().ack_interrupt();
         }
@@ -483,7 +387,9 @@ impl<H: Hal, T: Transport, const QS: usize> NetDevice for VirtIoNetDev<H, T, QS>
     }
 
     fn set_rx_scheduler(&self, scheduler: Option<Arc<dyn NetRxScheduler>>) -> DriverResult {
-        if scheduler.is_some() && self.irq.is_none() {
+        // Only meaningful with interrupt delivery: a scheduler without an
+        // IRQ worker would never run.
+        if scheduler.is_some() && !self.irq_backed.load(Ordering::Acquire) {
             return Err(DriverError::Unsupported);
         }
         *self.rx_scheduler.lock() = scheduler;
@@ -493,19 +399,12 @@ impl<H: Hal, T: Transport, const QS: usize> NetDevice for VirtIoNetDev<H, T, QS>
 
 #[cfg(unittest)]
 mod tests {
-    use alloc::sync::Arc;
+    use core::sync::atomic::{AtomicUsize, Ordering};
 
-    use unittest::{assert, assert_eq, def_test};
+    use unittest::{assert_eq, def_test};
 
     use super::*;
     use crate::mock_virtio::{MockHal, MockTransport};
-
-    struct MockIrqHandle {
-        id: usize,
-        irq_num: usize,
-        handled: bool,
-        scheduler: Option<Arc<dyn NetRxScheduler>>,
-    }
 
     struct MockRxScheduler {
         schedules: AtomicUsize,
@@ -517,274 +416,79 @@ mod tests {
         }
     }
 
-    impl VirtIoNetIrqAck for MockIrqHandle {
-        fn ack_interrupt(&self) -> bool {
-            self.handled
-        }
-
-        fn handle_id(&self) -> usize {
-            self.id
-        }
-
-        fn irq(&self) -> usize {
-            self.irq_num
-        }
-
-        fn schedule_rx(&self) {
-            if let Some(scheduler) = &self.scheduler {
-                scheduler.schedule_rx();
-            }
-        }
-    }
-
-    fn reset_irq_state() {
-        NET_IRQ_HANDLES.lock().clear();
-        REGISTERED_NET_IRQS.lock().clear();
-    }
-
-    fn mock_handle(id: usize, irq_num: usize) -> Arc<MockIrqHandle> {
-        Arc::new(MockIrqHandle {
-            id,
-            irq_num,
-            handled: false,
-            scheduler: None,
-        })
-    }
-
-    fn handled_mock_handle(
-        id: usize,
-        irq_num: usize,
-        scheduler: Option<Arc<dyn NetRxScheduler>>,
-    ) -> Arc<MockIrqHandle> {
-        Arc::new(MockIrqHandle {
-            id,
-            irq_num,
-            handled: true,
-            scheduler,
-        })
-    }
-
-    #[def_test(serial)]
-    fn test_unregister_removes_correct_handle() {
-        reset_irq_state();
-
-        NET_IRQ_HANDLES.lock().push(mock_handle(10, 32));
-        NET_IRQ_HANDLES.lock().push(mock_handle(11, 33));
-        NET_IRQ_HANDLES.lock().push(mock_handle(12, 34));
-        REGISTERED_NET_IRQS.lock().insert(32);
-        REGISTERED_NET_IRQS.lock().insert(33);
-        REGISTERED_NET_IRQS.lock().insert(34);
-
-        unregister_virtio_net_irq(33, 11);
-
-        {
-            let handles = NET_IRQ_HANDLES.lock();
-            assert_eq!(handles.len(), 2);
-            assert_eq!(handles[0].handle_id(), 10);
-            assert_eq!(handles[1].handle_id(), 12);
-        }
-        assert!(!REGISTERED_NET_IRQS.lock().contains(&33));
-        assert!(REGISTERED_NET_IRQS.lock().contains(&32));
-        assert!(REGISTERED_NET_IRQS.lock().contains(&34));
-
-        reset_irq_state();
-    }
-
-    #[def_test(serial)]
-    fn test_shared_irq_preserved_when_handles_remain() {
-        reset_irq_state();
-
-        NET_IRQ_HANDLES.lock().push(mock_handle(20, 40));
-        NET_IRQ_HANDLES.lock().push(mock_handle(21, 40));
-        REGISTERED_NET_IRQS.lock().insert(40);
-
-        unregister_virtio_net_irq(40, 20);
-
-        {
-            let handles = NET_IRQ_HANDLES.lock();
-            assert_eq!(handles.len(), 1);
-            assert_eq!(handles[0].handle_id(), 21);
-        }
-        assert!(REGISTERED_NET_IRQS.lock().contains(&40));
-
-        reset_irq_state();
-    }
-
-    #[def_test(serial)]
-    fn test_shared_irq_unregistered_when_all_handles_removed() {
-        reset_irq_state();
-
-        NET_IRQ_HANDLES.lock().push(mock_handle(30, 50));
-        NET_IRQ_HANDLES.lock().push(mock_handle(31, 50));
-        REGISTERED_NET_IRQS.lock().insert(50);
-
-        unregister_virtio_net_irq(50, 30);
-        assert!(REGISTERED_NET_IRQS.lock().contains(&50));
-
-        unregister_virtio_net_irq(50, 31);
-        assert!(!REGISTERED_NET_IRQS.lock().contains(&50));
-        assert!(NET_IRQ_HANDLES.lock().is_empty());
-
-        reset_irq_state();
-    }
-
-    #[def_test(serial)]
-    fn test_unregister_nonexistent_handle_is_noop() {
-        reset_irq_state();
-
-        NET_IRQ_HANDLES.lock().push(mock_handle(40, 60));
-        REGISTERED_NET_IRQS.lock().insert(60);
-
-        unregister_virtio_net_irq(60, 9999);
-
-        assert_eq!(NET_IRQ_HANDLES.lock().len(), 1);
-        assert!(REGISTERED_NET_IRQS.lock().contains(&60));
-
-        reset_irq_state();
-    }
-
-    #[def_test(serial)]
-    fn test_failed_try_new_does_not_leak_irq_handle() {
-        reset_irq_state();
-
+    fn net_dev() -> (
+        Arc<VirtIoNetDev<MockHal, MockTransport, 32>>,
+        Arc<AtomicUsize>,
+    ) {
         let mut transport = MockTransport::new();
         transport.device_type = virtio_drivers::transport::DeviceType::Network;
-        let _dev = VirtIoNetDev::<MockHal, MockTransport, 32>::try_new(transport, None, None);
-
-        assert!(NET_IRQ_HANDLES.lock().is_empty());
-
-        reset_irq_state();
+        let interrupt_ack_count = transport.interrupt_ack_count.clone();
+        (
+            Arc::new(VirtIoNetDev::try_new(transport).unwrap()),
+            interrupt_ack_count,
+        )
     }
 
     #[def_test(serial)]
-    fn test_rx_scheduler_requires_registered_irq_but_allows_detach() {
-        reset_irq_state();
-
-        let mut transport = MockTransport::new();
-        transport.device_type = virtio_drivers::transport::DeviceType::Network;
-        let dev =
-            VirtIoNetDev::<MockHal, MockTransport, 32>::try_new(transport, None, None).unwrap();
+    fn test_rx_scheduler_requires_irq_worker_but_allows_detach() {
+        let (dev, _) = net_dev();
         let scheduler = Arc::new(MockRxScheduler {
             schedules: AtomicUsize::new(0),
         });
 
+        // Without an interrupt worker there is nothing to drive the scheduler.
         assert_eq!(
-            dev.set_rx_scheduler(Some(scheduler)),
+            dev.set_rx_scheduler(Some(scheduler.clone())),
             Err(DriverError::Unsupported)
         );
-        assert_eq!(dev.set_rx_scheduler(None), Ok(()));
 
-        reset_irq_state();
+        // Handing out the worker marks the device interrupt-backed.
+        let worker = dev.irq_worker();
+        assert_eq!(dev.set_rx_scheduler(Some(scheduler.clone())), Ok(()));
+        assert_eq!(dev.set_rx_scheduler(None), Ok(()));
+        drop(worker);
     }
 
     #[def_test]
     fn test_recv_acknowledges_interrupt_in_poll_mode() {
-        let mut transport = MockTransport::new();
-        transport.device_type = virtio_drivers::transport::DeviceType::Network;
-        let interrupt_ack_count = transport.interrupt_ack_count.clone();
-        let dev =
-            VirtIoNetDev::<MockHal, MockTransport, 32>::try_new(transport, None, None).unwrap();
-
+        let (dev, interrupt_ack_count) = net_dev();
         assert!(matches!(dev.recv(), Err(DriverError::WouldBlock)));
         assert_eq!(interrupt_ack_count.load(Ordering::Relaxed), 1);
     }
 
     #[def_test(serial)]
-    fn test_recv_leaves_interrupt_ack_to_registered_handler() {
-        reset_irq_state();
-
-        let mut transport = MockTransport::new();
-        transport.device_type = virtio_drivers::transport::DeviceType::Network;
-        let interrupt_ack_count = transport.interrupt_ack_count.clone();
-        let mut dev =
-            VirtIoNetDev::<MockHal, MockTransport, 32>::try_new(transport, None, None).unwrap();
-        let irq = 73;
-        let handle_id = 53;
-        NET_IRQ_HANDLES
-            .lock()
-            .push(Arc::new(VirtIoNetIrqHandle::<MockHal, MockTransport, 32> {
-                inner: dev.inner.clone(),
-                rx_scheduler: dev.rx_scheduler.clone(),
-                id: handle_id,
-                irq,
-            }));
-        REGISTERED_NET_IRQS.lock().insert(irq);
-        dev.irq = Some(irq);
-        dev.irq_handle_id = Some(handle_id);
+    fn test_recv_leaves_interrupt_ack_to_worker() {
+        let (dev, interrupt_ack_count) = net_dev();
+        let worker = dev.irq_worker();
 
         assert!(matches!(dev.recv(), Err(DriverError::WouldBlock)));
         assert_eq!(interrupt_ack_count.load(Ordering::Relaxed), 0);
+        drop(worker);
+    }
 
-        let _ = handle_virtio_net_irq(irq);
+    #[def_test(serial)]
+    fn test_worker_services_and_schedules_rx() {
+        let (dev, interrupt_ack_count) = net_dev();
+        let worker = dev.irq_worker();
+        let scheduler = Arc::new(MockRxScheduler {
+            schedules: AtomicUsize::new(0),
+        });
+        assert_eq!(dev.set_rx_scheduler(Some(scheduler.clone())), Ok(()));
+
+        // Mock transport acks report a pending interrupt exactly once.
+        let handled = worker.service();
         assert_eq!(interrupt_ack_count.load(Ordering::Relaxed), 1);
+        assert_eq!(
+            scheduler.schedules.load(Ordering::Relaxed),
+            if handled { 1 } else { 0 }
+        );
 
-        drop(dev);
-        reset_irq_state();
-    }
-
-    #[def_test(serial)]
-    fn test_irq_handler_filters_irq_and_schedules_rx() {
-        reset_irq_state();
-
-        let scheduler = Arc::new(MockRxScheduler {
-            schedules: AtomicUsize::new(0),
-        });
-        NET_IRQ_HANDLES
-            .lock()
-            .push(handled_mock_handle(50, 70, None));
-        NET_IRQ_HANDLES
-            .lock()
-            .push(handled_mock_handle(51, 71, Some(scheduler.clone())));
-
-        let event = handle_virtio_net_irq(71);
-
-        assert!(event.has_source(RX_SRC));
-        assert!(event.has_source(TX_SRC));
-        assert_eq!(scheduler.schedules.load(Ordering::Relaxed), 1);
-
-        reset_irq_state();
-    }
-
-    #[def_test(serial)]
-    fn test_irq_handler_treats_matched_empty_ack_as_miss() {
-        reset_irq_state();
-
-        let scheduler = Arc::new(MockRxScheduler {
-            schedules: AtomicUsize::new(0),
-        });
-        NET_IRQ_HANDLES.lock().push(Arc::new(MockIrqHandle {
-            id: 52,
-            irq_num: 72,
-            handled: false,
-            scheduler: Some(scheduler.clone()),
-        }));
-
-        let event = handle_virtio_net_irq(72);
-
-        assert!(!event.handled());
-        assert!(!event.has_source(RX_SRC));
-        assert_eq!(scheduler.schedules.load(Ordering::Relaxed), 0);
-
-        reset_irq_state();
-    }
-
-    #[def_test(serial)]
-    fn test_remove_irq_handle_uses_id_not_stack_order() {
-        reset_irq_state();
-
-        NET_IRQ_HANDLES.lock().push(mock_handle(60, 80));
-        NET_IRQ_HANDLES.lock().push(mock_handle(61, 81));
-        NET_IRQ_HANDLES.lock().push(mock_handle(62, 82));
-
-        remove_virtio_net_irq_handle(61);
-
-        let handles = NET_IRQ_HANDLES.lock();
-        assert_eq!(handles.len(), 2);
-        assert_eq!(handles[0].handle_id(), 60);
-        assert_eq!(handles[1].handle_id(), 62);
-        drop(handles);
-
-        reset_irq_state();
+        // A second service with nothing pending must not schedule again.
+        worker.service();
+        assert_eq!(
+            scheduler.schedules.load(Ordering::Relaxed),
+            if handled { 1 } else { 0 }
+        );
     }
 
     #[def_test]

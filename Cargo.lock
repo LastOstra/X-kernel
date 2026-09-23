@@ -1265,6 +1265,7 @@ dependencies = [
  "pci",
  "serial-pl011",
  "virtio-blk-core",
+ "virtio-net-core",
 ]
 
 [[package]]
@@ -1287,7 +1288,9 @@ dependencies = [
  "kclk",
  "kspin",
  "log",
+ "memaddr",
  "unittest",
+ "virtio",
 ]
 
 [[package]]
@@ -2508,6 +2511,7 @@ dependencies = [
  "tee_kernel",
  "tee_task_iface",
  "virtio-blk-core",
+ "virtio-net-core",
 ]
 
 [[package]]
@@ -5651,6 +5655,19 @@ dependencies = [
  "kdevice",
  "log",
  "memaddr",
+ "pci",
+ "virtio",
+]
+
+[[package]]
+name = "virtio-net-core"
+version = "0.3.0-dev"
+dependencies = [
+ "driver-core",
+ "driver-runtime",
+ "driver_base",
+ "kclass",
+ "kdevice",
  "pci",
  "virtio",
 ]

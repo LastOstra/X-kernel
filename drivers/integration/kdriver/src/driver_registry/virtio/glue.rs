@@ -3,12 +3,12 @@
 // See LICENSES for license details.
 
 //! VirtIO device probing and HAL integration.
-use alloc::boxed::Box;
+use alloc::{boxed::Box, sync::Arc};
 use core::ptr::NonNull;
 
 use cfg_if::cfg_if;
 use device_res::{DmaAllocation, DmaDirection, DmaMapping, DmaOp, DmaSpec, MmioOp, MmioRegion};
-use driver_base::DriverResult;
+use driver_base::{DriverError, DriverResult};
 use virtio::{BufferDirection, PhysAddr, VirtIoHal};
 
 cfg_if! {
@@ -16,15 +16,23 @@ cfg_if! {
         pub struct VirtIoNet;
 
         impl VirtIoNet {
-            pub fn try_new<T: virtio::Transport + 'static>(
+            /// Returns the published device plus its interrupt worker; the
+            /// caller registers the worker with the device's IRQ through
+            /// the device model (no global routing).
+            pub fn try_new<T: virtio::Transport + Send + Sync + 'static>(
                 transport: T,
-                irq: Option<usize>,
-            ) -> DriverResult<kclass::prelude::NetDeviceImpl> {
-                Ok(Box::new(virtio::VirtIoNetDev::<VirtIoHalImpl, T, 64>::try_new(
-                    transport,
-                    irq,
-                    Some(crate::resource::resource_provider()),
-                )?))
+            ) -> DriverResult<(
+                kclass::prelude::NetDeviceImpl,
+                virtio::VirtIoNetIrqWorker,
+            )> {
+                let dev = Arc::new(
+                    virtio::VirtIoNetDev::<VirtIoHalImpl, T, 64>::try_new(transport)?,
+                );
+                let worker = dev.irq_worker();
+                // The worker holds only shared internals, so the published
+                // box can own the device exclusively.
+                let unique = Arc::try_unwrap(dev).map_err(|_| DriverError::BadState)?;
+                Ok((Box::new(unique), worker))
             }
         }
     }
@@ -259,6 +267,7 @@ unsafe impl VirtIoHal for VirtIoHalImpl {
 
 #[cfg(unittest)]
 mod tests {
+    use alloc::sync::Arc;
     use core::ptr::NonNull;
 
     use unittest::def_test;
