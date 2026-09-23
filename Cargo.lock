@@ -355,12 +355,20 @@ name = "block"
 version = "0.3.0-dev"
 dependencies = [
  "bitflags 2.13.2",
+ "device-res",
  "driver_base",
+ "kbuild_config",
+ "kcpu_id_map",
  "kdevice",
  "kerrno",
+ "khal",
+ "kirq",
  "klazy",
+ "kpoll",
  "kspin",
  "ksync",
+ "ktask",
+ "linked_list_r4l",
  "log",
  "unittest",
 ]
@@ -1245,6 +1253,7 @@ dependencies = [
 name = "driver-compose"
 version = "0.3.0-dev"
 dependencies = [
+ "block",
  "console-driver",
  "driver-core",
  "driver-runtime",
@@ -1253,7 +1262,9 @@ dependencies = [
  "khal",
  "log",
  "of",
+ "pci",
  "serial-pl011",
+ "virtio-blk-core",
 ]
 
 [[package]]
@@ -2496,6 +2507,7 @@ dependencies = [
  "serial-pl011",
  "tee_kernel",
  "tee_task_iface",
+ "virtio-blk-core",
 ]
 
 [[package]]
@@ -3819,9 +3831,12 @@ dependencies = [
 name = "pci"
 version = "0.3.0-dev"
 dependencies = [
+ "driver_base",
  "kbuild_config",
  "khal",
+ "kspin",
  "kvirtiodrivers",
+ "lazyinit",
  "log",
  "memspace",
  "tock-registers 0.10.1",
@@ -5621,6 +5636,23 @@ dependencies = [
  "unittest",
  "vsock",
  "zerocopy",
+]
+
+[[package]]
+name = "virtio-blk-core"
+version = "0.3.0-dev"
+dependencies = [
+ "block",
+ "device-res",
+ "driver-core",
+ "driver-runtime",
+ "driver_base",
+ "kclass",
+ "kdevice",
+ "log",
+ "memaddr",
+ "pci",
+ "virtio",
 ]
 
 [[package]]

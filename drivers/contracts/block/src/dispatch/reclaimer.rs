@@ -18,7 +18,7 @@
 use alloc::sync::{Arc, Weak};
 use core::cell::UnsafeCell;
 
-use block::completion::{BlockCompletionOperations, BlockSignals, BlockWaiter};
+use crate::completion::{BlockCompletionOperations, BlockSignals, BlockWaiter};
 use kirq::softirq::{self, SoftirqVec};
 use kspin::{NoPreempt, SpinNoIrq, static_lock};
 use ksync::Mutex;
@@ -45,7 +45,7 @@ struct ProcessingState {
 /// IRQ dispatch and task-context shutdown operate on this same object.
 /// Repeated processing requests share this allocation. Dropping an Arc does not
 /// stop processing: activation must explicitly stop before destroying the device.
-pub(crate) struct BlockIoReclaimer {
+pub struct BlockIoReclaimer {
     // Intrusive membership avoids allocating a node in the IRQ path.
     pending_link: Links<Self>,
     // Activation owns the device; an escaped IRQ handle must not keep it alive.
@@ -86,18 +86,23 @@ fn update_state<R>(
     update(unsafe { &mut *reclaimer.state.get() }, &mut *pending)
 }
 
-/// Installs the Block softirq handler before devices can request completion processing.
-pub(crate) fn init() {
+/// Installs the Block softirq handler before devices can request completion
+/// processing. Idempotent: both composition roots (legacy kdriver and
+/// driver-compose) initialize it during the migration.
+pub fn init() {
+    static INIT: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+    if INIT.swap(true, core::sync::atomic::Ordering::AcqRel) {
+        return;
+    }
     assert!(softirq::open_softirq(
         SoftirqVec::Block,
         process_pending_devices
     ));
 }
 
-#[cfg_attr(all(not(unittest), not(feature = "virtio-blk")), expect(dead_code))]
 impl BlockIoReclaimer {
     /// Creates stable per-device state in task context before IRQ publication.
-    pub(crate) fn new(device: Weak<dyn BlockCompletionOperations>) -> Arc<Self> {
+    pub fn new(device: Weak<dyn BlockCompletionOperations>) -> Arc<Self> {
         Arc::new(Self {
             pending_link: Links::new(),
             device,
@@ -119,7 +124,7 @@ impl BlockIoReclaimer {
     /// Does not register an IRQ, submit I/O, reclaim requests inline or wait.
     /// Non-sleeping in hardirq, softirq and task contexts. Pending-list operations
     /// do not allocate; existing host scheduler wake costs are unchanged.
-    pub(crate) fn mark_pending(self: &Arc<Self>) {
+    pub fn mark_pending(self: &Arc<Self>) {
         let _pin = NoPreempt::new();
         let cpu = khal::percpu::this_cpu_id().as_usize();
         let should_raise = update_state(self, |state, pending| {
@@ -156,7 +161,7 @@ impl BlockIoReclaimer {
     /// must not call this on its own callback. Online CPUs must keep servicing
     /// their softirqs. Concurrent callers serialize on a task-only mutex;
     /// repeated calls with fresh waiters complete once the first stop retires.
-    pub(crate) fn stop_and_wait(&self, waiter: &mut dyn BlockWaiter) {
+    pub fn stop_and_wait(&self, waiter: &mut dyn BlockWaiter) {
         let _stop = self.stop_lock.lock();
         let signals = waiter.signals();
         let is_idle = update_state(self, |state, _| {
@@ -220,6 +225,3 @@ fn process_pending_devices() {
     }
 }
 
-#[cfg(unittest)]
-#[path = "tests/block_completion_dispatch.rs"]
-mod tests;

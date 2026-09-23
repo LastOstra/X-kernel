@@ -15,12 +15,12 @@ use lazyinit::LazyInit;
 /// may take their own locks). BAR assignment only happens during driver
 /// probe / bus enumeration in process context, so a [`SpinNoPreempt`] is
 /// sufficient to serialise access to the shared allocation cursor.
-static PCI_BAR_ALLOCATOR: LazyInit<SpinNoPreempt<Option<pci::PciRangeAllocator>>> = LazyInit::new();
+static PCI_BAR_ALLOCATOR: LazyInit<SpinNoPreempt<Option<crate::PciRangeAllocator>>> = LazyInit::new();
 
-fn pci_bar_allocator() -> SpinNoPreemptGuard<'static, Option<pci::PciRangeAllocator>> {
+fn pci_bar_allocator() -> SpinNoPreemptGuard<'static, Option<crate::PciRangeAllocator>> {
     PCI_BAR_ALLOCATOR.call_once(|| {
-        let alloc = pci::pci_bar_allocation_range()
-            .map(|(start, len, _)| pci::PciRangeAllocator::new(start, len));
+        let alloc = crate::pci_bar_allocation_range()
+            .map(|(start, len, _)| crate::PciRangeAllocator::new(start, len));
         SpinNoPreempt::new(alloc)
     });
     PCI_BAR_ALLOCATOR
@@ -29,21 +29,21 @@ fn pci_bar_allocator() -> SpinNoPreemptGuard<'static, Option<pci::PciRangeAlloca
         .lock()
 }
 
-pub fn pci_cam_kind() -> pci::Cam {
+pub fn pci_cam_kind() -> crate::Cam {
     #[cfg(feature = "pci-non-ecam")]
     {
-        pci::Cam::MmioCam
+        crate::Cam::MmioCam
     }
 
     #[cfg(not(feature = "pci-non-ecam"))]
     {
-        pci::Cam::Ecam
+        crate::Cam::Ecam
     }
 }
 
-fn has_unassigned_memory_bar<C: pci::ConfigurationAccess>(
-    root: &mut pci::PciRoot<C>,
-    bdf: pci::DeviceFunction,
+fn has_unassigned_memory_bar<C: crate::ConfigurationAccess>(
+    root: &mut crate::PciRoot<C>,
+    bdf: crate::DeviceFunction,
 ) -> bool {
     let mut bar_idx = 0u8;
     while bar_idx < 6 {
@@ -58,7 +58,7 @@ fn has_unassigned_memory_bar<C: pci::ConfigurationAccess>(
         let advance = if info.takes_two_entries() { 2 } else { 1 };
         if matches!(
             info,
-            pci::BarInfo::Memory {
+            crate::BarInfo::Memory {
                 address: 0,
                 size,
                 ..
@@ -84,19 +84,19 @@ fn has_unassigned_memory_bar<C: pci::ConfigurationAccess>(
 /// touched; the call only refreshes the device command bits. If any memory BAR
 /// is unassigned and no allocation range is available, returns
 /// [`DriverError::NoMemory`].
-pub fn configure_pci_device_if_needed<C: pci::ConfigurationAccess>(
-    root: &mut pci::PciRoot<C>,
-    bdf: pci::DeviceFunction,
+pub fn configure_pci_device_if_needed<C: crate::ConfigurationAccess>(
+    root: &mut crate::PciRoot<C>,
+    bdf: crate::DeviceFunction,
 ) -> DriverResult {
     let any_unassigned_memory_bar = has_unassigned_memory_bar(root, bdf);
     if !any_unassigned_memory_bar {
         let mut no_allocator = None;
-        return pci::configure_device(root, bdf, &mut no_allocator).map_err(|err| {
+        return crate::configure_device(root, bdf, &mut no_allocator).map_err(|err| {
             warn!("failed to configure PCI device {:?}: {:?}", bdf, err);
             match err {
-                pci::PciInitError::NoMemory => DriverError::NoMemory,
-                pci::PciInitError::InvalidRange => DriverError::InvalidInput,
-                pci::PciInitError::MappingFailed => DriverError::Io,
+                crate::PciInitError::NoMemory => DriverError::NoMemory,
+                crate::PciInitError::InvalidRange => DriverError::InvalidInput,
+                crate::PciInitError::MappingFailed => DriverError::Io,
             }
         });
     }
@@ -110,12 +110,12 @@ pub fn configure_pci_device_if_needed<C: pci::ConfigurationAccess>(
         return Err(DriverError::NoMemory);
     }
 
-    pci::configure_device(root, bdf, &mut allocator).map_err(|err| {
+    crate::configure_device(root, bdf, &mut allocator).map_err(|err| {
         warn!("failed to configure PCI device {:?}: {:?}", bdf, err);
         match err {
-            pci::PciInitError::NoMemory => DriverError::NoMemory,
-            pci::PciInitError::InvalidRange => DriverError::InvalidInput,
-            pci::PciInitError::MappingFailed => DriverError::Io,
+            crate::PciInitError::NoMemory => DriverError::NoMemory,
+            crate::PciInitError::InvalidRange => DriverError::InvalidInput,
+            crate::PciInitError::MappingFailed => DriverError::Io,
         }
     })
 }

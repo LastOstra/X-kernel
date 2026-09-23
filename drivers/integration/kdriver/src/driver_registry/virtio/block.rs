@@ -6,7 +6,11 @@
 
 use alloc::{boxed::Box, collections::BTreeMap, sync::Arc};
 
-use block::{Gendisk, completion::BlockCompletionOperations};
+use block::{
+    Gendisk,
+    completion::BlockCompletionOperations,
+    dispatch::{irq as block_irq, reclaimer::BlockIoReclaimer, wait as block_completion},
+};
 use device_res::{Irq, IrqHandler, IrqOp, IrqResource, IrqTrigger};
 use driver_base::{Device, DriverError, DriverResult};
 use kdevice::{DeviceId, DeviceObject};
@@ -14,7 +18,6 @@ use ksync::{Mutex, static_lock};
 use virtio::{Transport, VirtIoBlkDev, VirtIoHal};
 
 use super::glue::VirtIoHalImpl;
-use crate::{block_completion, block_completion_dispatch::BlockIoReclaimer, block_irq};
 
 static_lock! {
     // Heterogeneous transports are erased only at task-context cleanup. IRQ and

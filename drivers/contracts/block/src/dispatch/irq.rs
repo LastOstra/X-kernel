@@ -11,7 +11,7 @@ use alloc::sync::{Arc, Weak};
 
 use device_res::{Irq, IrqEvent, IrqHandler, IrqOp, IrqResource, ResResult};
 
-use crate::block_completion_dispatch::BlockIoReclaimer;
+use super::reclaimer::BlockIoReclaimer;
 
 /// Registers one device through the host provider's shared IRQ support.
 ///
@@ -23,8 +23,7 @@ use crate::block_completion_dispatch::BlockIoReclaimer;
 /// IRQ generation before dropping the returned Irq in sleepable task context.
 /// The X-Kernel provider synchronizes in-flight IRQ callbacks during that Drop.
 /// Only afterwards may activation stop the reclaimer and destroy the transport.
-#[cfg_attr(all(not(unittest), not(feature = "virtio-blk")), expect(dead_code))]
-pub(crate) fn request_block_irq(
+pub fn request_block_irq(
     provider: &'static dyn IrqOp,
     resource: IrqResource,
     device: Weak<dyn IrqHandler>,
@@ -46,6 +45,3 @@ pub(crate) fn request_block_irq(
     )
 }
 
-#[cfg(unittest)]
-#[path = "tests/block_irq.rs"]
-mod tests;

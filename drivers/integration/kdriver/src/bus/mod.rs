@@ -14,7 +14,7 @@ pub mod backend;
 mod local_id;
 pub mod manager;
 pub mod pci_backend;
-pub mod pci_support;
+pub(crate) use pci::support as pci_support;
 pub mod platform_backend;
 
 fn irq_trigger_from_firmware(trigger: khal::firmware::devices::InterruptTrigger) -> IrqTrigger {
