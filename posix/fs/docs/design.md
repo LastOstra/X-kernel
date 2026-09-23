@@ -166,13 +166,15 @@ FileLike::read/write
 用 4 KiB 中间缓冲区在源和目标 fd 之间搬运数据。
 使用用户提供 offset 指针时，读写成功后会把新的 offset 写回用户地址。
 
-`copy_file_range` 在进入 `do_send` 之前执行 Linux `generic_copy_file_checks`
-风格的边界校验（`verify_copy_file_range`）：目录返回 `EISDIR`，非普通文件
-（pipe/socket/设备）返回 `EINVAL`，跨 superblock 返回 `EXDEV`，`flags != 0`
-返回 `EINVAL`。这使 `copy_file_range` 只作用于同文件系统的普通文件，
-和 Linux 的 `copy_file_range(2)` ABI 一致：运行时会根据这些 errno 回落到
-netpoll 注册的 `read`+`write`，同步内核不会因 pipe stdio 转发而阻塞整个
-M-thread（见 §对比文档的 Go 死锁背景）。
+`copy_file_range` runs Linux `generic_copy_file_checks`-style boundary checks
+(`verify_copy_file_range`) before entering `do_send`: a directory returns
+`EISDIR`, a non-regular file (pipe/socket/device) returns `EINVAL`, a
+cross-superblock pair returns `EXDEV`, and `flags != 0` returns `EINVAL`.
+This restricts `copy_file_range` to regular files on the same filesystem and
+matches the Linux `copy_file_range(2)` ABI: the runtime falls back to
+netpoll-registered `read`+`write` on these errnos, so the synchronous kernel
+never blocks the whole M-thread on pipe stdio forwarding (see the Go deadlock
+background in the comparison doc).
 
 ## 算法流程
 
@@ -456,24 +458,27 @@ pathname DAC。这对应 Linux `vfs_truncate()` 与 `do_ftruncate()` 的语义�
 ### 复制类 syscall 使用中间缓冲区
 
 `do_send` 使用 4 KiB 临时缓冲区实现 fd-to-fd 复制。
-实现简单并复用内核的 read/write 语义，
-代价是没有零拷贝，也没有实现 Linux `splice`/`sendfile` 的零拷贝路径。
-`sendfile`/`splice` 仍接受各自的对象类型组合（`copy_file_range` 除外），
-未声明的 semantics 位于对应 syscall 的 rustdoc。
+It is simple and reuses the kernel `read`/`write` semantics; the cost is no
+zero-copy path and no Linux `splice`/`sendfile` zero-copy support.
+`sendfile`/`splice` still accept their own object-type combinations (except
+`copy_file_range`); the undeclared semantics live in each syscall's rustdoc.
 
-### `copy_file_range` 与 Linux ABI 对齐
+### `copy_file_range` and Linux ABI alignment
 
-`copy_file_range` 只接受同 superblock 的普通文件对，并保留真实的
-`do_send` 实现用于普通文件复制。目录与非普通文件在复制前被拒绝
-（`EISDIR`/`EINVAL`），跨文件系统返回 `EXDEV`，与 Linux
-`generic_copy_file_checks` 的边界一致；`len == 0` 返回 `0` 而不是错误。
-同文件带偏移的重叠复制与 Linux 一样允许。
+`copy_file_range` accepts only a pair of regular files on the same
+superblock and keeps the real `do_send` implementation for regular-file
+copying. Directories and non-regular files are rejected before copying
+(`EISDIR`/`EINVAL`), and a cross-filesystem pair returns `EXDEV`, matching
+the Linux `generic_copy_file_checks` boundary; `len == 0` returns `0` rather
+than an error. Same-file overlapping copies with offsets stay allowed, as in
+Linux.
 
-拒绝 pipe 转发是同步内核的取舍：Go 运行时的 `copy_file_range` 探测对
-`EINVAL`/`EXDEV`/`EOPNOTSUPP`/`ENOSYS` 都会回落到 netpoll 注册的
-`read`+`write`（不会整体阻塞线程），因此不需要把该 syscall 恒置为
-`ENOSYS` 来解除 runc stdio 死锁——真实实现保留，并由类型边界把阻塞风险
-关在同步模型之外。
+Rejecting pipe forwarding is a synchronous-kernel trade-off: the Go runtime's
+`copy_file_range` probe falls back to netpoll-registered `read`+`write` on
+`EINVAL`/`EXDEV`/`EOPNOTSUPP`/`ENOSYS` (without blocking the thread), so the
+syscall does not need to be pinned to `ENOSYS` to clear the runc stdio
+deadlock -- the real implementation stays, and the type boundary keeps the
+blocking risk outside the synchronous model.
 
 ## Drop / 资源释放
 
@@ -491,9 +496,11 @@ pathname DAC。这对应 Linux `vfs_truncate()` 与 `do_ftruncate()` 的语义�
 1. 凭据 DAC 尚无 capability、LSM、ACL、user namespace ID 映射或 idmapped mount。
 2. FAT 等不能表达 Unix UID/GID 的后端无法完整持久化创建者身份。
 3. `fcntl` 文件锁和 `flock` 目前是兼容占位，不提供真实互斥。
-4. `copy_file_range` 仅支持同 superblock 的普通文件对并保留中间缓冲区复制；
-   pipe/socket/设备返回 `EINVAL`、目录返回 `EISDIR`、跨文件系统返回 `EXDEV`。
-   没有 Linux `splice` 风格的零拷贝路径。
+4. `copy_file_range` supports only a pair of regular files on the same
+   superblock and still uses the intermediate-buffer copy; pipes/sockets/
+   devices return `EINVAL`, directories return `EISDIR`, and a
+   cross-filesystem pair returns `EXDEV`. There is no Linux `splice`-style
+   zero-copy path.
 5. `mount` 尚不支持 move、recursive bind、shared/slave/unbindable propagation，以及
    只读策略之外的文件系统专用
    reconfigure。普通新挂载已转交一页 opaque mount data，但具体文本或二进制格式及选项仍由

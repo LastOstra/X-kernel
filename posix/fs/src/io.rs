@@ -718,6 +718,22 @@ fn verify_copy_file_range(in_file: &VfsFile, out_file: &VfsFile) -> KResult<()> 
 /// regular files on the same filesystem (`flags == 0`), otherwise the call
 /// fails without touching the offsets, so a blocking source can never stall a
 /// synchronous thread and force a user-space fallback.
+///
+/// # Errors
+///
+/// - [`EINVAL`]: `flags` is non-zero, or either descriptor is not a regular
+///   file;
+/// - [`EISDIR`]: either descriptor names a directory;
+/// - [`EXDEV`]: the two files do not share a superblock;
+/// - [`EBADF`]: a descriptor number is not open in the current process;
+/// - errors raised by the underlying file objects while `do_send` reads from
+///   the source or writes to the destination (for example `EAGAIN` for a
+///   non-blocking source, or `EFAULT` when a user offset cannot be copied).
+///
+/// [`EINVAL`]: LinuxError::EINVAL
+/// [`EISDIR`]: LinuxError::EISDIR
+/// [`EXDEV`]: LinuxError::EXDEV
+/// [`EBADF`]: LinuxError::EBADF
 pub fn sys_copy_file_range(
     fd_in: c_int,
     off_in: UserPtr<u64>,

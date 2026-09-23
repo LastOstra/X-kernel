@@ -60,11 +60,13 @@ file 的所有权关系。
    `NONBLOCK`，自行派生只读端与只写端 access mode。
 3. 创建 `PipeObject`，初始 `files=2`、`readers=1`、`writers=1`。
 4. 用 `get_next_ino()` 创建唯一 FIFO-mode inode；owner 来自传入 credential 的 fsuid/fsgid，
-   inode private data 保存同一个 `PipeObject`。inode 使用 `metadata_only_inode_operations()`：
-   该表把经 `Path::chown/chmod/set_times` 授权后的 `MetadataUpdate` 原样放行，由 resident
-   inode 发布，因此 `fchownat(fd, NULL, ..., AT_EMPTY_PATH)`、`fchmod` 和 `utimensat`
-   对匿名 pipe fd 与普通文件一样可用（对应 Linux 匿名特殊 inode 使用
-   `simple_*_inode_operations`）。
+   inode private data 保存同一个 `PipeObject`。
+   The inode installs `metadata_only_inode_operations()`, a table that lets a
+   `MetadataUpdate` already authorized through `Path::chown/chmod/set_times`
+   pass through unchanged and be published by the resident inode, so
+   `fchownat(fd, NULL, ..., AT_EMPTY_PATH)`, `fchmod` and `utimensat` work on
+   anonymous pipe fds just like on regular files (the counterpart of Linux
+   anonymous special inodes using `simple_*_inode_operations`).
 5. 在 pipefs hidden mount 上创建 write file，再 clone read file；两个 file private data
    保存同一个 pipe object，并使用共享匿名-pipe file operation table。
 6. dentry 自动继承 pipefs 默认 table，路径显示为 `pipe:[inode-number]`。
@@ -82,8 +84,9 @@ inode 或 `PipeObject`。同一 pipe 的 buffer、reader/writer 和 wait queue �
 - inode private 与 file private 保存同一个 `Arc<PipeObject>`；这是 Linux `inode->i_pipe`
   与 `file->private_data` 指向同一对象的所有权表达，不是两份 pipe state。
 - pipe/FIFO 数据通路仍由 KVFS 共用，避免为匿名 pipe 和 pathname FIFO 复制算法。
-- pipe 的 inode metadata（owner/mode/times）只存在于 resident `VfsInode`，没有后端持久化；
-  `metadata_only_inode_operations()` 让 fd 元数据 syscall 仍能到达这些属性。
+- A pipe inode's metadata (owner/mode/times) lives only in the resident
+  `VfsInode` with no backend persistence; `metadata_only_inode_operations()`
+  still lets fd metadata syscalls reach those attributes.
 
 ## Drop / 资源释放
 
