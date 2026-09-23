@@ -88,8 +88,7 @@ fn update_state<R>(
 }
 
 /// Installs the Block softirq handler before devices can request completion
-/// processing. Idempotent: both composition roots (legacy kdriver and
-/// driver-compose) initialize it during the migration.
+/// processing. Idempotent: driver-compose initializes it at boot.
 pub fn init() {
     static INIT: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
     if INIT.swap(true, core::sync::atomic::Ordering::AcqRel) {
