@@ -44,4 +44,3 @@ pub fn request_block_irq(
         }),
     )
 }
-

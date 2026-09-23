@@ -15,7 +15,8 @@ use lazyinit::LazyInit;
 /// may take their own locks). BAR assignment only happens during driver
 /// probe / bus enumeration in process context, so a [`SpinNoPreempt`] is
 /// sufficient to serialise access to the shared allocation cursor.
-static PCI_BAR_ALLOCATOR: LazyInit<SpinNoPreempt<Option<crate::PciRangeAllocator>>> = LazyInit::new();
+static PCI_BAR_ALLOCATOR: LazyInit<SpinNoPreempt<Option<crate::PciRangeAllocator>>> =
+    LazyInit::new();
 
 fn pci_bar_allocator() -> SpinNoPreemptGuard<'static, Option<crate::PciRangeAllocator>> {
     PCI_BAR_ALLOCATOR.call_once(|| {
