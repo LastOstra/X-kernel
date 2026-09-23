@@ -119,11 +119,6 @@ impl PendingInvalidations {
     fn remove(&mut self, id: PendingInvalidateId) -> bool {
         self.entries.remove(&id).is_some()
     }
-
-    fn requeue_back(&mut self, id: PendingInvalidateId, request: ObjectInvalidateRequest) {
-        self.order.push_back(id);
-        self.entries.insert(id, request);
-    }
 }
 
 #[derive(Default)]
@@ -138,10 +133,6 @@ impl InvalidateSink {
 
     fn pop_front(&self) -> Option<(PendingInvalidateId, ObjectInvalidateRequest)> {
         self.queue.lock().pop_front()
-    }
-
-    fn requeue_back(&self, id: PendingInvalidateId, request: ObjectInvalidateRequest) {
-        self.queue.lock().requeue_back(id, request);
     }
 
     fn remove(&self, id: PendingInvalidateId) -> bool {
@@ -186,7 +177,13 @@ impl InvalidateHandle {
                 Ok(true)
             }
             Ok(false) => Ok(false),
-            Err(err) => Err(err),
+            // A request that failed one application attempt fails every
+            // later retry identically; remove it instead of leaving a dead
+            // entry cycling through the drain queue.
+            Err(err) => {
+                let _ = sink.remove(id);
+                Err(err)
+            }
         }
     }
 }
@@ -366,14 +363,19 @@ impl MmSpace {
             .collect_overlapping(range)
             .into_iter()
             .filter_map(|vma| {
+                let page_size = vma.backing().page_size();
+                // The zap walks whole pages of the VMA's backing page size,
+                // so an unaligned overlap end extends to the end of its
+                // page. The VMA end is page-granular, so the extension never
+                // leaves the VMA.
                 let overlap = VirtAddrRange::new(
                     VirtAddr::from_usize(hit.vma_start() as usize).max(vma.start()),
-                    range.end.min(vma.end()),
+                    range.end.min(vma.end()).align_up(page_size as usize),
                 );
                 if overlap.is_empty() || !self.overlap_matches_invalidate(&vma, overlap, request) {
                     return None;
                 }
-                Some((overlap, vma.backing().page_size()))
+                Some((overlap, page_size))
             })
             .collect::<Vec<_>>();
 
@@ -381,16 +383,17 @@ impl MmSpace {
     }
 
     fn drain_pending_invalidations(&mut self) {
-        while let Some((id, request)) = self.invalidate_sink.pop_front() {
+        while let Some((_id, request)) = self.invalidate_sink.pop_front() {
             if let Err(err) = self.apply_invalidate_request(&request) {
+                // A request that failed one application attempt fails every
+                // later retry identically; dropping it beats requeueing,
+                // which cycles the bad entry forever and starves the rest.
                 warn!(
-                    "Failed to apply invalidate request view={} at 0x{:x} (len={}): {err}",
+                    "Dropping invalidate request view={} at 0x{:x} (len={}): {err}",
                     request.hit().view().id().raw(),
                     request.hit().vma_start(),
                     request.hit().vma_len()
                 );
-                self.invalidate_sink.requeue_back(id, request);
-                break;
             }
         }
     }
@@ -1807,6 +1810,66 @@ mod tests {
         assert_eq!(remaining_id, first);
         assert_eq!(remaining_req, req);
         assert!(sink.pop_front().is_none());
+    }
+
+    #[def_test]
+    fn unaligned_invalidate_end_rounds_up_and_zaps_whole_pages() {
+        let start = VirtAddr::from_usize(0x4000);
+        let flags = MappingFlags::READ | MappingFlags::WRITE;
+        let mut aspace =
+            MmSpace::new_empty_user(start, PAGE_SIZE_4K * 4).expect("allocate test address space");
+        let backend = VmRuntimeRef::new_anon_shared(start, PAGE_SIZE_4K * 3, PageSize::Size4K)
+            .expect("shared backend allocation should succeed");
+        aspace
+            .map(start, PAGE_SIZE_4K * 3, flags, false, backend)
+            .expect("map shared region");
+        for page in 0..3 {
+            assert!(
+                aspace
+                    .handle_page_fault(start + page * PAGE_SIZE_4K, PageFaultFlags::WRITE)
+                    .is_resolved(),
+                "page {page} must fault in"
+            );
+        }
+        let object = aspace
+            .vmas
+            .collect_overlapping(VirtAddrRange::from_start_size(start, PAGE_SIZE_4K))
+            .into_iter()
+            .find_map(|vma| match vma.backing().kind() {
+                VmBackingKind::AnonymousShared { object } => Some(object),
+                _ => None,
+            })
+            .expect("mapped shared backing object");
+
+        // A byte-exact hit ending mid-page in the third mapped page: the zap
+        // must round the end up to the page boundary and clear the whole
+        // touched page instead of failing the request.
+        let view = MappingView::new(
+            MappingViewId::from_raw(1),
+            1,
+            MappingViewRange {
+                vma_start: start.as_usize() as u64,
+                vma_len: PAGE_SIZE_4K * 3,
+                object_start: 0,
+                object_len: PAGE_SIZE_4K * 3,
+            },
+            MappingViewKind::Shared,
+        );
+        let hit = ObjectViewHit::new(view, 0, PAGE_SIZE_4K * 2 + PAGE_SIZE_4K / 2);
+        aspace
+            .submit_invalidate_locked(ObjectInvalidateRequest::new(object, hit))
+            .expect("unaligned-end invalidation rounds the end up instead of failing");
+
+        for page in 0..3 {
+            assert!(
+                aspace
+                    .pgtbl
+                    .modify()
+                    .query(start + page * PAGE_SIZE_4K)
+                    .is_err(),
+                "page {page} must be zapped"
+            );
+        }
     }
 
     #[def_test]
