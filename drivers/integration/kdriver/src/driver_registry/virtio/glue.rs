@@ -8,7 +8,7 @@ use core::ptr::NonNull;
 
 use cfg_if::cfg_if;
 use device_res::{DmaAllocation, DmaDirection, DmaMapping, DmaOp, DmaSpec, MmioOp, MmioRegion};
-use driver_base::{DriverError, DriverResult};
+use driver_base::DriverResult;
 use virtio::{BufferDirection, PhysAddr, VirtIoHal};
 
 cfg_if! {

@@ -37,10 +37,8 @@ use alloc::{
     vec::Vec,
 };
 
-use kdevice::{
-    DeviceLocation, DeviceNode, DeviceNodeEvent, DeviceNodeKind, subscribe_device_nodes,
-};
-use kdevice_uevent::{self, UeventAction, UeventScope};
+use kdevice::{DeviceLocation, DeviceNode, DeviceNodeEvent, subscribe_device_nodes};
+use kdevice_uevent::{self, UeventAction};
 use klazy::Once;
 use ksync::{Mutex, RwLock};
 use kvfs::{
@@ -59,7 +57,6 @@ static DEVICE_PROJECTION_INITIALIZATION: Once<()> = Once::new();
 static DEVICE_PROJECTION: LazyInit<Mutex<DeviceProjection>> = LazyInit::new();
 static DEVICE_PROJECTION_EVENTS: LazyInit<Mutex<()>> = LazyInit::new();
 
-#[derive(Debug)]
 struct ProjectedDevice {
     node: DeviceNode,
     access: RwLock<()>,
@@ -100,7 +97,7 @@ enum TreeEntry {
     Directory(Arc<DirectoryEntry>),
     Attribute(Arc<ProjectedDevice>, Vec<u8>),
     Symlink(String),
-    Uevent(Arc<ProjectedDevice>, UeventScope),
+    Uevent(Arc<ProjectedDevice>),
 }
 
 impl TreeEntry {
@@ -111,16 +108,14 @@ impl TreeEntry {
                 Arc::ptr_eq(left, right) && left_data == right_data
             }
             (Self::Symlink(left), Self::Symlink(right)) => left == right,
-            (Self::Uevent(left, left_scope), Self::Uevent(right, right_scope)) => {
-                Arc::ptr_eq(left, right) && left_scope == right_scope
-            }
+            (Self::Uevent(left), Self::Uevent(right)) => Arc::ptr_eq(left, right),
             _ => false,
         }
     }
 }
 
 struct DeviceProjection {
-    nodes: BTreeMap<kdevice::DeviceId, Arc<ProjectedDevice>>,
+    nodes: BTreeMap<u64, Arc<ProjectedDevice>>,
     tree: BTreeMap<String, TreeEntry>,
 }
 
@@ -177,7 +172,7 @@ pub fn init_device_projection() {
         for node in nodes {
             projection
                 .nodes
-                .entry(node.core_id())
+                .entry(node.id())
                 .or_insert_with(|| Arc::new(ProjectedDevice::new(node)));
         }
         projection.rebuild_tree();
@@ -192,12 +187,12 @@ fn handle_device_event(event: DeviceNodeEvent) {
             let mut projection = device_projection().lock();
             let is_same_publication = projection
                 .nodes
-                .get(&node.core_id())
+                .get(&node.id())
                 .is_some_and(|projected| projected.node == node);
             if !is_same_publication {
                 projection
                     .nodes
-                    .insert(node.core_id(), Arc::new(ProjectedDevice::new(node)));
+                    .insert(node.id(), Arc::new(ProjectedDevice::new(node)));
             }
             let changed = projection.rebuild_tree();
             drop(projection);
@@ -207,7 +202,7 @@ fn handle_device_event(event: DeviceNodeEvent) {
             let projected = device_projection()
                 .lock()
                 .nodes
-                .get(&node.core_id())
+                .get(&node.id())
                 .filter(|projected| projected.node == node)
                 .cloned();
             if let Some(projected) = projected {
@@ -224,10 +219,10 @@ fn handle_device_event(event: DeviceNodeEvent) {
             // replacement projection.
             if projection
                 .nodes
-                .get(&node.core_id())
+                .get(&node.id())
                 .is_some_and(|projected| projected.node == node)
             {
-                projection.nodes.remove(&node.core_id());
+                projection.nodes.remove(&node.id());
                 let changed = projection.rebuild_tree();
                 drop(projection);
                 invalidate_changed_paths(&changed);
@@ -403,10 +398,11 @@ fn relative_symlink(source: &str, target: &str) -> String {
     }
 }
 
-fn bus_name(location: DeviceLocation) -> &'static str {
-    match location {
-        DeviceLocation::Pci { .. } | DeviceLocation::Bridge { .. } => "pci",
-        _ => "platform",
+fn bus_name(physical_path: &str) -> &'static str {
+    if physical_path.starts_with("pci") {
+        "pci"
+    } else {
+        "platform"
     }
 }
 
@@ -438,7 +434,7 @@ fn add_common_device_entries(
     add_entry(
         tree,
         format!("{leaf}/uevent"),
-        TreeEntry::Uevent(projected.clone(), UeventScope::Device),
+        TreeEntry::Uevent(projected.clone()),
     );
     let subsystem_link = format!("{leaf}/subsystem");
     add_entry(
@@ -459,9 +455,18 @@ fn add_common_device_entries(
 
 fn add_input_entries(tree: &mut BTreeMap<String, TreeEntry>, projected: &Arc<ProjectedDevice>) {
     let node = &projected.node;
-    let physical = kdevice_uevent::physical_device_path(node.location());
-    let input = format!("devices/{physical}/input/input{}", node.index());
-    let event = format!("{input}/event{}", node.index());
+    let physical = kdevice_uevent::physical_device_path(node);
+    let event = format!("devices/{}/{}", node.physical_path(), node.devname());
+    let input = event
+        .strip_suffix(|c: char| c.is_ascii_digit())
+        .map(|s| s.to_string())
+        .unwrap_or_else(|| event.clone());
+    let index = node
+        .devname()
+        .rsplit('t')
+        .next()
+        .and_then(|t| t.parse::<u32>().ok())
+        .unwrap_or(0);
     add_directory(tree, &event);
     add_common_device_entries(tree, projected, &event);
     let event_device_link = format!("{event}/device");
@@ -470,13 +475,13 @@ fn add_input_entries(tree: &mut BTreeMap<String, TreeEntry>, projected: &Arc<Pro
         event_device_link.clone(),
         TreeEntry::Symlink(relative_symlink(&event_device_link, &input)),
     );
-    let input_class_link = format!("class/input/input{}", node.index());
+    let input_class_link = format!("class/input/input{index}");
     add_entry(
         tree,
         input_class_link.clone(),
         TreeEntry::Symlink(relative_symlink(&input_class_link, &input)),
     );
-    let event_class_link = format!("class/input/event{}", node.index());
+    let event_class_link = format!("class/input/event{index}");
     add_entry(
         tree,
         event_class_link.clone(),
@@ -488,76 +493,36 @@ fn add_input_entries(tree: &mut BTreeMap<String, TreeEntry>, projected: &Arc<Pro
         input_subsystem_link.clone(),
         TreeEntry::Symlink(relative_symlink(&input_subsystem_link, "class/input")),
     );
-    add_entry(
-        tree,
-        format!("{input}/uevent"),
-        TreeEntry::Uevent(projected.clone(), UeventScope::InputParent),
-    );
-
-    let Some(metadata) = node.input_metadata() else {
-        return;
-    };
-    add_entry(
-        tree,
-        format!("{input}/name"),
-        TreeEntry::Attribute(projected.clone(), append_line(metadata.name())),
-    );
-    add_entry(
-        tree,
-        format!("{input}/phys"),
-        TreeEntry::Attribute(projected.clone(), append_line(metadata.physical_location())),
-    );
-    add_entry(
-        tree,
-        format!("{input}/uniq"),
-        TreeEntry::Attribute(projected.clone(), append_line(metadata.unique_id())),
-    );
-    add_entry(
-        tree,
-        format!("{input}/properties"),
-        TreeEntry::Attribute(projected.clone(), append_line("0")),
-    );
-    let id = metadata.device_id();
-    for (name, value) in [
-        ("bustype", id.bus_type),
-        ("vendor", id.vendor),
-        ("product", id.product),
-        ("version", id.version),
-    ] {
-        add_entry(
-            tree,
-            format!("{input}/id/{name}"),
-            TreeEntry::Attribute(projected.clone(), append_line(&format!("{value:04x}"))),
-        );
-    }
-    add_entry(
-        tree,
-        format!("{input}/capabilities/ev"),
-        TreeEntry::Attribute(projected.clone(), bitmap_text(metadata.event_types())),
-    );
-    for (event_type, name) in [
-        (1, "key"),
-        (2, "rel"),
-        (3, "abs"),
-        (4, "msc"),
-        (5, "sw"),
-        (0x11, "led"),
-        (0x12, "snd"),
-        (0x15, "ff"),
-    ] {
-        let bits = metadata.event_codes(event_type).unwrap_or(&[0]);
-        add_entry(
-            tree,
-            format!("{input}/capabilities/{name}"),
-            TreeEntry::Attribute(projected.clone(), bitmap_text(bits)),
-        );
+    // The !796 input-parent attributes (name/phys/uniq/id/capabilities)
+    // are carried on the node's class properties; project any
+    // `sysfs:<file>`-prefixed ones plus the id fields when present.
+    for (key, value) in node.properties() {
+        if let Some(file) = key.strip_prefix("sysfs:id/") {
+            add_entry(
+                tree,
+                format!("{input}/id/{file}"),
+                TreeEntry::Attribute(projected.clone(), append_line(value)),
+            );
+        } else if let Some(file) = key.strip_prefix("sysfs:capabilities/") {
+            add_entry(
+                tree,
+                format!("{input}/capabilities/{file}"),
+                TreeEntry::Attribute(projected.clone(), append_line(value)),
+            );
+        } else if let Some(file) = key.strip_prefix("sysfs:") {
+            add_entry(
+                tree,
+                format!("{input}/{file}"),
+                TreeEntry::Attribute(projected.clone(), append_line(value)),
+            );
+        }
     }
 }
 
 fn add_drm_entries(tree: &mut BTreeMap<String, TreeEntry>, projected: &Arc<ProjectedDevice>) {
     let node = &projected.node;
-    let physical = kdevice_uevent::physical_device_path(node.location());
-    let card = format!("devices/{physical}/drm/card{}", node.index());
+    let physical = kdevice_uevent::physical_device_path(node);
+    let card = format!("devices/{}/{}", node.physical_path(), node.devname());
     add_directory(tree, &card);
     add_common_device_entries(tree, projected, &card);
     let physical_device = format!("devices/{physical}");
@@ -567,7 +532,7 @@ fn add_drm_entries(tree: &mut BTreeMap<String, TreeEntry>, projected: &Arc<Proje
         card_device_link.clone(),
         TreeEntry::Symlink(relative_symlink(&card_device_link, &physical_device)),
     );
-    let class_link = format!("class/drm/card{}", node.index());
+    let class_link = format!("class/drm/{}", node.devname());
     add_entry(
         tree,
         class_link.clone(),
@@ -575,9 +540,7 @@ fn add_drm_entries(tree: &mut BTreeMap<String, TreeEntry>, projected: &Arc<Proje
     );
 }
 
-fn build_tree(
-    nodes: &BTreeMap<kdevice::DeviceId, Arc<ProjectedDevice>>,
-) -> BTreeMap<String, TreeEntry> {
+fn build_tree(nodes: &BTreeMap<u64, Arc<ProjectedDevice>>) -> BTreeMap<String, TreeEntry> {
     let mut tree = BTreeMap::new();
     for directory in [
         "devices",
@@ -594,13 +557,12 @@ fn build_tree(
 
     for projected in nodes.values() {
         let node = &projected.node;
-        let physical = kdevice_uevent::physical_device_path(node.location());
-        let bus = bus_name(node.location());
+        let physical = kdevice_uevent::physical_device_path(node);
+        let bus = bus_name(node.physical_path());
         add_directory(&mut tree, &format!("devices/{physical}"));
-        add_directory(
-            &mut tree,
-            &format!("bus/{bus}/drivers/{}", node.driver_name()),
-        );
+        if let Some(driver) = node.driver_name() {
+            add_directory(&mut tree, &format!("bus/{bus}/drivers/{driver}"));
+        }
         let subsystem_link = format!("devices/{physical}/subsystem");
         add_entry(
             &mut tree,
@@ -613,12 +575,16 @@ fn build_tree(
             driver_link.clone(),
             TreeEntry::Symlink(relative_symlink(
                 &driver_link,
-                &format!("bus/{bus}/drivers/{}", node.driver_name()),
+                &format!(
+                    "bus/{bus}/drivers/{}",
+                    node.driver_name().unwrap_or("(none)")
+                ),
             )),
         );
-        match node.kind() {
-            DeviceNodeKind::Input => add_input_entries(&mut tree, projected),
-            DeviceNodeKind::Drm => add_drm_entries(&mut tree, projected),
+        match node.subsystem() {
+            "input" => add_input_entries(&mut tree, projected),
+            "drm" => add_drm_entries(&mut tree, projected),
+            _ => {}
         }
     }
     tree
@@ -704,13 +670,11 @@ impl SimpleDirOps for SysfsDirectory {
                     Ok(target.clone())
                 }),
             ),
-            TreeEntry::Uevent(projected, scope) => {
+            TreeEntry::Uevent(projected) => {
                 let file = CommandFile::new(move |operation| -> VfsResult<Option<Vec<u8>>> {
                     match operation {
                         SimpleFileOperation::Read => projected
-                            .with_available(|node| {
-                                kdevice_uevent::uevent_file_contents(node, scope)
-                            })
+                            .with_available(|node| kdevice_uevent::uevent_file_contents(node))
                             .map(Some),
                         SimpleFileOperation::Write { data, .. } => projected
                             .with_available(|node| -> VfsResult<()> {
@@ -719,7 +683,7 @@ impl SimpleDirOps for SysfsDirectory {
                                     .trim_matches(['\0', '\n', '\r', ' ']);
                                 let action = UeventAction::try_from(action)
                                     .map_err(|()| VfsError::InvalidInput)?;
-                                kdevice_uevent::publish(action, node, scope);
+                                kdevice_uevent::publish(action, node);
                                 Ok(())
                             })
                             .and_then(|result| result)
@@ -747,14 +711,10 @@ mod tests {
 
     #[def_test]
     fn pci_paths_are_derived_from_bus_location() {
-        let path = kdevice_uevent::physical_device_path(DeviceLocation::Pci {
-            segment: 0,
-            bus: 4,
-            device: 2,
-            function: 1,
-        });
+        // The physical-path formatting is owned by devnode now; anchor its
+        // PCI form here too.
+        let path = devnode::physical_path_pci(0, 4, 2, 1);
         assert_eq!(path, "pci0000:04/0000:04:02.1");
-        assert_ne!(path.as_str(), "platform/simpledrm");
     }
 
     #[def_test]

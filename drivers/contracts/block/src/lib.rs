@@ -185,6 +185,8 @@ pub struct Gendisk {
     is_inherently_read_only: bool,
     state: AtomicUsize,
     operations: Box<dyn BlockDeviceOperations + Send + Sync>,
+    devnode_parent_path: Option<String>,
+    devnode_modalias: Option<String>,
 }
 
 impl Gendisk {
@@ -223,6 +225,8 @@ impl Gendisk {
             is_inherently_read_only,
             state: AtomicUsize::new(0),
             operations,
+            devnode_parent_path: None,
+            devnode_modalias: None,
         })
     }
 
@@ -244,6 +248,25 @@ impl Gendisk {
     /// Returns the user-visible disk name (`disk_name`).
     pub fn name(&self) -> &str {
         &self.name
+    }
+
+    pub fn devnode_parent_path(&self) -> Option<&str> {
+        self.devnode_parent_path.as_deref()
+    }
+
+    pub fn devnode_modalias(&self) -> Option<&String> {
+        self.devnode_modalias.as_ref()
+    }
+
+    /// Attach the devtmpfs/sysfs projection context: the parent device's
+    /// physical path and the `MODALIAS` derived from the driver's id-table
+    /// match. Publishing the disk then projects `/dev/<name>` and the uevent.
+    ///
+    /// Builder-style: call before the disk is shared (`Arc::new`).
+    pub fn with_devnode_context(mut self, parent_path: &str, modalias: Option<String>) -> Self {
+        self.devnode_parent_path = Some(String::from(parent_path));
+        self.devnode_modalias = modalias;
+        self
     }
 }
 
@@ -628,6 +651,22 @@ pub fn add_disk(disk: Arc<Gendisk>) -> DriverResult<Arc<BlockDevice>> {
         return Err(DriverError::AlreadyExists);
     }
     devices.insert(device_number, part0.clone());
+    drop(devices);
+
+    // Project the disk into devtmpfs/sysfs/uevent (block subsystem).
+    // Node id: the dev_t itself — unique per disk and stable.
+    if let Some(parent_path) = disk.devnode_parent_path() {
+        devnode::publish(
+            device_number.0,
+            "block",
+            String::from(disk.name()),
+            device_number,
+            parent_path,
+            disk.devnode_modalias().cloned(),
+            Vec::new(),
+            None,
+        );
+    }
     Ok(part0)
 }
 
@@ -636,6 +675,8 @@ pub fn del_gendisk(device_number: DeviceNumber) -> Option<Arc<Gendisk>> {
     let mut devices = BLOCK_DEVICES.lock();
     let disk = devices.get(&device_number)?.disk().clone();
     devices.retain(|_, device| !Arc::ptr_eq(device.disk(), &disk));
+    drop(devices);
+    devnode::withdraw(device_number.0);
     Some(disk)
 }
 
