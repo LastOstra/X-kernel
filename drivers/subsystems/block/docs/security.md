@@ -41,7 +41,7 @@ format validation belongs to the filesystem consuming the device.
 
 ## Unsafe
 
-`drivers/contracts/block/src/lib.rs` contains no `unsafe` blocks. The
+`drivers/subsystems/block/src/lib.rs` contains no `unsafe` blocks. The
 MMIO/DMA safety boundaries of concrete hardware backends are owned by
 each backend's own documentation.
 

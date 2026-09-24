@@ -62,7 +62,7 @@ arch/kirq/src/
 trap adapters remain in `khal::irq`; x86 APIC MSI vector allocation is an
 irqchip/backend detail reached through `kirq::MsiBackendIf`, not through
 `khal`. `IPI_IRQ` stays at Kconfig call sites such as `kipi`, not in `kirq`.
-Driver devres integration is owned by `kdriver::resource`, which translates
+Driver devres integration is owned by `driver-runtime`, which translates
 `device_res` IRQ resources into `kirq` descriptors and handlers.
 
 ## 架构
@@ -260,7 +260,7 @@ domain、affinity 和 flags，但不会丢掉已经确认的 metadata。hwirq、
 single-action API：它只允许空 line 上安装一个非 shared action，第二次 regular
 registration 继续返回 `false` 并记录 warning。`register_shared()` /
 `try_register_shared()` 会安装带 `IrqActionToken` 的 shared action；同一 line 上的
-shared action 由 `kirq` 在 dispatch 中统一 fanout，`kdriver::resource` 只保存
+shared action 由 `kirq` 在 dispatch 中统一 fanout，`driver-runtime` 只保存
 devres token 与 `IrqActionToken` 的适配关系。shared action 当前只支持默认
 auto-enable 路径，不暴露 disabled shared registration API。后续 shared action
 注册如果补齐了更具体的 descriptor metadata，`kirq` 会在不改变当前 enable/depth
@@ -321,20 +321,20 @@ future-only thread slot 的 action 在当前非线程化 core 中不可 dispatch
 - 同一 `virq` 不能同时作为两条不同 `(domain, hwirq)` mapping 的目标；显式 `virq`
   插入 mapping 前必须检查反向一致性。
 
-`kdriver::resource` 是 devres IRQ vocabulary 到 `kirq` 的边界 adapter。无
+`driver-runtime` 是 devres IRQ vocabulary 到 `kirq` 的边界 adapter。无
 `hwirq/domain/controller` metadata 的 `IrqResource` 必须转换成
 `IrqSpec::PlainVirq`；带硬件 routing metadata 的 resource 才转换成
 `IrqSpec::Desc`。这样 device resource 的 plain IRQ handle 不会误入 descriptor
 merge/mapping 分支。
 
 devres IRQ request 通过 `kirq::try_register_shared()` 安装 shared action，并把返回的
-`IrqActionToken` 包装成 `device_res::IrqHandlerToken`。release 时，`kdriver` 使用
+`IrqActionToken` 包装成 `device_res::IrqHandlerToken`。release 时，`driver-runtime` 使用
 `kirq::free_irq_action()` 删除单个 action；只有最后一个 action 离开时，
 `kirq` 才 mask line、等待 `in_flight` 归零并清理 descriptor。这样 shared IRQ 的
 fanout、teardown 和后续 threaded/oneshot 扩展点都集中在 IRQ core，而不是隐藏在
 devres adapter 的本地聚合表中。handler return 的 `IrqEvent` sources 由 `kirq`
 在同一 line 的 fanout 完成后合并，并由 `kirq` 自己的 waiter notification 模块统一
-唤醒 line/source waiter。`kdriver` 不再参与 IRQ wake bridge；它只负责 devres IRQ
+唤醒 line/source waiter。`driver-runtime` 不参与 IRQ wake bridge；它只负责 devres IRQ
 resource 到 `kirq` action 生命周期的适配。
 
 ### MSI/MSI-X
@@ -387,7 +387,7 @@ kirq action fanout
       └── matching source PollSet wake
 ```
 
-`kirq` 不再提供旧的 line-level wake subscription API，也不再通过 `kdriver` 安装
+`kirq` 不再提供旧的 line-level wake subscription API，也不再通过 `driver-runtime` 安装
 fanout-complete hook。当前 poll/future IRQ wake 的生产路径由 `kirq::notify`
 直接持有 waiter table：任务上下文注册 line/source waiter，hardirq fanout 完成后
 `kirq` 在锁内 clone 匹配的 `PollSet`，释放锁后先 wake line waiter，再按 source
@@ -416,7 +416,7 @@ raise `NET_RX_SOFTIRQ`；协议栈在 softirq/NAPI poll 中消费 RX ring、提�
 
 因此后续替代方向是：
 
-- `kdriver::resource` / devres 只管理 IRQ resource lifetime，把 handler/action 接入
+- `driver-runtime` / devres 只管理 IRQ resource lifetime，把 handler/action 接入
   `kirq`，不注册上层 async waiter；
 - 网卡驱动通过网络子系统注册 NAPI-like poller 或 RX bottom-half 对象；IRQ handler
   在 hardirq 中只调度该 bottom half，不直接唤醒协议栈任务；
@@ -892,7 +892,7 @@ softirq、workerqueue 和 threaded IRQ 扩展持续依赖 HAL trap-entry 细节�
 ### 为什么 devres 只适配到 `kirq`
 
 `device_res` 是驱动框架的 OS-neutral resource model。它描述驱动需要的 IRQ 资源，
-但不拥有内核中断处理语义。x-kernel 的 devres provider 位于 `kdriver::resource`，
+但不拥有内核中断处理语义。x-kernel 的 devres provider 位于 `driver-runtime`，
 负责把 `device_res` 的 trigger/controller/domain/event/handler 转换为 `kirq`
 类型。这样驱动框架获得内核 IRQ 能力，同时 `kirq` 不反向依赖驱动框架。
 
@@ -908,7 +908,7 @@ softirq 需要再分发多个 consumer，应由 softirq subsystem 显式维护 d
 `irq_notify` 的剩余职责曾经只是把旧的 `register_irq_waker()` /
 `register_source_waker()` 转发到 `kirq`，没有独立状态或 owner。IRQ waiter table 和
 fanout-complete wake dispatch 的 owner 是 `kirq`，上层内核子系统直接依赖 `kirq`；
-`kdriver` 和 devres 不承载 poll/future IRQ wake bridge。
+`driver-runtime` 和 devres 不承载 poll/future IRQ wake bridge。
 后续 Linux-style softirq 和 IRQ thread 应由 `kirq` 提供；通用 sleepable workerqueue
 由 `kwork` 提供；poll/waitqueue 等待者注册则由通用 async/wait notification 层
 承接。

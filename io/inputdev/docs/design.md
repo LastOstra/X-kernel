@@ -16,7 +16,7 @@ deduplicates by driver-core id, and removes handles on device removal.
 ## Non-responsibilities
 
 `inputdev` does not detect hardware, bind drivers, or define input-device
-identity; `kdevice`, `kclass`, and input drivers own those tasks. It does not
+identity; `devnode`, `kclass`, and input drivers own those tasks. It does not
 read input events, implement evdev operations, or provide blocking waits.
 Userspace device-node creation, numbering, file operations, and hot-remove
 behavior belong to devfs and its `EventDev` adapter.
@@ -32,7 +32,7 @@ INPUT_DEVICES: Mutex<Vec<ClassDevice<InputDeviceImpl>>>
                     ▼
              input_devices()
 
-kdevice removal callback ──> remove matching id
+devnode removal callback ──> remove matching id
 ```
 
 `init_input` initializes the registry, takes the existing class snapshot,

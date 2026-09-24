@@ -89,7 +89,7 @@ and retain no request/data/device pointers. Waiting-resource preparation
 and admission registration may return errors, but the final-state wait
 after submission no longer registers or returns wait errors. The VirtIO
 implementation lives in `virtio::blk`; waiting plus IRQ/softirq wiring is
-provided by `kdriver`. Other drivers adopt these contracts without
+provided by `driver-compose`. Other drivers adopt these contracts without
 filesystem changes.
 
 `BlockDevice` validates before delegating to the backend that the buffer
@@ -122,7 +122,7 @@ is not a durability barrier; only an explicit `fsync` calls the backend
   to the concrete backend behind `BlockDeviceOperations` (for example
   `virtio::blk`); the core only validates and routes.
 - No IRQ wiring or completion threading: waiting, admission, and
-  IRQ/softirq delivery are owned by `kdriver`'s block host providers;
+  IRQ/softirq delivery are owned by `subsystems/block` dispatch services;
   this crate defines the contracts only.
 - No filesystem or page-cache policy: byte-level adaptation, durability
   semantics, and mount ownership live in KVFS and the filesystem layer.
@@ -231,7 +231,7 @@ the duration of outstanding I/O instead of waiting for a completion event.
 - Behavior: reusable concrete driver crates remain independent from X-Kernel
   host-kernel implementation crates for host-specific capabilities.
 - Acceptance: dependency metadata and imports show no new direct dependency from
-  `drivers/devices/virtio` to host crates such as `kirq`, `ktask`, `kwork`,
+  `drivers/drv/virtio/device` to host crates such as `kirq`, `ktask`, `kwork`,
   `khal`, `memspace`, `kdma`, or `kruntime`.
 
 ### REQ-BLKIRQ-10: Demonstrate reduced CPU waste under delayed I/O.
@@ -263,4 +263,3 @@ owning hardware tokens or scheduler objects. Filesystem callers use
 `BlockDevice`/`Gendisk`, never a VirtIO-specific wait or interrupt API.
 
 - [VirtIO transactions and resource lifetime](../../../devices/virtio/docs/design.md)
-- [Host waiting, IRQ dispatch and removal](../../../integration/kdriver/docs/design.md)
