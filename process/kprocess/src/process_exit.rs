@@ -16,18 +16,18 @@ use crate::{Process, ProcessExitPublication, process_signals, wait_reap};
 /// identity-check against the live publication slot before retiring it. See
 /// the visibility contract below: the global TID entry
 /// is removed before later teardown steps such as fd/mm cleanup complete.
-pub fn finish_thread_exit(process: &Arc<Process>, task: &KtaskRef, exit_code: i32) -> bool {
-    process.exit_thread(task, exit_code)
+pub fn finish_thread_exit(
+    process: &Arc<Process>,
+    task: &KtaskRef,
+    exit_code: i32,
+    cpu_time: (TimeSpan, TimeSpan),
+) -> bool {
+    process.exit_thread(task, exit_code, cpu_time)
 }
 
 /// Marks the process thread group as group-exited.
 pub fn mark_group_exited(process: &Process) {
     process.group_exit();
-}
-
-/// Records CPU time accumulated by a thread that has just exited.
-pub fn record_exited_thread_cpu_time(process: &Process, utime: TimeSpan, stime: TimeSpan) {
-    process.accumulate_exited_thread_time(utime, stime);
 }
 
 /// Transitions the process into waitable zombie state and reparents surviving children.

@@ -719,20 +719,6 @@ impl Process {
         self.runtime().map(|runtime| runtime.with_tipc_handles(f))
     }
 
-    /// Returns sampled user and system CPU time.
-    pub fn process_cpu_times(&self) -> (TimeSpan, TimeSpan) {
-        let (utime, stime) = self.exited_thread_time();
-        self.thread_tasks()
-            .into_iter()
-            .fold((utime, stime), |(utime, stime), task| {
-                let (thread_utime, thread_stime) = task.as_thread().sample_cpu_time();
-                (
-                    utime.saturating_add(thread_utime),
-                    stime.saturating_add(thread_stime),
-                )
-            })
-    }
-
     /// Returns the total sampled CPU time.
     pub fn process_cpu_time(&self) -> TimeSpan {
         let (utime, stime) = self.process_cpu_times();

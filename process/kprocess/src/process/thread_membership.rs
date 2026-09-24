@@ -11,6 +11,7 @@ use alloc::{
 use kerrno::{KError, KResult};
 use kspin::SpinNoIrq;
 use ktask::{KtaskRef, WeakKtaskRef};
+use ktime_types::TimeSpan;
 
 use super::Process;
 use crate::{AsThread, Tid, process_domain, publication::process_publication};
@@ -143,7 +144,12 @@ impl Process {
     /// `NoSuchProcess` and is dropped rather than waking a half-exited thread.
     ///
     /// Returns `true` if this was the last thread in the process.
-    pub(crate) fn exit_thread(self: &Arc<Self>, task: &KtaskRef, exit_code: i32) -> bool {
+    pub(crate) fn exit_thread(
+        self: &Arc<Self>,
+        task: &KtaskRef,
+        exit_code: i32,
+        (utime, stime): (TimeSpan, TimeSpan),
+    ) -> bool {
         let tid = task.as_thread().tid();
         {
             let mut group_exit = self.group_exit.lock();
@@ -154,6 +160,7 @@ impl Process {
 
         let is_last = {
             let mut thread_membership = self.thread_membership.lock();
+            self.accumulate_exited_thread_time(utime, stime);
             thread_membership.retire(tid);
             thread_membership.is_empty()
         };
@@ -172,6 +179,23 @@ impl Process {
     /// Returns a snapshot of published thread tasks in this [`Process`].
     pub(crate) fn thread_tasks(&self) -> Vec<KtaskRef> {
         self.thread_membership.lock().tasks()
+    }
+
+    /// Samples live threads and retired-thread totals from one membership view.
+    pub fn process_cpu_times(&self) -> (TimeSpan, TimeSpan) {
+        let (tasks, (utime, stime)) = {
+            let membership = self.thread_membership.lock();
+            (membership.tasks(), self.exited_thread_time())
+        };
+        tasks
+            .into_iter()
+            .fold((utime, stime), |(utime, stime), task| {
+                let (thread_utime, thread_stime) = task.as_thread().sample_cpu_time();
+                (
+                    utime.saturating_add(thread_utime),
+                    stime.saturating_add(thread_stime),
+                )
+            })
     }
 
     /// Returns the number of published threads currently attached to this [`Process`].

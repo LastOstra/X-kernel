@@ -1180,7 +1180,9 @@ fn test_complete_process_exit_wakes_parent_after_child_is_waitable() {
 fn test_child_exit_signal_info_carries_linux_child_payload() {
     let (child, prepared) = build_prepared_test_user_task();
     let task = prepare_user_task(prepared).publish().unwrap().activate();
-    process_exit::finish_thread_exit(&child, &task, 9 << 8);
+    let cpu_time = (TimeSpan::from_nanos(17), TimeSpan::from_nanos(23));
+    process_exit::finish_thread_exit(&child, &task, 9 << 8, cpu_time);
+    assert_eq!(child.process_cpu_times(), cpu_time);
 
     let siginfo = process_exit::child_exit_signal_info(&child, ksignal::Signo::SIGCHLD);
     let payload = siginfo
