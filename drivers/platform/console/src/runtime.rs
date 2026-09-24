@@ -138,6 +138,9 @@ fn ensure_console_bridge() {
             add_console_device(handle);
         }
         subscribe_char_available(Arc::new(add_console_device));
+        kclass::set_char_removal_hook(Arc::new(|id| {
+            let _ = unregister_console_device(id);
+        }));
     });
 }
 
