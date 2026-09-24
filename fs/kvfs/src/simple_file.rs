@@ -144,14 +144,23 @@ pub struct SimpleFile {
 struct SimpleFileSnapshot(Vec<u8>);
 
 impl SimpleFile {
+    fn new_with_options(
+        fs: Arc<SimpleFs>,
+        ty: NodeType,
+        permission: NodePermission,
+        ops: impl SimpleFileOps,
+        snapshot_on_open: bool,
+    ) -> Arc<Self> {
+        Arc::new(Self {
+            node: SimpleFsNode::new(fs, ty, permission),
+            ops: Arc::new(ops),
+            snapshot_on_open,
+        })
+    }
+
     /// Creates a simple file from given file operations.
     pub fn new(fs: Arc<SimpleFs>, ty: NodeType, ops: impl SimpleFileOps) -> Arc<Self> {
-        let node = SimpleFsNode::new(fs, ty, NodePermission::default());
-        Arc::new(Self {
-            node,
-            ops: Arc::new(ops),
-            snapshot_on_open: false,
-        })
+        Self::new_with_options(fs, ty, NodePermission::default(), ops, false)
     }
 
     /// Creates a simple file from given file operations.
@@ -164,11 +173,13 @@ impl SimpleFile {
     /// Each open collects one owned snapshot. Partial reads and seeks on that
     /// descriptor see the same bytes even while the underlying data changes.
     pub fn new_snapshot(fs: Arc<SimpleFs>, ops: impl SimpleFileOps) -> Arc<Self> {
-        Arc::new(Self {
-            node: SimpleFsNode::new(fs, NodeType::RegularFile, NodePermission::default()),
-            ops: Arc::new(ops),
-            snapshot_on_open: true,
-        })
+        Self::new_with_options(
+            fs,
+            NodeType::RegularFile,
+            NodePermission::default(),
+            ops,
+            true,
+        )
     }
 
     /// Creates a regular file with an explicit permission mode.
@@ -177,12 +188,7 @@ impl SimpleFile {
         permission: NodePermission,
         ops: impl SimpleFileOps,
     ) -> Arc<Self> {
-        let node = SimpleFsNode::new(fs, NodeType::RegularFile, permission);
-        Arc::new(Self {
-            node,
-            ops: Arc::new(ops),
-            snapshot_on_open: false,
-        })
+        Self::new_with_options(fs, NodeType::RegularFile, permission, ops, false)
     }
 
     /// Returns the inode fields used when materializing this simple file.
