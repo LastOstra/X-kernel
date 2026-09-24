@@ -9,10 +9,6 @@
 //! `ramdisk-static` the disk is backed by the build-time embedded image
 //! (mountable root filesystem); otherwise it is a zero-filled region.
 
-#![no_std]
-
-extern crate alloc;
-
 use alloc::{boxed::Box, sync::Arc};
 
 use block::Gendisk;

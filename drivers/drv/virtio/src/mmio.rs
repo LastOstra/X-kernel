@@ -15,8 +15,6 @@
 //! device, and the families activate through their shared `activate`
 //! entry points (same code paths as their PCI drivers).
 
-#![no_std]
-
 use driver_core::{
     BoundDevice, DeviceCtx, DriverDesc, DriverOps, IoMap, ProbeError, RuntimeError,
     platform::{OfMatch, PlatformBus, PlatformId},

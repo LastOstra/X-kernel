@@ -27,8 +27,6 @@ mod irq;
 mod mmio;
 mod time;
 
-use alloc::boxed::Box;
-
 /// A single resource associated with a device.
 #[derive(Debug, Clone, Copy)]
 pub enum ResourceDesc {
