@@ -169,7 +169,8 @@ FileLike::read/write
 `copy_file_range` runs Linux `generic_copy_file_checks`-style boundary checks
 (`verify_copy_file_range`) before entering `do_send`: a directory returns
 `EISDIR`, a non-regular file (pipe/socket/device) returns `EINVAL`, a
-cross-superblock pair returns `EXDEV`, and `flags != 0` returns `EINVAL`.
+cross-superblock pair returns `EXDEV`, an overlapping same-file range returns
+`EINVAL`, and `flags != 0` returns `EINVAL`.
 This restricts `copy_file_range` to regular files on the same filesystem and
 matches the Linux `copy_file_range(2)` ABI: the runtime falls back to
 netpoll-registered `read`+`write` on these errnos, so the synchronous kernel
@@ -470,8 +471,9 @@ superblock and keeps the real `do_send` implementation for regular-file
 copying. Directories and non-regular files are rejected before copying
 (`EISDIR`/`EINVAL`), and a cross-filesystem pair returns `EXDEV`, matching
 the Linux `generic_copy_file_checks` boundary; `len == 0` returns `0` rather
-than an error. Same-file overlapping copies with offsets stay allowed, as in
-Linux.
+than an error. When both descriptors name the same file, overlapping source
+and target ranges are rejected with `EINVAL`, as in Linux, so the chunked copy
+can never read bytes it has already rewritten.
 
 Rejecting pipe forwarding is a synchronous-kernel trade-off: the Go runtime's
 `copy_file_range` probe falls back to netpoll-registered `read`+`write` on

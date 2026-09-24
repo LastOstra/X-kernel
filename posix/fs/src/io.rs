@@ -672,29 +672,39 @@ pub fn sys_sendfile(
     do_send(src, dst, len).map(|n| n as _)
 }
 
-/// Checks the Linux `copy_file_range(2)` preconditions that do not depend on
-/// the user-supplied offsets.
+/// Checks the Linux `copy_file_range(2)` preconditions that depend on the
+/// descriptor pair and the resolved source/target ranges.
 ///
 /// Linux rejects pipes, sockets, devices and directories before attempting the
-/// copy (`generic_copy_file_checks` + the early `EISDIR` gate), and a pair of
-/// files that do not share a superblock. Rejecting the same cases here is what
-/// lets a synchronous kernel stay safe for the Go runtime: runc relays
-/// container stdio pipes with `copy_file_range`, and a blocking pipe forwarding
-/// would park the whole M-thread. Go treats `EINVAL`/`EXDEV` as "not
-/// supported" and falls back to netpoll-registered `read`+`write`, which never
-/// blocks a thread in the synchronous model.
+/// copy (`generic_copy_file_checks` + the early `EISDIR` gate), requires both
+/// files to share a superblock, and rejects overlapping ranges within the same
+/// file. Rejecting the same cases here is what lets a synchronous kernel stay
+/// safe for the Go runtime: runc relays container stdio pipes with
+/// `copy_file_range`, and a blocking pipe forwarding would park the whole
+/// M-thread. Go treats `EINVAL`/`EXDEV` as "not supported" and falls back to
+/// netpoll-registered `read`+`write`, which never blocks a thread in the
+/// synchronous model.
 ///
 /// # Errors
 ///
 /// - [`EISDIR`]: either descriptor names a directory;
-/// - [`EINVAL`]: either descriptor is not a regular file;
+/// - [`EINVAL`]: either descriptor is not a regular file, or the two
+///   descriptors name the same file and the `len`-byte ranges beginning at
+///   `in_start`/`out_start` overlap (the chunked copy would otherwise read
+///   bytes this same call has already rewritten);
 /// - [`EXDEV`]: the two files do not share a superblock (Linux pre-5.3
 ///   semantics; KVFS has no cross-filesystem splice fallback).
 ///
 /// [`EISDIR`]: LinuxError::EISDIR
 /// [`EINVAL`]: LinuxError::EINVAL
 /// [`EXDEV`]: LinuxError::EXDEV
-fn verify_copy_file_range(in_file: &VfsFile, out_file: &VfsFile) -> KResult<()> {
+fn verify_copy_file_range(
+    in_file: &VfsFile,
+    out_file: &VfsFile,
+    in_start: u64,
+    out_start: u64,
+    len: u64,
+) -> KResult<()> {
     let in_inode = in_file.inode();
     let out_inode = out_file.inode();
     if in_inode.node_type() == NodeType::Directory || out_inode.node_type() == NodeType::Directory {
@@ -707,6 +717,14 @@ fn verify_copy_file_range(in_file: &VfsFile, out_file: &VfsFile) -> KResult<()> 
     }
     if !Arc::ptr_eq(&in_inode.super_block()?, &out_inode.super_block()?) {
         return Err(LinuxError::EXDEV.into());
+    }
+    // Linux forbids overlapping ranges within the same file; a `len == 0`
+    // request never overlaps and remains a no-op success.
+    if Arc::ptr_eq(in_inode, out_inode)
+        && in_start < out_start.saturating_add(len)
+        && out_start < in_start.saturating_add(len)
+    {
+        return Err(LinuxError::EINVAL.into());
     }
     Ok(())
 }
@@ -721,8 +739,9 @@ fn verify_copy_file_range(in_file: &VfsFile, out_file: &VfsFile) -> KResult<()> 
 ///
 /// # Errors
 ///
-/// - [`EINVAL`]: `flags` is non-zero, or either descriptor is not a regular
-///   file;
+/// - [`EINVAL`]: `flags` is non-zero, either descriptor is not a regular file,
+///   or the two descriptors name the same file with overlapping source and
+///   target ranges;
 /// - [`EISDIR`]: either descriptor names a directory;
 /// - [`EXDEV`]: the two files do not share a superblock;
 /// - [`EBADF`]: a descriptor number is not open in the current process;
@@ -759,7 +778,20 @@ pub fn sys_copy_file_range(
     let resources = kprocess::current_resources();
     let in_file = resources.get_file(fd_in)?;
     let out_file = resources.get_file(fd_out)?;
-    verify_copy_file_range(&in_file, &out_file)?;
+
+    // Resolve the effective source/target start: a null offset pointer means
+    // the copy uses (and advances) the open file description's position.
+    let in_start = if off_in.is_null() {
+        in_file.position()
+    } else {
+        off_in.read_vm()?
+    };
+    let out_start = if off_out.is_null() {
+        out_file.position()
+    } else {
+        off_out.read_vm()?
+    };
+    verify_copy_file_range(&in_file, &out_file, in_start, out_start, len as u64)?;
 
     // Source can use fixed offset or current file position.
     let src = if !off_in.is_null() {
@@ -915,15 +947,15 @@ mod tests {
         let regular = pseudo_file(&mount, NodeType::RegularFile, "out").expect("file opens");
 
         assert_eq!(
-            verify_copy_file_range(&pipe, &regular),
+            verify_copy_file_range(&pipe, &regular, 0, 0, 0x1000),
             Err(LinuxError::EINVAL.into())
         );
         assert_eq!(
-            verify_copy_file_range(&regular, &pipe),
+            verify_copy_file_range(&regular, &pipe, 0, 0, 0x1000),
             Err(LinuxError::EINVAL.into())
         );
         assert_eq!(
-            verify_copy_file_range(&pipe, &pipe),
+            verify_copy_file_range(&pipe, &pipe, 0, 0, 0x1000),
             Err(LinuxError::EINVAL.into())
         );
     }
@@ -935,11 +967,11 @@ mod tests {
         let regular = pseudo_file(&mount, NodeType::RegularFile, "out").expect("file opens");
 
         assert_eq!(
-            verify_copy_file_range(&dir, &regular),
+            verify_copy_file_range(&dir, &regular, 0, 0, 0x1000),
             Err(LinuxError::EISDIR.into())
         );
         assert_eq!(
-            verify_copy_file_range(&regular, &dir),
+            verify_copy_file_range(&regular, &dir, 0, 0, 0x1000),
             Err(LinuxError::EISDIR.into())
         );
     }
@@ -953,7 +985,7 @@ mod tests {
             pseudo_file(&second_mount, NodeType::RegularFile, "out").expect("file opens");
 
         assert_eq!(
-            verify_copy_file_range(&in_file, &out_file),
+            verify_copy_file_range(&in_file, &out_file, 0, 0, 0x1000),
             Err(LinuxError::EXDEV.into())
         );
     }
@@ -964,7 +996,31 @@ mod tests {
         let in_file = pseudo_file(&mount, NodeType::RegularFile, "in").expect("file opens");
         let out_file = pseudo_file(&mount, NodeType::RegularFile, "out").expect("file opens");
 
-        assert!(verify_copy_file_range(&in_file, &out_file).is_ok());
-        assert!(verify_copy_file_range(&out_file, &in_file).is_ok());
+        assert!(verify_copy_file_range(&in_file, &out_file, 0, 0, 0x1000).is_ok());
+        assert!(verify_copy_file_range(&out_file, &in_file, 0, 0, 0x1000).is_ok());
+    }
+
+    #[def_test]
+    fn copy_file_range_rejects_overlapping_same_file_ranges_with_einval() {
+        let mount = test_mount(&CFR_TEST_FS_A);
+        let file = pseudo_file(&mount, NodeType::RegularFile, "same").expect("file opens");
+
+        // [0, 100) and [50, 150) on the same file overlap.
+        assert_eq!(
+            verify_copy_file_range(&file, &file, 0, 50, 100),
+            Err(LinuxError::EINVAL.into())
+        );
+        // [0, 100) and [100, 200) are adjacent, not overlapping.
+        assert!(verify_copy_file_range(&file, &file, 0, 100, 100).is_ok());
+        // The same start offset on the same file overlaps for any positive len.
+        assert_eq!(
+            verify_copy_file_range(&file, &file, 0, 0, 1),
+            Err(LinuxError::EINVAL.into())
+        );
+        // A zero-length copy never overlaps.
+        assert!(verify_copy_file_range(&file, &file, 0, 0, 0).is_ok());
+        // The same range on a distinct inode is allowed.
+        let other = pseudo_file(&mount, NodeType::RegularFile, "other").expect("file opens");
+        assert!(verify_copy_file_range(&file, &other, 0, 0, 100).is_ok());
     }
 }
