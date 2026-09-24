@@ -22,28 +22,23 @@ pub mod ramdisk;
 #[cfg(feature = "ramdisk-static")]
 pub mod ramdisk_static;
 
+pub mod dispatch;
 #[cfg(feature = "ramdisk-static")]
 pub mod ramdisk_image;
-pub mod dispatch;
 
 use alloc::{boxed::Box, collections::BTreeMap, string::String, sync::Arc, vec::Vec};
 use core::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
 use devnode::DeviceNumber;
-use kerrno::{KError, KResult};
-use klazy::Lazy;
-use ksync::Mutex;
-
 // #[cfg(feature = "bcm2835-sdhci")]
-
-
-
 
 // #[cfg(feature = "ahci")]
 // #[cfg(feature = "sdmmc")]
-
 #[doc(no_inline)]
 pub use driver_base::{Device, DeviceKind, DriverError, DriverResult};
+use kerrno::{KError, KResult};
+use klazy::Lazy;
+use ksync::Mutex;
 
 bitflags::bitflags! {
     /// Access mode passed from an opened block-device file to the block driver.
