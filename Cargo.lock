@@ -355,12 +355,20 @@ name = "block"
 version = "0.3.0-dev"
 dependencies = [
  "bitflags 2.13.2",
+ "device-res",
+ "devnode",
  "driver_base",
- "kdevice",
+ "kbuild_config",
+ "kcpu_id_map",
  "kerrno",
+ "khal",
+ "kirq",
  "klazy",
+ "kpoll",
  "kspin",
  "ksync",
+ "ktask",
+ "linked_list_r4l",
  "log",
  "unittest",
 ]
@@ -669,7 +677,6 @@ dependencies = [
  "arm_pl011",
  "driver_base",
  "kclass",
- "kdevice",
  "khal",
  "kiface",
  "kirq",
@@ -761,17 +768,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "fe4266f1bd910c087ff8c7848882217b2b079742877b21d29614c11c16087d70"
 dependencies = [
  "bitmaps",
-]
-
-[[package]]
-name = "crate_interface"
-version = "0.3.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "51e5c7109dea31fc91ab584e99752baa997f76d46e49bab0a17b5e9679248df7"
-dependencies = [
- "proc-macro2",
- "quote",
- "syn 2.0.119",
 ]
 
 [[package]]
@@ -1136,6 +1132,7 @@ dependencies = [
  "block",
  "chrono",
  "console-driver",
+ "devnode",
  "dice-driver",
  "driver_base",
  "drmdevice",
@@ -1147,7 +1144,6 @@ dependencies = [
  "kalloc",
  "kclass",
  "kcred",
- "kdevice",
  "kerrno",
  "kexec",
  "khal",
@@ -1201,6 +1197,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "devnode"
+version = "0.3.0-dev"
+dependencies = [
+ "kspin",
+ "log",
+ "unittest",
+]
+
+[[package]]
 name = "dice-driver"
 version = "0.3.0-dev"
 dependencies = [
@@ -1242,6 +1247,52 @@ dependencies = [
 ]
 
 [[package]]
+name = "driver-compose"
+version = "0.3.0-dev"
+dependencies = [
+ "block",
+ "console-driver",
+ "driver-core",
+ "driver-runtime",
+ "drv-block",
+ "drv-clk",
+ "drv-serial",
+ "drv-virtio",
+ "kclass",
+ "khal",
+ "log",
+ "of",
+ "pci",
+]
+
+[[package]]
+name = "driver-core"
+version = "0.3.0-dev"
+dependencies = [
+ "driver_base",
+ "kspin",
+ "lazyinit",
+ "log",
+ "unittest",
+]
+
+[[package]]
+name = "driver-runtime"
+version = "0.3.0-dev"
+dependencies = [
+ "device-res",
+ "device-res-xkernel",
+ "driver-core",
+ "kclk",
+ "kspin",
+ "log",
+ "memaddr",
+ "pci",
+ "unittest",
+ "virtio",
+]
+
+[[package]]
 name = "driver_base"
 version = "0.3.0-dev"
 
@@ -1263,6 +1314,58 @@ dependencies = [
  "macros",
  "memaddr",
  "posix-types",
+]
+
+[[package]]
+name = "drv-block"
+version = "0.3.0-dev"
+dependencies = [
+ "block",
+ "devnode",
+ "driver-core",
+ "driver_base",
+ "kclass",
+]
+
+[[package]]
+name = "drv-clk"
+version = "0.3.0-dev"
+dependencies = [
+ "driver-core",
+ "driver-runtime",
+ "kclk",
+ "log",
+]
+
+[[package]]
+name = "drv-serial"
+version = "0.3.0-dev"
+dependencies = [
+ "char_driver",
+ "console-driver",
+ "devnode",
+ "driver-core",
+ "driver_base",
+ "kclass",
+ "khal",
+ "log",
+]
+
+[[package]]
+name = "drv-virtio"
+version = "0.3.0-dev"
+dependencies = [
+ "block",
+ "device-res",
+ "devnode",
+ "driver-core",
+ "driver-runtime",
+ "driver_base",
+ "kclass",
+ "log",
+ "memaddr",
+ "pci",
+ "virtio",
 ]
 
 [[package]]
@@ -1369,6 +1472,8 @@ dependencies = [
 name = "entry"
 version = "0.3.0-dev"
 dependencies = [
+ "driver-core",
+ "driver-runtime",
  "fs_context",
  "kbuild_config",
  "kcpu_id_map",
@@ -1599,7 +1704,6 @@ dependencies = [
  "kbuild_config",
  "kclass",
  "kcred",
- "kdevice-uevent",
  "kerrno",
  "ksync",
  "kvfs",
@@ -1609,6 +1713,7 @@ dependencies = [
  "pipefs",
  "procfs",
  "sysfs",
+ "uevent-netlink",
  "v9fs",
 ]
 
@@ -1941,7 +2046,6 @@ name = "inputdev"
 version = "0.3.0-dev"
 dependencies = [
  "kclass",
- "kdevice",
  "ksync",
  "lazyinit",
  "log",
@@ -2106,16 +2210,27 @@ version = "0.3.0-dev"
 dependencies = [
  "block",
  "char_driver",
+ "devnode",
  "display",
  "driver_base",
  "input",
- "kdevice",
  "kspin",
  "lazyinit",
  "log",
  "net",
  "virtio",
  "vsock",
+]
+
+[[package]]
+name = "kclk"
+version = "0.3.0-dev"
+dependencies = [
+ "bitflags 2.13.2",
+ "kspin",
+ "ksync",
+ "ktask",
+ "unittest",
 ]
 
 [[package]]
@@ -2182,28 +2297,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "kdevice"
-version = "0.3.0-dev"
-dependencies = [
- "device-res",
- "driver_base",
- "kspin",
- "lazyinit",
- "log",
- "unittest",
-]
-
-[[package]]
-name = "kdevice-uevent"
-version = "0.3.0-dev"
-dependencies = [
- "kdevice",
- "klazy",
- "knet",
- "unittest",
-]
-
-[[package]]
 name = "kdma"
 version = "0.3.0-dev"
 dependencies = [
@@ -2217,47 +2310,6 @@ dependencies = [
  "kspin",
  "log",
  "memaddr",
-]
-
-[[package]]
-name = "kdriver"
-version = "0.3.0-dev"
-dependencies = [
- "block",
- "cfg-if",
- "char_driver",
- "console-driver",
- "crate_interface",
- "device-res",
- "device-res-xkernel",
- "display",
- "driver_base",
- "input",
- "kalloc",
- "karch",
- "kbuild_config",
- "kclass",
- "kcpu_id_map",
- "kdevice",
- "kdma",
- "khal",
- "kirq",
- "kpoll",
- "kspin",
- "ksync",
- "ktask",
- "ktime_types",
- "lazyinit",
- "linked_list_r4l",
- "log",
- "memaddr",
- "memspace",
- "net",
- "pci",
- "smallvec",
- "unittest",
- "virtio",
- "vsock",
 ]
 
 [[package]]
@@ -2401,14 +2453,21 @@ version = "0.3.0-dev"
 dependencies = [
  "alloc-engine",
  "backtrace",
+ "console-driver",
  "devfs",
+ "driver-compose",
+ "drv-block",
+ "drv-clk",
+ "drv-serial",
+ "drv-virtio",
  "entropy",
  "fat",
  "fbdevice",
  "inputdev",
  "kalloc",
  "kbpf",
- "kdriver",
+ "kclass",
+ "kdma",
  "kexec",
  "kext4",
  "khal",
@@ -2428,6 +2487,7 @@ dependencies = [
  "ktracing",
  "linux_sysno",
  "memspace",
+ "pci",
  "procfs",
  "tee_kernel",
  "tee_task_iface",
@@ -2594,6 +2654,7 @@ dependencies = [
  "async-channel",
  "async-trait",
  "bitflags 2.13.2",
+ "driver_base",
  "entropy",
  "enum_dispatch",
  "etherparse",
@@ -2601,7 +2662,6 @@ dependencies = [
  "hashbrown 0.16.1",
  "kclass",
  "kcred",
- "kdevice",
  "kerrno",
  "khal",
  "kio",
@@ -2852,8 +2912,10 @@ name = "kruntime"
 version = "0.3.0-dev"
 dependencies = [
  "backtrace",
+ "block",
  "boot-info",
  "chrono",
+ "driver-compose",
  "entropy",
  "fbdevice",
  "fs_boot",
@@ -2863,10 +2925,10 @@ dependencies = [
  "kalloc",
  "karch",
  "kbuild_config",
+ "kclass",
  "kcpu",
  "kcpu_id_map",
  "kdma",
- "kdriver",
  "kernel-boot",
  "kerrno",
  "khal",
@@ -3151,11 +3213,11 @@ version = "0.3.0-dev"
 dependencies = [
  "bitflags 2.13.2",
  "block",
+ "devnode",
  "hashbrown 0.15.5",
  "inherit-methods-macro",
  "iov_iter",
  "kcred",
- "kdevice",
  "kerrno",
  "klazy",
  "kpoll",
@@ -3177,9 +3239,9 @@ dependencies = [
 
 [[package]]
 name = "kvirtiodrivers"
-version = "0.13.3"
+version = "0.13.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "1a849490b1ee4001d897784ce8203950fc3bb990b61385096b10709d707b8a2a"
+checksum = "595ef5ddca8cc67ca73adf936e6374d2826a59d602559e948b5b5fb9e751eee1"
 dependencies = [
  "bitflags 2.13.2",
  "enumn",
@@ -3754,9 +3816,12 @@ dependencies = [
 name = "pci"
 version = "0.3.0-dev"
 dependencies = [
+ "driver_base",
  "kbuild_config",
  "khal",
+ "kspin",
  "kvirtiodrivers",
+ "lazyinit",
  "log",
  "memspace",
  "tock-registers 0.10.1",
@@ -4126,12 +4191,12 @@ dependencies = [
 name = "procfs"
 version = "0.3.0-dev"
 dependencies = [
+ "driver-core",
  "kaddr_layout",
  "kalloc",
  "kbuild_config",
  "kcpu_id_map",
  "kcred",
- "kdevice",
  "khal",
  "klockstat",
  "klogger",
@@ -4938,13 +5003,13 @@ dependencies = [
 name = "sysfs"
 version = "0.3.0-dev"
 dependencies = [
- "kdevice",
- "kdevice-uevent",
+ "devnode",
  "klazy",
  "ksync",
  "kvfs",
  "lazyinit",
  "macros",
+ "uevent-netlink",
  "unittest",
 ]
 
@@ -5147,18 +5212,18 @@ dependencies = [
 
 [[package]]
 name = "thiserror"
-version = "2.0.20"
+version = "2.0.21"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "ec86235f5fcc2a73650310756d2ac5b138a5780bbbdfae3eeccec992c435ba4f"
+checksum = "09e52cb86a36cede5cb101bf8908837b3e4c6e5e59fe7fd85c23fb56200d189e"
 dependencies = [
  "thiserror-impl",
 ]
 
 [[package]]
 name = "thiserror-impl"
-version = "2.0.20"
+version = "2.0.21"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "bc04cd3e1236dd4a98afca4569f2deb3f120e5422a4023be2cb683f8486292af"
+checksum = "fe5197923287db20a58125f0bc85c062f7f2c892de97b18c356f9efb14b28524"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -5360,6 +5425,16 @@ checksum = "7f64fe59e11af447d12fd60a403c74106eb104309f34b4c6dbce6e927d97da9d"
 dependencies = [
  "bitflags 2.13.2",
  "uguid",
+]
+
+[[package]]
+name = "uevent-netlink"
+version = "0.3.0-dev"
+dependencies = [
+ "devnode",
+ "klazy",
+ "knet",
+ "unittest",
 ]
 
 [[package]]
@@ -5979,18 +6054,18 @@ checksum = "2fe21bcc34ca7fe6dd56cc2cb1261ea59d6b93620215aefb5ea6032265527784"
 
 [[package]]
 name = "zerocopy"
-version = "0.8.57"
+version = "0.8.58"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "d35102a9f36d089ccae9e4c6802bc118be4487b80aaffc0ab4e0cf5ce92d2873"
+checksum = "c17e8fafad82b542ff3717217ecdc736231b59e387768c9630123b4ce4d2db44"
 dependencies = [
  "zerocopy-derive",
 ]
 
 [[package]]
 name = "zerocopy-derive"
-version = "0.8.57"
+version = "0.8.58"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "146c01f5ab44258da43cf276c74a2763db2ff3969c9c652c3f2de07041d0b2bc"
+checksum = "595f56e044df4f46a0c9a626f65c3d99eb8488f7e8a8baa12dd76326d9710bf2"
 dependencies = [
  "proc-macro2",
  "quote",
