@@ -15,6 +15,15 @@
 extern crate alloc;
 
 pub mod completion;
+
+#[cfg(feature = "ramdisk")]
+pub mod ramdisk;
+
+#[cfg(feature = "ramdisk-static")]
+pub mod ramdisk_static;
+
+#[cfg(feature = "ramdisk-static")]
+pub mod ramdisk_image;
 pub mod dispatch;
 
 use alloc::{boxed::Box, collections::BTreeMap, string::String, sync::Arc, vec::Vec};
@@ -27,14 +36,8 @@ use ksync::Mutex;
 
 // #[cfg(feature = "bcm2835-sdhci")]
 
-#[cfg(feature = "ramdisk")]
-pub mod ramdisk;
 
-#[cfg(feature = "ramdisk-static")]
-pub mod ramdisk_static;
 
-#[cfg(feature = "ramdisk-static")]
-pub mod ramdisk_image;
 
 // #[cfg(feature = "ahci")]
 // #[cfg(feature = "sdmmc")]
