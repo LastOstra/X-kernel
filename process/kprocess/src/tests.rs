@@ -406,11 +406,11 @@ fn test_process_lifecycle() {
     assert!(threads.contains(&(child_pid + 1)));
 
     // Remove secondary thread
-    let is_last = child.exit_thread(&sibling_task, 0);
+    let is_last = child.exit_thread(&sibling_task, 0, (TimeSpan::ZERO, TimeSpan::ZERO));
     assert!(!is_last); // main thread is still there
 
     // Remove main thread
-    let is_last = child.exit_thread(&leader_task, 0);
+    let is_last = child.exit_thread(&leader_task, 0, (TimeSpan::ZERO, TimeSpan::ZERO));
     assert!(is_last);
 
     // Test Group Exit
@@ -1074,7 +1074,7 @@ fn test_group_exit_prevents_late_thread_exit_from_overwriting_exit_code() {
     let leader_task = publish_test_thread(&proc, 500);
     let sibling_task = publish_test_thread(&proc, 501);
 
-    let not_last = proc.exit_thread(&leader_task, 11);
+    let not_last = proc.exit_thread(&leader_task, 11, (TimeSpan::ZERO, TimeSpan::ZERO));
     assert!(!not_last, "first exiting thread should not be last");
     assert_eq!(
         proc.exit_code(),
@@ -1083,7 +1083,7 @@ fn test_group_exit_prevents_late_thread_exit_from_overwriting_exit_code() {
     );
 
     proc.group_exit();
-    let is_last = proc.exit_thread(&sibling_task, 22);
+    let is_last = proc.exit_thread(&sibling_task, 22, (TimeSpan::ZERO, TimeSpan::ZERO));
     assert!(is_last, "second exiting thread should be the last thread");
     assert_eq!(
         proc.exit_code(),
@@ -1513,13 +1513,13 @@ fn test_prepare_thread_clone_defers_tid_visibility_until_publication() {
     let published = prepare_user_task(task).publish().unwrap();
     let sibling_task = published.task().clone();
 
-    let is_last = process.exit_thread(&sibling_task, 0);
+    let is_last = process.exit_thread(&sibling_task, 0, (TimeSpan::ZERO, TimeSpan::ZERO));
     assert!(
         !is_last,
         "published sibling thread removal must not tear down the whole process"
     );
     drop(published);
-    process.exit_thread(&leader_task, 0);
+    process.exit_thread(&leader_task, 0, (TimeSpan::ZERO, TimeSpan::ZERO));
     process.exit_with_publication(ProcessExitPublication::WaitableZombie);
     process.free();
     let _ = process_publication().unpublish_process_if_matches(&process);
@@ -1566,7 +1566,7 @@ fn test_process_migration_reconciles_a_prepared_sibling_at_publication() {
     sibling.task().as_thread().detach_cgroup();
     leader_task.as_thread().detach_cgroup();
     drop(sibling);
-    process.exit_thread(&leader_task, 0);
+    process.exit_thread(&leader_task, 0, (TimeSpan::ZERO, TimeSpan::ZERO));
     process.exit_with_publication(ProcessExitPublication::WaitableZombie);
     process.free();
     let _ = process_publication().unpublish_process_if_matches(&process);
@@ -1601,7 +1601,7 @@ fn test_cgroup_reconciliation_failure_does_not_publish_task() {
     assert!(process_publication().task(sibling_tid).is_err());
 
     *process.cgroup_transaction() = Some(original);
-    process.exit_thread(&leader_task, 0);
+    process.exit_thread(&leader_task, 0, (TimeSpan::ZERO, TimeSpan::ZERO));
     process.exit_with_publication(ProcessExitPublication::WaitableZombie);
     process.free();
     let _ = process_publication().unpublish_process_if_matches(&process);
@@ -1660,9 +1660,9 @@ fn test_scheduler_resolves_non_leader_tid_not_as_tgid() {
         "tgid lookup must stay inside the process thread group"
     );
 
-    let _ = process.exit_thread(&sibling_task, 0);
+    let _ = process.exit_thread(&sibling_task, 0, (TimeSpan::ZERO, TimeSpan::ZERO));
     drop(sibling);
-    process.exit_thread(&leader_task, 0);
+    process.exit_thread(&leader_task, 0, (TimeSpan::ZERO, TimeSpan::ZERO));
     process.exit_with_publication(ProcessExitPublication::WaitableZombie);
     process.free();
     let _ = process_publication().unpublish_process_if_matches(&process);
@@ -1963,7 +1963,7 @@ fn test_exit_and_reap_unpublish_tid_and_pid() {
     let pid = process.pid();
 
     assert!(
-        process.exit_thread(&published, 0),
+        process.exit_thread(&published, 0, (TimeSpan::ZERO, TimeSpan::ZERO)),
         "single-threaded process exit must report the last thread"
     );
     assert!(
@@ -2012,7 +2012,7 @@ fn test_unpublish_task_if_matches_preserves_reused_tid_identity() {
     );
 
     assert!(
-        process.exit_thread(&second, 0),
+        process.exit_thread(&second, 0, (TimeSpan::ZERO, TimeSpan::ZERO)),
         "live reused tid owner must still be able to exit cleanly"
     );
     process.exit_with_publication(ProcessExitPublication::WaitableZombie);
