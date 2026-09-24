@@ -20,15 +20,29 @@ if [ "${#tee_test_bins[@]}" -eq 0 ]; then
 fi
 
 libutee_dir="/xkernel-target/libutee-${arch}"
-mkdir -p "${libutee_dir}"
-
 echo "==> Syncing rust-libutee..."
-if [ -d "${libutee_dir}/.git" ]; then
-    git -C "${libutee_dir}" fetch --depth 1 origin HEAD
-    git -C "${libutee_dir}" reset --hard FETCH_HEAD
-else
-    git clone --depth 1 "${LIBUTEE_REPO}" "${libutee_dir}"
-fi
+for attempt in 1 2 3; do
+    if [ -d "${libutee_dir}/.git" ]; then
+        if git -C "${libutee_dir}" fetch --depth 1 origin HEAD; then
+            git -C "${libutee_dir}" reset --hard FETCH_HEAD
+            break
+        fi
+    else
+        clone_dir="${libutee_dir}.clone.$$"
+        rm -rf "${clone_dir}"
+        if git clone --depth 1 "${LIBUTEE_REPO}" "${clone_dir}"; then
+            rm -rf "${libutee_dir}"
+            mv "${clone_dir}" "${libutee_dir}"
+            break
+        fi
+        rm -rf "${clone_dir}"
+    fi
+    if [ "${attempt}" -eq 3 ]; then
+        echo "rust-libutee sync failed after ${attempt} attempts" >&2
+        exit 1
+    fi
+    sleep "$((attempt * 5))"
+done
 
 echo "==> Building TEE tests for ${musl_target}: ${tee_test_bins[*]}"
 (
