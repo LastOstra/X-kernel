@@ -21,7 +21,12 @@ use crate::Pid;
 /// Process runtime execution state shared by all threads in a process.
 pub(super) struct ProcessRuntimeState {
     /// Keeps the address-space object pinned for runtime-lifetime observers.
-    _mm_pin: MmPin,
+    #[allow(
+        dead_code,
+        reason = "held for its Drop: keeps the address space pinned for the runtime's lifetime; \
+                  only read by the cfg(unittest) observer"
+    )]
+    mm_pin: MmPin,
     mm_user: Mutex<Option<MmUserHandle>>,
     /// Immutable address-space identity; safe to read without the aspace lock.
     mm_id: u64,
@@ -64,7 +69,7 @@ impl ProcessRuntimeState {
             .clone();
         drop(aspace);
         Self {
-            _mm_pin: mm_pin,
+            mm_pin,
             mm_user: Mutex::new(Some(mm_user)),
             mm_id,
             mm_cpu_residency,
@@ -78,7 +83,7 @@ impl ProcessRuntimeState {
     /// Returns the pinned address-space object for stable observation.
     #[cfg(unittest)]
     pub(super) fn pinned_address_space(&self) -> &Arc<Mutex<MmSpace>> {
-        self._mm_pin.address_space()
+        self.mm_pin.address_space()
     }
 
     /// Returns the immutable address-space identity used by private futex keys.

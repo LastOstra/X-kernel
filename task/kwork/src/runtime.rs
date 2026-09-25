@@ -120,8 +120,8 @@ impl WorkerRuntime<&'static BuiltinPoolRuntime> for BuiltinWorkerRuntime {
         ktask::monotonic_time()
     }
 
-    fn wait_for_worker_work(&mut self, _pool: &'static BuiltinPoolRuntime, _worker: WorkerId) {
-        wait_for_worker_work(_pool, _worker, &self.wake_source);
+    fn wait_for_worker_work(&mut self, pool: &'static BuiltinPoolRuntime, worker: WorkerId) {
+        wait_for_worker_work(pool, worker, &self.wake_source);
     }
 
     fn handle_worker_actions(&mut self, _pool: &'static BuiltinPoolRuntime, actions: ActionBatch) {
