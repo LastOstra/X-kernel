@@ -163,7 +163,7 @@ let reset_work = kwork::ScheduledWork::new(|work| {
 });
 
 irq_handler_or_softirq_path() {
-    let _ = queue.queue_work(&reset_work);
+    queue.queue_work(&reset_work);
 }
 
 device_teardown() {
