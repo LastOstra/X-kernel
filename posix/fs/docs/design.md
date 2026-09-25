@@ -164,13 +164,18 @@ FileLike::read/write
 
 `sendfile`、`copy_file_range` 和 `splice` 共享 `SendFile`/`do_send`，
 用 4 KiB 中间缓冲区在源和目标 fd 之间搬运数据。
-使用用户提供 offset 指针时，读写成功后会把新的 offset 写回用户地址。
+Fixed-position offsets are read from user memory once when the operation starts
+and written back once when it ends, so the kernel copies against a stable range
+even if another thread rewrites the user offset concurrently.
 
 `copy_file_range` runs Linux `generic_copy_file_checks`-style boundary checks
 (`verify_copy_file_range`) before entering `do_send`: a directory returns
 `EISDIR`, a non-regular file (pipe/socket/device) returns `EINVAL`, a
-cross-superblock pair returns `EXDEV`, an overlapping same-file range returns
-`EINVAL`, and `flags != 0` returns `EINVAL`.
+cross-superblock pair returns `EXDEV`, an unreadable `fd_in` or an unwritable
+or `O_APPEND` `fd_out` returns `EBADF`, an overlapping same-file range returns
+`EINVAL`, and `flags != 0` returns `EINVAL`. A negative `off_t` returns
+`EINVAL`, and the request is shortened to the source EOF before the overlap
+check, as Linux does.
 This restricts `copy_file_range` to regular files on the same filesystem and
 matches the Linux `copy_file_range(2)` ABI: the runtime falls back to
 netpoll-registered `read`+`write` on these errnos, so the synchronous kernel
@@ -469,11 +474,13 @@ zero-copy path and no Linux `splice`/`sendfile` zero-copy support.
 `copy_file_range` accepts only a pair of regular files on the same
 superblock and keeps the real `do_send` implementation for regular-file
 copying. Directories and non-regular files are rejected before copying
-(`EISDIR`/`EINVAL`), and a cross-filesystem pair returns `EXDEV`, matching
-the Linux `generic_copy_file_checks` boundary; `len == 0` returns `0` rather
-than an error. When both descriptors name the same file, overlapping source
-and target ranges are rejected with `EINVAL`, as in Linux, so the chunked copy
-can never read bytes it has already rewritten.
+(`EISDIR`/`EINVAL`), an unreadable `fd_in` or an unwritable or `O_APPEND`
+`fd_out` is rejected with `EBADF`, a negative offset returns `EINVAL`, and a
+cross-filesystem pair returns `EXDEV`, matching the Linux
+`generic_copy_file_checks` boundary; the request is shortened to the source EOF
+and `len == 0` returns `0` rather than an error. When both descriptors name the
+same file, overlapping source and target ranges are rejected with `EINVAL`, as
+in Linux, so the chunked copy can never read bytes it has already rewritten.
 
 Rejecting pipe forwarding is a synchronous-kernel trade-off: the Go runtime's
 `copy_file_range` probe falls back to netpoll-registered `read`+`write` on
