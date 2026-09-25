@@ -768,7 +768,7 @@ fn commit_user_app_image(
     Ok(())
 }
 
-#[cfg(unittest)]
+#[unittest::mod_test]
 mod tests {
     use alloc::{borrow::ToOwned, vec};
 

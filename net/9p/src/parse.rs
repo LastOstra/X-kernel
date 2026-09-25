@@ -111,7 +111,7 @@ fn parse_stat_name(buf: &[u8]) -> Result<String, String> {
     Ok(name)
 }
 
-#[cfg(unittest)]
+#[unittest::mod_test]
 mod tests {
     use alloc::vec;
 

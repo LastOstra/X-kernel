@@ -612,7 +612,7 @@ const _: () = {
     assert!(core::mem::size_of::<X86LinuxE820Entry>() == 24);
 };
 
-#[cfg(unittest)]
+#[unittest::mod_test]
 mod unittest_tests {
     use alloc::{boxed::Box, format, vec, vec::Vec};
 

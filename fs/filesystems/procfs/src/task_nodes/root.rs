@@ -900,7 +900,7 @@ impl SimpleDirOps for ProcFsHandler {
     }
 }
 
-#[cfg(unittest)]
+#[unittest::mod_test]
 mod tests {
     use khal::paging::MappingFlags;
     use unittest::{assert_eq, def_test};

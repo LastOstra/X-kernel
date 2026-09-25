@@ -1203,7 +1203,7 @@ fn select_balanced_normal_pool_cpu() -> LogicalCpuId {
     current
 }
 
-#[cfg(unittest)]
+#[unittest::mod_test]
 mod tests {
     use alloc::vec::Vec;
     use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};

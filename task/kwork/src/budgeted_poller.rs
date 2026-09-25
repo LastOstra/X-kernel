@@ -426,7 +426,7 @@ where
     })
 }
 
-#[cfg(unittest)]
+#[unittest::mod_test]
 mod tests {
     use core::sync::atomic::{AtomicUsize, Ordering};
 

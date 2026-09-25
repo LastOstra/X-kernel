@@ -276,7 +276,7 @@ impl FileOperations for SignalfdFops {
     }
 }
 
-#[cfg(unittest)]
+#[unittest::mod_test]
 mod tests {
     use ksignal::{ChildExitInfo, ChildExitSignalInfo, Signo};
     use unittest::{assert, assert_eq, def_test};

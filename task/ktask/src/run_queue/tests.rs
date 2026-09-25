@@ -4,7 +4,7 @@
 
 //! Run-queue unittests.
 
-#[cfg(unittest)]
+#[unittest::mod_test]
 mod tests_blocked_resched {
     use alloc::sync::Arc;
     use core::sync::atomic::{AtomicUsize, Ordering};

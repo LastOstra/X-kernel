@@ -45,7 +45,7 @@ macro_rules! dispatch_irq_trap {
     }}
 }
 
-#[cfg(unittest)]
+#[unittest::mod_test]
 pub mod tests_excp {
     use unittest::def_test;
 
