@@ -63,3 +63,6 @@ smccc.workspace = true
 
 # [dev-dependencies]
 # kapi = { path = "../../api/kapi" }
+
+[lints]
+workspace = true

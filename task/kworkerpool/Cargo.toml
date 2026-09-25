@@ -12,8 +12,8 @@ description = "Kernel worker-pool scheduling and ktask runtime"
 [features]
 default = []
 
-[lints.rust]
-unexpected_cfgs = { level = "allow", check-cfg = ["cfg(unittest)"] }
+[lints]
+workspace = true
 
 [dependencies]
 kbuild_config = { workspace = true }

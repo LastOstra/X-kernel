@@ -66,3 +66,6 @@ unittest.workspace = true
 karch.workspace = true
 kcpu.workspace = true
 kcpu_id_map.workspace = true
+
+[lints]
+workspace = true

@@ -29,3 +29,6 @@ kworkqueue = { workspace = true }
 ktask = { workspace = true, features = ["execution-accounting"] }
 log = { workspace = true }
 unittest = { workspace = true }
+
+[lints]
+workspace = true

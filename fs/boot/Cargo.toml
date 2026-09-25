@@ -37,3 +37,6 @@ procfs.workspace = true
 pipefs.workspace = true
 sysfs.workspace = true
 v9fs = { workspace = true, optional = true }
+
+[lints]
+workspace = true

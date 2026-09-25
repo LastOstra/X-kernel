@@ -12,8 +12,8 @@ description = "Kernel workqueue semantic core"
 [features]
 default = []
 
-[lints.rust]
-unexpected_cfgs = { level = "allow", check-cfg = ["cfg(unittest)"] }
+[lints]
+workspace = true
 
 [dependencies]
 kcpu_id_map = { workspace = true }
