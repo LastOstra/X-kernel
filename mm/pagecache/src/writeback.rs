@@ -2,13 +2,14 @@
 // Copyright 2025 KylinSoft Co., Ltd. <https://www.kylinos.cn/>
 // See LICENSES for license details.
 
-//! Dirty-tag enumeration and synchronous writeback completion.
+//! Dirty-tag enumeration, writeback completion, and waiting.
 
 use alloc::{sync::Arc, vec::Vec};
 use core::ops::Range;
 
 use kerrno::{KError, KResult};
 use ksync::{Mutex, MutexGuard};
+use ktask::WaitQueue;
 use memaddr::PAGE_SIZE_4K;
 
 use crate::{Folio, FolioBatch, MappingPages, PageIndex};
@@ -20,7 +21,56 @@ use crate::{Folio, FolioBatch, MappingPages, PageIndex};
 /// pass. This protocol carries no pass budget or statistics.
 pub type WritebackRangeResult = Result<usize, (usize, KError)>;
 
+// Shared buckets match Linux's folio_wait_table without adding a waiter field
+// to every folio. Colliding wakeups are harmless because waiters recheck state.
+static WRITEBACK_WAITERS: [WaitQueue; 256] = [const { WaitQueue::new() }; 256];
+
+fn writeback_waiters(folio: &Arc<Mutex<Folio>>) -> &'static WaitQueue {
+    let address = Arc::as_ptr(folio) as usize;
+    &WRITEBACK_WAITERS[((address >> 3) ^ (address >> 11)) & 255]
+}
+
+pub(crate) fn wait_on_writeback(folio: &Arc<Mutex<Folio>>) {
+    writeback_waiters(folio).wait_until(|| !folio.lock().is_under_writeback());
+}
+
 impl MappingPages {
+    /// Waits for writeback on resident folios intersecting a byte range.
+    ///
+    /// Holds bounded folio references but no mapping or folio lock while
+    /// sleeping. Callers must recheck residency after a wake because a folio
+    /// can be detached while writeback runs. Call only from sleepable task context.
+    pub fn wait_on_writeback_range(&self, range: Range<u64>) {
+        if range.is_empty() {
+            return;
+        }
+        let mut scan_index = range.start / PAGE_SIZE_4K as u64;
+        let end_index = (range.end - 1) / PAGE_SIZE_4K as u64 + 1;
+        let mut batch = FolioBatch::new();
+
+        while scan_index < end_index {
+            batch.clear();
+            {
+                let state = self.state.lock();
+                for index in state.writeback_marks.range(scan_index..end_index) {
+                    scan_index = *index + 1;
+                    if let Some(folio) = state.entries.get(index) {
+                        batch.push(folio.clone());
+                        if batch.is_full() {
+                            break;
+                        }
+                    }
+                }
+                if !batch.is_full() {
+                    scan_index = end_index;
+                }
+            }
+            for folio in batch.iter() {
+                wait_on_writeback(folio);
+            }
+        }
+    }
+
     fn finish_writeback(&self, folio: &Arc<Mutex<Folio>>, is_complete: bool) {
         let mut state = self.state.lock();
         let mut locked = folio.lock();
@@ -33,14 +83,17 @@ impl MappingPages {
             locked.mark_dirty();
         }
         locked.end_writeback();
-        if !is_current {
-            return;
+        if is_current {
+            state.writeback_marks.remove(&index);
+            if locked.is_dirty() {
+                state.dirty_marks.insert(index);
+            } else {
+                state.dirty_marks.remove(&index);
+            }
         }
-        if locked.is_dirty() {
-            state.dirty_marks.insert(index);
-        } else {
-            state.dirty_marks.remove(&index);
-        }
+        drop(locked);
+        drop(state);
+        writeback_waiters(folio).notify_all(false);
     }
 
     // Like filemap_get_folios_tag: advance monotonically, holding references
@@ -105,6 +158,7 @@ impl MappingPages {
         folio.clear_dirty();
         folio.start_writeback();
         state.dirty_marks.remove(&index);
+        state.writeback_marks.insert(index);
         drop(state);
         Some(folio)
     }

@@ -70,10 +70,12 @@ impl MappingPages {
                 locked.clear_dirty();
                 state.entries.remove(&index);
                 state.dirty_marks.remove(&index);
+                state.writeback_marks.remove(&index);
             }
             batch.clear();
         }
         state.dirty_marks.retain(|index| *index < first_index);
+        state.writeback_marks.retain(|index| *index < first_index);
     }
 
     fn zero_growth_tail(&self, state: &mut MappingPagesState, old_len: u64, new_len: u64) {
