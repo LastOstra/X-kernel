@@ -719,18 +719,15 @@ impl Process {
         self.runtime().map(|runtime| runtime.with_tipc_handles(f))
     }
 
-    /// Returns sampled user and system CPU time.
+    /// Returns sampled user and system CPU time without losing or double-counting
+    /// a member concurrently transferring its final time into exited totals.
+    ///
+    /// Holds the membership lock while sampling thread CPU state; must run in
+    /// task context, never interrupt context. Lock order is membership then
+    /// each thread's non-sleeping CPU-accounting lock.
     pub fn process_cpu_times(&self) -> (TimeSpan, TimeSpan) {
-        let (utime, stime) = self.exited_thread_time();
-        self.thread_tasks()
-            .into_iter()
-            .fold((utime, stime), |(utime, stime), task| {
-                let (thread_utime, thread_stime) = task.as_thread().sample_cpu_time();
-                (
-                    utime.saturating_add(thread_utime),
-                    stime.saturating_add(thread_stime),
-                )
-            })
+        let membership = self.thread_membership.lock();
+        membership.sample_cpu_times(self.exited_thread_time())
     }
 
     /// Returns the total sampled CPU time.

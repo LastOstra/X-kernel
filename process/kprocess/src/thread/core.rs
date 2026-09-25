@@ -540,6 +540,17 @@ impl Thread {
         self.time.lock().sample(khal::time::monotonic_time())
     }
 
+    /// Freezes this exiting thread's accounting and returns its final CPU time.
+    ///
+    /// Call once from the exit path. Mark exiting before closing the interval
+    /// so subsequent cleanup scheduling cannot reopen CPU accounting.
+    pub(crate) fn finish_cpu_accounting(&self) -> (TimeSpan, TimeSpan) {
+        self.set_exit();
+        let mut time = self.time.lock();
+        time.set_state(CpuTimeState::Inactive, khal::time::monotonic_time());
+        time.output()
+    }
+
     /// Returns the sum of user and kernel CPU time consumed by this thread.
     pub fn cpu_time(&self) -> TimeSpan {
         let (utime, stime) = self.sample_cpu_time();

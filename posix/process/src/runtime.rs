@@ -355,16 +355,6 @@ pub fn do_exit(exit_code: i32, group_exit: bool) {
     thr.detach_cgroup();
     let is_last_thread = process_exit::finish_thread_exit(process, &current(), exit_code);
 
-    // `finish_thread_exit()` removes the current task from the process membership
-    // table and the global TID directory. External TID lookup/signal delivery
-    // already observes NoSuchProcess for this tid, but `thr` still holds the
-    // current thread object for local teardown. Close its CPU-accounting
-    // interval before any parent waiter can observe and reap the zombie.
-    thr.set_exit();
-    thr.set_cpu_state(CpuTimeState::Inactive);
-    let (thread_utime, thread_stime) = thr.sample_cpu_time();
-    process_exit::record_exited_thread_cpu_time(process, thread_utime, thread_stime);
-
     if is_last_thread {
         if let Err(err) = process.exit_mm() {
             error!("exit_mm on process exit failed: {err:?}");

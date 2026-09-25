@@ -1959,6 +1959,10 @@ fn test_exit_and_reap_unpublish_tid_and_pid() {
     let published = prepare_user_task(prepared).publish().unwrap().activate();
     let tid = published.as_thread().tid();
     let pid = process.pid();
+    published
+        .as_thread()
+        .set_cpu_state(crate::CpuTimeState::User);
+    let before = process.process_cpu_time();
 
     assert!(
         process.exit_thread(&published, 0),
@@ -1967,6 +1971,18 @@ fn test_exit_and_reap_unpublish_tid_and_pid() {
     assert!(
         publication.task(tid).is_err(),
         "retired tid must stop resolving through the task directory"
+    );
+
+    let thread = published.as_thread();
+    assert!(thread.is_exiting());
+    let final_time = thread.sample_cpu_time();
+    assert_eq!(process.exited_thread_time(), final_time);
+    assert_eq!(process.process_cpu_times(), final_time);
+    assert!(process.process_cpu_time() >= before);
+    assert_eq!(
+        thread.sample_cpu_time(),
+        final_time,
+        "exit accounting is frozen"
     );
 
     process.exit_with_publication(ProcessExitPublication::WaitableZombie);

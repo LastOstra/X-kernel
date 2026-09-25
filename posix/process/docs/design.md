@@ -63,14 +63,14 @@ the next interruptible wait or trap.
 1. Traverse the registered robust-futex list, then clear `clear_child_tid` and
    wake its futex if the write and key resolution succeed.
 2. Release optional per-thread TEE state and detach cgroup membership.
-3. Remove the thread from process membership/publication, close its CPU-accounting
-   interval and accumulate final thread CPU time.
+3. `finish_thread_exit` marks the thread exiting, freezes and transfers its CPU
+   accounting while removing membership atomically, then retires TID publication.
 4. For the last thread, detach the mm owner, clear SysV shm accounting, release
    optional TEE private state, then detach files, filesystem context and namespaces.
    With TIPC enabled, close process-local handles before publishing process exit.
 5. Complete process exit/parent notification. If group exit was requested and
    not already marked, mark it and send SIGKILL to surviving sibling threads.
-6. Mark the current thread exited; the trap loop subsequently stops.
+6. The trap loop observes the exiting flag from step 3 and stops.
 
 ## Concurrency and resource release
 

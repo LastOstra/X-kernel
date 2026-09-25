@@ -86,7 +86,9 @@ and allocator/scheduler/clock assumptions are explicit in design.md.
 
 Per-thread CPU accounting uses `SpinNoPreempt` for non-sleeping scheduler updates
 and synchronized remote samples; interrupt handlers must not access this state.
-Aggregate counters are relaxed atomics.
+Aggregate counters are relaxed atomics. The membership lock serializes process
+CPU snapshots with final-time transfer and member removal, preventing missed or
+duplicate accounting during thread exit.
 Their snapshots are not transactionally tied to every directory/resource field.
 `ExecMetadata` atomically replaces its pair, while separate getters can straddle
 updates. Timer signal dequeue callbacks validate timer sequence through ktimer;

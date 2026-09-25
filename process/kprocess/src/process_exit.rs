@@ -6,11 +6,13 @@ use alloc::sync::Arc;
 
 use ksignal::{ChildExitInfo, ChildExitSignalInfo, SigchldChildExitSignalInfo, Signo};
 use ktask::KtaskRef;
-use ktime_types::TimeSpan;
 
 use crate::{Process, ProcessExitPublication, process_signals, wait_reap};
 
-/// Removes an exiting thread from its process and publishes the exit code when needed.
+/// Closes CPU accounting, removes an exiting thread and records its exit code.
+///
+/// Call once per thread. Final accounting and membership removal are atomic
+/// with respect to process CPU snapshots.
 ///
 /// `task` must be the exiting published task so TID directory unpublish can
 /// identity-check against the live publication slot before retiring it. See
@@ -23,11 +25,6 @@ pub fn finish_thread_exit(process: &Arc<Process>, task: &KtaskRef, exit_code: i3
 /// Marks the process thread group as group-exited.
 pub fn mark_group_exited(process: &Process) {
     process.group_exit();
-}
-
-/// Records CPU time accumulated by a thread that has just exited.
-pub fn record_exited_thread_cpu_time(process: &Process, utime: TimeSpan, stime: TimeSpan) {
-    process.accumulate_exited_thread_time(utime, stime);
 }
 
 /// Transitions the process into waitable zombie state and reparents surviving children.

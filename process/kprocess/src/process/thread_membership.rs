@@ -11,6 +11,7 @@ use alloc::{
 use kerrno::{KError, KResult};
 use kspin::SpinNoIrq;
 use ktask::{KtaskRef, WeakKtaskRef};
+use ktime_types::TimeSpan;
 
 use super::Process;
 use crate::{AsThread, Tid, process_domain, publication::process_publication};
@@ -52,6 +53,20 @@ impl ThreadMembership {
             .values()
             .filter_map(|slot| slot.snapshot())
             .collect()
+    }
+
+    /// Samples live members while the caller excludes exit-accounting transfer.
+    pub(super) fn sample_cpu_times(&self, exited: (TimeSpan, TimeSpan)) -> (TimeSpan, TimeSpan) {
+        self.members
+            .values()
+            .filter_map(|slot| slot.snapshot())
+            .fold(exited, |(utime, stime), task| {
+                let (thread_utime, thread_stime) = task.as_thread().sample_cpu_time();
+                (
+                    utime.saturating_add(thread_utime),
+                    stime.saturating_add(thread_stime),
+                )
+            })
     }
 
     fn published_count(&self) -> usize {
@@ -125,8 +140,12 @@ impl Process {
         slot.publish(task);
     }
 
-    /// Removes a thread from this [`Process`], retires its global TID directory
+    /// Finalizes thread CPU accounting, removes its membership and global TID directory
     /// entry, and sets the exit code if the group has not exited.
+    ///
+    /// Final CPU time moves from live membership to exited totals under the
+    /// same lock used by process CPU snapshots. Call once for an exiting task.
+    /// Lock order is membership, then the thread CPU-accounting lock.
     ///
     /// `task` is the exiting published task identity. Global TID directory
     /// removal is identity-checked against that object so a reused TID that
@@ -135,7 +154,7 @@ impl Process {
     /// After this returns, `lookup::task(tid)` / `task_by_tid` /
     /// `send_to_thread` / `interrupt_thread` treat `tid` as gone even though the
     /// exiting task may still be running local teardown (fd/mm cleanup,
-    /// `complete_process_exit`, `set_exit`). That early unpublish is intentional:
+    /// `complete_process_exit`). That early unpublish is intentional:
     /// it prevents fork-heavy workloads from retaining Published(dead Weak) TID
     /// slots, and matches the view that a thread which has left the process
     /// membership table is no longer a valid external TID target. Concurrent
@@ -154,6 +173,10 @@ impl Process {
 
         let is_last = {
             let mut thread_membership = self.thread_membership.lock();
+            // Transfer accounting and membership under the snapshot lock:
+            // readers must include this thread exactly once.
+            let (utime, stime) = task.as_thread().finish_cpu_accounting();
+            self.accumulate_exited_thread_time(utime, stime);
             thread_membership.retire(tid);
             thread_membership.is_empty()
         };

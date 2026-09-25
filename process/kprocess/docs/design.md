@@ -157,8 +157,11 @@ still-running unpublished child relation; it does not retire an unrelated
 existing process identity. Retired slot deletion checks pointer identity and
 state to tolerate numeric ID reuse.
 
-Last-thread cleanup is orchestrated by `posix-process`: remove thread visibility,
-record final CPU time, detach mm/files/fs/ns and optional resources, then call
+Last-thread cleanup is orchestrated by `posix-process`: `finish_thread_exit`
+freezes thread accounting and transfers it to exited totals while removing
+membership under the same lock used by process CPU snapshots. Lock order is
+membership then thread CPU state; neither sampling nor transfer blocks. Then
+retire TID visibility, detach mm/files/fs/ns and optional resources, and call
 `complete_process_exit`. SIGCHLD preparation occurs outside the domain lock;
 parent/exit-signal changes cause retry. The domain transaction commits exit,
 autoreap and reparent; only then are signal queueing and parent wakeup performed.
