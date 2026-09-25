@@ -3,7 +3,6 @@
 // See LICENSES for license details.
 
 //! C-compatible allocation shims for the kernel allocator.
-#![allow(unsafe_op_in_unsafe_fn)]
 
 use core::{
     alloc::Layout,
