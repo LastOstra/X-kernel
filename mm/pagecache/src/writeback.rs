@@ -4,7 +4,7 @@
 
 //! Dirty-tag enumeration, writeback completion, and waiting.
 
-use alloc::{sync::Arc, vec::Vec};
+use alloc::{collections::BTreeSet, sync::Arc, vec::Vec};
 use core::ops::Range;
 
 use kerrno::{KError, KResult};
@@ -12,7 +12,7 @@ use ksync::{Mutex, MutexGuard};
 use ktask::WaitQueue;
 use memaddr::PAGE_SIZE_4K;
 
-use crate::{Folio, FolioBatch, MappingPages, PageIndex};
+use crate::{Folio, FolioBatch, MappingPages, PageIndex, mapping_pages::MappingPagesState};
 
 /// Result of one contiguous filesystem writeback submission.
 ///
@@ -27,11 +27,35 @@ static WRITEBACK_WAITERS: [WaitQueue; 256] = [const { WaitQueue::new() }; 256];
 
 fn writeback_waiters(folio: &Arc<Mutex<Folio>>) -> &'static WaitQueue {
     let address = Arc::as_ptr(folio) as usize;
-    &WRITEBACK_WAITERS[((address >> 3) ^ (address >> 11)) & 255]
+    &WRITEBACK_WAITERS[((address >> 3) ^ (address >> 11)) % WRITEBACK_WAITERS.len()]
 }
 
-pub(crate) fn wait_on_writeback(folio: &Arc<Mutex<Folio>>) {
+fn wait_on_writeback(folio: &Arc<Mutex<Folio>>) {
     writeback_waiters(folio).wait_until(|| !folio.lock().is_under_writeback());
+}
+
+// Like filemap_get_folios_tag, collect one bounded window of resident refs.
+// Marks only select candidates; callers validate state after dropping the lock.
+fn collect_marked_folios(
+    state: &MappingPagesState,
+    marks: &BTreeSet<PageIndex>,
+    next_index: &mut PageIndex,
+    end_index: PageIndex,
+    batch: &mut FolioBatch,
+) {
+    batch.clear();
+    for index in marks.range(*next_index..end_index) {
+        // end_index comes from an exclusive byte endpoint, so index + 1
+        // is representable even for a range ending at u64::MAX.
+        *next_index = *index + 1;
+        if let Some(folio) = state.entries.get(index) {
+            batch.push(folio.clone());
+            if batch.is_full() {
+                return;
+            }
+        }
+    }
+    *next_index = end_index;
 }
 
 impl MappingPages {
@@ -49,21 +73,15 @@ impl MappingPages {
         let mut batch = FolioBatch::new();
 
         while scan_index < end_index {
-            batch.clear();
             {
                 let state = self.state.lock();
-                for index in state.writeback_marks.range(scan_index..end_index) {
-                    scan_index = *index + 1;
-                    if let Some(folio) = state.entries.get(index) {
-                        batch.push(folio.clone());
-                        if batch.is_full() {
-                            break;
-                        }
-                    }
-                }
-                if !batch.is_full() {
-                    scan_index = end_index;
-                }
+                collect_marked_folios(
+                    &state,
+                    &state.writeback_marks,
+                    &mut scan_index,
+                    end_index,
+                    &mut batch,
+                );
             }
             for folio in batch.iter() {
                 wait_on_writeback(folio);
@@ -94,30 +112,6 @@ impl MappingPages {
         drop(locked);
         drop(state);
         writeback_waiters(folio).notify_all(false);
-    }
-
-    // Like filemap_get_folios_tag: advance monotonically, holding references
-    // only for one bounded window. Concurrent changes are revalidated at start.
-    fn collect_dirty_folios(
-        &self,
-        next_index: &mut PageIndex,
-        end_index: PageIndex,
-        batch: &mut FolioBatch,
-    ) {
-        batch.clear();
-        let state = self.state.lock();
-        for index in state.dirty_marks.range(*next_index..end_index) {
-            // end_index comes from an exclusive byte endpoint, so index + 1
-            // is representable even for a range ending at u64::MAX.
-            *next_index = *index + 1;
-            if let Some(folio) = state.entries.get(index) {
-                batch.push(folio.clone());
-                if batch.is_full() {
-                    return;
-                }
-            }
-        }
-        *next_index = end_index;
     }
 
     // A dirty tag only selects a candidate. Mapping identity and folio state
@@ -190,7 +184,16 @@ impl MappingPages {
         let mut candidates = FolioBatch::new();
 
         'scan: while scan_index < end_index {
-            self.collect_dirty_folios(&mut scan_index, end_index, &mut candidates);
+            {
+                let state = self.state.lock();
+                collect_marked_folios(
+                    &state,
+                    &state.dirty_marks,
+                    &mut scan_index,
+                    end_index,
+                    &mut candidates,
+                );
+            }
             for folio in candidates.iter() {
                 if *nr_to_write == 0 {
                     break 'scan;
@@ -291,7 +294,16 @@ impl MappingPages {
         };
 
         'scan: while scan_index < end_index {
-            self.collect_dirty_folios(&mut scan_index, end_index, &mut candidates);
+            {
+                let state = self.state.lock();
+                collect_marked_folios(
+                    &state,
+                    &state.dirty_marks,
+                    &mut scan_index,
+                    end_index,
+                    &mut candidates,
+                );
+            }
             for folio in candidates.iter() {
                 if *nr_to_write == 0 {
                     break 'scan;
