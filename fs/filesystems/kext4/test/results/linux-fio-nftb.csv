@@ -1,0 +1,5 @@
+linux-ext4-guest-nftb,seqwrite-4k-nf:write,4096,31374225408,1,30.001000,997.326
+linux-ext4-guest-nftb,seqwrite-16k-nf:write,16384,66421506048,1,30.000000,2111.482
+linux-ext4-guest-nftb,seqwrite-64k-nf:write,65536,129030619136,1,30.001000,4101.636
+linux-ext4-guest-nftb,seqwrite-128k-nf:write,131072,167378026496,1,30.001000,5320.626
+linux-ext4-guest-nftb,randwrite-4k-nf:write,4096,22132559872,1,30.001000,703.551

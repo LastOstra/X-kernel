@@ -1,0 +1,29 @@
+# kext4-prepare.fio —— 只负责造出读测试的目标文件，不参与计时。
+#
+# 读侧必须“另一次开机”再测：X-Kernel 里 posix_fadvise / madvise（非 DONTNEED）
+# 大多是 no-op，fio 的 invalidate/dropcache 丢不掉 guest 的 page cache。
+# 冷缓存只能靠重启实现。
+#
+# 每个 section 单独一个文件，避免 fio 多文件下 size 语义（总大小 vs 每文件大小）的歧义。
+[global]
+ioengine=psync
+direct=0
+thread=1
+numjobs=1
+unlink=0
+rw=write
+bs=1m
+size=8m
+fsync=8
+
+[prepare-4k]
+filename=/root/fiotest/r4k
+
+[prepare-16k]
+filename=/root/fiotest/r16k
+
+[prepare-64k]
+filename=/root/fiotest/r64k
+
+[prepare-128k]
+filename=/root/fiotest/r128k

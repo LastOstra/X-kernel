@@ -149,6 +149,9 @@ mod types;
 mod vfs;
 mod xattr;
 
+#[cfg(unittest)]
+mod bench;
+
 pub use dir::{DirectoryEntry, Ext4DirEntryRef, Ext4DirPos, Ext4DirSink};
 pub use disk::{
     BlockGroupDescriptor, CompatFeatures, DirectoryFileType, Ext4DiskSuperblock, FeatureSet,

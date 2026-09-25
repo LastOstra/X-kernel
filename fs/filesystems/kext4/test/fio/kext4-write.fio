@@ -1,0 +1,49 @@
+# kext4.fio —— 写侧测量（guest 与宿主共用同一份 job）。
+#
+# 为什么只用 psync + direct=0：
+#   1. X-Kernel 没有实现 libaio（io_setup/io_submit/io_getevents 全 ENOSYS），
+#      io_uring_setup 也走 sys_dummy_fd 返回 ENOSYS，所以异步引擎一律不可用。
+#   2. O_DIRECT 在 X-Kernel 里是“记账但不生效”：kvfs 会置位 FMode::CAN_ODIRECT，
+#      但全仓库没有任何消费者，KExt4 也没有 direct I/O 实现。也就是说 direct=1
+#      会“成功打开、成功读写”，实际仍走 page cache —— 静默假阳性。
+#      因此这里强制 direct=0，用 fsync 把真实写回压进测量区间。
+#   3. fsync 周期按 bs 折算，保证每个作业内至少提交几次，避免“只测了 page cache”。
+#
+# 每节都显式给 filename，方便和 prepare / read 两个作业文件对齐。
+[global]
+ioengine=psync
+direct=0
+thread=1
+numjobs=1
+unlink=1
+size=8m
+
+[seqwrite-4k]
+filename=/root/fiotest/w4k
+rw=write
+bs=4k
+fsync=256
+
+[seqwrite-16k]
+filename=/root/fiotest/w16k
+rw=write
+bs=16k
+fsync=64
+
+[seqwrite-64k]
+filename=/root/fiotest/w64k
+rw=write
+bs=64k
+fsync=16
+
+[seqwrite-128k]
+filename=/root/fiotest/w128k
+rw=write
+bs=128k
+fsync=8
+
+[randwrite-4k]
+filename=/root/fiotest/rw4k
+rw=randwrite
+bs=4k
+fsync=256

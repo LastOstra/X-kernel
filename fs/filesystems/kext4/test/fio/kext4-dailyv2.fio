@@ -1,0 +1,88 @@
+; kext4-dailyv2.fio —— 暖缓存 + time_based + 混合读写/两档 fsync/并发 的日常口径。
+; 内容源自星驿测试平台的 ext4-daily-v2.fio（starry-test-harness/tests/fio/jobs/），
+; 参数与原始文件逐字节一致；与现有 kext4-*.fio 的口径差异：
+;   - time_based=1 + ramp_time=5：每作业固定 35s（10 作业约 6-8 分钟一轮）；
+;   - pre_read=1 读类作业：fio 用真 read() 循环预热文件（非 fadvise），
+;     X-Kernel 无丢缓存原语，预热后同机缓存必然命中，两侧对称；
+;   - mixed-rw-70-j4 的带宽是 4 线程聚合值（group_reporting=1），读数字时注意。
+; 前置：/root/fio-daily-v2 已存在，且 kext4-dailyprep.fio 已造好两个 32 MiB 文件
+; （prepare 与主测建议分两次开机，否则缓存是 prepare 留下的而非 pre_read 暖的）。
+[global]
+ioengine=psync
+iodepth=1
+direct=0
+invalidate=0
+directory=/root/fio-daily-v2
+size=32m
+numjobs=1
+group_reporting=1
+fallocate=none
+randrepeat=1
+randseed=20260908
+runtime=30
+ramp_time=5
+time_based=1
+allow_file_create=0
+overwrite=1
+end_fsync=1
+stonewall
+
+[seq-read-4k]
+filename=data.single
+rw=read
+bs=4k
+pre_read=1
+
+[seq-write-4k]
+filename=data.single
+rw=write
+bs=4k
+
+[seq-read-128k]
+filename=data.single
+rw=read
+bs=128k
+pre_read=1
+
+[seq-write-128k]
+filename=data.single
+rw=write
+bs=128k
+
+[rand-read-4k]
+filename=data.single
+rw=randread
+bs=4k
+pre_read=1
+
+[rand-write-4k]
+filename=data.single
+rw=randwrite
+bs=4k
+
+[mixed-rw-70]
+filename=data.single
+rw=randrw
+rwmixread=70
+bs=4k
+
+[fsync-every-write]
+filename=data.single
+rw=randwrite
+bs=4k
+fsync=1
+
+[fsync-every-64]
+filename=data.single
+rw=randwrite
+bs=4k
+fsync=64
+
+[mixed-rw-70-j4]
+filename=data.concurrent
+size=8m
+offset_increment=8m
+numjobs=4
+rw=randrw
+rwmixread=70
+bs=4k

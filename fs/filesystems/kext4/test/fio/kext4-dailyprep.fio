@@ -1,0 +1,26 @@
+; kext4-dailyprep.fio —— 为 daily-v2 作业造两个数据文件。
+; 内容源自星驿测试平台的 ext4-daily-prepare.fio（starry-test-harness/tests/fio/jobs/），
+; 只把注释换成本地说明，参数与原始文件逐字节一致，保证两侧口径相同。
+; 注意：这里故意不设 allow_file_create=0，prepare 的职责就是创建文件。
+[global]
+ioengine=psync
+iodepth=1
+direct=0
+directory=/root/fio-daily-v2
+size=32m
+numjobs=1
+group_reporting=1
+fallocate=none
+randrepeat=1
+randseed=20260908
+overwrite=1
+rw=write
+bs=128k
+end_fsync=1
+stonewall
+
+[prepare-single]
+filename=data.single
+
+[prepare-concurrent]
+filename=data.concurrent

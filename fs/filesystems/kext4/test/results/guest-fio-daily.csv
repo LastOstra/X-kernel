@@ -1,0 +1,12 @@
+xkernel-kext4-daily,seq-read-4k:read,4096,37472403456,1,30.001000,1191.176
+xkernel-kext4-daily,seq-write-4k:write,4096,25525342208,1,30.461000,799.148
+xkernel-kext4-daily,seq-read-128k:read,131072,64870416384,1,30.001000,2062.105
+xkernel-kext4-daily,seq-write-128k:write,131072,67903291392,1,30.406000,2129.765
+xkernel-kext4-daily,rand-read-4k:read,4096,33899782144,1,30.001000,1077.608
+xkernel-kext4-daily,rand-write-4k:write,4096,24662179840,1,30.443000,772.581
+xkernel-kext4-daily,mixed-rw-70:write,4096,9086787584,1,30.447000,284.620
+xkernel-kext4-daily,mixed-rw-70:read,4096,21161922560,1,30.447000,662.843
+xkernel-kext4-daily,fsync-every-write:write,4096,29396992,1,30.002000,0.934
+xkernel-kext4-daily,fsync-every-64:write,4096,96206848,1,30.059000,3.052
+xkernel-kext4-daily,mixed-rw-70-j4:write,4096,13819138048,1,30.546000,431.445
+xkernel-kext4-daily,mixed-rw-70-j4:read,4096,32268406784,1,30.546000,1007.449

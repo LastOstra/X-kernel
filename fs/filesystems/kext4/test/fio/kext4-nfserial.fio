@@ -1,0 +1,56 @@
+# kext4-nfserial.fio —— 无 fsync 测量的「串行版」，与 kext4-nofsync.fio 做 A/B 对照。
+#
+# 与 kext4-nofsync.fio 的唯一差异：每个作业节都加了 stonewall（强制串行），
+# filename 换成 nfs* 前缀，避免与并发版的 nf* 残留文件相撞。
+#
+# 为什么要这一版：并发版 nofsync 在 guest 里 4k 的 W max 仍有 14.5ms，
+# 而串行版带 fsync 的同一作业 W max 只有 0.093ms。也就是说，即使完全没有
+# fsync，KExt4 的 writepages（回写路径）同样持有整个挂载点的写锁，
+# 并发时照样会把别的作业的 write() 挡在锁上。
+# 这个文件用来在宿主真 Linux ext4 上验证同一件事：Linux 的回写是否有
+# 这种「并发比串行慢」的效应。预期是没有（Linux 的回写按 inode 而非按
+# 超级块加锁），差值就是 KExt4 锁粒度的代价。
+#
+# 其余参数（ioengine/direct/size/bs/fsync=0）与 kext4-nofsync.fio 逐项一致，
+# 保证是单变量对照。
+#
+# 不要重跑 kext4-nofsync.fio：它会覆盖 out-nofsync.json / host-nofsync.json，
+# 那是并发版的原始证据。
+[global]
+ioengine=psync
+direct=0
+thread=1
+numjobs=1
+unlink=1
+size=8m
+fsync=0
+
+[seqwrite-4k-nf]
+stonewall
+filename=/root/fiotest/nfs4k
+rw=write
+bs=4k
+
+[seqwrite-16k-nf]
+stonewall
+filename=/root/fiotest/nfs16k
+rw=write
+bs=16k
+
+[seqwrite-64k-nf]
+stonewall
+filename=/root/fiotest/nfs64k
+rw=write
+bs=64k
+
+[seqwrite-128k-nf]
+stonewall
+filename=/root/fiotest/nfs128k
+rw=write
+bs=128k
+
+[randwrite-4k-nf]
+stonewall
+filename=/root/fiotest/nfsrw4k
+rw=randwrite
+bs=4k

@@ -62,4 +62,8 @@ CLAUDE.md
 
 /uapps/memfd-test/out/
 /fs/filesystems/linux/
+/fs/filesystems/linux/*
+!/fs/filesystems/linux/*.sh
+!/fs/filesystems/linux/*.md
 /fs/filesystems/kext4/ext4_cve_retest_kit/
+/fs/filesystems/kext4/starry-test-harness/

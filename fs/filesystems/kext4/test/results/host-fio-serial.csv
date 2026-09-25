@@ -1,0 +1,11 @@
+host-nvme-ext4-serial,seqwrite-4k:write,4096,8388608,1,0.028000,285.714
+host-nvme-ext4-serial,seqwrite-16k:write,16384,8388608,1,0.019000,421.052
+host-nvme-ext4-serial,seqwrite-64k:write,65536,8388608,1,0.018000,444.444
+host-nvme-ext4-serial,seqwrite-128k:write,131072,8388608,1,0.018000,444.444
+host-nvme-ext4-serial,randwrite-4k:write,4096,8388608,1,0.035000,228.571
+host-nvme-ext4-serial,seqwrite-4k-solo:write,4096,8388608,1,0.027000,296.296
+host-nvme-ext4-serial,seqwrite-4k-nf:write,4096,8388608,1,0.010000,800.000
+host-nvme-ext4-serial,seqwrite-16k-nf:write,16384,8388608,1,0.004000,2000.000
+host-nvme-ext4-serial,seqwrite-64k-nf:write,65536,8388608,1,0.002000,4000.000
+host-nvme-ext4-serial,seqwrite-128k-nf:write,131072,8388608,1,0.002000,4000.000
+host-nvme-ext4-serial,randwrite-4k-nf:write,4096,8388608,1,0.010000,800.000

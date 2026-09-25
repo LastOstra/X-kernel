@@ -1,0 +1,11 @@
+linux-ext4-guest-serial,seqwrite-4k:write,4096,8388608,1,0.070000,114.285
+linux-ext4-guest-serial,seqwrite-16k:write,16384,8388608,1,0.035000,228.571
+linux-ext4-guest-serial,seqwrite-64k:write,65536,8388608,1,0.032000,250.000
+linux-ext4-guest-serial,seqwrite-128k:write,131072,8388608,1,0.038000,210.525
+linux-ext4-guest-serial,randwrite-4k:write,4096,8388608,1,0.054000,148.147
+linux-ext4-guest-serial,seqwrite-4k-solo:write,4096,8388608,1,0.038000,210.525
+linux-ext4-guest-serial,seqwrite-4k-nf:write,4096,8388608,1,0.022000,363.636
+linux-ext4-guest-serial,seqwrite-16k-nf:write,16384,8388608,1,0.030000,266.666
+linux-ext4-guest-serial,seqwrite-64k-nf:write,65536,8388608,1,0.002000,4000.000
+linux-ext4-guest-serial,seqwrite-128k-nf:write,131072,8388608,1,0.002000,4000.000
+linux-ext4-guest-serial,randwrite-4k-nf:write,4096,8388608,1,0.006000,1333.333

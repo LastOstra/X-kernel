@@ -1,0 +1,33 @@
+#!/bin/sh
+set -eu
+export PATH=/bin
+
+mount -t proc proc /proc
+mount -t sysfs sysfs /sys
+mount -t devtmpfs devtmpfs /dev
+
+for module in \
+    /modules/crc16.ko \
+    /modules/crc32c_generic.ko \
+    /modules/mbcache.ko \
+    /modules/jbd2.ko \
+    /modules/ext4.ko \
+    /modules/virtio_blk.ko \
+    /modules/failover.ko \
+    /modules/net_failover.ko \
+    /modules/virtio_net.ko
+do
+    insmod "$module" 2>/dev/null || true
+done
+
+i=0
+while [ ! -b /dev/vda ] && [ "$i" -lt 50 ]; do
+    sleep 0.1
+    i=$((i + 1))
+done
+
+mount -t ext4 /dev/vda /newroot
+umount /proc
+umount /sys
+umount /dev
+exec switch_root /newroot /root/linux-baseline/init

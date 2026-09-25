@@ -1,0 +1,154 @@
+(base) tian@tian-pc:~/桌面/x-kernel/fs/filesystems/kext4/starry-test-harness$ CASES=fio-ext4-baseline make daily-test run
+
+━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+  daily-test Test Suite
+━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+  Architecture: aarch64
+  Description: 每日回归: UnixBench + schbench + fio + iperf3 + VSOCK + LTP + Open POSIX
+  Test Cases: 1 (filtered from 33)
+━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+
+[build-batch] 1 rootfs=xkernel-musl cases=1 artifacts=/home/tian/桌面/x-kernel/fs/filesystems/kext4/starry-test-harness/artifacts/daily
+[build] executing /home/tian/桌面/x-kernel/fs/filesystems/kext4/starry-test-harness/scripts/build_xkernel.sh for Daily Test (timeout 1800s)
+[build] case build_env: ROOTFS_VARIANT=xkernel-musl
+[build:starry] ----------------------------------------
+[build:starry] X-Kernel Source: /home/tian/桌面/x-kernel
+[build:starry]   ref    : main
+[build:starry]   commit : e663e2debd2cc650ebf90093d053361f950ba9f5
+[build:starry] ----------------------------------------
+[build:starry] Removing 3 stale aarch64 kernel artifact(s)
+[build:starry] Ensuring rootfs template is available in /home/tian/桌面/x-kernel/fs/filesystems/kext4/starry-test-harness/.cache/rootfs (variant=xkernel-musl, version=rootfs)
+==> rootfs cache hit: /home/tian/桌面/x-kernel/fs/filesystems/kext4/starry-test-harness/.cache/rootfs/rootfs-aarch64-xkernel-musl.img (release rootfs-v20260926 from openkylin/starry-test-harness)
+[build:starry] Copying rootfs template to /home/tian/桌面/x-kernel/rootfs-aarch64.img
+[build:starry] Cleared inherited RUSTUP_TOOLCHAIN to follow /home/tian/桌面/x-kernel/rust-toolchain.toml
+[build:starry] Rust toolchain will follow /home/tian/桌面/x-kernel/rust-toolchain.toml (auto-managed by rustup)
+[build:starry] Active toolchain: 1.95.0-aarch64-unknown-linux-gnu (overridden by '/home/tian/桌面/x-kernel/rust-toolchain.toml')
+[build:starry] Building X-Kernel (ARCH=aarch64)
+[build:starry] Loading platform defconfig: platforms/kplat-aarch64/qemu_defconfig
+make[1]: 进入目录“/home/tian/桌面/x-kernel”
+   Compiling xconfig v0.1.0 (/home/tian/桌面/x-kernel/xtask/xconfig)
+    Finished `dev` profile [unoptimized + debuginfo] target(s) in 2.70s
+     Running `target/tools/xconfig/aarch64-unknown-linux-gnu/debug/xconf defconfig .config --kconfig Kconfig --srctree .`
+Applying defconfig...
+Defconfig: .config
+Kconfig: Kconfig
+✅ Generated .config
+✅ Generated auto.conf
+✅ Generated autoconf.h
+make[1]: 离开目录“/home/tian/桌面/x-kernel”
+make[1]: 进入目录“/home/tian/桌面/x-kernel”
+Building x-kernel...
+    Finished `dev` profile [unoptimized + debuginfo] target(s) in 0.19s
+     Running `target/tools/xkmake/aarch64-unknown-linux-gnu/debug/xkmake build --target-dir '/home/tian/桌面/x-kernel/target'`
+📝 Generating Rust const definitions from resolved Kconfig...
+Output: /home/tian/桌面/x-kernel/target/kbuild/kplat-aarch64
+📝 Generated config.rs at: /home/tian/桌面/x-kernel/target/kbuild/kplat-aarch64/config.rs
+✅ Generated config.rs successfully
+   Compiling kbuild_config v0.3.0-dev (/home/tian/桌面/x-kernel/util/kbuild_config)
+   Compiling kcpu_id_map v0.3.0-dev (/home/tian/桌面/x-kernel/arch/kcpu_id_map)
+   Compiling kcpu_slot v0.3.0-dev (/home/tian/桌面/x-kernel/arch/kcpu_slot)
+   Compiling boot-info v0.3.0-dev (/home/tian/桌面/x-kernel/boot/boot-info)
+   Compiling karch v0.3.0-dev (/home/tian/桌面/x-kernel/arch/karch)
+   Compiling kspin v0.3.0-dev (/home/tian/桌面/x-kernel/task/kspin)
+   Compiling page_table v0.3.0-dev (/home/tian/桌面/x-kernel/mm/page_table)
+   Compiling kpoll v0.3.0-dev (/home/tian/桌面/x-kernel/task/kpoll)
+   Compiling kplat v0.3.0-dev (/home/tian/桌面/x-kernel/platforms/kplat)
+   Compiling kalloc v0.3.0-dev (/home/tian/桌面/x-kernel/mm/kalloc)
+   Compiling ktimer-core v0.3.0-dev (/home/tian/桌面/x-kernel/task/ktimer-core)
+   Compiling device-res v0.3.0-dev (/home/tian/桌面/x-kernel/drivers/contracts/device-res)
+   Compiling klogger v0.3.0-dev (/home/tian/桌面/x-kernel/util/klogger)
+   Compiling kworkqueue v0.3.0-dev (/home/tian/桌面/x-kernel/task/kworkqueue)
+   Compiling kdevice v0.3.0-dev (/home/tian/桌面/x-kernel/drivers/contracts/kdevice)
+   Compiling kirq v0.3.0-dev (/home/tian/桌面/x-kernel/arch/kirq)
+   Compiling kcpu v0.3.0-dev (/home/tian/桌面/x-kernel/arch/kcpu)
+   Compiling kernel-boot v0.3.0-dev (/home/tian/桌面/x-kernel/boot/kernel-boot)
+   Compiling tipc_handle v0.3.0-dev (/home/tian/桌面/x-kernel/tee/tipc_handle)
+   Compiling khal v0.3.0-dev (/home/tian/桌面/x-kernel/arch/khal)
+   Compiling kipi v0.3.0-dev (/home/tian/桌面/x-kernel/arch/kipi)
+   Compiling ktime v0.3.0-dev (/home/tian/桌面/x-kernel/core/ktime)
+   Compiling timer-driver v0.3.0-dev (/home/tian/桌面/x-kernel/drivers/platform/timer)
+   Compiling ktask v0.3.0-dev (/home/tian/桌面/x-kernel/task/ktask)
+   Compiling kdma v0.3.0-dev (/home/tian/桌面/x-kernel/io/kdma)
+   Compiling ksync v0.3.0-dev (/home/tian/桌面/x-kernel/task/ksync)
+   Compiling kworkerpool v0.3.0-dev (/home/tian/桌面/x-kernel/task/kworkerpool)
+   Compiling anon v0.3.0-dev (/home/tian/桌面/x-kernel/mm/anon)
+   Compiling memspace v0.3.0-dev (/home/tian/桌面/x-kernel/mm/memspace)
+   Compiling block v0.3.0-dev (/home/tian/桌面/x-kernel/drivers/contracts/block)
+   Compiling pagecache v0.3.0-dev (/home/tian/桌面/x-kernel/mm/pagecache)
+   Compiling kcgroup v0.3.0-dev (/home/tian/桌面/x-kernel/process/kcgroup)
+   Compiling net v0.3.0-dev (/home/tian/桌面/x-kernel/drivers/contracts/net)
+   Compiling kwork v0.3.0-dev (/home/tian/桌面/x-kernel/task/kwork)
+   Compiling ksignal v0.3.0-dev (/home/tian/桌面/x-kernel/process/ksignal)
+   Compiling kvfs v0.3.0-dev (/home/tian/桌面/x-kernel/fs/kvfs)
+   Compiling ktimer v0.3.0-dev (/home/tian/桌面/x-kernel/process/ktimer)
+   Compiling kclass v0.3.0-dev (/home/tian/桌面/x-kernel/drivers/contracts/kclass)
+   Compiling irq-driver v0.3.0-dev (/home/tian/桌面/x-kernel/drivers/platform/irq)
+   Compiling console-driver v0.3.0-dev (/home/tian/桌面/x-kernel/drivers/platform/console)
+   Compiling rtc-driver v0.3.0-dev (/home/tian/桌面/x-kernel/drivers/platform/rtc)
+   Compiling fbdevice v0.3.0-dev (/home/tian/桌面/x-kernel/io/fbdevice)
+   Compiling kplat-aarch64 v0.3.0-dev (/home/tian/桌面/x-kernel/platforms/kplat-aarch64)
+   Compiling ktracing v0.3.0-dev (/home/tian/桌面/x-kernel/core/ktracing)
+   Compiling entropy v0.3.0-dev (/home/tian/桌面/x-kernel/util/entropy)
+   Compiling pci v0.3.0-dev (/home/tian/桌面/x-kernel/drivers/platform/pci)
+   Compiling device-res-xkernel v0.3.0-dev (/home/tian/桌面/x-kernel/drivers/adapters/xkernel/device-res)
+   Compiling anon_inodefs v0.3.0-dev (/home/tian/桌面/x-kernel/fs/filesystems/anon_inodefs)
+   Compiling fs_context v0.3.0-dev (/home/tian/桌面/x-kernel/process/fs_context)
+   Compiling kfd v0.3.0-dev (/home/tian/桌面/x-kernel/process/kfd)
+   Compiling memfs v0.3.0-dev (/home/tian/桌面/x-kernel/fs/filesystems/memfs)
+   Compiling drmdevice v0.3.0-dev (/home/tian/桌面/x-kernel/io/drmdevice)
+   Compiling kresources v0.3.0-dev (/home/tian/桌面/x-kernel/process/kresources)
+   Compiling tee_task_iface v0.3.0-dev (/home/tian/桌面/x-kernel/tee/tee_task_iface)
+   Compiling kns v0.3.0-dev (/home/tian/桌面/x-kernel/process/kns)
+   Compiling filemap v0.3.0-dev (/home/tian/桌面/x-kernel/mm/filemap)
+   Compiling kprocess v0.3.0-dev (/home/tian/桌面/x-kernel/process/kprocess)
+   Compiling pipefs v0.3.0-dev (/home/tian/桌面/x-kernel/fs/filesystems/pipefs)
+   Compiling tipc v0.3.0-dev (/home/tian/桌面/x-kernel/tee/tipc)
+   Compiling kexec v0.3.0-dev (/home/tian/桌面/x-kernel/process/kexec)
+   Compiling unittest_support v0.3.0-dev (/home/tian/桌面/x-kernel/util/unittest_support)
+   Compiling knet v0.3.0-dev (/home/tian/桌面/x-kernel/net/knet)
+   Compiling ktty v0.3.0-dev (/home/tian/桌面/x-kernel/io/ktty)
+   Compiling kuaccess v0.3.0-dev (/home/tian/桌面/x-kernel/core/kuaccess)
+   Compiling kfutex v0.3.0-dev (/home/tian/桌面/x-kernel/process/kfutex)
+   Compiling posix-fs v0.3.0-dev (/home/tian/桌面/x-kernel/posix/fs)
+   Compiling procfs v0.3.0-dev (/home/tian/桌面/x-kernel/fs/filesystems/procfs)
+   Compiling posix-ipc v0.3.0-dev (/home/tian/桌面/x-kernel/posix/ipc)
+   Compiling kdevice-uevent v0.3.0-dev (/home/tian/桌面/x-kernel/drivers/integration/kdevice-uevent)
+   Compiling devfs v0.3.0-dev (/home/tian/桌面/x-kernel/fs/filesystems/devfs)
+   Compiling sysfs v0.3.0-dev (/home/tian/桌面/x-kernel/fs/filesystems/sysfs)
+   Compiling tee_kernel v0.3.0-dev (/home/tian/桌面/x-kernel/tee/tee_kernel)
+   Compiling cgroup2fs v0.3.0-dev (/home/tian/桌面/x-kernel/fs/filesystems/cgroup2fs)
+   Compiling virtio v0.3.0-dev (/home/tian/桌面/x-kernel/drivers/devices/virtio)
+   Compiling kdriver v0.3.0-dev (/home/tian/桌面/x-kernel/drivers/integration/kdriver)
+   Compiling posix-process v0.3.0-dev (/home/tian/桌面/x-kernel/posix/process)
+   Compiling fs_boot v0.3.0-dev (/home/tian/桌面/x-kernel/fs/boot)
+   Compiling posix-net v0.3.0-dev (/home/tian/桌面/x-kernel/posix/net)
+   Compiling posix-mm v0.3.0-dev (/home/tian/桌面/x-kernel/posix/mm)
+   Compiling kfd_objects v0.3.0-dev (/home/tian/桌面/x-kernel/process/kfd_objects)
+   Compiling inputdev v0.3.0-dev (/home/tian/桌面/x-kernel/io/inputdev)
+   Compiling watchdog v0.3.0-dev (/home/tian/桌面/x-kernel/io/watchdog)
+   Compiling kruntime v0.3.0-dev (/home/tian/桌面/x-kernel/core/kruntime)
+   Compiling ksyscall v0.3.0-dev (/home/tian/桌面/x-kernel/core/ksyscall)
+   Compiling kext4 v0.3.0-dev (/home/tian/桌面/x-kernel/fs/filesystems/kext4)
+   Compiling kfeat v0.3.0-dev (/home/tian/桌面/x-kernel/api/kfeat)
+   Compiling entry v0.3.0-dev (/home/tian/桌面/x-kernel/entry)
+    Finished `release` profile [optimized] target(s) in 1m 06s
+warning: the following packages contain code that will be rejected by a future version of Rust: aes v0.9.3, memchr v2.8.3, polyval v0.7.3, sha1 v0.11.0, sha2 v0.11.0
+note: to see what the problems were, use the option `--future-incompat-report`, or run `cargo report future-incompatibilities --id 2`
+Built /home/tian/桌面/x-kernel/target/xkmake/kplat-aarch64/release
+make[1]: 离开目录“/home/tian/桌面/x-kernel”
+[build:starry] Copying build artifacts
+[build:starry]   -> xkernel_aarch64-qemu.bin
+[build:starry]   -> xkernel_aarch64-qemu.debug.elf
+[build:starry]   -> xkernel_aarch64-qemu.elf
+[build:starry] X-Kernel 构建完成，产物位于 /home/tian/桌面/x-kernel/fs/filesystems/kext4/starry-test-harness/artifacts/daily
+[suite-base-rootfs] injecting 3 file(s) into disk image
+[suite-base-rootfs] debugfs injection completed (0.01s)
+[suite-base-rootfs] prepared /tmp/starry-base-rootfs-aarch64-20261009-160143-661308-1.img with 3 injected file(s)
+
+┌─ Test Case [1/1]: fio-ext4-baseline
+│  fio daily v2：显式预写、缓存读取、同步频率与固定总工作集并发；10 sections × (30s + 5s ramp)
+│  Log: logs/daily/20261009-160143/cases/fio-ext4-baseline.log
+└─ Running...
+[fio-ext4-baseline] creating fresh disk image from template (0.11s)
+[fio-ext4-baseline] disk prepared with 0 injected file(s) (0.11s)
+[fio-ext4-baseline] 启动 X-Kernel: cd /root/fio && chmod +x fio run.sh && sh run.sh

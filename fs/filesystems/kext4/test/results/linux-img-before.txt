@@ -1,0 +1,10 @@
+Filesystem volume name:   x-kernel-rootfs
+Filesystem UUID:          e8693f23-4faf-4bb8-9010-b7c3d213fe33
+Filesystem features:      has_journal ext_attr resize_inode dir_index filetype needs_recovery extent 64bit flex_bg sparse_super large_file huge_file dir_nlink extra_isize metadata_csum
+Filesystem state:         clean
+Inode count:              131072
+Block size:               4096
+Last mount time:          Mon Sep 28 11:28:32 2026
+Mount count:              2
+Maximum mount count:      -1
+Journal sequence:         0x000001d4

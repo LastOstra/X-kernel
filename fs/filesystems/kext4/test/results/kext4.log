@@ -1,0 +1,162 @@
+Running x-kernel...
+    Finished `dev` profile [unoptimized + debuginfo] target(s) in 0.10s
+     Running `target/tools/xkmake/aarch64-unknown-linux-gnu/debug/xkmake run --target-dir '/home/tian/桌面/x-kernel/target' --unittest --unittest-crate 'kext4::bench' --disk-image '/home/tian/桌面/x-kernel/disk.img' --no-vsock`
+📝 Generating Rust const definitions from resolved Kconfig...
+Output: /home/tian/桌面/x-kernel/target/kbuild/kplat-aarch64
+📝 Generated config.rs at: /home/tian/桌面/x-kernel/target/kbuild/kplat-aarch64/config.rs
+✅ Generated config.rs successfully
+   Compiling kext4 v0.3.0-dev (/home/tian/桌面/x-kernel/fs/filesystems/kext4)
+   Compiling kfeat v0.3.0-dev (/home/tian/桌面/x-kernel/api/kfeat)
+   Compiling entry v0.3.0-dev (/home/tian/桌面/x-kernel/entry)
+    Finished `release` profile [optimized] target(s) in 49.98s
+warning: the following packages contain code that will be rejected by a future version of Rust: aes v0.9.3, memchr v2.8.3, polyval v0.7.3, sha1 v0.11.0, sha2 v0.11.0
+note: to see what the problems were, use the option `--future-incompat-report`, or run `cargo report future-incompatibilities --id 2`
+Running kplat-aarch64 (aarch64-unknown-none-softfloat)
+qemu-system-aarch64 \
+  -m 1g \
+  -smp 4 \
+  -cpu host \
+  -machine 'virt,gic-version=3' \
+  -kernel /home/tian/桌面/x-kernel/target/xkmake/kplat-aarch64/release/kernel.bin \
+  -accel kvm \
+  -device 'virtio-blk-pci,drive=disk0' \
+  -drive 'id=disk0,if=none,format=raw,file=/home/tian/桌面/x-kernel/disk.img' \
+  -device 'virtio-net-pci,netdev=net0' \
+  -netdev 'user,id=net0,hostfwd=tcp::61005-:5555,hostfwd=udp::61005-:5555' \
+  -object 'rng-random,id=host_rng0' \
+  -device 'virtio-rng-pci,rng=host_rng0' \
+  -nographic
+[boot] entered primary switched cpu=0 mpidr=0x0 dtb=0x48000000 kimage_voffset=0xffff7fffbfe00000
+[boot] boot linear RAM map extended from DT
+[boot] handoff to kruntime boot_info=0xffff80000145a020
+[boot] kruntime primary start cpu=0 boot_info=0xffff80000145a020
+[boot] firmware: DTB at 0x48000000
+[boot] firmware: chosen stdout-path=/pl011@9000000
+[boot] firmware: chosen bootargs=<none>
+[boot] firmware: hwdesc source=device tree
+[boot] firmware: memory source=device tree
+[boot] firmware: no cmdline
+[boot] kruntime memory regions ready
+[boot] kruntime allocator ready
+[boot] memory space map ready
+[boot] NMI mode: Pseudo (PMR)
+
+                 ++
+             *  ***
+           *******
+         *******++
+      ********+===
+    ******#*+======
+   *******#***++===
+   *********+**===
+  ##*********##==                  ====+
+%##****++==+****#                ***+=**
+#****++=====++****##            ********
+####*+=======+******===-     ***#*##****
+ #%#******+**+==++**=======+*+*#%
+ %#****+******=====+====+++==**
+  #*********##***###********##%
+   ***##%#%%%%*****#*###*****#%
+   *#%%%#%%%%%****   %%*******#%
+   #%%%%%%          %%%##***###%%
+    **#%           %%%%#% **#**##
+   ###%%         %%%%%   %%%***
+ %%%%%%        %%%%%%%  %%%%#*
+ %%%%%%                %%%%%%+=
+
+Boot at 2026-09-24 02:46:23.011206780 UTC
+
+[37m[6380.345296 fbdevice:81] [33mfbdev emulation unavailable: ()[m
+[m[37m[6380.369817 knet:176] [33m  No vsock device found![m
+[march = aarch64
+platform = kplat-aarch64
+target = aarch64-unknown-none-softfloat
+build_mode = release
+build_machine = tian@tian-pc
+build_time = 2026-09-24T02:46:21.692759897Z
+log_level = warn
+backtrace = false
+nr_cpus_max = 4
+vmm = off
+config_sha256 = 396bd725a380218b57d3ff24546c22d72121abb87b227b934d8b6eef9e790bcf
+git_commit = ec07841a37b0749fc9af2c570ae41962459bee76
+git_dirty = true
+build_id = f5969e9354a37715bc3f74b117617a3d16c069f408fba4708d6c83e30e060225
+smp = 4
+[37m[6380.401674 0:18446462599840147472 entry:130] [33mCleaning up stale coverage data if exists...[m
+[mRunning unit tests with crate filter: kext4::bench
+================================
+Starting unit tests [unittest] (parallel)...
+  1 module(s), 12 test(s)
+================================
+  [kext4::bench] (12 tests)
+  Running 12 serial test(s)...
+      START  kext4::bench::bench_read_4kib
+kext4,read,4096,2097152,1,0.098684,20.266
+kext4,read,4096,2097152,2,0.098877,20.226
+kext4,read,4096,2097152,3,0.129734,15.416
+      RESULT kext4::bench::bench_read_4kib ... ok
+      START  kext4::bench::bench_read_16kib
+kext4,read,16384,2097152,1,0.123768,16.159
+kext4,read,16384,2097152,2,0.124175,16.106
+kext4,read,16384,2097152,3,0.124168,16.107
+      RESULT kext4::bench::bench_read_16kib ... ok
+      START  kext4::bench::bench_read_64kib
+kext4,read,65536,2097152,1,0.123860,16.147
+kext4,read,65536,2097152,2,0.123281,16.222
+kext4,read,65536,2097152,3,0.123363,16.212
+      RESULT kext4::bench::bench_read_64kib ... ok
+      START  kext4::bench::bench_write_4kib
+kext4,write,4096,2097152,1,4.603668,0.434
+kext4,write,4096,2097152,2,4.583588,0.436
+kext4,write,4096,2097152,3,4.605597,0.434
+      RESULT kext4::bench::bench_write_4kib ... ok
+      START  kext4::bench::bench_read_128kib
+kext4,read,131072,2097152,1,0.125980,15.875
+kext4,read,131072,2097152,2,0.128294,15.589
+kext4,read,131072,2097152,3,0.126030,15.869
+      RESULT kext4::bench::bench_read_128kib ... ok
+      START  kext4::bench::bench_write_16kib
+kext4,write,16384,2097152,1,1.189523,1.681
+kext4,write,16384,2097152,2,1.189344,1.681
+kext4,write,16384,2097152,3,1.191578,1.678
+      RESULT kext4::bench::bench_write_16kib ... ok
+      START  kext4::bench::bench_write_64kib
+kext4,write,65536,2097152,1,0.335536,5.960
+kext4,write,65536,2097152,2,0.335130,5.967
+kext4,write,65536,2097152,3,0.335350,5.963
+      RESULT kext4::bench::bench_write_64kib ... ok
+      START  kext4::bench::bench_write_128kib
+kext4,write,131072,2097152,1,0.192752,10.376
+kext4,write,131072,2097152,2,0.192721,10.377
+kext4,write,131072,2097152,3,0.192559,10.386
+      RESULT kext4::bench::bench_write_128kib ... ok
+      START  kext4::bench::bench_overwrite_4kib
+kext4,overwrite,4096,2097152,1,0.064697,30.913
+kext4,overwrite,4096,2097152,2,0.064732,30.896
+kext4,overwrite,4096,2097152,3,0.064663,30.929
+      RESULT kext4::bench::bench_overwrite_4kib ... ok
+      START  kext4::bench::bench_overwrite_16kib
+kext4,overwrite,16384,2097152,1,0.054420,36.750
+kext4,overwrite,16384,2097152,2,0.054510,36.690
+kext4,overwrite,16384,2097152,3,0.054536,36.672
+      RESULT kext4::bench::bench_overwrite_16kib ... ok
+      START  kext4::bench::bench_overwrite_64kib
+kext4,overwrite,65536,2097152,1,0.051857,38.566
+kext4,overwrite,65536,2097152,2,0.051915,38.524
+kext4,overwrite,65536,2097152,3,0.051887,38.544
+      RESULT kext4::bench::bench_overwrite_64kib ... ok
+      START  kext4::bench::bench_overwrite_128kib
+kext4,overwrite,131072,2097152,1,0.051425,38.891
+kext4,overwrite,131072,2097152,2,0.051404,38.906
+kext4,overwrite,131072,2097152,3,0.051373,38.930
+      RESULT kext4::bench::bench_overwrite_128kib ... ok
+
+  >>> Test results: 12 passed, 0 failed, 0 ignored, 12 total
+=== UNITTEST_STATUS: ALL_TESTS_PASSED ===
+=== UNITTEST_STATUS: COVERAGE_PERSISTED ===
+Generating unit-test coverage reports...
+debugfs 1.47.0 (5-Feb-2023)
+Extracted coverage profile to /home/tian/桌面/x-kernel/target/aarch64-unknown-none-softfloat/release/default.profraw (7687944 bytes)
+Converted /home/tian/桌面/x-kernel/target/aarch64-unknown-none-softfloat/release/coverage.info to /home/tian/桌面/x-kernel/target/aarch64-unknown-none-softfloat/release/coverage.xml
+Coverage reports generated in /home/tian/桌面/x-kernel/target/aarch64-unknown-none-softfloat/release

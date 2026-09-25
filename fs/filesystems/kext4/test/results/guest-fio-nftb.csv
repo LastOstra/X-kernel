@@ -1,0 +1,5 @@
+xkernel-kext4-nftb,seqwrite-4k-nf:write,4096,11172929536,1,30.001000,355.166
+xkernel-kext4-nftb,seqwrite-16k-nf:write,16384,22185394176,1,30.001000,705.230
+xkernel-kext4-nftb,seqwrite-64k-nf:write,65536,29225517056,1,30.001000,929.022
+xkernel-kext4-nftb,seqwrite-128k-nf:write,131072,30931812352,1,30.003000,983.197
+xkernel-kext4-nftb,randwrite-4k-nf:write,4096,10830553088,1,30.000000,344.294

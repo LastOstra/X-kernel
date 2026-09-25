@@ -1,0 +1,60 @@
+# kext4-wserial.fio —— 写侧测量「串行版」，与 kext4-write.fio 做 A/B 对照。
+#
+# 与 kext4-write.fio 的唯一差异：每个作业节都加了 stonewall。
+#   stonewall（等价于 wait_for_previous=yes）是 fio 原生选项，含义是
+#   「本作业等前面所有作业跑完再开始」，即强制串行。
+#
+# 为什么要这一版：fio 默认让一个 job 文件里的所有作业**同时启动并发跑**。
+# kext4-write.fio 没有 stonewall，所以 5 个带 fsync 的作业是并发的。
+# KExt4 的 fsync / 回写路径持有整个挂载点的读写锁（写锁，独占），
+# 而普通 write() 只需要读锁 —— 于是 A 作业的 write() 会被 B 作业的
+# fsync 挡在锁上排队几百毫秒，这段等待被 fio 记进了 A 的 write 延迟。
+# 串行版消除了跨作业锁竞争，用来判定那段长尾到底是 KExt4 的成本，
+# 还是测量口径被并发污染。
+#
+# 其余参数（ioengine/direct/size/bs/fsync 周期）与 kext4-write.fio 逐项一致，
+# 保证是单变量对照。filename 换成 ws* 前缀，避免与上一轮的任何残留文件相撞。
+#
+# 不要重跑 kext4-write.fio：它会覆盖 out-write.json，那是本轮的原始证据。
+[global]
+ioengine=psync
+direct=0
+thread=1
+numjobs=1
+unlink=1
+size=8m
+
+[seqwrite-4k]
+stonewall
+filename=/root/fiotest/ws4k
+rw=write
+bs=4k
+fsync=256
+
+[seqwrite-16k]
+stonewall
+filename=/root/fiotest/ws16k
+rw=write
+bs=16k
+fsync=64
+
+[seqwrite-64k]
+stonewall
+filename=/root/fiotest/ws64k
+rw=write
+bs=64k
+fsync=16
+
+[seqwrite-128k]
+stonewall
+filename=/root/fiotest/ws128k
+rw=write
+bs=128k
+fsync=8
+
+[randwrite-4k]
+stonewall
+filename=/root/fiotest/wsrw4k
+rw=randwrite
+bs=4k
+fsync=256

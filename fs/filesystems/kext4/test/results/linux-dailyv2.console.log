@@ -1,0 +1,293 @@
+[linux] PERSIST=1：直接读写 /tmp/disk-linux-fio.img（会改动原始镜像）
+[linux] 内核    = /home/tian/桌面/x-kernel/fs/filesystems/linux/build-arm64/arch/arm64/boot/Image
+[linux] rootfs  = /tmp/disk-linux-fio.img (2147483648 字节)
+[linux] cmdline = root=/dev/vda rw rootwait console=ttyAMA0 earlycon=pl011,0x9000000 panic=-1 init=/root/fiotest/drive-linux.sh phase=dailyv2
+[    0.000000] Booting Linux on physical CPU 0x0000000000 [0x700f8620]
+[    0.000000] Linux version 7.3.0-rc3-00078-g9b87fdc9af2f-dirty (tian@tian-pc) (gcc (openKylin 12.3.0-1ok3k0.1) 12.3.0, GNU ld (GNU Binutils for Kylin) 2.41) #1 SMP PREEMPT Mon Sep 28 09:36:52 CST 2026
+[    0.000000] KASLR enabled
+[    0.000000] random: crng init done
+[    0.000000] Machine model: linux,dummy-virt
+[    0.000000] earlycon: pl11 MMIO:0x0000000009000000 (options '')
+[    0.000000] printk: legacy bootconsole [pl11] enabled
+[    0.000000] efi: UEFI not found.
+[    0.000000] OF: reserved mem: Reserved memory: No reserved-memory node in the DT
+[    0.000000] NUMA: Faking a node at [mem 0x0000000040000000-0x000000007fffffff]
+[    0.000000] NODE_DATA(0) allocated [mem 0x7fdefb00-0x7fdf21ff]
+[    0.000000] cma: Reserved 32 MiB at 0x000000007dc00000
+[    0.000000] psci: probing for conduit method from DT.
+[    0.000000] psci: PSCIv1.1 detected in firmware.
+[    0.000000] psci: Using standard PSCI v0.2 function IDs
+[    0.000000] psci: Trusted OS migration not required
+[    0.000000] psci: SMC Calling Convention v1.1
+[    0.000000] smccc: KVM: hypervisor services detected (0x00000000 0x00000000 0x00000000 0x00000003)
+[    0.000000] Zone ranges:
+[    0.000000]   DMA      [mem 0x0000000040000000-0x000000007fffffff]
+[    0.000000]   DMA32    empty
+[    0.000000]   Normal   empty
+[    0.000000] Movable zone start for each node
+[    0.000000] Early memory node ranges
+[    0.000000]   node   0: [mem 0x0000000040000000-0x000000007fffffff]
+[    0.000000] Initmem setup node 0 [mem 0x0000000040000000-0x000000007fffffff]
+[    0.000000] percpu: Embedded 26 pages/cpu s67608 r8192 d30696 u106496
+[    0.000000] Detected PIPT I-cache on CPU0
+[    0.000000] CPU features: detected: GICv3 CPU interface
+[    0.000000] CPU features: detected: Spectre-v4
+[    0.000000] CPU features: detected: Spectre-BHB
+[    0.000000] CPU features: kernel page table isolation forced ON by KASLR
+[    0.000000] CPU features: detected: Kernel page table isolation (KPTI)
+[    0.000000] alternatives: applying boot alternatives
+[    0.000000] Kernel command line: root=/dev/vda rw rootwait console=ttyAMA0 earlycon=pl011,0x9000000 panic=-1 init=/root/fiotest/drive-linux.sh phase=dailyv2
+[    0.000000] Unknown kernel command line parameters "phase=dailyv2", will be passed to user space.
+[    0.000000] printk: log buffer data + meta data: 131072 + 458752 = 589824 bytes
+[    0.000000] Dentry cache hash table entries: 131072 (order: 8, 1048576 bytes, linear)
+[    0.000000] Inode-cache hash table entries: 65536 (order: 7, 524288 bytes, linear)
+[    0.000000] software IO TLB: SWIOTLB bounce buffer size adjusted to 1MB
+[    0.000000] software IO TLB: area num 4.
+[    0.000000] software IO TLB: mapped [mem 0x000000007ca80000-0x000000007cb80000] (1MB)
+[    0.000000] Fallback order for Node 0: 0 
+[    0.000000] Built 1 zonelists, mobility grouping on.  Total pages: 262144
+[    0.000000] Policy zone: DMA
+[    0.000000] mem auto-init: stack:all(zero), heap alloc:off, heap free:off
+[    0.000000] SLUB: HWalign=64, Order=0-3, MinObjects=0, CPUs=4, Nodes=1
+[    0.000000] rcu: Preemptible hierarchical RCU implementation.
+[    0.000000] rcu: 	RCU event tracing is enabled.
+[    0.000000] rcu: 	RCU restricting CPUs from NR_CPUS=512 to nr_cpu_ids=4.
+[    0.000000] 	Trampoline variant of Tasks RCU enabled.
+[    0.000000] 	Tracing variant of Tasks RCU enabled.
+[    0.000000] rcu: RCU calculated value of scheduler-enlistment delay is 25 jiffies.
+[    0.000000] rcu: Adjusting geometry for rcu_fanout_leaf=16, nr_cpu_ids=4
+[    0.000000] RCU Tasks: Setting shift to 2 and lim to 1 rcu_task_cb_adjust=1 rcu_task_cpu_ids=4.
+[    0.000000] NR_IRQS: 64, nr_irqs: 64, preallocated irqs: 0
+[    0.000000] GICv3: 256 SPIs implemented
+[    0.000000] GICv3: 0 Extended SPIs implemented
+[    0.000000] Root IRQ handler: gic_handle_irq
+[    0.000000] GICv3: GICv3 features: 16 PPIs, DirectLPI
+[    0.000000] GICv3: GICD_CTLR.DS=1, SCR_EL3.FIQ=0
+[    0.000000] GICv3: CPU0: found redistributor 0 region 0:0x00000000080a0000
+[    0.000000] ITS [mem 0x08080000-0x0809ffff]
+[    0.000000] ITS@0x0000000008080000: allocated 8192 Devices @43880000 (indirect, esz 8, psz 64K, shr 1)
+[    0.000000] ITS@0x0000000008080000: allocated 8192 Interrupt Collections @43890000 (flat, esz 8, psz 64K, shr 1)
+[    0.000000] GICv3: using LPI property table @0x00000000438a0000
+[    0.000000] GICv3: CPU0: using allocated LPI pending table @0x00000000438b0000
+[    0.000000] rcu: srcu_init: Setting srcu_struct sizes based on contention.
+[    0.000000] clocksource: jiffies: mask: 0xffffffff max_cycles: 0xffffffff, max_idle_ns: 7645041785100000 ns
+[    0.000000] arch_timer: cp15 timer running at 50.00MHz (virt).
+[    0.000000] clocksource: arch_sys_counter: mask: 0xffffffffffffff max_cycles: 0xb8812736b, max_idle_ns: 440795202655 ns
+[    0.000000] sched_clock: 56 bits at 50MHz, resolution 20ns, wraps every 4398046511100ns
+[    0.000590] arm-pv: using stolen time PV
+[    0.000981] Console: colour dummy device 80x25
+[    0.001315] Calibrating delay loop (skipped), value calculated using timer frequency.. 100.00 BogoMIPS (lpj=200000)
+[    0.002027] pid_max: default: 32768 minimum: 301
+[    0.002558] Mount-cache hash table entries: 2048 (order: 2, 16384 bytes, linear)
+[    0.003105] Mountpoint-cache hash table entries: 2048 (order: 2, 16384 bytes, linear)
+[    0.003774] VFS: Finished mounting rootfs on nullfs
+[    0.004775] rcu: Hierarchical SRCU implementation.
+[    0.005124] rcu: 	Max phase no-delay instances is 1000.
+[    0.005515] Timer migration: 1 hierarchy levels; 8 children per group; 1 crossnode level
+[    0.006198] EFI services will not be available.
+[    0.006562] smp: Bringing up secondary CPUs ...
+[    0.007033] Detected PIPT I-cache on CPU1
+[    0.007065] GICv3: CPU1: found redistributor 1 region 0:0x00000000080c0000
+[    0.007093] GICv3: CPU1: using allocated LPI pending table @0x00000000438c0000
+[    0.007124] CPU1: Booted secondary processor 0x0000000001 [0x700f8620]
+[    0.007386] Detected PIPT I-cache on CPU2
+[    0.007422] GICv3: CPU2: found redistributor 2 region 0:0x00000000080e0000
+[    0.007448] GICv3: CPU2: using allocated LPI pending table @0x00000000438d0000
+[    0.007476] CPU2: Booted secondary processor 0x0000000002 [0x700f8620]
+[    0.007740] Detected PIPT I-cache on CPU3
+[    0.007770] GICv3: CPU3: found redistributor 3 region 0:0x0000000008100000
+[    0.007795] GICv3: CPU3: using allocated LPI pending table @0x00000000438e0000
+[    0.007819] CPU3: Booted secondary processor 0x0000000003 [0x700f8620]
+[    0.008188] smp: Brought up 1 node, 4 CPUs
+[    0.013632] SMP: Total of 4 processors activated.
+[    0.013951] CPU: All CPU(s) started at EL1
+[    0.014231] CPU features: detected: 32-bit EL0 Support
+[    0.014581] CPU features: detected: Data cache clean to the PoU not required for I/D coherence
+[    0.015245] CPU features: detected: Common not Private translations
+[    0.015798] CPU features: detected: CRC32 instructions
+[    0.016244] CPU features: detected: RCpc load-acquire (LDAPR)
+[    0.016738] CPU features: detected: LSE atomic instructions
+[    0.017206] CPU features: detected: Privileged Access Never
+[    0.017663] CPU features: detected: PMUv3
+[    0.017993] CPU features: detected: RAS Extension Support
+[    0.018460] CPU features: detected: XNX
+[    0.018789] CPU features: detected: Speculative Store Bypassing Safe (SSBS)
+[    0.019456] alternatives: applying system-wide alternatives
+[    0.021507] CPU features: detected: Hardware dirty bit management on CPU0-3
+[    0.022217] Memory: 935924K/1048576K available (17472K kernel code, 5642K rwdata, 14508K rodata, 13312K init, 700K bss, 74500K reserved, 32768K cma-reserved)
+[    0.023782] devtmpfs: initialized
+[    0.024669] posixtimers hash table entries: 2048 (order: 3, 32768 bytes, linear)
+[    0.025242] futex hash table entries: 1024 (65536 bytes on 1 NUMA nodes, total 64 KiB, linear).
+[    0.025978] 2G module region forced by RANDOMIZE_MODULE_REGION_FULL
+[    0.026428] 0 pages in range for non-PLT usage
+[    0.026429] 511312 pages in range for PLT usage
+[    0.027297] DMI: not present or invalid.
+[    0.028880] NET: Registered PF_NETLINK/PF_ROUTE protocol family
+[    0.030325] DMA: preallocated 128 KiB GFP_KERNEL|GFP_DMA pool for atomic allocations
+[    0.030922] audit: initializing netlink subsys (disabled)
+[    0.031431] audit: type=2000 audit(0.028:1): state=initialized audit_enabled=0 res=1
+[    0.031726] thermal_sys: Registered thermal governor 'step_wise'
+[    0.032364] thermal_sys: Registered thermal governor 'power_allocator'
+[    0.032848] cpuidle: using governor menu
+[    0.033656] hw-breakpoint: found 6 breakpoint and 4 watchpoint registers.
+[    0.034236] ASID allocator initialised with 32768 entries
+[    0.035341] Serial: AMBA PL011 UART driver
+[    0.038299] 9000000.pl011: ttyAMA0 MMIO:0x0000000009000000 (irq = 13, base_baud = 0) is a PL011 rev1
+[    0.039044] printk: console [ttyAMA0] enabled
+[    0.039044] printk: console [ttyAMA0] enabled
+[    0.039638] printk: legacy bootconsole [pl11] disabled
+[    0.039638] printk: legacy bootconsole [pl11] disabled
+[    0.041109] HugeTLB: registered 1.00 GiB page size, pre-allocated 0 pages
+[    0.041111] HugeTLB: 0 KiB vmemmap can be freed for a 1.00 GiB page
+[    0.041113] HugeTLB: registered 32.0 MiB page size, pre-allocated 0 pages
+[    0.041113] HugeTLB: 0 KiB vmemmap can be freed for a 32.0 MiB page
+[    0.041114] HugeTLB: registered 2.00 MiB page size, pre-allocated 0 pages
+[    0.041115] HugeTLB: 0 KiB vmemmap can be freed for a 2.00 MiB page
+[    0.041116] HugeTLB: registered 64.0 KiB page size, pre-allocated 0 pages
+[    0.041116] HugeTLB: 0 KiB vmemmap can be freed for a 64.0 KiB page
+[    0.041660] ACPI: Interpreter disabled.
+[    0.042668] iommu: Default domain type: Translated
+[    0.042670] iommu: DMA domain TLB invalidation policy: strict mode
+[    0.042805] SCSI subsystem initialized
+[    0.042891] usbcore: registered new interface driver usbfs
+[    0.042898] usbcore: registered new interface driver hub
+[    0.042903] usbcore: registered new device driver usb
+[    0.043068] pps_core: LinuxPPS API ver. 1 registered
+[    0.043069] pps_core: Software ver. 5.3.6 - Copyright 2005-2007 Rodolfo Giometti <giometti@linux.it>
+[    0.043071] PTP clock support registered
+[    0.043098] EDAC MC: Ver: 3.0.0
+[    0.043174] scmi_core: SCMI protocol bus registered
+[    0.043524] FPGA manager framework
+[    0.043743] vgaarb: loaded
+[    0.043844] clocksource: Switched to clocksource arch_sys_counter
+[    0.044177] VFS: Disk quotas dquot_6.6.0
+[    0.044185] VFS: Dquot-cache hash table entries: 512 (4096 bytes)
+[    0.046023] pnp: PnP ACPI: disabled
+[    0.051137] NET: Registered PF_INET protocol family
+[    0.051168] IP idents hash table entries: 16384 (order: 5, 131072 bytes, linear)
+[    0.051382] tcp_listen_portaddr_hash hash table entries: 512 (order: 1, 8192 bytes, linear)
+[    0.051387] Table-perturb hash table entries: 65536 (order: 6, 262144 bytes, linear)
+[    0.051390] TCP established hash table entries: 8192 (order: 4, 65536 bytes, linear)
+[    0.051409] TCP bind hash table entries: 8192 (order: 6, 262144 bytes, linear)
+[    0.051477] TCP: Hash tables configured (established 8192 bind 8192)
+[    0.051495] UDP hash table entries: 512 (order: 3, 32768 bytes, linear)
+[    0.051525] NET: Registered PF_UNIX/PF_LOCAL protocol family
+[    0.051692] RPC: Registered named UNIX socket transport module.
+[    0.051693] RPC: Registered udp transport module.
+[    0.051694] RPC: Registered tcp transport module.
+[    0.051694] RPC: Registered tcp-with-tls transport module.
+[    0.051695] RPC: Registered tcp NFSv4.1 backchannel transport module.
+[    0.051698] PCI: CLS 0 bytes, default 64
+[    0.052953] kvm [1]: HYP mode not available
+[    0.053191] Initialise system trusted keyrings
+[    0.053257] workingset: timestamp_bits=42 (anon: 37) max_order=18 bucket_order=0 (anon: 0)
+[    0.053333] squashfs: version 4.0 (2009/01/31) Phillip Lougher
+[    0.053398] NFS: Registering the id_resolver key type
+[    0.053402] Key type id_resolver registered
+[    0.053403] Key type id_legacy registered
+[    0.053406] nfs4filelayout_init: NFSv4 File Layout Driver Registering...
+[    0.053407] nfs4flexfilelayout_init: NFSv4 Flexfile Layout Driver Registering...
+[    0.053504] Key type asymmetric registered
+[    0.053506] Asymmetric key parser 'x509' registered
+[    0.053515] Block layer SCSI generic (bsg) driver version 0.4 loaded (major 243)
+[    0.053517] io scheduler mq-deadline registered
+[    0.053518] io scheduler kyber registered
+[    0.053529] io scheduler bfq registered
+[    0.058790] pl061_gpio 9030000.pl061: PL061 GPIO chip registered
+[    0.059642] ledtrig-cpu: registered to indicate activity on CPUs
+[    0.059886] pci-host-generic 4010000000.pcie: host bridge /pcie@10000000 ranges:
+[    0.059893] pci-host-generic 4010000000.pcie:       IO 0x003eff0000..0x003effffff -> 0x0000000000
+[    0.059897] pci-host-generic 4010000000.pcie:      MEM 0x0010000000..0x003efeffff -> 0x0010000000
+[    0.059899] pci-host-generic 4010000000.pcie:      MEM 0x8000000000..0xffffffffff -> 0x8000000000
+[    0.059905] pci-host-generic 4010000000.pcie: Memory resource size exceeds max for 32 bits
+[    0.059917] pci-host-generic 4010000000.pcie: ECAM at [mem 0x4010000000-0x401fffffff] for [bus 00-ff]
+[    0.059947] pci-host-generic 4010000000.pcie: PCI host bridge to bus 0000:00
+[    0.059948] pci_bus 0000:00: root bus resource [bus 00-ff]
+[    0.059950] pci_bus 0000:00: root bus resource [io  0x0000-0xffff]
+[    0.059951] pci_bus 0000:00: root bus resource [mem 0x10000000-0x3efeffff]
+[    0.059953] pci_bus 0000:00: root bus resource [mem 0x8000000000-0xffffffffff]
+[    0.060718] pci 0000:00:00.0: [1b36:0008] type 00 class 0x060000 conventional PCI endpoint
+[    0.060967] pci 0000:00:01.0: [1af4:1001] type 00 class 0x010000 conventional PCI endpoint
+[    0.062284] pci 0000:00:01.0: BAR 0 [io  0x0000-0x007f]
+[    0.062293] pci 0000:00:01.0: BAR 1 [mem 0x00000000-0x00000fff]
+[    0.062319] pci 0000:00:01.0: BAR 4 [mem 0x00000000-0x00003fff 64bit pref]
+[    0.062869] pci 0000:00:02.0: [1af4:1000] type 00 class 0x020000 conventional PCI endpoint
+[    0.063107] pci 0000:00:02.0: BAR 0 [io  0x0000-0x001f]
+[    0.063114] pci 0000:00:02.0: BAR 1 [mem 0x00000000-0x00000fff]
+[    0.063143] pci 0000:00:02.0: BAR 4 [mem 0x00000000-0x00003fff 64bit pref]
+[    0.063157] pci 0000:00:02.0: ROM [mem 0x00000000-0x0007ffff pref]
+[    0.063752] pci 0000:00:02.0: ROM [mem 0x10000000-0x1007ffff pref]: assigned
+[    0.063757] pci 0000:00:01.0: BAR 4 [mem 0x8000000000-0x8000003fff 64bit pref]: assigned
+[    0.063812] pci 0000:00:02.0: BAR 4 [mem 0x8000004000-0x8000007fff 64bit pref]: assigned
+[    0.063873] pci 0000:00:01.0: BAR 1 [mem 0x10080000-0x10080fff]: assigned
+[    0.063885] pci 0000:00:02.0: BAR 1 [mem 0x10081000-0x10081fff]: assigned
+[    0.063896] pci 0000:00:01.0: BAR 0 [io  0x1000-0x107f]: assigned
+[    0.063908] pci 0000:00:02.0: BAR 0 [io  0x1080-0x109f]: assigned
+[    0.063921] pci_bus 0000:00: resource 4 [io  0x0000-0xffff]
+[    0.063924] pci_bus 0000:00: resource 5 [mem 0x10000000-0x3efeffff]
+[    0.063926] pci_bus 0000:00: resource 6 [mem 0x8000000000-0xffffffffff]
+[    0.071343] virtio-pci 0000:00:01.0: enabling device (0000 -> 0003)
+[    0.072659] virtio-pci 0000:00:02.0: enabling device (0000 -> 0003)
+[    0.075648] Serial: 8250/16550 driver, 4 ports, IRQ sharing enabled
+[    0.076585] msm_serial: driver initialized
+[    0.076706] SuperH (H)SCI(F) driver initialized
+[    0.076992] STM32 USART driver initialized
+[    0.090407] loop: module loaded
+[    0.090642] virtio_blk virtio0: 4/0/0 default/read/poll queues
+[    0.091714] virtio_blk virtio0: [vda] 4194304 512-byte logical blocks (2.15 GB/2.00 GiB)
+[    0.093240] megasas: 07.734.00.00-rc1
+[    0.093782] physmap-flash 0.flash: physmap platform flash device: [mem 0x00000000-0x03ffffff]
+[    0.095243] 0.flash: Found 2 x16 devices at 0x0 in 32-bit bank. Manufacturer ID 0x000000 Chip ID 0x000000
+[    0.095252] Intel/Sharp Extended Query Table at 0x0031
+[    0.096390] Using buffer write method
+[    0.096410] physmap-flash 0.flash: physmap platform flash device: [mem 0x04000000-0x07ffffff]
+[    0.097586] 0.flash: Found 2 x16 devices at 0x0 in 32-bit bank. Manufacturer ID 0x000000 Chip ID 0x000000
+[    0.097594] Intel/Sharp Extended Query Table at 0x0031
+[    0.098670] Using buffer write method
+[    0.098679] Concatenating MTD devices:
+[    0.098680] (0): "0.flash"
+[    0.098680] (1): "0.flash"
+[    0.098681] into device "0.flash"
+[    0.101541] tun: Universal TUN/TAP device driver, 1.6
+[    0.104214] VFIO - User Level meta-driver version: 0.3
+[    0.105547] usbcore: registered new interface driver usb-storage
+[    0.106835] rtc-pl031 9010000.pl031: registered as rtc0
+[    0.106850] rtc-pl031 9010000.pl031: setting system clock to 2026-10-09T02:25:46 UTC (1791512746)
+[    0.107110] i2c_dev: i2c /dev entries driver
+[    0.112337] usbcore: registered new interface driver usbhid
+[    0.112340] usbhid: USB HID core driver
+[    0.143738] hw perfevents: enabled with armv8_pmuv3 PMU driver, 7 (0,8000003f) counters available
+[    0.145567] NET: Registered PF_INET6 protocol family
+[    0.145889] Segment Routing with IPv6
+[    0.145897] In-situ OAM (IOAM) with IPv6
+[    0.145917] NET: Registered PF_PACKET protocol family
+[    0.145941] Key type dns_resolver registered
+[    0.152110] registered taskstats version 1
+[    0.152430] Loading compiled-in X.509 certificates
+[    0.154565] Demotion targets for Node 0: null
+[    0.154913] input: gpio-keys as /devices/platform/gpio-keys/input/input0
+[    0.155306] clk: Disabling unused clocks
+[    0.155310] PM: genpd: Disabling unused power domains
+[    0.165401] EXT4-fs (vda): recovery complete
+[    0.166336] EXT4-fs (vda): mounted filesystem e8693f23-4faf-4bb8-9010-b7c3d213fe33 r/w with ordered data mode. Quota mode: none.
+[    0.166356] VFS: Mounted root (ext4 filesystem) on device 254:0.
+[    0.166434] devtmpfs: mounted
+[    0.166472] VFS: Pivoted into new rootfs
+[    0.168771] Freeing unused kernel memory: 13312K
+[    0.168824] Run /root/fiotest/drive-linux.sh as init process
+LINUX_FIO_ENV phase=dailyv2
+Linux (none) 7.3.0-rc3-00078-g9b87fdc9af2f-dirty #1 SMP PREEMPT Mon Sep 28 09:36:52 CST 2026 aarch64 GNU/Linux
+cmdline: root=/dev/vda rw rootwait console=ttyAMA0 earlycon=pl011,0x9000000 panic=-1 init=/root/fiotest/drive-linux.sh phase=dailyv2
+cpus: 4  meminfo: MemTotal:         987388 kB
+/dev/root / ext4 rw,relatime 0 0
+proc /proc proc rw,relatime 0 0
+sysfs /sys sysfs rw,relatime 0 0
+brw------- 1 root root 254, 0 Jan  1  1970 /dev/vda
+fio-3.36
+FIO_START phase=dailyv2
+Jobs: 1 (f=0): [/(1),P(12)][-.-%][eta 248551d:08h:21m:10s]Jobs: 1 (f=0): [/(1),P(12)][-.-%][eta 248551d:08h:21m:10s]Jobs: 1 (f=0): [/(1),P(12)][-.-%][eta 248551d:08h:21m:10s]Jobs: 1 (f=0): [/(1),P(12)][-.-%][eta 248551d:08h:21m:10s]Jobs: 1 (f=0): [/(1),P(12)][-.-%][eta 248551d:08h:21m:10s]Jobs: 1 (f=0): [/(1),P(12)][-.-%][eta 05m:50s]            Jobs: 1 (f=0): [/(1),P(12)][-.-%][eta 05m:50s]Jobs: 1 (f=0): [/(1),P(12)][-.-%][eta 05m:50s]Jobs: 1 (f=0): [/(1),P(12)][-.-%][eta 05m:50s]Jobs: 1 (f=0): [/(1),P(12)][-.-%][eta 05m:50s]Jobs: 1 (f=0): [/(1),P(12)][-.-%][eta 05m:50s]Jobs: 1 (f=0): [/(1),P(12)][-.-%][eta 05m:50s]Jobs: 1 (f=0): [/(1),P(12)][-.-%][eta 05m:50s]Jobs: 1 (f=0): [/(1),P(12)][-.-%][eta 05m:50s]Jobs: 1 (f=0): [/(1),P(12)][-.-%][eta 05m:50s]Jobs: 1 (f=0): [/(1),P(12)][-.-%][eta 05m:50s]Jobs: 1 (f=0): [/(1),P(12)][-.-%][eta 05m:50s]Jobs: 1 (f=1): [R(1),P(12)][1.7%][r=14KiB/s][r=3 IOPS][eta 05m:50s]Jobs: 1 (f=1): [R(1),P(12)][2.0%][r=4753MiB/s][r=1217k IOPS][eta 05m:50s]Jobs: 1 (f=1): [R(1),P(12)][2.2%][r=4750MiB/s][r=1216k IOPS][eta 05m:50s]Jobs: 1 (f=1): [R(1),P(12)][2.5%][r=4749MiB/s][r=1216k IOPS][eta 05m:50s]Jobs: 1 (f=1): [R(1),P(12)][2.8%][r=4711MiB/s][r=1206k IOPS][eta 05m:50s]Jobs: 1 (f=1): [R(1),P(12)][3.0%][r=4745MiB/s][r=1215k IOPS][eta 05m:50s]Jobs: 1 (f=1): [R(1),P(12)][3.3%][r=4749MiB/s][r=1216k IOPS][eta 05m:50s]Jobs: 1 (f=1): [R(1),P(12)][3.6%][r=4779MiB/s][r=1223k IOPS][eta 05m:50s]Jobs: 1 (f=1): [R(1),P(12)][3.8%][r=4755MiB/s][r=1217k IOPS][eta 05m:50s]Jobs: 1 (f=1): [R(1),P(12)][4.1%][r=4730MiB/s][r=1211k IOPS][eta 05m:50s]Jobs: 1 (f=1): [R(1),P(12)][4.4%][r=4767MiB/s][r=1220k IOPS][eta 05m:50s]Jobs: 1 (f=1): [R(1),P(12)][4.6%][r=4769MiB/s][r=1221k IOPS][eta 05m:50s]Jobs: 1 (f=1): [R(1),P(12)][4.9%][r=4737MiB/s][r=1213k IOPS][eta 05m:50s]Jobs: 1 (f=1): [R(1),P(12)][5.1%][r=4726MiB/s][r=1210k IOPS][eta 05m:50s]Jobs: 1 (f=1): [R(1),P(12)][5.4%][r=4763MiB/s][r=1219k IOPS][eta 05m:50s]Jobs: 1 (f=1): [R(1),P(12)][5.7%][r=4758MiB/s][r=1218k IOPS][eta 05m:50s]Jobs: 1 (f=1): [R(1),P(12)][5.9%][r=4738MiB/s][r=1213k IOPS][eta 05m:50s]Jobs: 1 (f=1): [R(1),P(12)][6.2%][r=4757MiB/s][r=1218k IOPS][eta 05m:50s]Jobs: 1 (f=1): [R(1),P(12)][6.4%][r=4757MiB/s][r=1218k IOPS][eta 05m:50s]Jobs: 1 (f=1): [R(1),P(12)][6.7%][r=4738MiB/s][r=1213k IOPS][eta 05m:50s]Jobs: 1 (f=1): [R(1),P(12)][6.9%][r=4738MiB/s][r=1213k IOPS][eta 05m:50s]Jobs: 1 (f=1): [R(1),P(12)][7.2%][r=4746MiB/s][r=1215k IOPS][eta 05m:50s]Jobs: 1 (f=1): [R(1),P(12)][7.4%][r=4754MiB/s][r=1217k IOPS][eta 05m:50s]Jobs: 1 (f=1): [R(1),P(12)][7.7%][r=4757MiB/s][r=1218k IOPS][eta 05m:50s]Jobs: 1 (f=1): [R(1),P(12)][7.9%][r=4748MiB/s][r=1215k IOPS][eta 05m:50s]Jobs: 1 (f=1): [R(1),P(12)][8.1%][r=4748MiB/s][r=1216k IOPS][eta 05m:50s]Jobs: 1 (f=1): [R(1),P(12)][8.4%][r=4746MiB/s][r=1215k IOPS][eta 05m:50s]Jobs: 1 (f=1): [R(1),P(12)][8.6%][r=4771MiB/s][r=1221k IOPS][eta 05m:50s]Jobs: 1 (f=1): [R(1),P(12)][8.9%][r=4718MiB/s][r=1208k IOPS][eta 05m:50s]Jobs: 1 (f=1): [R(1),P(12)][9.1%][r=4723MiB/s][r=1209k IOPS][eta 05m:50s]Jobs: 1 (f=1): [R(1),P(12)][9.3%][r=4773MiB/s][r=1222k IOPS][eta 05m:50s]Jobs: 1 (f=0): [_(1),/(1),P(11)][-.-%][r=672KiB/s][r=168 IOPS][eta 05m:15s]Jobs: 1 (f=0): [_(1),/(1),P(11)][-.-%][eta 05m:15s]                        Jobs: 1 (f=0): [_(1),/(1),P(11)][-.-%][eta 05m:15s]Jobs: 1 (f=0): [_(1),/(1),P(11)][-.-%][eta 05m:15s]Jobs: 1 (f=0): [_(1),/(1),P(11)][-.-%][eta 05m:15s]Jobs: 1 (f=1): [_(1),W(1),P(11)][11.8%][w=1423MiB/s][w=364k IOPS][eta 05m:15s]Jobs: 1 (f=1): [_(1),W(1),P(11)][12.0%][w=1877MiB/s][w=481k IOPS][eta 05m:15s]Jobs: 1 (f=1): [_(1),W(1),P(11)][12.3%][w=1875MiB/s][w=480k IOPS][eta 05m:15s]Jobs: 1 (f=1): [_(1),W(1),P(11)][12.5%][w=1873MiB/s][w=479k IOPS][eta 05m:15s]Jobs: 1 (f=1): [_(1),W(1),P(11)][12.7%][w=1875MiB/s][w=480k IOPS][eta 05m:15s]Jobs: 1 (f=1): [_(1),W(1),P(11)][13.0%][w=1874MiB/s][w=480k IOPS][eta 05m:15s]Jobs: 1 (f=1): [_(1),W(1),P(11)][13.2%][w=1874MiB/s][w=480k IOPS][eta 05m:15s]Jobs: 1 (f=1): [_(1),W(1),P(11)][13.5%][w=1873MiB/s][w=479k IOPS][eta 05m:15s]Jobs: 1 (f=1): [_(1),W(1),P(11)][13.7%][w=1872MiB/s][w=479k IOPS][eta 05m:15s]Jobs: 1 (f=1): [_(1),W(1),P(11)][13.9%][w=1876MiB/s][w=480k IOPS][eta 05m:15s]Jobs: 1 (f=1): [_(1),W(1),P(11)][14.2%][w=1874MiB/s][w=480k IOPS][eta 05m:15s]Jobs: 1 (f=1): [_(1),W(1),P(11)][14.4%][w=1878MiB/s][w=481k IOPS][eta 05m:15s]Jobs: 1 (f=1): [_(1),W(1),P(11)][14.6%][w=1876MiB/s][w=480k IOPS][eta 05m:15s]Jobs: 1 (f=1): [_(1),W(1),P(11)][14.9%][w=1874MiB/s][w=480k IOPS][eta 05m:15s]Jobs: 1 (f=1): [_(1),W(1),P(11)][15.1%][w=1879MiB/s][w=481k IOPS][eta 05m:15s]Jobs: 1 (f=1): [_(1),W(1),P(11)][15.3%][w=1870MiB/s][w=479k IOPS][eta 05m:15s]Jobs: 1 (f=1): [_(1),W(1),P(11)][15.5%][w=1871MiB/s][w=479k IOPS][eta 05m:15s]Jobs: 1 (f=1): [_(1),W(1),P(11)][15.8%][w=1876MiB/s][w=480k IOPS][eta 05m:15s]Jobs: 1 (f=1): [_(1),W(1),P(11)][16.0%][w=1876MiB/s][w=480k IOPS][eta 05m:15s]Jobs: 1 (f=1): [_(1),W(1),P(11)][16.2%][w=1874MiB/s][w=480k IOPS][eta 05m:15s]Jobs: 1 (f=1): [_(1),W(1),P(11)][16.4%][w=1876MiB/s][w=480k IOPS][eta 05m:15s]Jobs: 1 (f=1): [_(1),W(1),P(11)][16.7%][w=1879MiB/s][w=481k IOPS][eta 05m:15s]Jobs: 1 (f=1): [_(1),W(1),P(11)][16.9%][w=1877MiB/s][w=481k IOPS][eta 05m:15s]Jobs: 1 (f=1): [_(1),W(1),P(11)][17.1%][w=1869MiB/s][w=478k IOPS][eta 05m:15s]Jobs: 1 (f=1): [_(1),W(1),P(11)][17.3%][w=1875MiB/s][w=480k IOPS][eta 05m:15s]Jobs: 1 (f=1): [_(1),W(1),P(11)][17.5%][w=1875MiB/s][w=480k IOPS][eta 05m:15s]Jobs: 1 (f=1): [_(1),W(1),P(11)][17.8%][w=1874MiB/s][w=480k IOPS][eta 05m:15s]Jobs: 1 (f=1): [_(1),W(1),P(11)][18.0%][w=1876MiB/s][w=480k IOPS][eta 05m:15s]Jobs: 1 (f=1): [_(1),W(1),P(11)][18.2%][w=1867MiB/s][w=478k IOPS][eta 05m:15s]Jobs: 1 (f=1): [_(1),W(1),P(11)][18.4%][w=1874MiB/s][w=480k IOPS][eta 05m:15s]Jobs: 1 (f=0): [_(2),/(1),P(10)][-.-%][w=466MiB/s][w=119k IOPS][eta 04m:40s]  Jobs: 1 (f=0): [_(2),/(1),P(10)][-.-%][eta 04m:40s]                         Jobs: 1 (f=0): [_(2),/(1),P(10)][-.-%][eta 04m:40s]Jobs: 1 (f=0): [_(2),/(1),P(10)][-.-%][eta 04m:40s]Jobs: 1 (f=0): [_(2),/(1),P(10)][-.-%][eta 04m:40s]Jobs: 1 (f=1): [_(2),R(1),P(10)][21.6%][r=7586MiB/s][r=60.7k IOPS][eta 04m:40s]Jobs: 1 (f=1): [_(2),R(1),P(10)][21.8%][r=14.8GiB/s][r=121k IOPS][eta 04m:40s] Jobs: 1 (f=1): [_(2),R(1),P(10)][22.0%][r=15.2GiB/s][r=125k IOPS][eta 04m:40s]Jobs: 1 (f=1): [_(2),R(1),P(10)][22.2%][r=14.9GiB/s][r=122k IOPS][eta 04m:40s]Jobs: 1 (f=1): [_(2),R(1),P(10)][22.4%][r=14.6GiB/s][r=120k IOPS][eta 04m:40s]Jobs: 1 (f=1): [_(2),R(1),P(10)][22.7%][r=15.0GiB/s][r=123k IOPS][eta 04m:40s]Jobs: 1 (f=1): [_(2),R(1),P(10)][22.9%][r=15.2GiB/s][r=125k IOPS][eta 04m:40s]Jobs: 1 (f=1): [_(2),R(1),P(10)][23.1%][r=14.8GiB/s][r=121k IOPS][eta 04m:40s]Jobs: 1 (f=1): [_(2),R(1),P(10)][23.3%][r=15.1GiB/s][r=124k IOPS][eta 04m:40s]Jobs: 1 (f=1): [_(2),R(1),P(10)][23.5%][r=14.6GiB/s][r=120k IOPS][eta 04m:40s]Jobs: 1 (f=1): [_(2),R(1),P(10)][23.7%][r=15.1GiB/s][r=124k IOPS][eta 04m:40s]Jobs: 1 (f=1): [_(2),R(1),P(10)][23.9%][r=14.5GiB/s][r=119k IOPS][eta 04m:40s]Jobs: 1 (f=1): [_(2),R(1),P(10)][24.1%][r=15.3GiB/s][r=125k IOPS][eta 04m:40s]Jobs: 1 (f=1): [_(2),R(1),P(10)][24.3%][r=14.9GiB/s][r=122k IOPS][eta 04m:40s]Jobs: 1 (f=1): [_(2),R(1),P(10)][24.5%][r=14.8GiB/s][r=121k IOPS][eta 04m:40s]Jobs: 1 (f=1): [_(2),R(1),P(10)][24.7%][r=15.0GiB/s][r=123k IOPS][eta 04m:40s]Jobs: 1 (f=1): [_(2),R(1),P(10)][24.9%][r=15.2GiB/s][r=125k IOPS][eta 04m:40s]Jobs: 1 (f=1): [_(2),R(1),P(10)][25.1%][r=14.8GiB/s][r=121k IOPS][eta 04m:40s]Jobs: 1 (f=1): [_(2),R(1),P(10)][25.3%][r=15.1GiB/s][r=124k IOPS][eta 04m:40s]Jobs: 1 (f=1): [_(2),R(1),P(10)][25.5%][r=14.6GiB/s][r=119k IOPS][eta 04m:40s]Jobs: 1 (f=1): [_(2),R(1),P(10)][25.7%][r=15.0GiB/s][r=123k IOPS][eta 04m:40s]Jobs: 1 (f=1): [_(2),R(1),P(10)][25.9%][r=14.8GiB/s][r=121k IOPS][eta 04m:40s]Jobs: 1 (f=1): [_(2),R(1),P(10)][26.1%][r=15.2GiB/s][r=125k IOPS][eta 04m:40s]Jobs: 1 (f=1): [_(2),R(1),P(10)][26.3%][r=14.8GiB/s][r=122k IOPS][eta 04m:40s]Jobs: 1 (f=1): [_(2),R(1),P(10)][26.5%][r=14.5GiB/s][r=119k IOPS][eta 04m:40s]Jobs: 1 (f=1): [_(2),R(1),P(10)][26.7%][r=14.7GiB/s][r=121k IOPS][eta 04m:40s]Jobs: 1 (f=1): [_(2),R(1),P(10)][26.9%][r=15.1GiB/s][r=124k IOPS][eta 04m:40s]Jobs: 1 (f=1): [_(2),R(1),P(10)][27.1%][r=14.6GiB/s][r=119k IOPS][eta 04m:40s]Jobs: 1 (f=1): [_(2),R(1),P(10)][27.3%][r=15.1GiB/s][r=124k IOPS][eta 04m:40s]Jobs: 1 (f=1): [_(2),R(1),P(10)][27.5%][r=14.9GiB/s][r=122k IOPS][eta 04m:40s]Jobs: 1 (f=0): [_(3),/(1),P(9)][-.-%][r=7697MiB/s][r=61.6k IOPS][eta 04m:05s] Jobs: 1 (f=0): [_(3),/(1),P(9)][-.-%][eta 04m:05s]                           Jobs: 1 (f=0): [_(3),/(1),P(9)][-.-%][eta 04m:05s]Jobs: 1 (f=0): [_(3),/(1),P(9)][-.-%][eta 04m:05s]Jobs: 1 (f=0): [_(3),/(1),P(9)][-.-%][eta 04m:05s]Jobs: 1 (f=1): [_(3),W(1),P(9)][31.4%][w=3369MiB/s][w=27.0k IOPS][eta 04m:05s]Jobs: 1 (f=1): [_(3),W(1),P(9)][31.6%][w=13.2GiB/s][w=108k IOPS][eta 04m:05s] Jobs: 1 (f=1): [_(3),W(1),P(9)][31.8%][w=13.0GiB/s][w=106k IOPS][eta 04m:05s]Jobs: 1 (f=1): [_(3),W(1),P(9)][31.9%][w=13.2GiB/s][w=108k IOPS][eta 04m:05s]Jobs: 1 (f=1): [_(3),W(1),P(9)][32.1%][w=13.0GiB/s][w=107k IOPS][eta 04m:05s]Jobs: 1 (f=1): [_(3),W(1),P(9)][32.3%][w=13.0GiB/s][w=106k IOPS][eta 04m:05s]Jobs: 1 (f=1): [_(3),W(1),P(9)][32.5%][w=13.2GiB/s][w=108k IOPS][eta 04m:05s]Jobs: 1 (f=1): [_(3),W(1),P(9)][32.7%][w=13.3GiB/s][w=109k IOPS][eta 04m:05s]Jobs: 1 (f=1): [_(3),W(1),P(9)][32.9%][w=12.9GiB/s][w=106k IOPS][eta 04m:05s]Jobs: 1 (f=1): [_(3),W(1),P(9)][33.1%][w=12.9GiB/s][w=106k IOPS][eta 04m:05s]Jobs: 1 (f=1): [_(3),W(1),P(9)][33.2%][w=13.2GiB/s][w=108k IOPS][eta 04m:05s]Jobs: 1 (f=1): [_(3),W(1),P(9)][33.4%][w=13.2GiB/s][w=109k IOPS][eta 04m:05s]Jobs: 1 (f=1): [_(3),W(1),P(9)][33.6%][w=12.9GiB/s][w=106k IOPS][eta 04m:05s]Jobs: 1 (f=1): [_(3),W(1),P(9)][33.8%][w=13.1GiB/s][w=107k IOPS][eta 04m:05s]Jobs: 1 (f=1): [_(3),W(1),P(9)][34.0%][w=13.2GiB/s][w=108k IOPS][eta 04m:05s]Jobs: 1 (f=1): [_(3),W(1),P(9)][34.1%][w=13.1GiB/s][w=108k IOPS][eta 04m:05s]Jobs: 1 (f=1): [_(3),W(1),P(9)][34.3%][w=12.9GiB/s][w=105k IOPS][eta 04m:05s]Jobs: 1 (f=1): [_(3),W(1),P(9)][34.5%][w=12.9GiB/s][w=106k IOPS][eta 04m:05s]Jobs: 1 (f=1): [_(3),W(1),P(9)][34.7%][w=13.2GiB/s][w=108k IOPS][eta 04m:05s]Jobs: 1 (f=1): [_(3),W(1),P(9)][34.8%][w=13.0GiB/s][w=106k IOPS][eta 04m:05s]Jobs: 1 (f=1): [_(3),W(1),P(9)][35.0%][w=13.2GiB/s][w=108k IOPS][eta 04m:05s]Jobs: 1 (f=1): [_(3),W(1),P(9)][35.2%][w=13.2GiB/s][w=108k IOPS][eta 04m:05s]Jobs: 1 (f=1): [_(3),W(1),P(9)][35.4%][w=13.1GiB/s][w=107k IOPS][eta 04m:05s]Jobs: 1 (f=1): [_(3),W(1),P(9)][35.5%][w=13.0GiB/s][w=107k IOPS][eta 04m:05s]Jobs: 1 (f=1): [_(3),W(1),P(9)][35.7%][w=12.9GiB/s][w=106k IOPS][eta 04m:05s]Jobs: 1 (f=1): [_(3),W(1),P(9)][35.9%][w=13.0GiB/s][w=107k IOPS][eta 04m:05s]Jobs: 1 (f=1): [_(3),W(1),P(9)][36.0%][w=13.2GiB/s][w=108k IOPS][eta 04m:05s]Jobs: 1 (f=1): [_(3),W(1),P(9)][36.2%][w=13.3GiB/s][w=109k IOPS][eta 04m:05s]Jobs: 1 (f=1): [_(3),W(1),P(9)][36.4%][w=12.9GiB/s][w=106k IOPS][eta 04m:05s]Jobs: 1 (f=1): [_(3),W(1),P(9)][36.5%][w=12.9GiB/s][w=106k IOPS][eta 04m:05s]Jobs: 0 (f=0)Jobs: 1 (f=0): [_(4),/(1),P(8)][-.-%][eta 03m:30s]                           Jobs: 1 (f=0): [_(4),/(1),P(8)][-.-%][eta 03m:30s]Jobs: 1 (f=0): [_(4),/(1),P(8)][-.-%][eta 03m:30s]Jobs: 1 (f=0): [_(4),/(1),P(8)][-.-%][eta 03m:30s]Jobs: 1 (f=0): [_(4),/(1),P(8)][-.-%][eta 03m:30s]Jobs: 1 (f=1): [_(4),r(1),P(8)][41.3%][r=3266MiB/s][r=836k IOPS][eta 03m:30s]Jobs: 1 (f=1): [_(4),r(1),P(8)][41.5%][r=3323MiB/s][r=851k IOPS][eta 03m:30s]Jobs: 1 (f=1): [_(4),r(1),P(8)][41.7%][r=3322MiB/s][r=850k IOPS][eta 03m:30s]Jobs: 1 (f=1): [_(4),r(1),P(8)][41.8%][r=3313MiB/s][r=848k IOPS][eta 03m:30s]Jobs: 1 (f=1): [_(4),r(1),P(8)][42.0%][r=3325MiB/s][r=851k IOPS][eta 03m:30s]Jobs: 1 (f=1): [_(4),r(1),P(8)][42.1%][r=3297MiB/s][r=844k IOPS][eta 03m:30s]Jobs: 1 (f=1): [_(4),r(1),P(8)][42.3%][r=3334MiB/s][r=853k IOPS][eta 03m:30s]Jobs: 1 (f=1): [_(4),r(1),P(8)][42.5%][r=3287MiB/s][r=841k IOPS][eta 03m:30s]Jobs: 1 (f=1): [_(4),r(1),P(8)][42.6%][r=3337MiB/s][r=854k IOPS][eta 03m:30s]Jobs: 1 (f=1): [_(4),r(1),P(8)][42.8%][r=3295MiB/s][r=844k IOPS][eta 03m:30s]Jobs: 1 (f=1): [_(4),r(1),P(8)][42.9%][r=3326MiB/s][r=851k IOPS][eta 03m:30s]Jobs: 1 (f=1): [_(4),r(1),P(8)][43.1%][r=3320MiB/s][r=850k IOPS][eta 03m:30s]Jobs: 1 (f=1): [_(4),r(1),P(8)][43.2%][r=3320MiB/s][r=850k IOPS][eta 03m:30s]Jobs: 1 (f=1): [_(4),r(1),P(8)][43.4%][r=3320MiB/s][r=850k IOPS][eta 03m:30s]Jobs: 1 (f=1): [_(4),r(1),P(8)][43.5%][r=3315MiB/s][r=849k IOPS][eta 03m:30s]Jobs: 1 (f=1): [_(4),r(1),P(8)][43.7%][r=3299MiB/s][r=845k IOPS][eta 03m:30s]Jobs: 1 (f=1): [_(4),r(1),P(8)][43.9%][r=3335MiB/s][r=854k IOPS][eta 03m:30s]Jobs: 1 (f=1): [_(4),r(1),P(8)][44.0%][r=3312MiB/s][r=848k IOPS][eta 03m:30s]Jobs: 1 (f=1): [_(4),r(1),P(8)][44.1%][r=3334MiB/s][r=853k IOPS][eta 03m:30s]Jobs: 1 (f=1): [_(4),r(1),P(8)][44.3%][r=3305MiB/s][r=846k IOPS][eta 03m:30s]Jobs: 1 (f=1): [_(4),r(1),P(8)][44.4%][r=3328MiB/s][r=852k IOPS][eta 03m:30s]Jobs: 1 (f=1): [_(4),r(1),P(8)][44.6%][r=3324MiB/s][r=851k IOPS][eta 03m:30s]Jobs: 1 (f=1): [_(4),r(1),P(8)][44.7%][r=3324MiB/s][r=851k IOPS][eta 03m:30s]Jobs: 1 (f=1): [_(4),r(1),P(8)][44.9%][r=3294MiB/s][r=843k IOPS][eta 03m:30s]Jobs: 1 (f=1): [_(4),r(1),P(8)][45.0%][r=3323MiB/s][r=851k IOPS][eta 03m:30s]Jobs: 1 (f=1): [_(4),r(1),P(8)][45.2%][r=3295MiB/s][r=843k IOPS][eta 03m:30s]Jobs: 1 (f=1): [_(4),r(1),P(8)][45.3%][r=3334MiB/s][r=853k IOPS][eta 03m:30s]Jobs: 1 (f=1): [_(4),r(1),P(8)][45.5%][r=3309MiB/s][r=847k IOPS][eta 03m:30s]Jobs: 1 (f=1): [_(4),r(1),P(8)][45.6%][r=3324MiB/s][r=851k IOPS][eta 03m:30s]Jobs: 1 (f=1): [_(4),r(1),P(8)][45.7%][r=3309MiB/s][r=847k IOPS][eta 03m:30s]Jobs: 1 (f=0): [_(5),/(1),P(7)][-.-%][r=1612KiB/s][r=403 IOPS][eta 02m:55s]  Jobs: 1 (f=0): [_(5),/(1),P(7)][-.-%][eta 02m:55s]                         Jobs: 1 (f=0): [_(5),/(1),P(7)][-.-%][eta 02m:55s]Jobs: 1 (f=0): [_(5),/(1),P(7)][-.-%][eta 02m:55s]Jobs: 1 (f=0): [_(5),/(1),P(7)][-.-%][eta 02m:55s]Jobs: 1 (f=1): [_(5),w(1),P(7)][51.1%][w=1049MiB/s][w=268k IOPS][eta 02m:55s]Jobs: 1 (f=1): [_(5),w(1),P(7)][51.3%][w=1403MiB/s][w=359k IOPS][eta 02m:55s]Jobs: 1 (f=1): [_(5),w(1),P(7)][51.4%][w=1368MiB/s][w=350k IOPS][eta 02m:55s]Jobs: 1 (f=1): [_(5),w(1),P(7)][51.5%][w=1396MiB/s][w=357k IOPS][eta 02m:55s]Jobs: 1 (f=1): [_(5),w(1),P(7)][51.7%][w=1383MiB/s][w=354k IOPS][eta 02m:55s]Jobs: 1 (f=1): [_(5),w(1),P(7)][51.8%][w=1395MiB/s][w=357k IOPS][eta 02m:55s]Jobs: 1 (f=1): [_(5),w(1),P(7)][51.9%][w=1398MiB/s][w=358k IOPS][eta 02m:55s]Jobs: 1 (f=1): [_(5),w(1),P(7)][52.1%][w=1399MiB/s][w=358k IOPS][eta 02m:55s]Jobs: 1 (f=1): [_(5),w(1),P(7)][52.2%][w=1397MiB/s][w=358k IOPS][eta 02m:55s]Jobs: 1 (f=1): [_(5),w(1),P(7)][52.3%][w=1392MiB/s][w=356k IOPS][eta 02m:55s]Jobs: 1 (f=1): [_(5),w(1),P(7)][52.4%][w=1386MiB/s][w=355k IOPS][eta 02m:55s]Jobs: 1 (f=1): [_(5),w(1),P(7)][52.6%][w=1386MiB/s][w=355k IOPS][eta 02m:55s]Jobs: 1 (f=1): [_(5),w(1),P(7)][52.7%][w=1394MiB/s][w=357k IOPS][eta 02m:55s]Jobs: 1 (f=1): [_(5),w(1),P(7)][52.8%][w=1394MiB/s][w=357k IOPS][eta 02m:55s]Jobs: 1 (f=1): [_(5),w(1),P(7)][53.0%][w=1395MiB/s][w=357k IOPS][eta 02m:55s]Jobs: 1 (f=1): [_(5),w(1),P(7)][53.1%][w=1392MiB/s][w=356k IOPS][eta 02m:55s]Jobs: 1 (f=1): [_(5),w(1),P(7)][53.2%][w=1401MiB/s][w=359k IOPS][eta 02m:55s]Jobs: 1 (f=1): [_(5),w(1),P(7)][53.3%][w=1398MiB/s][w=358k IOPS][eta 02m:55s]Jobs: 1 (f=1): [_(5),w(1),P(7)][53.5%][w=1398MiB/s][w=358k IOPS][eta 02m:55s]Jobs: 1 (f=1): [_(5),w(1),P(7)][53.6%][w=1377MiB/s][w=353k IOPS][eta 02m:55s]Jobs: 1 (f=1): [_(5),w(1),P(7)][53.7%][w=1402MiB/s][w=359k IOPS][eta 02m:55s]Jobs: 1 (f=1): [_(5),w(1),P(7)][53.8%][w=1396MiB/s][w=357k IOPS][eta 02m:55s]Jobs: 1 (f=1): [_(5),w(1),P(7)][53.9%][w=1397MiB/s][w=358k IOPS][eta 02m:55s]Jobs: 1 (f=1): [_(5),w(1),P(7)][54.1%][w=1393MiB/s][w=357k IOPS][eta 02m:55s]Jobs: 1 (f=1): [_(5),w(1),P(7)][54.2%][w=1396MiB/s][w=357k IOPS][eta 02m:55s]Jobs: 1 (f=1): [_(5),w(1),P(7)][54.3%][w=1389MiB/s][w=356k IOPS][eta 02m:55s]Jobs: 1 (f=1): [_(5),w(1),P(7)][54.4%][w=1400MiB/s][w=358k IOPS][eta 02m:55s]Jobs: 1 (f=1): [_(5),w(1),P(7)][54.5%][w=1384MiB/s][w=354k IOPS][eta 02m:55s]Jobs: 1 (f=1): [_(5),w(1),P(7)][54.7%][w=1396MiB/s][w=357k IOPS][eta 02m:55s]Jobs: 1 (f=1): [_(5),w(1),P(7)][54.8%][w=1377MiB/s][w=353k IOPS][eta 02m:55s]Jobs: 1 (f=0): [_(6),/(1),P(6)][-.-%][w=349MiB/s][w=89.3k IOPS][eta 02m:20s] Jobs: 1 (f=0): [_(6),/(1),P(6)][-.-%][eta 02m:20s]                          Jobs: 1 (f=0): [_(6),/(1),P(6)][-.-%][eta 02m:20s]Jobs: 1 (f=0): [_(6),/(1),P(6)][-.-%][eta 02m:20s]Jobs: 1 (f=0): [_(6),/(1),P(6)][-.-%][eta 02m:20s]Jobs: 1 (f=1): [_(6),m(1),P(6)][60.9%][r=752MiB/s,w=324MiB/s][r=192k,w=82.9k IOPS][eta 02m:20s]Jobs: 1 (f=1): [_(6),m(1),P(6)][61.0%][r=1547MiB/s,w=665MiB/s][r=396k,w=170k IOPS][eta 02m:20s]Jobs: 1 (f=1): [_(6),m(1),P(6)][61.1%][r=1544MiB/s,w=665MiB/s][r=395k,w=170k IOPS][eta 02m:20s]Jobs: 1 (f=1): [_(6),m(1),P(6)][61.2%][r=1539MiB/s,w=662MiB/s][r=394k,w=169k IOPS][eta 02m:20s]Jobs: 1 (f=1): [_(6),m(1),P(6)][61.3%][r=1528MiB/s,w=657MiB/s][r=391k,w=168k IOPS][eta 02m:20s]Jobs: 1 (f=1): [_(6),m(1),P(6)][61.4%][r=1552MiB/s,w=665MiB/s][r=397k,w=170k IOPS][eta 02m:20s]Jobs: 1 (f=1): [_(6),m(1),P(6)][61.5%][r=1537MiB/s,w=659MiB/s][r=394k,w=169k IOPS][eta 02m:20s]Jobs: 1 (f=1): [_(6),m(1),P(6)][61.6%][r=1540MiB/s,w=658MiB/s][r=394k,w=169k IOPS][eta 02m:20s]Jobs: 1 (f=1): [_(6),m(1),P(6)][61.7%][r=1524MiB/s,w=655MiB/s][r=390k,w=168k IOPS][eta 02m:20s]Jobs: 1 (f=1): [_(6),m(1),P(6)][61.9%][r=1549MiB/s,w=664MiB/s][r=396k,w=170k IOPS][eta 02m:20s]Jobs: 1 (f=1): [_(6),m(1),P(6)][62.0%][r=1509MiB/s,w=644MiB/s][r=386k,w=165k IOPS][eta 02m:20s]Jobs: 1 (f=1): [_(6),m(1),P(6)][62.1%][r=1547MiB/s,w=663MiB/s][r=396k,w=170k IOPS][eta 02m:20s]Jobs: 1 (f=1): [_(6),m(1),P(6)][62.2%][r=1543MiB/s,w=662MiB/s][r=395k,w=170k IOPS][eta 02m:20s]Jobs: 1 (f=1): [_(6),m(1),P(6)][62.3%][r=1541MiB/s,w=660MiB/s][r=395k,w=169k IOPS][eta 02m:20s]Jobs: 1 (f=1): [_(6),m(1),P(6)][62.4%][r=1541MiB/s,w=659MiB/s][r=394k,w=169k IOPS][eta 02m:20s]Jobs: 1 (f=1): [_(6),m(1),P(6)][62.5%][r=1544MiB/s,w=662MiB/s][r=395k,w=170k IOPS][eta 02m:20s]Jobs: 1 (f=1): [_(6),m(1),P(6)][62.6%][r=1512MiB/s,w=649MiB/s][r=387k,w=166k IOPS][eta 02m:20s]Jobs: 1 (f=1): [_(6),m(1),P(6)][62.7%][r=1530MiB/s,w=655MiB/s][r=392k,w=168k IOPS][eta 02m:20s]Jobs: 1 (f=1): [_(6),m(1),P(6)][62.8%][r=1521MiB/s,w=654MiB/s][r=389k,w=167k IOPS][eta 02m:20s]Jobs: 1 (f=1): [_(6),m(1),P(6)][62.9%][r=1545MiB/s,w=664MiB/s][r=395k,w=170k IOPS][eta 02m:20s]Jobs: 1 (f=1): [_(6),m(1),P(6)][63.0%][r=1527MiB/s,w=656MiB/s][r=391k,w=168k IOPS][eta 02m:20s]Jobs: 1 (f=1): [_(6),m(1),P(6)][63.1%][r=1533MiB/s,w=656MiB/s][r=392k,w=168k IOPS][eta 02m:20s]Jobs: 1 (f=1): [_(6),m(1),P(6)][63.2%][r=1544MiB/s,w=663MiB/s][r=395k,w=170k IOPS][eta 02m:20s]Jobs: 1 (f=1): [_(6),m(1),P(6)][63.3%][r=1526MiB/s,w=654MiB/s][r=391k,w=167k IOPS][eta 02m:20s]Jobs: 1 (f=1): [_(6),m(1),P(6)][63.4%][r=1546MiB/s,w=661MiB/s][r=396k,w=169k IOPS][eta 02m:20s]Jobs: 1 (f=1): [_(6),m(1),P(6)][63.4%][r=1546MiB/s,w=664MiB/s][r=396k,w=170k IOPS][eta 02m:20s]Jobs: 1 (f=1): [_(6),m(1),P(6)][63.5%][r=1531MiB/s,w=657MiB/s][r=392k,w=168k IOPS][eta 02m:20s]Jobs: 1 (f=1): [_(6),m(1),P(6)][63.6%][r=1516MiB/s,w=650MiB/s][r=388k,w=167k IOPS][eta 02m:20s]Jobs: 1 (f=1): [_(6),m(1),P(6)][63.7%][r=1551MiB/s,w=665MiB/s][r=397k,w=170k IOPS][eta 02m:20s]Jobs: 1 (f=1): [_(6),m(1),P(6)][63.8%][r=1547MiB/s,w=661MiB/s][r=396k,w=169k IOPS][eta 02m:20s]Jobs: 1 (f=0): [_(7),/(1),P(5)][-.-%][r=745MiB/s,w=320MiB/s][r=191k,w=81.9k IOPS][eta 01m:45s] Jobs: 1 (f=0): [_(7),/(1),P(5)][-.-%][eta 01m:45s]                                            Jobs: 1 (f=0): [_(7),/(1),P(5)][-.-%][eta 01m:45s]Jobs: 1 (f=0): [_(7),/(1),P(5)][-.-%][eta 01m:45s]Jobs: 1 (f=0): [_(7),/(1),P(5)][-.-%][eta 01m:45s]Jobs: 1 (f=1): [_(7),w(1),P(5)][60.5%][w=338KiB/s][w=84 IOPS][eta 02m:45s]Jobs: 1 (f=1): [_(7),w(1),P(5)][70.8%][w=1629KiB/s][w=407 IOPS][eta 01m:45s]Jobs: 1 (f=1): [_(7),w(1),P(5)][70.8%][w=1596KiB/s][w=399 IOPS][eta 01m:45s]Jobs: 1 (f=1): [_(7),w(1),P(5)][70.9%][w=1653KiB/s][w=413 IOPS][eta 01m:45s]Jobs: 1 (f=1): [_(7),w(1),P(5)][71.0%][w=1556KiB/s][w=389 IOPS][eta 01m:45s]Jobs: 1 (f=1): [_(7),w(1),P(5)][71.1%][w=1605KiB/s][w=401 IOPS][eta 01m:45s]Jobs: 1 (f=1): [_(7),w(1),P(5)][71.2%][w=1720KiB/s][w=430 IOPS][eta 01m:45s]Jobs: 1 (f=1): [_(7),w(1),P(5)][71.2%][w=1585KiB/s][w=396 IOPS][eta 01m:45s]Jobs: 1 (f=1): [_(7),w(1),P(5)][71.3%][w=1545KiB/s][w=386 IOPS][eta 01m:45s]Jobs: 1 (f=1): [_(7),w(1),P(5)][71.4%][w=1692KiB/s][w=423 IOPS][eta 01m:45s]Jobs: 1 (f=1): [_(7),w(1),P(5)][71.5%][w=1608KiB/s][w=402 IOPS][eta 01m:45s]Jobs: 1 (f=1): [_(7),w(1),P(5)][71.5%][w=1481KiB/s][w=370 IOPS][eta 01m:45s]Jobs: 1 (f=1): [_(7),w(1),P(5)][71.6%][w=1569KiB/s][w=392 IOPS][eta 01m:45s]Jobs: 1 (f=1): [_(7),w(1),P(5)][71.7%][w=1632KiB/s][w=408 IOPS][eta 01m:45s]Jobs: 1 (f=1): [_(7),w(1),P(5)][71.8%][w=1597KiB/s][w=399 IOPS][eta 01m:45s]Jobs: 1 (f=1): [_(7),w(1),P(5)][71.8%][w=644KiB/s][w=161 IOPS][eta 01m:45s] Jobs: 1 (f=1): [_(7),w(1),P(5)][71.9%][w=1593KiB/s][w=398 IOPS][eta 01m:45s]Jobs: 1 (f=1): [_(7),w(1),P(5)][72.0%][w=1728KiB/s][w=432 IOPS][eta 01m:45s]Jobs: 1 (f=1): [_(7),w(1),P(5)][72.1%][w=2798KiB/s][w=699 IOPS][eta 01m:45s]Jobs: 1 (f=1): [_(7),w(1),P(5)][72.1%][w=2816KiB/s][w=704 IOPS][eta 01m:45s]Jobs: 1 (f=1): [_(7),w(1),P(5)][72.2%][w=2762KiB/s][w=690 IOPS][eta 01m:45s]Jobs: 1 (f=1): [_(7),w(1),P(5)][72.3%][w=2810KiB/s][w=702 IOPS][eta 01m:45s]Jobs: 1 (f=1): [_(7),w(1),P(5)][72.4%][w=2824KiB/s][w=706 IOPS][eta 01m:45s]Jobs: 1 (f=1): [_(7),w(1),P(5)][72.4%][w=2814KiB/s][w=703 IOPS][eta 01m:45s]Jobs: 1 (f=1): [_(7),w(1),P(5)][72.5%][w=2756KiB/s][w=689 IOPS][eta 01m:45s]Jobs: 1 (f=1): [_(7),w(1),P(5)][72.6%][w=2806KiB/s][w=701 IOPS][eta 01m:45s]Jobs: 1 (f=1): [_(7),w(1),P(5)][72.7%][w=2832KiB/s][w=708 IOPS][eta 01m:45s]Jobs: 1 (f=1): [_(7),w(1),P(5)][72.7%][w=2840KiB/s][w=710 IOPS][eta 01m:45s]Jobs: 1 (f=1): [_(7),w(1),P(5)][72.8%][w=2798KiB/s][w=699 IOPS][eta 01m:45s]Jobs: 1 (f=1): [_(7),w(1),P(5)][72.9%][w=2852KiB/s][w=713 IOPS][eta 01m:45s]Jobs: 1 (f=0): [_(8),/(1),P(4)][-.-%][w=2098KiB/s][w=524 IOPS][eta 01m:10s] Jobs: 1 (f=0): [_(8),/(1),P(4)][-.-%][eta 01m:10s]                         Jobs: 1 (f=0): [_(8),/(1),P(4)][-.-%][eta 01m:10s]Jobs: 1 (f=0): [_(8),/(1),P(4)][-.-%][eta 01m:10s]Jobs: 1 (f=0): [_(8),/(1),P(4)][-.-%][eta 01m:10s]Jobs: 1 (f=1): [_(8),w(1),P(4)][80.4%][eta 01m:10s]Jobs: 1 (f=1): [_(8),w(1),P(4)][80.5%][w=90.1MiB/s][w=23.1k IOPS][eta 01m:10s]Jobs: 1 (f=1): [_(8),w(1),P(4)][80.6%][w=87.8MiB/s][w=22.5k IOPS][eta 01m:10s]Jobs: 1 (f=1): [_(8),w(1),P(4)][80.6%][w=86.1MiB/s][w=22.0k IOPS][eta 01m:10s]Jobs: 1 (f=1): [_(8),w(1),P(4)][80.7%][w=87.1MiB/s][w=22.3k IOPS][eta 01m:10s]Jobs: 1 (f=1): [_(8),w(1),P(4)][80.7%][w=86.2MiB/s][w=22.1k IOPS][eta 01m:10s]Jobs: 1 (f=1): [_(8),w(1),P(4)][80.8%][w=85.3MiB/s][w=21.8k IOPS][eta 01m:10s]Jobs: 1 (f=1): [_(8),w(1),P(4)][80.8%][w=85.8MiB/s][w=22.0k IOPS][eta 01m:10s]Jobs: 1 (f=1): [_(8),w(1),P(4)][80.9%][w=87.1MiB/s][w=22.3k IOPS][eta 01m:10s]Jobs: 1 (f=1): [_(8),w(1),P(4)][80.9%][w=86.8MiB/s][w=22.2k IOPS][eta 01m:10s]Jobs: 1 (f=1): [_(8),w(1),P(4)][81.0%][w=87.1MiB/s][w=22.3k IOPS][eta 01m:10s]Jobs: 1 (f=1): [_(8),w(1),P(4)][81.0%][w=85.0MiB/s][w=21.8k IOPS][eta 01m:10s]Jobs: 1 (f=1): [_(8),w(1),P(4)][81.1%][w=80.6MiB/s][w=20.6k IOPS][eta 01m:10s]Jobs: 1 (f=1): [_(8),w(1),P(4)][81.1%][w=88.0MiB/s][w=22.5k IOPS][eta 01m:10s]Jobs: 1 (f=1): [_(8),w(1),P(4)][81.2%][w=88.1MiB/s][w=22.6k IOPS][eta 01m:10s]Jobs: 1 (f=1): [_(8),w(1),P(4)][81.2%][w=83.1MiB/s][w=21.3k IOPS][eta 01m:10s]Jobs: 1 (f=1): [_(8),w(1),P(4)][81.3%][w=83.0MiB/s][w=21.2k IOPS][eta 01m:10s]Jobs: 1 (f=1): [_(8),w(1),P(4)][81.3%][w=88.3MiB/s][w=22.6k IOPS][eta 01m:10s]Jobs: 1 (f=1): [_(8),w(1),P(4)][81.4%][w=86.8MiB/s][w=22.2k IOPS][eta 01m:10s]Jobs: 1 (f=1): [_(8),w(1),P(4)][81.4%][w=82.1MiB/s][w=21.0k IOPS][eta 01m:10s]Jobs: 1 (f=1): [_(8),w(1),P(4)][81.5%][w=83.8MiB/s][w=21.4k IOPS][eta 01m:10s]Jobs: 1 (f=1): [_(8),w(1),P(4)][81.5%][w=83.8MiB/s][w=21.5k IOPS][eta 01m:10s]Jobs: 1 (f=1): [_(8),w(1),P(4)][81.6%][w=86.8MiB/s][w=22.2k IOPS][eta 01m:10s]Jobs: 1 (f=1): [_(8),w(1),P(4)][81.6%][w=81.3MiB/s][w=20.8k IOPS][eta 01m:10s]Jobs: 1 (f=1): [_(8),w(1),P(4)][81.7%][w=85.8MiB/s][w=22.0k IOPS][eta 01m:10s]Jobs: 1 (f=1): [_(8),w(1),P(4)][81.7%][w=85.2MiB/s][w=21.8k IOPS][eta 01m:10s]Jobs: 1 (f=1): [_(8),w(1),P(4)][81.8%][w=86.8MiB/s][w=22.2k IOPS][eta 01m:10s]Jobs: 1 (f=1): [_(8),w(1),P(4)][81.8%][w=84.5MiB/s][w=21.6k IOPS][eta 01m:10s]Jobs: 1 (f=1): [_(8),w(1),P(4)][81.9%][w=80.1MiB/s][w=20.5k IOPS][eta 01m:10s]Jobs: 1 (f=1): [_(8),w(1),P(4)][81.9%][w=86.8MiB/s][w=22.2k IOPS][eta 01m:10s]Jobs: 1 (f=1): [_(8),w(1),P(4)][82.0%][w=89.3MiB/s][w=22.9k IOPS][eta 01m:10s]Jobs: 4 (f=0): [_(9),/(4)][-.-%][eta 00m:34s]                                 Jobs: 4 (f=0): [_(9),/(4)][-.-%][eta 00m:33s]Jobs: 4 (f=0): [_(9),/(4)][-.-%][eta 00m:32s]Jobs: 4 (f=0): [_(9),/(4)][-.-%][eta 00m:31s]Jobs: 4 (f=0): [_(9),/(4)][-.-%][eta 00m:30s]Jobs: 4 (f=4): [_(9),m(4)][91.8%][r=3998MiB/s,w=1712MiB/s][r=1024k,w=438k IOPS][eta 00m:29s]Jobs: 4 (f=4): [_(9),m(4)][92.1%][r=5352MiB/s,w=2290MiB/s][r=1370k,w=586k IOPS][eta 00m:28s]Jobs: 4 (f=4): [_(9),m(4)][92.4%][r=5349MiB/s,w=2292MiB/s][r=1369k,w=587k IOPS][eta 00m:27s]Jobs: 4 (f=4): [_(9),m(4)][92.6%][r=5277MiB/s,w=2262MiB/s][r=1351k,w=579k IOPS][eta 00m:26s]Jobs: 4 (f=4): [_(9),m(4)][92.9%][r=5355MiB/s,w=2292MiB/s][r=1371k,w=587k IOPS][eta 00m:25s]Jobs: 4 (f=4): [_(9),m(4)][93.2%][r=5275MiB/s,w=2267MiB/s][r=1350k,w=580k IOPS][eta 00m:24s]Jobs: 4 (f=4): [_(9),m(4)][93.5%][r=5320MiB/s,w=2280MiB/s][r=1362k,w=584k IOPS][eta 00m:23s]Jobs: 4 (f=4): [_(9),m(4)][93.8%][r=5339MiB/s,w=2290MiB/s][r=1367k,w=586k IOPS][eta 00m:22s]Jobs: 4 (f=4): [_(9),m(4)][94.1%][r=5189MiB/s,w=2224MiB/s][r=1328k,w=569k IOPS][eta 00m:21s]Jobs: 4 (f=4): [_(9),m(4)][94.3%][r=5251MiB/s,w=2251MiB/s][r=1344k,w=576k IOPS][eta 00m:20s]Jobs: 4 (f=4): [_(9),m(4)][94.6%][r=5227MiB/s,w=2237MiB/s][r=1338k,w=573k IOPS][eta 00m:19s]Jobs: 4 (f=4): [_(9),m(4)][94.9%][r=5272MiB/s,w=2250MiB/s][r=1350k,w=576k IOPS][eta 00m:18s]Jobs: 4 (f=4): [_(9),m(4)][95.2%][r=5248MiB/s,w=2255MiB/s][r=1343k,w=577k IOPS][eta 00m:17s]Jobs: 4 (f=4): [_(9),m(4)][95.5%][r=5271MiB/s,w=2256MiB/s][r=1349k,w=578k IOPS][eta 00m:16s]Jobs: 4 (f=4): [_(9),m(4)][95.8%][r=5310MiB/s,w=2276MiB/s][r=1359k,w=583k IOPS][eta 00m:15s]Jobs: 4 (f=4): [_(9),m(4)][96.0%][r=5113MiB/s,w=2194MiB/s][r=1309k,w=562k IOPS][eta 00m:14s]Jobs: 4 (f=4): [_(9),m(4)][96.3%][r=5228MiB/s,w=2234MiB/s][r=1338k,w=572k IOPS][eta 00m:13s]Jobs: 4 (f=4): [_(9),m(4)][96.6%][r=5347MiB/s,w=2287MiB/s][r=1369k,w=586k IOPS][eta 00m:12s]Jobs: 4 (f=4): [_(9),m(4)][96.9%][r=5331MiB/s,w=2286MiB/s][r=1365k,w=585k IOPS][eta 00m:11s]Jobs: 4 (f=4): [_(9),m(4)][97.2%][r=5260MiB/s,w=2255MiB/s][r=1347k,w=577k IOPS][eta 00m:10s]Jobs: 4 (f=4): [_(9),m(4)][97.5%][r=5242MiB/s,w=2245MiB/s][r=1342k,w=575k IOPS][eta 00m:09s]Jobs: 4 (f=4): [_(9),m(4)][97.7%][r=5357MiB/s,w=2291MiB/s][r=1371k,w=586k IOPS][eta 00m:08s]Jobs: 4 (f=4): [_(9),m(4)][98.3%][r=5312MiB/s,w=2272MiB/s][r=1360k,w=582k IOPS][eta 00m:06s]Jobs: 4 (f=4): [_(9),m(4)][98.3%][r=5261MiB/s,w=2254MiB/s][r=1347k,w=577k IOPS][eta 00m:06s]Jobs: 4 (f=4): [_(9),m(4)][98.6%][r=5261MiB/s,w=2256MiB/s][r=1347k,w=578k IOPS][eta 00m:05s]Jobs: 4 (f=4): [_(9),m(4)][98.9%][r=5268MiB/s,w=2260MiB/s][r=1349k,w=579k IOPS][eta 00m:04s]Jobs: 4 (f=4): [_(9),m(4)][99.2%][r=5296MiB/s,w=2268MiB/s][r=1356k,w=581k IOPS][eta 00m:03s]Jobs: 4 (f=4): [_(9),m(4)][99.4%][r=5301MiB/s,w=2271MiB/s][r=1357k,w=581k IOPS][eta 00m:02s]Jobs: 4 (f=4): [_(9),m(4)][99.7%][r=5209MiB/s,w=2232MiB/s][r=1333k,w=571k IOPS][eta 00m:01s]Jobs: 4 (f=4): [_(9),m(4)][100.0%][r=5307MiB/s,w=2278MiB/s][r=1359k,w=583k IOPS][eta 00m:00s]FIO_DONE phase=dailyv2 rc=0
+-rw-r--r-- 1 root root 63916 Oct  9 02:31 /root/fiotest/out-linux-dailyv2.json
+FIO_END phase=dailyv2
+DAILYV2_ALL_DONE
+LINUX_FIO_SHUTDOWN phase=dailyv2
+[  352.823417] reboot: Power down

@@ -1,0 +1,25 @@
+# kext4-wsolo.fio —— 写侧测量「单作业基线」，零竞争参照点。
+#
+# 只有 kext4-write.fio 里 seqwrite-4k 这一个作业，参数逐项照抄
+# （bs=4k / fsync=256 / size=8m / psync / direct=0），所以它的结果
+# 可以直接和以下两个数字并排比：
+#   1. kext4-write.fio  的 seqwrite-4k（5 作业并发）
+#   2. kext4-wserial.fio 的 seqwrite-4k（5 作业串行，但前面 4 个作业
+#      跑完后文件系统状态已经不同）
+#
+# 这一版给出的是「整个挂载点上只有我一个线程在写」时，
+# KExt4 的 write() 和 fsync() 各自的真实成本，没有任何锁竞争成分。
+# 它是判定「bench 有问题还是 KExt4 就这么慢」的基准锚点。
+[global]
+ioengine=psync
+direct=0
+thread=1
+numjobs=1
+unlink=1
+size=8m
+
+[seqwrite-4k-solo]
+filename=/root/fiotest/solo4k
+rw=write
+bs=4k
+fsync=256

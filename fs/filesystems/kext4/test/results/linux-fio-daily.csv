@@ -1,0 +1,14 @@
+linux-ext4-guest-daily,prepare-single:write,131072,33554432,1,0.028000,1142.856
+linux-ext4-guest-daily,prepare-concurrent:write,131072,33554432,1,0.038000,842.104
+linux-ext4-guest-daily,seq-read-4k:read,4096,149268717568,1,30.001000,4744.966
+linux-ext4-guest-daily,seq-write-4k:write,4096,58917650432,1,30.023000,1871.507
+linux-ext4-guest-daily,seq-read-128k:read,131072,479826411520,1,30.001000,15252.762
+linux-ext4-guest-daily,seq-write-128k:write,131072,420832083968,1,30.023000,13367.643
+linux-ext4-guest-daily,rand-read-4k:read,4096,104259416064,1,30.001000,3314.207
+linux-ext4-guest-daily,rand-write-4k:write,4096,43775750144,1,30.024000,1390.480
+linux-ext4-guest-daily,mixed-rw-70:write,4096,20700348416,1,30.023000,657.542
+linux-ext4-guest-daily,mixed-rw-70:read,4096,48259616768,1,30.023000,1532.956
+linux-ext4-guest-daily,fsync-every-write:write,4096,64057344,1,30.001000,2.036
+linux-ext4-guest-daily,fsync-every-64:write,4096,2691694592,1,30.002000,85.561
+linux-ext4-guest-daily,mixed-rw-70-j4:write,4096,71116926976,1,30.033000,2258.262
+linux-ext4-guest-daily,mixed-rw-70-j4:read,4096,165993734144,1,30.033000,5271.000

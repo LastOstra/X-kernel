@@ -1,0 +1,43 @@
+# kext4-blkdev.fio —— 第二轮：guest 内块设备读天花板（绕过 KExt4）。
+#
+# 第一轮读侧只有 guest 的冷缓存数字（4k 16.5 MiB/s、128k 61 MiB/s），
+# 宿主那份读是页缓存命中（1.6–4 GiB/s），两者不可比，所以“读慢是不是
+# KExt4 的锅”这个问题还没答案。
+#
+# 这一份直接读 /dev/vda（同一个 virtio-blk、同一条 QEMU 后端、同样的 psync、
+# 同样深 1 的队列），只走块层不走文件系统：
+#   如果 /dev/vda 读也只有几十 MiB/s -> 瓶颈在 virtio-blk / QEMU 后端，KExt4 无锅
+#   如果 /dev/vda 明显更快           -> 差额就是 KExt4 自己的读路径开销
+#
+# 安全：整份 job 只读。readonly=1 会让任何写操作直接失败，
+# 避免误伤 guest 正在挂载使用的根文件系统。
+[global]
+ioengine=psync
+direct=0
+thread=1
+numjobs=1
+readonly=1
+allow_file_create=0
+invalidate=0
+size=8m
+offset=1024m
+
+[blkread-4k]
+filename=/dev/vda
+rw=read
+bs=4k
+
+[blkread-16k]
+filename=/dev/vda
+rw=read
+bs=16k
+
+[blkread-128k]
+filename=/dev/vda
+rw=read
+bs=128k
+
+[blkrandread-4k]
+filename=/dev/vda
+rw=randread
+bs=4k

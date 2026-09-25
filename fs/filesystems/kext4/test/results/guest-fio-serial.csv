@@ -1,0 +1,11 @@
+xkernel-kext4,seqwrite-4k:write,4096,8388608,1,0.539000,14.842
+xkernel-kext4,seqwrite-16k:write,16384,8388608,1,0.131000,61.068
+xkernel-kext4,seqwrite-64k:write,65536,8388608,1,0.143000,55.943
+xkernel-kext4,seqwrite-128k:write,131072,8388608,1,0.152000,52.631
+xkernel-kext4,randwrite-4k:write,4096,8388608,1,2.772000,2.886
+xkernel-kext4,seqwrite-4k-solo:write,4096,8388608,1,0.197000,40.608
+xkernel-kext4,seqwrite-4k-nf:write,4096,8388608,1,0.057000,140.351
+xkernel-kext4,seqwrite-16k-nf:write,16384,8388608,1,0.019000,421.052
+xkernel-kext4,seqwrite-64k-nf:write,65536,8388608,1,0.025000,320.000
+xkernel-kext4,seqwrite-128k-nf:write,131072,8388608,1,0.025000,320.000
+xkernel-kext4,randwrite-4k-nf:write,4096,8388608,1,0.037000,216.216

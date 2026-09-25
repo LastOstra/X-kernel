@@ -1,0 +1,53 @@
+# kext4-nftb.fio —— kext4-nofsync.fio 的 time_based 变体（稳态纯缓冲写）。
+#
+# 与 kext4-nofsync.fio 的唯一差异：[global] 里加了两行
+#   time_based=1
+#   runtime=30
+# 其余参数（ioengine/direct/thread/numjobs/unlink/size/fsync=0、5 个作业节、
+# filename、bs）逐项一致。
+#
+# 为什么要这一版：nofsync 那版每个作业只写 8 MiB 就停（2~57 毫秒），
+# 吞吐被一次性开销（块分配、元数据、启动）摊薄，量出来是"冷突发"；
+# 而 dailyv2 的 seq-write-* 是 time_based=1 跑 30 秒反复覆盖，量出来是
+# "热稳态"。两组吞吐数字因此差了 5~7 倍，不可直接对比。
+# 这一版把 nofsync 也改成 30 秒稳态覆盖，与 dailyv2 同口径：
+#   nftb 的数   = 稳态纯缓冲写（块已分配、页已缓存后的反复覆盖）
+#   dailyv2 的数 = 同口径，可以互相对表
+#
+# 不改 kext4-nofsync.fio 本身：那份是 boot2 阶段用的原始作业文件，
+# 它跑出的 out-nofsync.json 是无 time_based 的原始证据，不能动。
+[global]
+ioengine=psync
+direct=0
+thread=1
+numjobs=1
+unlink=1
+size=8m
+fsync=0
+time_based=1
+runtime=30
+
+[seqwrite-4k-nf]
+filename=/root/fiotest/nf4k
+rw=write
+bs=4k
+
+[seqwrite-16k-nf]
+filename=/root/fiotest/nf16k
+rw=write
+bs=16k
+
+[seqwrite-64k-nf]
+filename=/root/fiotest/nf64k
+rw=write
+bs=64k
+
+[seqwrite-128k-nf]
+filename=/root/fiotest/nf128k
+rw=write
+bs=128k
+
+[randwrite-4k-nf]
+filename=/root/fiotest/nfrw4k
+rw=randwrite
+bs=4k

@@ -1,0 +1,47 @@
+# kext4-nofsync.fio —— 第二轮：把“每次写开销”和“每次 fsync 开销”拆开。
+#
+# 第一轮里 seqwrite-4k（fsync 每 256 次）只有 2.28 MiB/s，而 prepare（bs=1m、
+# 整个作业只 fsync 一次）有 347 MiB/s。两者相差 150 倍，但变量不唯一
+# （bs 和 fsync 频率同时变了），无法定论瓶颈到底在哪。
+#
+# 这一轮用和第一轮完全相同的 bs 序列（4k/16k/64k/128k + randwrite-4k），
+# 唯一区别是 fsync=0。于是：
+#   nofsync 的数      = KExt4 缓冲写路径 + 每次 write 系统调用的开销
+#   fsync 作业的数    = 上面那个 + N 次 fsync
+#   两者相减 / fsync 次数 = 单次 fsync（日志提交 + 设备 flush）的净代价
+#
+# 注意：X-Kernel 没有可用的丢缓存原语，所以 nofsync 作业测的是纯缓冲写
+# （数据停在 page cache 里就不算数）。这正是我们要隔离的那一半。
+[global]
+ioengine=psync
+direct=0
+thread=1
+numjobs=1
+unlink=1
+size=8m
+fsync=0
+
+[seqwrite-4k-nf]
+filename=/root/fiotest/nf4k
+rw=write
+bs=4k
+
+[seqwrite-16k-nf]
+filename=/root/fiotest/nf16k
+rw=write
+bs=16k
+
+[seqwrite-64k-nf]
+filename=/root/fiotest/nf64k
+rw=write
+bs=64k
+
+[seqwrite-128k-nf]
+filename=/root/fiotest/nf128k
+rw=write
+bs=128k
+
+[randwrite-4k-nf]
+filename=/root/fiotest/nfrw4k
+rw=randwrite
+bs=4k
