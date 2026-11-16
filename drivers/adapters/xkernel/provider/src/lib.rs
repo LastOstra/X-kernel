@@ -27,7 +27,7 @@ mod port;
 mod time;
 mod wait;
 
-pub use clk::IoMapClkReg;
+pub use clk::{IoMapClkReg, XKERNEL_CLOCK_OP, XKernelClockOp};
 pub use device_dma::XKernelDeviceDma;
 /// Read-only in-use DMA resource snapshot for unit-test baselines.
 #[cfg(unittest)]
