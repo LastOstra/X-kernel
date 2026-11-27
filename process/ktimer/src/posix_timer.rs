@@ -22,6 +22,7 @@ use crate::{
 /// Validated configuration consumed by timer admission.
 pub struct PosixTimerConfig {
     clock: PosixTimerClock,
+    clock_target: Option<Tid>,
     notify: PosixTimerCreateNotify,
     origin: Weak<dyn TimerSignalOrigin>,
     target: TimerSignalTarget,
@@ -73,19 +74,34 @@ impl PosixTimerConfig {
     /// notification request. Numeric routing fields are descriptive only for
     /// POSIX dispatch. SIGEV_NONE retains no signal record and never sends.
     ///
+    /// `clock_target` is the per-thread clock target resolved at the syscall
+    /// boundary from the FD-encoded `CPUCLOCK_PERTHREAD` bit: `Some(tid)` for a
+    /// thread CPU clock, `None` for a process/group clock or a wall clock. The
+    /// caller (the process runtime) has already validated the target is in this
+    /// thread group; the manager only partitions its base caches by it.
+    ///
     /// # Errors
     /// Returns InvalidInput for an unsupported clock, or NoMemory if reservation fails.
     pub fn new(
         clock: ClockId,
+        clock_target: Option<Tid>,
         notify: PosixTimerCreateNotify,
         origin: Weak<dyn TimerSignalOrigin>,
         target: TimerSignalTarget,
     ) -> KResult<Self> {
-        Self::new_with_reservation(clock, notify, origin, target, PreparedTimerRecord::new)
+        Self::new_with_reservation(
+            clock,
+            clock_target,
+            notify,
+            origin,
+            target,
+            PreparedTimerRecord::new,
+        )
     }
 
     fn new_with_reservation(
         clock: ClockId,
+        clock_target: Option<Tid>,
         notify: PosixTimerCreateNotify,
         origin: Weak<dyn TimerSignalOrigin>,
         target: TimerSignalTarget,
@@ -98,6 +114,7 @@ impl PosixTimerConfig {
         };
         Ok(Self {
             clock,
+            clock_target,
             notify,
             origin,
             target,
@@ -106,15 +123,30 @@ impl PosixTimerConfig {
     }
 
     pub(crate) fn into_timer(self, timer_id: i32, signal_seq: u64) -> PosixTimer {
-        PosixTimer::new(
-            self.clock,
-            self.notify,
-            timer_id,
-            signal_seq,
-            self.origin,
-            self.target,
-            self.record,
-        )
+        PosixTimer::new(self, timer_id, signal_seq)
+    }
+
+    /// Rebuilds a configuration from an already-decoded clock and reservation,
+    /// bypassing `clock_id` validation and record allocation. For callers that
+    /// hold a `PosixTimerClock` directly (the unit-test harness); production
+    /// goes through [`Self::new`], which decodes and reserves in one step.
+    #[cfg(unittest)]
+    pub(crate) fn from_parts(
+        clock: PosixTimerClock,
+        clock_target: Option<Tid>,
+        notify: PosixTimerCreateNotify,
+        origin: Weak<dyn TimerSignalOrigin>,
+        target: TimerSignalTarget,
+        record: Option<PreparedTimerRecord>,
+    ) -> Self {
+        Self {
+            clock,
+            clock_target,
+            notify,
+            origin,
+            target,
+            record,
+        }
     }
 }
 
@@ -172,28 +204,29 @@ pub(crate) enum PosixTimerClock {
     Realtime,
     Monotonic,
     Boottime,
-    /// A Linux process CPU clock; the kind selects which part of one raw
-    /// `TaskCputime` sample drives this timer.
-    ProcessCpu(CpuClockKind),
+    /// A Linux CPU clock, process- or thread-scoped; the kind selects which
+    /// part of one raw `TaskCputime` sample drives this timer. The scope is
+    /// carried separately by `PosixTimer::clock_target`, mirroring Linux
+    /// `it_clock`'s `CPUCLOCK_*` kind bits versus `it.cpu.pid`'s target. The
+    /// caller samples the targeted scope, so this variant is scope-neutral.
+    Cpu(CpuClockKind),
 }
 
 impl PosixTimerClock {
     /// Restricts an already-decoded semantic clock to the set a POSIX timer
     /// can bind to, mirroring `timerfd_clock`. The syscall boundary decodes
-    /// the raw ABI once (including the FD-encoded CPU-clock target), so this
-    /// only selects the supported kinds and never re-parses clock IDs.
+    /// the raw ABI once (including the FD-encoded CPU-clock target and scope),
+    /// so this only selects the supported kinds and never re-parses clock IDs.
+    /// Process- and thread-scoped CPU clocks share the scope-neutral `Cpu`
+    /// kind; the scope rides in `PosixTimer::clock_target`.
     pub(crate) fn from_clock_id(clock: ClockId) -> Option<Self> {
         match clock {
             ClockId::Realtime => Some(Self::Realtime),
             ClockId::Monotonic => Some(Self::Monotonic),
             ClockId::Boottime => Some(Self::Boottime),
-            ClockId::ProcessCpu(kind) => Some(Self::ProcessCpu(kind)),
-            // Thread CPU clocks need per-thread timers; the raw and coarse
-            // wall clocks have no POSIX-timer mapping.
-            ClockId::ThreadCpu(_)
-            | ClockId::MonotonicRaw
-            | ClockId::RealtimeCoarse
-            | ClockId::MonotonicCoarse => None,
+            ClockId::ProcessCpu(kind) | ClockId::ThreadCpu(kind) => Some(Self::Cpu(kind)),
+            // The raw and coarse wall clocks have no POSIX-timer mapping.
+            ClockId::MonotonicRaw | ClockId::RealtimeCoarse | ClockId::MonotonicCoarse => None,
         }
     }
 
@@ -202,9 +235,9 @@ impl PosixTimerClock {
             Self::Realtime => TimerInstant::Realtime(ktime::realtime()),
             Self::Monotonic => TimerInstant::Monotonic(khal::time::monotonic_time()),
             Self::Boottime => TimerInstant::Boottime(ktime::boottime()),
-            Self::ProcessCpu(kind) => TimerInstant::ProcessCpu(
-                ProcessCpuInstant::from_span_since_origin(kind.span(sample)),
-            ),
+            Self::Cpu(kind) => TimerInstant::ProcessCpu(ProcessCpuInstant::from_span_since_origin(
+                kind.span(sample),
+            )),
         }
     }
 
@@ -220,14 +253,14 @@ impl PosixTimerClock {
             Self::Boottime => Some(TimerInstant::Boottime(
                 BoottimeInstant::from_span_since_origin(value),
             )),
-            Self::ProcessCpu(_) => Some(TimerInstant::ProcessCpu(
+            Self::Cpu(_) => Some(TimerInstant::ProcessCpu(
                 ProcessCpuInstant::from_span_since_origin(value),
             )),
         }
     }
 
     fn needs_alarm_task(self) -> bool {
-        !matches!(self, Self::ProcessCpu(_))
+        !matches!(self, Self::Cpu(_))
     }
 }
 
@@ -241,11 +274,32 @@ enum PosixTimerNotify {
     },
 }
 
+/// The CPU-time domain a POSIX CPU timer reads its clock from, derived (never
+/// stored) from its clock kind and target. It routes every sampling and base
+/// publication to the process-wide group clock or one thread's per-thread clock,
+/// mirroring Linux `CPUCLOCK_PERTHREAD(it_clock) ? task : signal` base selection
+/// and `cpu_clock_sample` versus `cpu_clock_sample_group`. A wall-clock timer has
+/// no domain.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum CpuClockDomain {
+    /// The process-wide thread-group clock (`signal_struct.posix_cputimers`).
+    Group,
+    /// One thread's per-thread clock (`task_struct.posix_cputimers`).
+    Thread(Tid),
+}
+
 pub(crate) struct PosixTimer {
     _origin: Weak<dyn TimerSignalOrigin>,
     target: TimerSignalTarget,
     record: Option<PreparedTimerRecord>,
     clock: PosixTimerClock,
+    /// The thread whose per-thread CPU clocks drive this timer, or `None` when
+    /// it is driven by the process-wide group clock. Mirrors Linux
+    /// `k_itimer::it.cpu.pid` resolved from `CPUCLOCK_PERTHREAD`: a `Some(tid)`
+    /// enqueues the timer into that thread's bases (`task_struct.posix_cputimers`),
+    /// a `None` into the group's (`signal_struct.posix_cputimers`). Set once at
+    /// `timer_create` and immutable for the timer's life.
+    clock_target: Option<Tid>,
     armed_clock: PosixTimerClock,
     spec: ITimer,
     notify: PosixTimerNotify,
@@ -268,16 +322,8 @@ fn saturating_overrun(expirations: usize) -> u32 {
 }
 
 impl PosixTimer {
-    pub(crate) fn new(
-        clock: PosixTimerClock,
-        notify: PosixTimerCreateNotify,
-        timer_id: i32,
-        signal_seq: u64,
-        origin: Weak<dyn TimerSignalOrigin>,
-        target: TimerSignalTarget,
-        record: Option<PreparedTimerRecord>,
-    ) -> Self {
-        let notify = match notify {
+    pub(crate) fn new(config: PosixTimerConfig, timer_id: i32, signal_seq: u64) -> Self {
+        let notify = match config.notify {
             PosixTimerCreateNotify::None => PosixTimerNotify::None,
             PosixTimerCreateNotify::Signal {
                 signo,
@@ -294,11 +340,12 @@ impl PosixTimer {
         };
 
         Self {
-            _origin: origin,
-            target,
-            record,
-            clock,
-            armed_clock: clock,
+            _origin: config.origin,
+            target: config.target,
+            record: config.record,
+            clock: config.clock,
+            clock_target: config.clock_target,
+            armed_clock: config.clock,
             spec: ITimer::default(),
             notify,
             signal_seq,
@@ -357,16 +404,49 @@ impl PosixTimer {
         self.clock.needs_alarm_task()
     }
 
-    pub(crate) fn is_process_cpu(&self) -> bool {
-        matches!(self.clock, PosixTimerClock::ProcessCpu(_))
+    pub(crate) fn is_cpu_clock(&self) -> bool {
+        matches!(self.clock, PosixTimerClock::Cpu(_))
     }
 
-    /// The Linux `CPUCLOCK_*` kind driving this timer, if it is a process CPU
-    /// clock. The kind value doubles as the CPU-timer base index, matching
-    /// Linux `posix_cputimers.bases[]`.
+    /// The per-thread clock target, mirroring Linux `it.cpu.pid` under
+    /// `CPUCLOCK_PERTHREAD`: `Some(tid)` samples that thread's per-thread
+    /// clocks, `None` the process-wide group clock. Only meaningful for a CPU
+    /// clock; wall-clock timers carry `None`.
+    pub(crate) fn clock_target_tid(&self) -> Option<Tid> {
+        self.clock_target
+    }
+
+    /// Whether this is a CPU timer driven by the process-wide group clock
+    /// (Linux `signal_struct.posix_cputimers`), as opposed to a per-thread clock.
+    pub(crate) fn is_group_cpu(&self) -> bool {
+        self.is_cpu_clock() && self.clock_target.is_none()
+    }
+
+    /// Whether this is a CPU timer driven by thread `tid`'s per-thread clocks
+    /// (Linux `task_struct.posix_cputimers`).
+    pub(crate) fn is_thread_cpu(&self, tid: Tid) -> bool {
+        self.is_cpu_clock() && self.clock_target == Some(tid)
+    }
+
+    /// The CPU-time domain this timer reads from, or `None` for a wall clock.
+    /// Routes every sample and base publication to the group clock or the one
+    /// targeted thread's clock.
+    pub(crate) fn cpu_sample_domain(&self) -> Option<CpuClockDomain> {
+        match self.clock {
+            PosixTimerClock::Cpu(_) => Some(match self.clock_target {
+                None => CpuClockDomain::Group,
+                Some(tid) => CpuClockDomain::Thread(tid),
+            }),
+            _ => None,
+        }
+    }
+
+    /// The Linux `CPUCLOCK_*` kind driving this timer, if it is a CPU clock.
+    /// The kind value doubles as the CPU-timer base index, matching Linux
+    /// `posix_cputimers.bases[]` within whichever scope `clock_target` names.
     pub(crate) fn cpu_clock_base(&self) -> Option<usize> {
         match self.clock {
-            PosixTimerClock::ProcessCpu(kind) => Some(kind as usize),
+            PosixTimerClock::Cpu(kind) => Some(kind as usize),
             _ => None,
         }
     }
@@ -375,11 +455,11 @@ impl PosixTimer {
         self.spec.deadline().is_some()
     }
 
-    /// The armed process-CPU deadline in scheduler-runtime nanoseconds since
-    /// the clock origin, if this is an armed process-CPU timer; `None`
-    /// otherwise. Consumed by `ProcessTimerManager::cpu_timer_nextevt`.
+    /// The armed CPU-CPU deadline in scheduler-runtime nanoseconds since
+    /// the clock origin, if this is an armed CPU timer (any scope); `None`
+    /// otherwise. Consumed by the group and per-thread `cpu_timer_nextevt`.
     pub(crate) fn cpu_deadline_ns(&self) -> Option<u64> {
-        self.is_process_cpu()
+        self.is_cpu_clock()
             .then(|| self.spec.cpu_deadline_ns())
             .flatten()
     }

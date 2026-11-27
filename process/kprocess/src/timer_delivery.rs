@@ -82,19 +82,39 @@ pub(crate) fn poll_timer(pid: Pid) {
 /// Polls CPU-driven timers for the given user thread's process.
 ///
 /// A periodic tick requests this work; multiple ticks coalesce until user return.
+/// Mirrors Linux `handle_posix_cpu_timers`, which on the returning task runs both
+/// `check_thread_timers` (this thread's per-thread clocks) and
+/// `check_process_timers` (the group's clocks), so one user return services both
+/// scopes. The work bit is set by either scope's tick fastpath; each pass
+/// re-checks its own armed gate so a disarmed scope is skipped.
 ///
 /// # Panics
 ///
 /// Panics if the process timer runtime is gone, which a live `&Thread` rules
 /// out: the thread holds the runtime's strong `Arc`.
 pub fn poll_cpu_timers_for(thread: &Thread) {
-    if !thread.take_cpu_timer_work() || !thread.process().cpu_timers_armed() {
+    if !thread.take_cpu_timer_work() {
+        return;
+    }
+    let group_armed = thread.process().cpu_timers_armed();
+    let thread_armed = thread.cpu_timers_armed();
+    if !group_armed && !thread_armed {
         return;
     }
     let process = thread.process().clone();
-    let deliveries = process
-        .poll_cpu_timers()
-        .expect("a borrowed thread keeps its process timer runtime attached");
+    let mut deliveries = Vec::new();
+    // Group scope: process-wide CPU clocks.
+    deliveries.extend(
+        process
+            .poll_cpu_timers()
+            .expect("a borrowed thread keeps its process timer runtime attached"),
+    );
+    // Thread scope: per-thread CPU clocks targeting this thread.
+    deliveries.extend(
+        process
+            .poll_thread_cpu_timers(thread)
+            .expect("a borrowed thread keeps its process timer runtime attached"),
+    );
     dispatch_timer_deliveries(process.pid(), deliveries);
 }
 

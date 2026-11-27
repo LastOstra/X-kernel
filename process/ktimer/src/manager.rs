@@ -12,10 +12,10 @@ use ktime_types::{CpuClockKind, ProcessCpuInstant, TaskCputime, TimeSpan};
 use posix_types::ITimerType;
 
 use crate::{
-    Pid,
+    Pid, Tid,
     delivery::{TimerDelivery, TimerSignal},
     interval_timer::{ITIMER_SIGNAL_CAPACITY, ITimer, TimerInstant, timer_signal},
-    posix_timer::{PosixTimer, PosixTimerConfig, PosixTimerCreateError},
+    posix_timer::{CpuClockDomain, PosixTimer, PosixTimerConfig, PosixTimerCreateError},
 };
 
 const ITIMER_REAL_INDEX: usize = ITimerType::Real as usize;
@@ -180,7 +180,10 @@ impl ProcessTimerManager {
         }
 
         for (timer_id, timer) in &mut self.posix_timers {
-            if !timer.is_process_cpu() {
+            // Group-scope pass: only process-wide CPU clocks. A per-thread CPU
+            // timer is polled against its target thread's sample in
+            // [`Self::poll_thread_cpu_timers`], never the group accumulator.
+            if !timer.is_group_cpu() {
                 continue;
             }
 
@@ -190,6 +193,27 @@ impl ProcessTimerManager {
             }
         }
 
+        deliveries
+    }
+
+    /// Polls the per-thread CPU timers targeting `tid` against that thread's raw
+    /// CPU-time sample.
+    ///
+    /// Mirrors Linux `check_thread_timers`: the group interval timers and
+    /// group-scoped POSIX timers never appear here, and this pass consumes only
+    /// thread `tid`'s own `task_sample_cputime` reading. `sample` must be
+    /// `tid`'s committed (or, for the running thread, refreshed) raw triple.
+    pub fn poll_thread_cpu_timers(&mut self, tid: Tid, sample: TaskCputime) -> Vec<TimerDelivery> {
+        let mut deliveries = Vec::new();
+        for (timer_id, timer) in &mut self.posix_timers {
+            if !timer.is_thread_cpu(tid) {
+                continue;
+            }
+            let expirations = timer.update(&sample);
+            if let Some(delivery) = timer.collect_delivery(*timer_id, expirations) {
+                deliveries.push(delivery);
+            }
+        }
         deliveries
     }
 
@@ -207,7 +231,19 @@ impl ProcessTimerManager {
         }
         self.posix_timers
             .values()
-            .any(|timer| timer.is_process_cpu() && timer.is_armed())
+            .any(|timer| timer.is_group_cpu() && timer.is_armed())
+    }
+
+    /// Returns whether any per-thread CPU timer targeting `tid` is currently
+    /// armed. This is the thread-scope counterpart of
+    /// [`Self::any_cpu_timer_armed`]: it gates that thread's periodic-tick
+    /// fastpath and must stay in sync with [`Self::poll_thread_cpu_timers`] and
+    /// [`Self::thread_cpu_timer_nextevt`]. The legacy interval timers are always
+    /// group-scoped and never arm this.
+    pub fn any_thread_cpu_timer_armed(&self, tid: Tid) -> bool {
+        self.posix_timers
+            .values()
+            .any(|timer| timer.is_thread_cpu(tid) && timer.is_armed())
     }
 
     /// Earliest armed deadline per CPU-clock base, in that base's clock units
@@ -229,10 +265,12 @@ impl ProcessTimerManager {
             nextevt[CpuClockKind::Virt as usize] = deadline_ns;
         }
         for timer in self.posix_timers.values() {
-            // Each POSIX CPU timer reports into the base of its own clock kind,
-            // sharing it with the legacy interval timer on the same clock
-            // (Linux `posix_cputimers.bases[CPUCLOCK_*]`).
+            // Group scope only: a per-thread timer reports into its target
+            // thread's bases ([`Self::thread_cpu_timer_nextevt`]), not here.
+            // A group timer shares its clock's base with the legacy interval
+            // timer on the same clock (Linux `posix_cputimers.bases[CPUCLOCK_*]`).
             if let Some(base) = timer.cpu_clock_base()
+                && timer.clock_target_tid().is_none()
                 && let Some(deadline_ns) = timer.cpu_deadline_ns()
                 && deadline_ns < nextevt[base]
             {
@@ -240,6 +278,36 @@ impl ProcessTimerManager {
             }
         }
         nextevt
+    }
+
+    /// Earliest armed per-thread CPU deadline for thread `tid`, per clock base.
+    ///
+    /// The thread-scope counterpart of [`Self::cpu_timer_nextevt`], mirroring
+    /// Linux `task_struct.posix_cputimers.bases[].nextevt`. No legacy interval
+    /// timer contributes (they are group-scoped); only POSIX timers whose clock
+    /// target is exactly `tid`. `u64::MAX` means no armed timer on that clock.
+    pub fn thread_cpu_timer_nextevt(&self, tid: Tid) -> [u64; 3] {
+        let mut nextevt = [u64::MAX; 3];
+        for timer in self.posix_timers.values() {
+            if let Some(base) = timer.cpu_clock_base()
+                && timer.clock_target_tid() == Some(tid)
+                && let Some(deadline_ns) = timer.cpu_deadline_ns()
+                && deadline_ns < nextevt[base]
+            {
+                nextevt[base] = deadline_ns;
+            }
+        }
+        nextevt
+    }
+
+    /// The per-thread clock target of a live POSIX timer, or `None` for a
+    /// group-scoped or wall-clock timer, or when the ID is unknown. Lets the
+    /// process runtime select the sample domain and the base cache to publish.
+    pub fn posix_timer_clock_target(&self, timer_id: i32) -> Option<Tid> {
+        self.posix_timers
+            .get(&timer_id)
+            .filter(|timer| timer.is_cpu_clock())
+            .and_then(PosixTimer::clock_target_tid)
     }
 
     /// Publishes a POSIX timer from an already validated configuration.
@@ -399,30 +467,38 @@ impl ProcessTimerManager {
             .ok_or(KError::InvalidInput)
     }
 
-    /// Returns whether dequeuing `signal_seq` for `timer_id` consumes the
-    /// owner's sampled CPU totals.
+    /// Returns the CPU-time domain dequeuing `signal_seq` for `timer_id` must
+    /// sample, or `None` when the catch-up needs no CPU clock at all.
     ///
-    /// The dequeue path uses this read-only check to skip the process-wide
-    /// CPU-time sampling upfront: the sample walks the thread table, and it is
-    /// unused for a stale generation or for a timer whose clock ignores those
-    /// totals. The check applies the same admission rule
-    /// [`Self::on_timer_signal_dequeued`] applies before it mutates anything.
-    pub fn posix_timer_dequeue_needs_cpu_times(&self, timer_id: i32, signal_seq: u64) -> bool {
+    /// The dequeue path uses this read-only check to skip CPU-time sampling
+    /// upfront for a stale generation or a wall-clock timer, and to route a live
+    /// CPU timer's catch-up sample to the group clock versus the one targeted
+    /// thread's clock (Linux `cpu_clock_sample` versus `cpu_clock_sample_group`).
+    /// The check applies the same admission rule [`Self::on_timer_signal_dequeued`]
+    /// applies before it mutates anything.
+    pub fn posix_timer_dequeue_cpu_domain(
+        &self,
+        timer_id: i32,
+        signal_seq: u64,
+    ) -> Option<CpuClockDomain> {
         self.posix_timers
             .get(&timer_id)
-            .is_some_and(|timer| timer.signal_seq() == signal_seq && timer.is_process_cpu())
+            .filter(|timer| timer.signal_seq() == signal_seq)
+            .and_then(PosixTimer::cpu_sample_domain)
     }
 
-    /// Tests whether returning this exact record needs owner CPU-time sampling.
-    /// A deleted/reused timer ID is not authority to progress another record.
-    pub fn posix_timer_record_needs_cpu_times(
+    /// Returns the CPU-time domain returning this exact record must sample, or
+    /// `None`. A deleted/reused timer ID is not authority to progress another
+    /// record.
+    pub fn posix_timer_record_cpu_domain(
         &self,
         timer_id: i32,
         record: &ksignal::PreparedTimerRecord,
-    ) -> bool {
+    ) -> Option<CpuClockDomain> {
         self.posix_timers
             .get(&timer_id)
-            .is_some_and(|timer| timer.owns_record(record) && timer.is_process_cpu())
+            .filter(|timer| timer.owns_record(record))
+            .and_then(PosixTimer::cpu_sample_domain)
     }
 
     /// Retries deferred demand when the originating record becomes available.

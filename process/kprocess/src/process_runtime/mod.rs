@@ -549,6 +549,12 @@ impl ProcessRuntime {
                 manager.cpu_timer_nextevt(),
                 ktime_types::TaskCputime::default(),
             );
+            // Per-thread gates need no explicit clear here. This runs on exec
+            // (all timers, group and per-thread, are gone) and exit (threads are
+            // being torn down). A surviving thread left with a stale-armed gate
+            // self-heals on its next poll: `poll_thread_cpu_timers` finds nothing
+            // armed for it and re-publishes the gate disarmed. The stale bit can
+            // only cost one no-op poll; it never fabricates a delivery.
             retired
         };
         drop(retired);
@@ -567,21 +573,28 @@ impl ksignal::TimerSignalOrigin for ProcessRuntime {
     }
 
     fn record_available(&self, timer_id: i32, record: &ksignal::PreparedTimerRecord) {
-        let needs_cpu_times = self
+        let domain = self
             .timer_manager()
             .lock()
-            .posix_timer_record_needs_cpu_times(timer_id, record);
-        // Only the record's own timer can raise the gate, and it does so iff it
-        // is a process-CPU timer (`needs_cpu_times`): `any_cpu_timer_armed` counts
-        // process-CPU timers alone, so a wall-clock record neither arms the gate
-        // nor needs the group clock for its deadline. Sample the group before the
-        // manager lock only in that case (armed reads the accumulator, inactive
-        // walks); the sample doubles as the rising-edge seed. A wall-clock record
-        // takes no sample, as before the accumulator existed.
-        let sample = if needs_cpu_times {
-            self.process.cpu_timer_group_sample()
-        } else {
-            ktime_types::TaskCputime::default()
+            .posix_timer_record_cpu_domain(timer_id, record);
+        // Only the record's own CPU timer can raise a gate. A group timer needs
+        // the group clock and raises the group gate; a per-thread timer samples
+        // its target thread and raises that thread's gate. A wall-clock (or
+        // stale) record has no domain, takes no sample, and touches no gate.
+        // Resolve the thread target before the second manager lock so the
+        // pid-map lookup never nests inside it.
+        let thread_task = match domain {
+            Some(ktimer::CpuClockDomain::Thread(tid)) => crate::lookup::task(tid)
+                .ok()
+                .filter(|t| t.try_as_thread().is_some()),
+            _ => None,
+        };
+        let sample = match domain {
+            Some(ktimer::CpuClockDomain::Group) => self.process.cpu_timer_group_sample(),
+            Some(ktimer::CpuClockDomain::Thread(_)) => {
+                self.process.cpu_timer_target_sample(thread_task.as_ref())
+            }
+            None => ktime_types::TaskCputime::default(),
         };
         let delivery = {
             let mut manager = self.timer_manager().lock();
@@ -591,6 +604,11 @@ impl ksignal::TimerSignalOrigin for ProcessRuntime {
                 manager.cpu_timer_nextevt(),
                 sample,
             );
+            if let Some(task) = thread_task.as_ref()
+                && let Some(thread) = task.try_as_thread()
+            {
+                Process::publish_thread_gate_locked(&manager, thread);
+            }
             delivery
         };
         if let Some(delivery) = delivery {
@@ -599,17 +617,25 @@ impl ksignal::TimerSignalOrigin for ProcessRuntime {
     }
 
     fn complete(&self, timer_id: i32, signal_seq: u64) -> ksignal::SignalDequeueAction {
-        let needs_cpu_times = self
+        // As in record_available: only a CPU dequeue can raise a gate or needs a
+        // CPU clock for its deadline. Route by domain: group sample/gate or the
+        // target thread's sample/gate; a wall-clock dequeue takes no sample.
+        let domain = self
             .timer_manager()
             .lock()
-            .posix_timer_dequeue_needs_cpu_times(timer_id, signal_seq);
-        // As in record_available: only a process-CPU dequeue (`needs_cpu_times`)
-        // can raise the gate or needs the group clock for its deadline, so only
-        // it samples the group; a wall-clock dequeue takes no sample.
-        let sample = if needs_cpu_times {
-            self.process.cpu_timer_group_sample()
-        } else {
-            ktime_types::TaskCputime::default()
+            .posix_timer_dequeue_cpu_domain(timer_id, signal_seq);
+        let thread_task = match domain {
+            Some(ktimer::CpuClockDomain::Thread(tid)) => crate::lookup::task(tid)
+                .ok()
+                .filter(|t| t.try_as_thread().is_some()),
+            _ => None,
+        };
+        let sample = match domain {
+            Some(ktimer::CpuClockDomain::Group) => self.process.cpu_timer_group_sample(),
+            Some(ktimer::CpuClockDomain::Thread(_)) => {
+                self.process.cpu_timer_target_sample(thread_task.as_ref())
+            }
+            None => ktime_types::TaskCputime::default(),
         };
         let should_deliver = {
             let mut manager = self.timer_manager().lock();
@@ -619,6 +645,11 @@ impl ksignal::TimerSignalOrigin for ProcessRuntime {
                 manager.cpu_timer_nextevt(),
                 sample,
             );
+            if let Some(task) = thread_task.as_ref()
+                && let Some(thread) = task.try_as_thread()
+            {
+                Process::publish_thread_gate_locked(&manager, thread);
+            }
             should_deliver
         };
         if should_deliver {

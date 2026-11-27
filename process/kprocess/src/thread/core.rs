@@ -3,7 +3,7 @@
 // See LICENSES for license details.
 
 use alloc::sync::Arc;
-use core::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicUsize, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 
 use kalloc_types::{AllocFlags, KBox};
 use kcgroup::{Cgroup, TaskCharge, TaskMembership};
@@ -24,7 +24,9 @@ use super::{
 };
 use crate::{
     Pid, Process, ProcessForkConfig, ProcessRuntime, Tid, allocate_thread_task_number,
-    fork_process_runtime, process_runtime::ExitAddressSpace,
+    fork_process_runtime,
+    process::{CPU_NEXT_EVT_INACTIVE, CPU_TIMER_BASES},
+    process_runtime::ExitAddressSpace,
 };
 
 /// The current user thread handle.
@@ -201,6 +203,23 @@ pub struct Thread {
     /// concurrently, and its `Release` side orders that re-request after the
     /// consumption instead of letting it be lost to a stale `false`.
     cpu_timer_work_pending: AtomicBool,
+    /// Per-thread CPU-timer fast-path gate, mirroring Linux
+    /// `task_struct.posix_cputimers.timers_active`.
+    ///
+    /// True while a `CPUCLOCK_PERTHREAD` POSIX timer targeting this thread may
+    /// be armed. Unlike the process group (`signal_struct.posix_cputimers`), a
+    /// thread needs no running accumulator: its raw utime/stime are fed every
+    /// tick and its committed scheduler runtime advances lock-free, so the tick
+    /// fastpath samples them directly (Linux `task_sample_cputime`) and this flag
+    /// only gates that sampling. Read without the timer-manager lock; published
+    /// with the base cache under it by [`Thread::publish_cpu_timer_gate`].
+    cpu_timers_armed: AtomicBool,
+    /// Earliest armed per-thread CPU-timer deadline (ns) per clock base,
+    /// indexed by [`ktime_types::CpuClockKind`]; `u64::MAX` when that base has no
+    /// armed timer. Mirrors Linux `task_struct.posix_cputimers.bases[].nextevt`.
+    /// Re-derived from the timer manager on each arm/disarm/poll boundary that
+    /// touches this thread's timers; the tick fastpath reads it lock-free.
+    cpu_timer_nextevt: [AtomicU64; CPU_TIMER_BASES],
     nice: AtomicI32,
     scheduler: Mutex<SchedulerState>,
     is_exiting: AtomicBool,
@@ -330,6 +349,9 @@ impl Thread {
                 time: ThreadCpuTime::new(),
                 prev_cputime: PrevCputime::new(),
                 cpu_timer_work_pending: AtomicBool::new(false),
+                cpu_timers_armed: AtomicBool::new(false),
+                cpu_timer_nextevt: [const { AtomicU64::new(CPU_NEXT_EVT_INACTIVE) };
+                    CPU_TIMER_BASES],
                 nice: AtomicI32::new(NiceValue::default().as_i32()),
                 scheduler: Mutex::new(SchedulerState::default()),
                 is_exiting: AtomicBool::new(false),
@@ -926,18 +948,26 @@ impl Thread {
     /// Requests a CPU-timer poll for this task at its next user return.
     ///
     /// Called from interrupt context by the periodic tick. This is the tick
-    /// fastpath equivalent of Linux `fastpath_timer_check`: gate on the armed
-    /// flag and an already-pending request (Linux `scheduled`), sample the
-    /// running group accumulator, and set the work bit only when some CPU-clock
-    /// base has reached its earliest deadline. A tick that arrives while the
-    /// group is disarmed, or whose sample predates every armed deadline, adds
-    /// no work — so a busy process without a near expiry stops paying for a
-    /// user-return poll on every tick.
+    /// fastpath equivalent of Linux `fastpath_timer_check`, which consults both
+    /// scopes before queueing the `TWA_RESUME` work item. Gate on an
+    /// already-pending request (Linux `scheduled`), then test, in order:
     ///
-    /// Sampling the *group* accumulator (not just this thread) is what fixes
-    /// process-timer starvation: whichever thread takes the tick contributes the
-    /// whole group's advance, so a thread blocked in long kernel mode still lets
-    /// a sibling's tick detect the expiry and request its own return poll.
+    /// - the thread-group scope ([`Process::cpu_timers_armed`]): sample the
+    ///   running group accumulator against the group `nextevt` cache. This is
+    ///   what fixes process-timer starvation — whichever thread takes the tick
+    ///   contributes the whole group's advance, so a thread blocked in long
+    ///   kernel mode still lets a sibling's tick detect the expiry.
+    /// - this thread's own per-thread scope ([`Thread::cpu_timers_armed`]): a
+    ///   `CPUCLOCK_PERTHREAD` timer targeting exactly this thread. Sample it as
+    ///   Linux `task_sample_cputime` does — the raw tick counters plus the
+    ///   committed scheduler runtime, all lock-free. No accumulator is needed
+    ///   here: the tick feeds the raw split and the scheduler feeds the
+    ///   committed runtime, both already monotonic on the running task.
+    ///
+    /// The committed runtime is read without refreshing: this is the interrupted
+    /// (current) task, and Linux's fastpath likewise samples `se.sum_exec_runtime`
+    /// as committed rather than advancing the clock from IRQ context. A tick whose
+    /// sample predates every armed deadline, group or thread, adds no work.
     ///
     /// Coalescing and ordering are unchanged: the `Release` store publishes this
     /// tick's raw and accumulator additions; the user-return `Acquire` load and
@@ -947,18 +977,71 @@ impl Thread {
     /// user-return walk keep expiry correct; only the *timing* of the request
     /// is a (necessarily conservative) heuristic here, as in Linux.
     pub(crate) fn request_cpu_timer_work(&self) {
-        let group = self.process();
-        if !group.cpu_timers_armed() || self.cpu_timer_work_pending.load(Ordering::Relaxed) {
+        if self.cpu_timer_work_pending.load(Ordering::Relaxed) {
             return;
         }
-        let sample = group.cpu_timer_sample();
-        let expired = (sample.utime.saturating_add(sample.stime)
-            >= group.cpu_nextevt(CpuClockKind::Prof as usize))
-            || (sample.utime >= group.cpu_nextevt(CpuClockKind::Virt as usize))
-            || (sample.sum_exec_runtime >= group.cpu_nextevt(CpuClockKind::Sched as usize));
+        let group = self.process();
+        let mut expired = false;
+
+        // Group scope: process-wide CPU clocks (Linux `check_process_timers`).
+        if group.cpu_timers_armed() {
+            let sample = group.cpu_timer_sample();
+            expired = (sample.utime.saturating_add(sample.stime)
+                >= group.cpu_nextevt(CpuClockKind::Prof as usize))
+                || (sample.utime >= group.cpu_nextevt(CpuClockKind::Virt as usize))
+                || (sample.sum_exec_runtime >= group.cpu_nextevt(CpuClockKind::Sched as usize));
+        }
+
+        // Thread scope: per-thread CPU clocks targeting this thread
+        // (Linux `check_thread_timers` / `task_sample_cputime`).
+        if !expired && self.cpu_timers_armed() {
+            let (utime, stime) = self.raw_cpu_time();
+            let runtime = ktask::current().sum_exec_runtime_ns();
+            expired = (utime.saturating_add(stime)
+                >= self.cpu_nextevt(CpuClockKind::Prof as usize))
+                || (utime >= self.cpu_nextevt(CpuClockKind::Virt as usize))
+                || (runtime >= self.cpu_nextevt(CpuClockKind::Sched as usize));
+        }
         if expired {
             self.cpu_timer_work_pending.store(true, Ordering::Release);
         }
+    }
+
+    /// Returns whether a per-thread CPU timer targeting this thread is armed —
+    /// the thread-scope gate the tick reads lock-free, mirroring Linux
+    /// `task_struct.posix_cputimers.timers_active`.
+    pub(crate) fn cpu_timers_armed(&self) -> bool {
+        self.cpu_timers_armed.load(Ordering::Acquire)
+    }
+
+    /// Returns base `base`'s earliest armed per-thread CPU deadline, or
+    /// `u64::MAX` when no timer is armed on that clock.
+    pub(crate) fn cpu_nextevt(&self, base: usize) -> u64 {
+        self.cpu_timer_nextevt[base].load(Ordering::Relaxed)
+    }
+
+    /// Publishes this thread's tick CPU-timer fastpath gate atomically with a
+    /// timer-manager mutation that touched a `CPUCLOCK_PERTHREAD` timer
+    /// targeting it.
+    ///
+    /// Callers invoke it while they hold the manager lock, immediately after
+    /// deriving `armed` and `nextevt` from it, so the derivation and the store
+    /// form one critical section (Linux updates `task_struct.posix_cputimers`
+    /// under `siglock`); a concurrent arm/disarm cannot interleave a stale write.
+    ///
+    /// Unlike [`Process::publish_cpu_timer_gate`] this seeds nothing: a thread has
+    /// no running accumulator, so storing `armed` and the `nextevt` bases is the
+    /// whole publication.
+    ///
+    /// Parameters:
+    /// - `armed`: whether any per-thread CPU timer for this thread remains
+    ///   armed, derived from the manager.
+    /// - `nextevt`: earliest deadline per clock base derived from the manager.
+    pub(crate) fn publish_cpu_timer_gate(&self, armed: bool, nextevt: [u64; CPU_TIMER_BASES]) {
+        for (base, event) in self.cpu_timer_nextevt.iter().zip(nextevt) {
+            base.store(event, Ordering::Relaxed);
+        }
+        self.cpu_timers_armed.store(armed, Ordering::Release);
     }
 
     /// Returns whether a periodic tick requested CPU-timer work for this task.

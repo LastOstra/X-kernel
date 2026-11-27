@@ -90,15 +90,18 @@ pub(crate) fn sys_timer_create(
 ) -> KResult<isize> {
     let notify = parse_sigevent(sevp)?;
     let process = kprocess::current_user_process();
-    // Decode the clock once at the boundary. An FD-encoded CPU clock must name
-    // the calling process and not a single thread: Linux resolves the encoded
-    // target and demands access permission, which other-process CPU timers
-    // would need but do not exist here yet, and per-thread timers wait for
-    // per-thread tick sampling. The discriminated clock reaches `ktimer`
-    // directly, so the ABI is never parsed a second time.
+    // Decode the clock once at the boundary. A CPU clock must name the caller:
+    // a process clock routes to the group's CPU bases, a per-thread clock to
+    // the calling thread's own bases. Linux resolves `CPUCLOCK_PERTHREAD` plus
+    // `pid_for_clock`; other-process and sibling-thread targets need remote
+    // sampling this kernel does not wire yet and are rejected. The scope rides
+    // in the discriminated `ClockId`, so the ABI is never parsed a second time;
+    // a `ThreadCpu` clock targets the calling thread's own TID.
     let clock = super::clock_id::timer_create_clock(clockid, process.visible_pid())
         .ok_or(KError::InvalidInput)?;
-    let timer_id = process.create_posix_timer(clock, notify)?;
+    let clock_target =
+        matches!(clock, ktime_types::ClockId::ThreadCpu(_)).then(kprocess::current_user_tid);
+    let timer_id = process.create_posix_timer(clock, clock_target, notify)?;
     if let Err(error) = timerid.write_vm(timer_id) {
         // A peer may already have deleted this timer, or runtime teardown may
         // have removed it. Neither case should replace the original copy error.

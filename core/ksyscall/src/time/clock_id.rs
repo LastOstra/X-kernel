@@ -86,22 +86,40 @@ fn cpu_clock_target(raw: i32) -> Option<(CpuClockKind, bool, u32)> {
 /// Resolves a supported process CPU clock (any kind, never a thread
 /// target) only when it names this process: zero means current, while a
 /// nonzero PID is namespace-relative. Other-process targets need a permission
-/// model this kernel does not have yet and stay unsupported.
+/// model this kernel does not have yet and stay unsupported. Kept pure (the PID
+/// is passed in, not read from `current`) so the routing predicate is testable
+/// without a live task context; `timer_create_clock` is its sole production
+/// caller.
 pub(super) fn current_process_cpu_clock(raw: i32, process_pid: u32) -> Option<CpuClockKind> {
     let (kind, per_thread, target) = cpu_clock_target(raw)?;
     (!per_thread && (target == 0 || target == process_pid)).then_some(kind)
 }
 
 /// Decodes the clock a `timer_create` may bind to, once, at the boundary:
-/// the static wall clocks plus an FD-encoded process CPU clock naming this
-/// process. Thread targets and other-process targets resolve to `None` here,
-/// so `ktimer` receives an already-discriminated [`ClockId`] and never
-/// re-parses the ABI. The supported subset is then selected by
-/// `PosixTimerClock::from_clock_id`, exactly as `timerfd_clock` restricts a
-/// decoded clock for timerfd.
+/// the static wall clocks plus an FD-encoded CPU clock naming the caller. A
+/// process clock must name this process (zero or its visible PID); a
+/// per-thread clock must name the calling thread (zero or its namespace TID)
+/// and resolves to `ThreadCpu`, so the scope rides in the discriminated
+/// [`ClockId`] itself. Sibling-thread and other-process targets need remote
+/// sampling this kernel does not wire yet and resolve to `None`. `ktimer`
+/// receives the already-discriminated clock and never re-parses the ABI; the
+/// supported subset is then selected by `PosixTimerClock::from_clock_id`,
+/// exactly as `timerfd_clock` restricts a decoded clock for timerfd.
 pub(super) fn timer_create_clock(raw: i32, process_pid: u32) -> Option<ClockId> {
     if raw < 0 {
-        return current_process_cpu_clock(raw, process_pid).map(ClockId::ProcessCpu);
+        let (kind, per_thread, target) = cpu_clock_target(raw)?;
+        if !per_thread {
+            return current_process_cpu_clock(raw, process_pid).map(ClockId::ProcessCpu);
+        }
+        // A per-thread clock names the caller by zero or its own
+        // namespace-relative TID; a sibling TID needs remote sampling.
+        if target == 0 {
+            return Some(ClockId::ThreadCpu(kind));
+        }
+        let thread = kprocess::current_user_thread();
+        let process = thread.process();
+        return (thread.task_number().nr_in(&process.active_pid_namespace()) == Some(target))
+            .then_some(ClockId::ThreadCpu(kind));
     }
     parse_clock_id(raw)
 }

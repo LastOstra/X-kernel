@@ -25,7 +25,7 @@ use memspace::{
 use posix_types::ITimerType;
 
 use super::Process;
-use crate::{AsThread, ProcessRuntime};
+use crate::{AsThread, ProcessRuntime, Thread, Tid, lookup};
 
 /// Live address-space capability.
 ///
@@ -731,9 +731,16 @@ impl Process {
     ///
     /// The armed-poll path performs one extra runtime lookup on top of the
     /// gate check; that path only runs while CPU timers exist.
+    /// `thread_target` is the target thread of a `CPUCLOCK_PERTHREAD` timer this
+    /// mutation may have armed or disarmed, resolved by the caller *before* the
+    /// manager lock (the pid-map lookup must never nest inside the manager mutex).
+    /// When present, that thread's own fastpath gate is published inside this
+    /// same critical section, derived from the manager alongside the group gate.
+    /// Pass `None` for a mutation that touches only group/wall clocks.
     fn with_timer_manager_mut<R>(
         &self,
         seed_sample: TaskCputime,
+        thread_target: Option<&Thread>,
         f: impl FnOnce(&mut ktimer::ProcessTimerManager) -> KResult<R>,
     ) -> KResult<R> {
         let runtime = self.runtime()?;
@@ -750,8 +757,51 @@ impl Process {
             manager.cpu_timer_nextevt(),
             seed_sample,
         );
+        // Per-thread scope: publish the target thread's gate too, derived from
+        // the same locked manager state (Linux updates the `task_struct` cputimer
+        // base under `siglock`). A thread has no accumulator, so nothing to seed.
+        if let Some(thread) = thread_target {
+            Self::publish_thread_gate_locked(&manager, thread);
+        }
         drop(manager);
         result
+    }
+
+    /// Publishes a per-thread CPU-timer gate derived from the locked manager,
+    /// for a `CPUCLOCK_PERTHREAD` timer targeting `thread`.
+    ///
+    /// Callers hold the manager lock so the derivation and the thread's atomic
+    /// store form one critical section (Linux updates `task_struct.posix_cputimers`
+    /// under `siglock`). Reused by every mutation site that can arm or disarm a
+    /// thread timer: create, set, delete, and the signal-origin catch-up paths.
+    pub(crate) fn publish_thread_gate_locked(
+        manager: &ktimer::ProcessTimerManager,
+        thread: &Thread,
+    ) {
+        let tid = thread.tid();
+        thread.publish_cpu_timer_gate(
+            manager.any_thread_cpu_timer_armed(tid),
+            manager.thread_cpu_timer_nextevt(tid),
+        );
+    }
+
+    /// Resolves the target thread of the per-thread CPU timer `timer_id`, or
+    /// `None` for a group/wall timer or an unknown ID.
+    ///
+    /// Reads the timer's immutable `clock_target` under a brief manager lock,
+    /// releases it, then resolves the thread — preserving the manager-before-
+    /// nothing, lookup-never-nested order. The returned [`KtaskRef`] keeps the
+    /// [`Thread`] alive for the caller's subsequent mutation lock.
+    fn posix_timer_thread_target(&self, timer_id: i32) -> Option<ktask::KtaskRef> {
+        let tid = self
+            .runtime()
+            .ok()?
+            .timer_manager()
+            .lock()
+            .posix_timer_clock_target(timer_id)?;
+        lookup::task(tid)
+            .ok()
+            .filter(|task| task.try_as_thread().is_some())
     }
 
     /// Creates a POSIX timer while runtime remains attached.
@@ -775,6 +825,7 @@ impl Process {
     pub fn create_posix_timer(
         &self,
         clock: ClockId,
+        clock_target: Option<Tid>,
         notify: PosixTimerCreateNotify,
     ) -> KResult<i32> {
         let runtime = self.runtime()?;
@@ -796,7 +847,17 @@ impl Process {
             }
             _ => ksignal::TimerSignalTarget::process(Arc::downgrade(runtime.signal_manager())),
         };
-        let config = PosixTimerConfig::new(clock, notify, origin, target)?;
+        // A per-thread clock carries the calling thread's tid as its target.
+        // Resolve that thread before the manager lock so its gate can be
+        // published inside the creation section; the pid-map lookup must never
+        // nest inside the manager mutex.
+        let clock_task = clock_target
+            .map(lookup::task)
+            .transpose()?
+            .filter(|task| task.try_as_thread().is_some());
+        let clock_thread = clock_task.as_ref().and_then(|t| t.try_as_thread());
+
+        let config = PosixTimerConfig::new(clock, clock_target, notify, origin, target)?;
         let result = {
             let mut manager = runtime.timer_manager().lock();
             let result = manager.create_posix_timer(config);
@@ -807,6 +868,9 @@ impl Process {
                 manager.cpu_timer_nextevt(),
                 TaskCputime::default(),
             );
+            if let Some(thread) = clock_thread {
+                Self::publish_thread_gate_locked(&manager, thread);
+            }
             result
         };
         result.map_err(|rejected| {
@@ -822,13 +886,50 @@ impl Process {
     /// Returns `KError::NoSuchProcess` when runtime is gone and forwards the
     /// matching `ktimer::ProcessTimerManager::get_posix_timer` error contract.
     pub fn get_posix_timer(&self, timer_id: i32) -> KResult<(TimeSpan, TimeSpan)> {
-        let sample = self.cpu_timer_group_sample();
+        // Read the remaining time against the clock the timer actually runs on:
+        // a per-thread timer reports against its target thread's clocks, a
+        // group/wall timer against the group (Linux `posix_cpu_timer_get`
+        // samples `pid_for_clock`'s task, not the caller).
+        let target = self.posix_timer_thread_target(timer_id);
+        let sample = self.cpu_timer_target_sample(target.as_ref());
         self.runtime().and_then(|runtime| {
             runtime
                 .timer_manager()
                 .lock()
                 .get_posix_timer(timer_id, &sample)
         })
+    }
+
+    /// Samples the CPU clocks a POSIX timer pass reads for `target`.
+    ///
+    /// `None` (or a non-CPU timer) is the group sample; `Some(task)` is that
+    /// thread's per-thread sample. Matches Linux routing a CPU timer to
+    /// `cpu_clock_sample_group` versus `cpu_clock_sample(p)`. The running current
+    /// task refreshes its scheduler clock first (advancing the still-open
+    /// interval); a remote thread contributes its committed runtime, never the
+    /// caller's. Distinct from [`Self::cpu_timer_sample`], the tick fastpath's
+    /// lock-free group-accumulator read.
+    pub(crate) fn cpu_timer_target_sample(&self, target: Option<&ktask::KtaskRef>) -> TaskCputime {
+        let Some(task) = target else {
+            return self.cpu_timer_group_sample();
+        };
+        let thread = task
+            .try_as_thread()
+            .expect("a CPU-timer thread target resolves to a live thread");
+        let (utime, stime) = thread.raw_cpu_time();
+        let is_current = ktask::current()
+            .try_as_thread()
+            .is_some_and(|current| core::ptr::eq(current, thread));
+        let sum_exec_runtime = if is_current {
+            ktask::refresh_current_execution_runtime_ns()
+        } else {
+            task.sum_exec_runtime_ns()
+        };
+        TaskCputime {
+            utime,
+            stime,
+            sum_exec_runtime,
+        }
     }
 
     /// Sets a POSIX timer and returns its previous state and immediate delivery.
@@ -844,10 +945,14 @@ impl Process {
         interval: TimeSpan,
         value: TimeSpan,
     ) -> KResult<((TimeSpan, TimeSpan), Option<TimerDelivery>)> {
-        // Walk the group sample before the manager lock: it feeds every CPU
-        // clock deadline and seeds the accumulator on a rising edge.
-        let sample = self.cpu_timer_group_sample();
-        self.with_timer_manager_mut(sample, |manager| {
+        // Resolve the per-thread target before the manager lock (a thread timer
+        // samples its own thread, not the group), then walk the domain's sample:
+        // it feeds the deadline and, for a group timer, seeds the accumulator on
+        // a rising edge.
+        let target = self.posix_timer_thread_target(timer_id);
+        let sample = self.cpu_timer_target_sample(target.as_ref());
+        let thread = target.as_ref().and_then(|t| t.try_as_thread());
+        self.with_timer_manager_mut(sample, thread, |manager| {
             manager.set_posix_timer(timer_id, absolute, interval, value, &sample)
         })
         .map(|update| update.finish())
@@ -861,7 +966,12 @@ impl Process {
     /// matching `ktimer::ProcessTimerManager::delete_posix_timer` error contract.
     pub fn delete_posix_timer(&self, timer_id: i32) -> KResult<()> {
         // Deleting a timer only ever disarms: no rising edge, zero seed sample.
-        let retired = self.with_timer_manager_mut(TaskCputime::default(), |manager| {
+        // Resolve the per-thread target before the delete — the timer (and thus
+        // its clock target) is gone once deleted — so its gate can still be
+        // published inside the manager lock.
+        let target = self.posix_timer_thread_target(timer_id);
+        let thread = target.as_ref().and_then(|t| t.try_as_thread());
+        let retired = self.with_timer_manager_mut(TaskCputime::default(), thread, |manager| {
             manager.delete_posix_timer(timer_id)
         })?;
         drop(retired);
@@ -911,8 +1021,10 @@ impl Process {
         interval: TimeSpan,
         remaining: TimeSpan,
     ) -> KResult<(TimeSpan, TimeSpan)> {
+        // Interval timers are always group-scoped (Linux `sig->posix_cputimers`);
+        // no per-thread gate to publish.
         let sample = self.cpu_timer_group_sample();
-        self.with_timer_manager_mut(sample, |manager| {
+        self.with_timer_manager_mut(sample, None, |manager| {
             Ok(manager.set_itimer(timer_type, interval, remaining, sample))
         })
     }
@@ -944,7 +1056,32 @@ impl Process {
         let sample = self.cpu_timer_sample();
         // An armed poll only ever expires/disarms: no rising edge, so the seed
         // sample is unused; reuse the accumulator snapshot taken for the pass.
-        self.with_timer_manager_mut(sample, |manager| Ok(manager.poll_cpu_timers(sample)))
+        // The group pass ignores per-thread timers, so no thread gate is touched.
+        self.with_timer_manager_mut(sample, None, |manager| Ok(manager.poll_cpu_timers(sample)))
+    }
+
+    /// Polls the per-thread CPU timers targeting `thread` against that thread's
+    /// own clocks.
+    ///
+    /// Thread-scope counterpart of [`Self::poll_cpu_timers`], mirroring Linux
+    /// `check_thread_timers`: the group interval timers and group-scoped POSIX
+    /// timers are polled separately, and this pass consumes only `thread`'s raw
+    /// tick split plus its committed scheduler runtime (Linux
+    /// `task_sample_cputime`). A thread has no running accumulator, so the sample
+    /// is taken directly. Recheck the thread gate so a concurrent disarm skips
+    /// the sampling; the manager re-derives the gate after each poll.
+    pub(crate) fn poll_thread_cpu_timers(&self, thread: &Thread) -> KResult<Vec<TimerDelivery>> {
+        if !thread.cpu_timers_armed() {
+            return Ok(Vec::new());
+        }
+        let tid = thread.tid();
+        // Refresh only when `thread` is the running task; a remote thread
+        // contributes its committed runtime, exactly as `cpu_timer_target_sample` does.
+        let task = lookup::task(tid)?;
+        let sample = self.cpu_timer_target_sample(Some(&task));
+        self.with_timer_manager_mut(TaskCputime::default(), Some(thread), |manager| {
+            Ok(manager.poll_thread_cpu_timers(tid, sample))
+        })
     }
 
     /// Updates the current executable metadata snapshot.
