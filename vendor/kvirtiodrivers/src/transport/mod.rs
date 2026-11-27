@@ -89,11 +89,9 @@ pub trait Transport {
     /// Returns whether the queue is in use, i.e. has a nonzero PFN or is marked as ready.
     fn queue_used(&mut self, queue: u16) -> bool;
 
-    /// Acknowledges a delivered interrupt and returns the sources to inspect.
+    /// Acknowledges an interrupt.
     ///
-    /// Notifications do not guarantee that work remains pending. A transport
-    /// sharing one MSI-X message across queues and configuration changes returns
-    /// both source flags; the driver must inspect the corresponding state.
+    /// Returns true on success.
     fn ack_interrupt(&mut self) -> InterruptStatus;
 
     /// Begins initializing the device.
@@ -216,16 +214,18 @@ bitflags! {
     }
 }
 
-/// Notification sources to inspect after transport acknowledgement.
+/// The set of interrupts which were pending
+///
+/// Ref: 4.1.4.5 ISR status capability
 #[derive(Copy, Clone, Default, Eq, FromBytes, PartialEq)]
 pub struct InterruptStatus(u32);
 
 bitflags! {
     impl InterruptStatus: u32 {
-        /// Indicates that virtqueues should be checked for used buffers.
+        /// Indicates that a virtqueue buffer was used
         const QUEUE_INTERRUPT = 1 << 0;
 
-        /// Indicates that device configuration should be checked for changes.
+        /// Indicates that a virtio device changed its configuration state
         const DEVICE_CONFIGURATION_INTERRUPT = 1 << 1;
     }
 }
