@@ -12,8 +12,8 @@ use posix_types::UserConstPtr;
 use unittest::def_test;
 
 use super::{
-    MADV_DONTNEED, MADV_NORMAL, MADV_RANDOM, MADV_SEQUENTIAL, MADV_WILLNEED, MadviseRequest,
-    MremapFlags, sys_mmap, sys_munmap,
+    MADV_DONTNEED, MADV_HUGEPAGE, MADV_NORMAL, MADV_RANDOM, MADV_SEQUENTIAL, MADV_WILLNEED,
+    MadviseRequest, MremapFlags, sys_mmap, sys_munmap,
 };
 
 #[def_test]
@@ -52,7 +52,9 @@ fn madvise_validates_the_range_before_the_advice() {
     // page boundary wraps.
     let rounding_overflows = 0xFFFF_FFFF_FFFF_F000;
 
-    for advice in [MADV_NORMAL, MADV_RANDOM, MADV_WILLNEED].map(|advice| advice as i32) {
+    for advice in [MADV_NORMAL, MADV_RANDOM, MADV_WILLNEED, MADV_HUGEPAGE]
+        .map(|advice| advice as i32)
+    {
         assert!(MadviseRequest::from_raw(unaligned, 0x1000, advice).is_err());
         assert!(MadviseRequest::from_raw(overflowing, 0x2000, advice).is_err());
         assert!(
@@ -63,7 +65,13 @@ fn madvise_validates_the_range_before_the_advice() {
 
     // Well-formed requests carry the range; only DONTNEED discards, the
     // hints still need a fully mapped range (`ENOMEM` at the aspace layer).
-    for advice in [MADV_NORMAL, MADV_RANDOM, MADV_SEQUENTIAL, MADV_WILLNEED] {
+    for advice in [
+        MADV_NORMAL,
+        MADV_RANDOM,
+        MADV_SEQUENTIAL,
+        MADV_WILLNEED,
+        MADV_HUGEPAGE,
+    ] {
         let request = MadviseRequest::from_raw(0x2000, 0x1000, advice as i32).unwrap();
         assert!(request.is_some());
         assert!(!request.unwrap().is_discard);

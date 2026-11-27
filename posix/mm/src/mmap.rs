@@ -477,11 +477,18 @@ impl MadviseRequest {
         }
         let end = addr.checked_add(length).ok_or(KError::InvalidInput)?;
 
-        // Pure performance hints with no correctness semantics; honoring them
-        // as no-ops matches Linux, where failures only affect performance.
-        // bbolt (containerd's metadata store) requires MADV_RANDOM to load.
+        // Pure performance hints with no correctness semantics. x-kernel has
+        // no readahead, transparent hugepages, KSM, reclaim or core dump, so
+        // these VMA-flag hints are honoured as no-ops, matching a Linux with
+        // those features enabled (which returns 0); rejecting them would only
+        // turn an optimisation request into a spurious EINVAL. glibc malloc
+        // issues MADV_HUGEPAGE on the heap, so rejecting it leaks a residual
+        // EINVAL into later calls (open-posix mlock_5-1). bbolt (containerd's
+        // metadata store) requires MADV_RANDOM to load.
         let is_discard = match advice as u32 {
-            MADV_NORMAL | MADV_RANDOM | MADV_SEQUENTIAL | MADV_WILLNEED => false,
+            MADV_NORMAL | MADV_RANDOM | MADV_SEQUENTIAL | MADV_WILLNEED | MADV_HUGEPAGE
+            | MADV_NOHUGEPAGE | MADV_MERGEABLE | MADV_UNMERGEABLE | MADV_DONTDUMP | MADV_DODUMP
+            | MADV_COLD | MADV_PAGEOUT => false,
             MADV_DONTNEED => true,
             _ => return Err(KError::InvalidInput),
         };
