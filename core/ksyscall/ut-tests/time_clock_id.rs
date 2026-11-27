@@ -77,8 +77,10 @@ fn fd_encoded_cpu_clocks_decode_kind_scope_and_target() {
 
 /// `timer_create` decodes the clock once at the boundary: the static wall
 /// clocks pass through, an FD-encoded process clock naming this process
-/// becomes a typed `ProcessCpu`, and thread/other-process targets resolve to
-/// `None` so `ktimer` receives a discriminated `ClockId` and never re-parses
+/// becomes a typed `ProcessCpu`, and a self-thread clock (per-thread bit, zero
+/// target) becomes a typed `ThreadCpu`. Sibling-thread and other-process
+/// targets resolve to `None` (exercised in user context by the create syscall
+/// tests), so `ktimer` receives a discriminated `ClockId` and never re-parses
 /// the ABI.
 #[def_test]
 fn timer_create_clock_decodes_once_at_the_boundary() {
@@ -102,7 +104,23 @@ fn timer_create_clock_decodes_once_at_the_boundary() {
         timer_create_clock(-48, 5),
         Some(ClockId::ProcessCpu(CpuClockKind::Prof))
     );
-    assert_eq!(timer_create_clock(-4, 0), None);
+    // Self-thread clocks (per-thread bit, zero target) decode to ThreadCpu,
+    // mirroring the process kinds above; the scope rides in the ClockId.
+    assert_eq!(
+        timer_create_clock(-4, 0),
+        Some(ClockId::ThreadCpu(CpuClockKind::Prof))
+    );
+    assert_eq!(
+        timer_create_clock(-3, 0),
+        Some(ClockId::ThreadCpu(CpuClockKind::Virt))
+    );
+    assert_eq!(
+        timer_create_clock(-2, 0),
+        Some(ClockId::ThreadCpu(CpuClockKind::Sched))
+    );
+    // A process clock naming another PID and the CLOCKFD-shaped value stay
+    // rejected; sibling-thread targets need a live task context and are
+    // covered by the create syscall tests.
     assert_eq!(timer_create_clock(-48, 7), None);
     assert_eq!(timer_create_clock(-1, 0), None);
 }

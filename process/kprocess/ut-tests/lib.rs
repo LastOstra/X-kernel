@@ -17,7 +17,7 @@ use khal::{
 use kpoll::PollRegistrations;
 use ksignal::Signo;
 use ktask::{TaskInner, prepare_task};
-use ktime_types::{ClockId, TaskCputime, TimeSpan};
+use ktime_types::{ClockId, CpuClockKind, TaskCputime, TimeSpan};
 use memspace::VmRuntimeRef;
 use unittest::{assert, assert_eq, def_test};
 
@@ -25,7 +25,7 @@ use crate::{
     AsThread, ForkAddressSpace, ForkFdTable, ForkFs, ForkParent, ForkSignalActions, Process,
     ProcessExecUpdate, ProcessExitPublication, ProcessForkConfig, TaskStat, Thread,
     build_process_thread,
-    process::INIT_PROC,
+    process::{CPU_NEXT_EVT_INACTIVE, INIT_PROC},
     process_exit, process_signals, procfs,
     publication::{prepare_user_task, process_publication},
     publish_user_task, scheduler, wait_reap,
@@ -5062,16 +5062,16 @@ fn process_timer_expiry_crosses_threads_to_the_user_return_thread() {
 fn test_timer_creation_validates_after_runtime_lookup_before_admission() {
     let detached = ensure_init().fork(9_152);
     assert_eq!(
-        detached.create_posix_timer(ClockId::Monotonic, ktimer::PosixTimerCreateNotify::None),
+        detached.create_posix_timer(ClockId::Monotonic, None, ktimer::PosixTimerCreateNotify::None),
         Err(kerrno::KError::NoSuchProcess)
     );
     let (process, _task) = process_with_address_space(9_153, mapped_test_address_space());
     assert_eq!(
-        process.create_posix_timer(ClockId::MonotonicRaw, ktimer::PosixTimerCreateNotify::None),
+        process.create_posix_timer(ClockId::MonotonicRaw, None, ktimer::PosixTimerCreateNotify::None),
         Err(kerrno::KError::InvalidInput)
     );
     let timer_id = process
-        .create_posix_timer(ClockId::Monotonic, ktimer::PosixTimerCreateNotify::None)
+        .create_posix_timer(ClockId::Monotonic, None, ktimer::PosixTimerCreateNotify::None)
         .unwrap();
     assert_eq!(timer_id, 1);
     assert!(!process.cpu_timers_armed());
@@ -5086,7 +5086,8 @@ fn test_timer_completion_is_bound_to_originating_runtime() {
     for process in [&first, &second] {
         let timer_id = process
             .create_posix_timer(
-                ClockId::ProcessCpu(ktime_types::CpuClockKind::Sched),
+                ClockId::ProcessCpu(CpuClockKind::Sched),
+                None,
                 ktimer::PosixTimerCreateNotify::Signal {
                     signo: ksignal::Signo::SIGRTMIN,
                     target_tid: None,
@@ -5164,7 +5165,8 @@ fn test_ignored_periodic_timer_replays_with_accumulated_overruns() {
     let runtime = owner.runtime_ref().unwrap();
     let timer_id = owner
         .create_posix_timer(
-            ClockId::ProcessCpu(ktime_types::CpuClockKind::Sched),
+            ClockId::ProcessCpu(CpuClockKind::Sched),
+            None,
             ktimer::PosixTimerCreateNotify::Signal {
                 signo: Signo::SIGUSR1,
                 target_tid: None,
@@ -5219,6 +5221,86 @@ fn test_ignored_periodic_timer_replays_with_accumulated_overruns() {
     process_publication().cleanup();
 }
 
+/// A `CPUCLOCK_PERTHREAD` timer arms, publishes, and disarms only its target
+/// thread's fastpath gate and base cache; the process group gate stays inert and
+/// the group poll never matures it. A process CPU timer does the reverse, and
+/// neither mutation disturbs the other scope. Mirrors Linux splitting
+/// `task_struct.posix_cputimers` from `signal_struct.posix_cputimers`, and
+/// `check_thread_timers` from `check_process_timers`.
+#[def_test(serial)]
+fn per_thread_timer_gate_is_partitioned_from_the_group() {
+    let (owner, task) = process_with_address_space(9_170, mapped_test_address_space());
+    let published = prepare_user_task(task).publish().unwrap();
+    let thread = published.task().as_thread();
+    let tid = thread.tid();
+    let signal = || ktimer::PosixTimerCreateNotify::Signal {
+        signo: Signo::SIGALRM,
+        target_tid: None,
+        value: ktimer::PosixTimerSigValue::TimerId,
+    };
+
+    // Thread scope: a per-thread PROF clock targeting this thread.
+    let thread_timer = owner
+        .create_posix_timer(ClockId::ThreadCpu(CpuClockKind::Prof), Some(tid), signal())
+        .unwrap();
+    // Creation admits a disarmed timer, so it raises no gate.
+    assert!(!owner.cpu_timers_armed());
+    assert!(!thread.cpu_timers_armed());
+    owner
+        .set_posix_timer(
+            thread_timer,
+            true,
+            TimeSpan::ZERO,
+            TimeSpan::from_nanos(40),
+        )
+        .unwrap();
+    // The deadline lands on the thread's own base cache, not the group's.
+    assert!(thread.cpu_timers_armed());
+    assert_eq!(thread.cpu_nextevt(CpuClockKind::Prof as usize), 40);
+    assert_eq!(
+        thread.cpu_nextevt(CpuClockKind::Virt as usize),
+        CPU_NEXT_EVT_INACTIVE
+    );
+    assert!(!owner.cpu_timers_armed());
+    assert_eq!(
+        owner.cpu_nextevt(CpuClockKind::Prof as usize),
+        CPU_NEXT_EVT_INACTIVE
+    );
+    // The group poll is gated off, so it cannot mature a thread timer.
+    assert!(owner.poll_cpu_timers().unwrap().is_empty());
+
+    // Group scope: a process CPU clock arms only the group gate, and publishing
+    // it leaves the already-armed thread cache untouched.
+    let group_timer = owner
+        .create_posix_timer(ClockId::ProcessCpu(CpuClockKind::Sched), None, signal())
+        .unwrap();
+    owner
+        .set_posix_timer(
+            group_timer,
+            true,
+            TimeSpan::ZERO,
+            TimeSpan::from_nanos(90),
+        )
+        .unwrap();
+    assert!(owner.cpu_timers_armed());
+    assert_eq!(owner.cpu_nextevt(CpuClockKind::Sched as usize), 90);
+    assert_eq!(thread.cpu_nextevt(CpuClockKind::Prof as usize), 40);
+
+    // Deleting the thread timer lowers only its thread gate; the group survives.
+    owner.delete_posix_timer(thread_timer).unwrap();
+    assert!(!thread.cpu_timers_armed());
+    assert_eq!(
+        thread.cpu_nextevt(CpuClockKind::Prof as usize),
+        CPU_NEXT_EVT_INACTIVE
+    );
+    assert!(owner.cpu_timers_armed());
+    owner.delete_posix_timer(group_timer).unwrap();
+    assert!(!owner.cpu_timers_armed());
+
+    drop(published);
+    process_publication().cleanup();
+}
+
 #[def_test(serial)]
 fn test_distinct_posix_timers_deliver_the_same_standard_signal() {
     let (owner, task) = process_with_address_space(9_162, mapped_test_address_space());
@@ -5232,7 +5314,8 @@ fn test_distinct_posix_timers_deliver_the_same_standard_signal() {
     for timer_id in &mut timer_ids {
         *timer_id = owner
             .create_posix_timer(
-                ClockId::ProcessCpu(ktime_types::CpuClockKind::Sched),
+                ClockId::ProcessCpu(CpuClockKind::Sched),
+                None,
                 ktimer::PosixTimerCreateNotify::Signal {
                     signo: Signo::SIGUSR1,
                     target_tid: None,
@@ -5291,7 +5374,8 @@ fn test_timer_rearm_and_delete_cancel_pending_without_acknowledgement() {
     for operation in 0..3 {
         let timer_id = owner
             .create_posix_timer(
-                ClockId::ProcessCpu(ktime_types::CpuClockKind::Sched),
+                ClockId::ProcessCpu(CpuClockKind::Sched),
+                None,
                 ktimer::PosixTimerCreateNotify::Signal {
                     signo: Signo::SIGRTMIN,
                     target_tid: None,
@@ -5356,7 +5440,8 @@ fn test_returned_record_progresses_rearmed_cpu_one_shot_without_another_tick() {
     let published = prepare_user_task(task).publish().unwrap();
     let timer_id = owner
         .create_posix_timer(
-            ClockId::ProcessCpu(ktime_types::CpuClockKind::Sched),
+            ClockId::ProcessCpu(CpuClockKind::Sched),
+            None,
             ktimer::PosixTimerCreateNotify::Signal {
                 signo: Signo::SIGRTMIN,
                 target_tid: None,
@@ -5425,7 +5510,8 @@ fn test_timer_dispatch_uses_captured_target_not_numeric_envelope() {
         let published_other = prepare_user_task(other_task).publish().unwrap();
         let timer_id = owner
             .create_posix_timer(
-                ClockId::ProcessCpu(ktime_types::CpuClockKind::Sched),
+                ClockId::ProcessCpu(CpuClockKind::Sched),
+                None,
                 ktimer::PosixTimerCreateNotify::Signal {
                     signo: Signo::SIGUSR1,
                     target_tid: directed.then_some(owner.pid()),

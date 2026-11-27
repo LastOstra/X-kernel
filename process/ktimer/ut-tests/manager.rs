@@ -10,7 +10,7 @@ use unittest::def_test;
 
 use super::ProcessTimerManager;
 use crate::{
-    PosixTimerConfig, TimerDelivery, TimerSignal,
+    CpuClockDomain, PosixTimerConfig, Tid, TimerDelivery, TimerSignal,
     posix_timer::{PosixTimerCreateNotify, PosixTimerSigValue},
 };
 
@@ -26,8 +26,19 @@ fn configuration(
     clock: ClockId,
     notify: PosixTimerCreateNotify,
 ) -> kerrno::KResult<PosixTimerConfig> {
+    configuration_target(clock, None, notify)
+}
+
+/// Builds a configuration with an explicit per-thread clock target. `tid`
+/// `Some` marks a `CPUCLOCK_PERTHREAD` timer driven by that thread's clocks.
+fn configuration_target(
+    clock: ClockId,
+    clock_target: Option<Tid>,
+    notify: PosixTimerCreateNotify,
+) -> kerrno::KResult<PosixTimerConfig> {
     PosixTimerConfig::new(
         clock,
+        clock_target,
         notify,
         alloc::sync::Weak::<InactiveOrigin>::new(),
         ksignal::TimerSignalTarget::process(alloc::sync::Weak::new()),
@@ -88,6 +99,7 @@ fn deleted_timer_rejects_completion_before_releasing_ownership() {
         .create_posix_timer(
             PosixTimerConfig::new(
                 ClockId::ProcessCpu(CpuClockKind::Sched),
+                None,
                 PosixTimerCreateNotify::None,
                 weak,
                 ksignal::TimerSignalTarget::process(alloc::sync::Weak::new()),
@@ -140,6 +152,7 @@ fn cleared_timer_map_retains_owners_until_unlocked_release() {
             .create_posix_timer(
                 PosixTimerConfig::new(
                     ClockId::ProcessCpu(CpuClockKind::Sched),
+                    None,
                     PosixTimerCreateNotify::None,
                     weak,
                     ksignal::TimerSignalTarget::process(alloc::sync::Weak::new()),
@@ -759,7 +772,10 @@ fn dequeue_cpu_time_gate_matches_the_manager_admission() {
         panic!("expected a POSIX timer signal");
     };
     let signal_seq = notification.receipt().unwrap().signal_seq();
-    assert!(manager.posix_timer_dequeue_needs_cpu_times(timer_id, signal_seq));
+    assert_eq!(
+        manager.posix_timer_dequeue_cpu_domain(timer_id, signal_seq),
+        Some(CpuClockDomain::Group)
+    );
 
     // Re-arming bumps the generation: an in-flight notification from the
     // previous one is dropped by the manager, so the dequeue path must not
@@ -772,7 +788,11 @@ fn dequeue_cpu_time_gate_matches_the_manager_admission() {
             TimeSpan::from_nanos(2), &cpu_sample(0, 0, 2),)
         .unwrap()
         .finish();
-    assert!(!manager.posix_timer_dequeue_needs_cpu_times(timer_id, signal_seq));
+    assert!(
+        manager
+            .posix_timer_dequeue_cpu_domain(timer_id, signal_seq)
+            .is_none()
+    );
 
     // A wall-clock timer never consumes the sampled totals: assert with
     // its own generation so the clock check, not the generation check,
@@ -793,26 +813,36 @@ fn dequeue_cpu_time_gate_matches_the_manager_admission() {
     let wall_clock_seq = manager
         .posix_timer_signal_seq(wall_clock_id)
         .expect("live timer");
-    assert!(!manager.posix_timer_dequeue_needs_cpu_times(wall_clock_id, wall_clock_seq));
+    assert!(
+        manager
+            .posix_timer_dequeue_cpu_domain(wall_clock_id, wall_clock_seq)
+            .is_none()
+    );
 
     // Unknown timers are not sampled.
-    assert!(!manager.posix_timer_dequeue_needs_cpu_times(i32::MAX, signal_seq));
+    assert!(
+        manager
+            .posix_timer_dequeue_cpu_domain(i32::MAX, signal_seq)
+            .is_none()
+    );
 }
 
-/// A POSIX timer binds any process CPU-clock kind (PROF/VIRT/SCHED) from the
-/// already-decoded semantic clock; the FD-encoded ABI is decoded once at the
-/// syscall boundary, not here. Thread CPU clocks need per-thread timers, and
-/// the raw/coarse wall clocks have no POSIX-timer mapping, so all are rejected.
+/// A POSIX timer binds any CPU-clock kind (PROF/VIRT/SCHED) in either scope
+/// from the already-decoded semantic clock; the FD-encoded ABI is decoded once
+/// at the syscall boundary, not here. Process and thread CPU clocks share the
+/// scope-neutral `Cpu` kind (the scope rides in `clock_target`), so both are
+/// accepted; the raw/coarse wall clocks have no POSIX-timer mapping and are
+/// rejected.
 #[def_test]
-fn configuration_accepts_process_cpu_clock_kinds() {
+fn configuration_accepts_cpu_clock_kinds_in_both_scopes() {
     for kind in [CpuClockKind::Prof, CpuClockKind::Virt, CpuClockKind::Sched] {
         assert!(
             configuration(ClockId::ProcessCpu(kind), PosixTimerCreateNotify::None).is_ok(),
             "process CPU clock kind {kind:?} must be accepted"
         );
         assert!(
-            configuration(ClockId::ThreadCpu(kind), PosixTimerCreateNotify::None).is_err(),
-            "thread CPU clock kind {kind:?} must be rejected until per-thread timers exist"
+            configuration(ClockId::ThreadCpu(kind), PosixTimerCreateNotify::None).is_ok(),
+            "thread CPU clock kind {kind:?} must be accepted (per-thread timers)"
         );
     }
     for clock in [
@@ -887,6 +917,74 @@ fn posix_cpu_timer_kinds_route_to_their_bases() {
     drop(manager.delete_posix_timer(prof).unwrap());
     drop(manager.delete_posix_timer(virt).unwrap());
     assert_eq!(manager.cpu_timer_nextevt(), [20, u64::MAX, u64::MAX]);
+}
+
+/// A `CPUCLOCK_PERTHREAD` timer arms on its target thread's bases, never the
+/// group's: it publishes `thread_cpu_timer_nextevt(tid)`, is polled only by
+/// `poll_thread_cpu_timers(tid, ..)`, and gates `any_thread_cpu_timer_armed(tid)`
+/// — while the group pass and every other thread see nothing. Mirrors Linux
+/// splitting `task_struct.posix_cputimers` from `signal_struct.posix_cputimers`.
+#[def_test]
+fn per_thread_cpu_timer_partitions_from_the_group() {
+    let mut manager = ProcessTimerManager::new(1);
+    let signal = |signo| PosixTimerCreateNotify::Signal {
+        signo,
+        target_tid: None,
+        value: PosixTimerSigValue::TimerId,
+    };
+    let target: Tid = 77;
+    let sibling: Tid = 78;
+    let thread_prof = manager
+        .create_posix_timer(
+            configuration_target(
+                ClockId::ThreadCpu(CpuClockKind::Prof),
+                Some(target),
+                signal(Signo::SIGALRM),
+            )
+            .unwrap(),
+        )
+        .unwrap();
+    assert_eq!(manager.posix_timer_clock_target(thread_prof), Some(target));
+
+    manager
+        .set_posix_timer(
+            thread_prof,
+            false,
+            TimeSpan::ZERO,
+            TimeSpan::from_nanos(40),
+            &cpu_sample(0, 0, 0),
+        )
+        .unwrap()
+        .finish();
+
+    // The group base cache stays empty; only the target thread's PROF base is set.
+    assert_eq!(manager.cpu_timer_nextevt(), [u64::MAX; 3]);
+    assert_eq!(
+        manager.thread_cpu_timer_nextevt(target),
+        [40, u64::MAX, u64::MAX]
+    );
+    // The gate is thread-scoped: armed for the target, not for the group nor a
+    // sibling thread.
+    assert!(manager.any_thread_cpu_timer_armed(target));
+    assert!(!manager.any_cpu_timer_armed());
+    assert!(!manager.any_thread_cpu_timer_armed(sibling));
+
+    // The group pass ignores it even past its deadline; the sibling thread pass
+    // ignores it too; only the target thread's pass matures it.
+    assert!(manager.poll_cpu_timers(cpu_sample(99, 99, 99)).is_empty());
+    assert!(
+        manager
+            .poll_thread_cpu_timers(sibling, cpu_sample(99, 99, 99))
+            .is_empty()
+    );
+    let deliveries = manager.poll_thread_cpu_timers(target, cpu_sample(40, 0, 0));
+    assert_eq!(deliveries.len(), 1);
+    match &deliveries[0] {
+        TimerDelivery::Process(TimerSignal::Posix { notification, .. }) => {
+            assert_eq!(notification.receipt().unwrap().timer_id(), thread_prof);
+        }
+        _ => panic!("expected a POSIX timer signal"),
+    }
 }
 
 /// Every POSIX CPU timer reads its own clock from the one raw sample:

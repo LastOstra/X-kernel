@@ -299,20 +299,33 @@ retains init identity; orphan reparenting reserves an init relation slot.
   the periodic tick runs a lock-free CPU-timer expiry fastpath on the current
   thread, and user return consumes its request and polls the manager; wall
   timers run on the alarm task. The tick mirrors Linux `run_posix_cpu_timers`
-  / `fastpath_timer_check`: after accounting the tick it gates on the group's
-  armed flag and the not-yet-scheduled pending bit, samples the running group
-  accumulator atomically, and compares each clock against its cached `nextevt`
-  (`task_cputimers_expired`) — only a real expiry sets the per-thread pending
-  bit, which plays the role of Linux `posix_cputimers_work.scheduled`. Because
-  every thread's tick samples the *group* accumulator, any thread detects a
-  process CPU-timer expiry and any thread's user return delivers it, so a thread
-  parked in long kernel-mode execution no longer starves its siblings' delivery.
+  / `fastpath_timer_check`, which consults both the thread (`tsk`) and the group
+  (`sig`) cputimer scopes before queueing the work item. After accounting the
+  tick it gates on the not-yet-scheduled pending bit, then tests, in order:
+  - the group scope (`signal_struct.posix_cputimers`): the group's armed flag,
+    the running group accumulator sampled atomically, each clock against its
+    cached `nextevt` (`task_cputimers_expired`);
+  - this thread's scope (`task_struct.posix_cputimers`): the thread's own armed
+    flag, its raw tick split plus committed scheduler runtime (Linux
+    `task_sample_cputime`) against the per-thread `nextevt` cache.
+  Either scope maturing an expiry sets the pending bit, which plays the role of
+  Linux `posix_cputimers_work.scheduled`. Because every thread's tick samples
+  the *group* accumulator, any thread detects a process CPU-timer expiry and any
+  thread's user return delivers it, so a thread parked in long kernel-mode
+  execution no longer starves its siblings' delivery. A per-thread timer is
+  detected only by its own thread's tick — its clocks advance only when that
+  thread runs — and delivered on that thread's user return.
   The hardirq fastpath only *detects* expiry; the signal is still delivered at
   user return, matching the Linux default `task_work(TWA_RESUME)` layering. The
-  user-return poll samples that same running accumulator lock-free (Linux
-  `check_process_timers`) and walks the manager's timer list to collect
-  expiries; it does not walk thread membership or re-seed the accumulator,
-  because every tick and scheduler commit already feeds it while armed.
+  user-return poll drains both scopes (Linux `handle_posix_cpu_timers` =
+  `check_process_timers` + `check_thread_timers`): the group pass samples that
+  running accumulator lock-free and the thread pass samples the returning
+  thread's own clocks, walking the manager's list partitioned by `clock_target`.
+  Neither walks thread membership nor re-seeds an accumulator, because every
+  tick and scheduler commit already feeds them while armed. A thread carries no
+  running accumulator: its raw counters are tick-fed and its committed runtime
+  advances lock-free, so a per-thread gate plus a `nextevt` cache is the whole
+  per-thread state (mirroring `task_struct.posix_cputimers`).
   `UserTaskRuntime for Thread` supplies CPU residency, pending-fatal-signal
   queries and AArch64 switch roots to `ktask`; `CurrentThreadSignalIf` adapts
   current-task signal injection.
@@ -422,13 +435,20 @@ gap: ticks between the pre-lock walk and the publication are unfeed and
 uncaptured, so the accumulator may lag the true total by that gap — a monotonic,
 conservative under-count (expiry late, never early), within CPU-timer tick
 granularity, never the backwards clock jump a stale-low armed read would cause.
-Only a path that can raise the gate or reads the group clock for a deadline
-samples it before the lock: a process-CPU timer arm always does, and a timer
-record/dequeue does iff its own timer is process-CPU (`needs_cpu_times`) — that
-alone can raise the gate (`any_cpu_timer_armed` counts process-CPU timers only)
-or needs the group clock. A wall-clock record/dequeue neither arms the CPU gate
-nor reads the group clock, so it takes no membership walk, exactly as before the
-running accumulator existed.
+Only a path that can raise a gate or reads a clock for a deadline samples it
+before the lock: a process-CPU timer arm always does, and a timer
+record/dequeue does iff its own timer is a CPU timer, routed by domain
+(`posix_timer_{record,dequeue}_cpu_domain` returns `Group` or `Thread(tid)`) —
+a `Group` domain raises the group gate (`any_cpu_timer_armed` counts group CPU
+timers only) and samples the group clock, a `Thread` domain raises that thread's
+gate and samples the target thread's clock. A wall-clock record/dequeue has no
+domain, arms neither CPU gate, nor reads any clock, so it takes no membership
+walk, exactly as before the running accumulator existed. A per-thread
+publication seeds nothing and holds no accumulator: the target thread handle is
+resolved *before* the manager lock (the pid-map lookup must never nest inside
+the sleeping manager mutex), and the gate plus `nextevt` cache are stored inside
+that lock from the same manager state, mirroring Linux updating
+`task_struct.posix_cputimers` under `siglock`.
 
 The thread CPU clock samples the same scheduler ledger directly. The SCHED
 kind advances at read time: the running delta is committed before the value

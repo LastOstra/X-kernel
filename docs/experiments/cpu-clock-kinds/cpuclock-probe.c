@@ -158,30 +158,32 @@ int main(void)
     fails += cpu_timer_fires(P_VIRT, 50, 400);
     fails += cpu_timer_fires(P_PROF, 50, 400);
 
-    /* 4. Per-thread timer targets and foreign-PID clocks stay rejected. */
+    /* 4. A self-thread CPU timer is accepted (it fires on the creating
+     * thread's OWN clock, exercised end-to-end by ptimer-probe); a foreign
+     * PID target we cannot own stays rejected. */
     {
         struct sigevent sev;
         timer_t id;
-        int t_err, f_err;
+        int t_ok, f_err;
 
         memset(&sev, 0, sizeof(sev));
         sev.sigev_notify = SIGEV_SIGNAL;
         sev.sigev_signo = SIGALRM;
-        t_err = timer_create(T_SCHED, &sev, &id) == 0;
-        if (!t_err)
-            t_err = errno;
+        t_ok = timer_create(T_SCHED, &sev, &id) == 0;
+        if (t_ok)
+            timer_delete(id);
         f_err = timer_create(FOREIGN, &sev, &id) == 0;
         if (!f_err)
             f_err = errno;
-        if (t_err && f_err)
-            printf("CPUCLOCK rejects errno=%d/%d PASS\n", t_err, f_err);
+        if (t_ok && f_err)
+            printf("CPUCLOCK thread-accepted foreign-rejected(errno=%d) PASS\n",
+                   f_err);
         else
-            printf("CPUCLOCK rejects thread=%d foreign=%d FAIL\n", t_err, f_err);
-        if (!t_err)
-            timer_delete(id);
+            printf("CPUCLOCK thread-accepted=%d foreign-rejected=%d FAIL\n",
+                   t_ok, f_err);
         if (!f_err)
             timer_delete(id);
-        if (!t_err || !f_err)
+        if (!t_ok || !f_err)
             fails++;
     }
 

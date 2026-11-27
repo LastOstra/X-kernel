@@ -781,14 +781,18 @@ outbound `siginfo` union using its full-width pointer member.
   use user time, `ITIMER_PROF` and a POSIX PROF timer use user plus system,
   and a POSIX SCHED timer (the named `CLOCK_PROCESS_CPUTIME_ID`, or its
   FD-encoded form at PID 0) uses scheduler runtime. `timer_create` accepts
-  the Linux process CPU clocks of any `CPUCLOCK_PROF`/`VIRT`/`SCHED` kind.
-  The syscall boundary in `ksyscall` decodes the raw clock ID once —
-  including the FD-encoded negative form, whose target it validates as this
-  process — and passes the discriminated `ClockId` down;
-  `PosixTimerClock::from_clock_id` only restricts that decoded clock to the
-  timer-supported subset (mirroring `timerfd_clock`) and never re-parses the
-  ABI. Thread CPU clocks stay rejected until per-thread timers exist. Like
-  Linux `posix-cpu-timers`, none of them consumes the adjusted split.
+  the Linux CPU clocks of any `CPUCLOCK_PROF`/`VIRT`/`SCHED` kind, in either
+  scope. The syscall boundary in `ksyscall` decodes the raw clock ID once —
+  including the FD-encoded negative form and the named static clocks
+  (`CLOCK_PROCESS_CPUTIME_ID`, `CLOCK_THREAD_CPUTIME_ID`, each the SCHED kind),
+  validating the target as the caller (self process or self thread) — and
+  passes the discriminated `ClockId` down; `PosixTimerClock::from_clock_id`
+  only restricts that decoded clock to the timer-supported subset (mirroring
+  `timerfd_clock`) and never re-parses the ABI. The `CPUCLOCK_PERTHREAD` bit
+  selects a *scope*, not a kind: process and thread CPU clocks share the
+  scope-neutral `Cpu` kind, and the group-vs-thread target is carried separately
+  by `PosixTimer::clock_target` (`Option<Tid>`, mirroring Linux `it.cpu.pid`).
+  Like Linux `posix-cpu-timers`, none of them consumes the adjusted split.
   A POSIX CPU timer caches its deadline on its kind's base, shared with the
   interval timer of the same kind — Linux keeps both users in one
   `posix_cputimers.bases[]` entry.
@@ -806,6 +810,18 @@ outbound `siginfo` union using its full-width pointer member.
   of truth: the authoritative user-return poll still walks every timer here, so
   a missed or stale `nextevt` defers detection by at most one tick and never
   loses or mis-fires a timer.
+  Group and per-thread CPU timers share one `BTreeMap` id space (Linux
+  `sig->posix_timers_idr` is process-wide, so any thread can set/delete a
+  timer by id) but partition on `clock_target` for every scope-bound
+  operation: `poll_cpu_timers` / `any_cpu_timer_armed` / `cpu_timer_nextevt`
+  take only group timers (`clock_target` `None`, Linux
+  `signal_struct.posix_cputimers`), while `poll_thread_cpu_timers(tid, ..)` /
+  `any_thread_cpu_timer_armed(tid)` / `thread_cpu_timer_nextevt(tid)` take only
+  the timers targeting exactly `tid` (Linux `task_struct.posix_cputimers`). A
+  group pass therefore never matures a thread timer and vice versa, and the two
+  gates arm and disarm independently. The caller samples the targeted scope
+  (`cpu_clock_sample(p)` versus `cpu_clock_sample_group`), so a thread timer is
+  driven by its thread's own clocks, not the group's.
 - The alarm task (`spawn_alarm_task`) is a sleepable kernel task using
   `timeout_at` on the current conversion of the earliest deadline; the expired-owner
   callback re-enters `kprocess` polling and may therefore block on the

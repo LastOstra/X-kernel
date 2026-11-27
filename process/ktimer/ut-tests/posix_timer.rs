@@ -20,18 +20,32 @@ fn new_timer(
     timer_id: i32,
     signal_seq: u64,
 ) -> PosixTimer {
-    PosixTimer::new(
+    new_timer_with_target(clock, None, notify, timer_id, signal_seq)
+}
+
+/// Builds a POSIX timer with an explicit per-thread clock target. `clock_target`
+/// `None` yields a process/group-scoped CPU clock (or a wall clock); `Some(tid)`
+/// yields a per-thread CPU clock driven by thread `tid`'s clocks.
+fn new_timer_with_target(
+    clock: PosixTimerClock,
+    clock_target: Option<Tid>,
+    notify: PosixTimerCreateNotify,
+    timer_id: i32,
+    signal_seq: u64,
+) -> PosixTimer {
+    let record = match notify {
+        PosixTimerCreateNotify::None => None,
+        _ => Some(PreparedTimerRecord::new(Weak::<InactiveOrigin>::new()).unwrap()),
+    };
+    PosixTimerConfig::from_parts(
         clock,
+        clock_target,
         notify,
-        timer_id,
-        signal_seq,
         Weak::<InactiveOrigin>::new(),
         TimerSignalTarget::process(Weak::new()),
-        match notify {
-            PosixTimerCreateNotify::None => None,
-            _ => Some(PreparedTimerRecord::new(Weak::<InactiveOrigin>::new()).unwrap()),
-        },
+        record,
     )
+    .into_timer(timer_id, signal_seq)
 }
 
 /// A raw sample carrying only a scheduler runtime: the SCHED clock kind reads
@@ -47,7 +61,7 @@ fn sched_sample(runtime_ns: u64) -> TaskCputime {
 #[def_test]
 fn rearmed_one_shot_waits_for_old_record_without_overwriting_payload() {
     let mut timer = new_timer(
-        PosixTimerClock::ProcessCpu(CpuClockKind::Sched),
+        PosixTimerClock::Cpu(CpuClockKind::Sched),
         PosixTimerCreateNotify::Signal {
             signo: Signo::SIGRTMIN,
             target_tid: None,
@@ -99,7 +113,7 @@ fn rearmed_one_shot_waits_for_old_record_without_overwriting_payload() {
 #[def_test]
 fn accounting_cut_defers_new_expirations_until_receipt_release() {
     let mut timer = new_timer(
-        PosixTimerClock::ProcessCpu(CpuClockKind::Sched),
+        PosixTimerClock::Cpu(CpuClockKind::Sched),
         PosixTimerCreateNotify::Signal {
             signo: Signo::SIGRTMIN,
             target_tid: None,
@@ -131,6 +145,7 @@ fn reservation_failure_is_before_admission_and_sigev_none_skips_it() {
     let mut attempts = 0;
     let result = PosixTimerConfig::new_with_reservation(
         ClockId::ProcessCpu(CpuClockKind::Sched),
+        None,
         PosixTimerCreateNotify::Signal {
             signo: Signo::SIGRTMIN,
             target_tid: None,
@@ -147,6 +162,7 @@ fn reservation_failure_is_before_admission_and_sigev_none_skips_it() {
     assert_eq!(attempts, 1);
     let config = PosixTimerConfig::new_with_reservation(
         ClockId::ProcessCpu(CpuClockKind::Sched),
+        None,
         PosixTimerCreateNotify::None,
         Weak::<InactiveOrigin>::new(),
         TimerSignalTarget::process(Weak::new()),
@@ -160,6 +176,7 @@ fn reservation_failure_is_before_admission_and_sigev_none_skips_it() {
     assert_eq!(attempts, 1);
     let result = PosixTimerConfig::new_with_reservation(
         ClockId::MonotonicRaw,
+        None,
         PosixTimerCreateNotify::None,
         Weak::<InactiveOrigin>::new(),
         TimerSignalTarget::process(Weak::new()),
@@ -212,7 +229,7 @@ fn relative_realtime_overflow_preserves_timer_state() {
 #[def_test]
 fn whole_counter_width_expirations_saturate_instead_of_wrapping() {
     let mut timer = new_timer(
-        PosixTimerClock::ProcessCpu(CpuClockKind::Sched),
+        PosixTimerClock::Cpu(CpuClockKind::Sched),
         PosixTimerCreateNotify::Signal {
             signo: Signo::SIGALRM,
             target_tid: None,

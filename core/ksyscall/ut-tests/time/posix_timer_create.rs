@@ -160,15 +160,18 @@ fn timer_create_validation_order_preserves_empty_owner() -> TestResult {
     outcome
 }
 
-/// The syscall boundary admits Linux FD-encoded process CPU clocks that name
-/// this process (zero PID or its own PID) with any `CPUCLOCK_*` kind, and
-/// rejects per-thread targets, the CLOCKFD-shaped values, and clocks naming
-/// some other process (which would need a permission model this kernel lacks).
+/// The syscall boundary admits Linux FD-encoded CPU clocks that name this
+/// task: a process clock (zero/own PID) and a self-thread clock (per-thread
+/// bit with zero/own TID), each with any `CPUCLOCK_*` kind. It rejects the
+/// CLOCKFD-shaped value, a process clock naming some other PID, and a
+/// per-thread clock naming some other TID (remote-thread sampling needs a
+/// permission model this kernel does not have yet).
 #[def_test(user, serial)]
 fn timer_create_admits_self_process_fd_cpu_clocks() -> TestResult {
     let mut created: alloc::vec::Vec<i32> = alloc::vec::Vec::new();
     let outcome = (|| -> TestResult {
-        for clock in [-8, -7, -6] {
+        // Process kinds (target 0) and self-thread kinds (per-thread, target 0).
+        for clock in [-8, -7, -6, -4, -3, -2] {
             let output = TestUserValue::from_value(-1i32).unwrap();
             assert_eq!(
                 sys_timer_create(
@@ -177,11 +180,12 @@ fn timer_create_admits_self_process_fd_cpu_clocks() -> TestResult {
                     UserPtr::from(output.as_user_ptr()),
                 ),
                 Ok(0),
-                "FD-encoded self-process clock {clock} must be accepted"
+                "self-process/self-thread FD-encoded clock {clock} must be accepted"
             );
             created.push(output.read());
         }
-        for clock in [-4, -1, -48] {
+        // make_thread_cpuclock(5, PROF) = (-48)|4 = -44: a foreign thread target.
+        for clock in [-1, -48, -44] {
             let output = TestUserValue::from_value(-1i32).unwrap();
             assert_eq!(
                 sys_timer_create(
@@ -190,7 +194,7 @@ fn timer_create_admits_self_process_fd_cpu_clocks() -> TestResult {
                     UserPtr::from(output.as_user_ptr()),
                 ),
                 Err(KError::InvalidInput),
-                "per-thread, CLOCKFD-shaped, or foreign-PID clock {clock} must be rejected"
+                "CLOCKFD-shaped, foreign-PID, or foreign-thread clock {clock} must be rejected"
             );
             assert_eq!(output.read(), -1);
         }
