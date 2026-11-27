@@ -641,6 +641,33 @@ impl SignalInfo {
         self.header_mut().si_signo = signo as _;
     }
 
+    /// Records the UID a user-originated signal reports for its sender.
+    ///
+    /// Linux fills `si_uid` next to `si_pid` when it prepares a kill record
+    /// (`prepare_kill_siginfo()`), so a `sigwaitinfo(2)` reader can tell who
+    /// sent the signal. The field occupies the same offset in the `_kill` and
+    /// `_sigchld` union arms.
+    pub fn set_sender_uid(&mut self, uid: u32) {
+        self.sifields_mut()._sigchld._uid = uid;
+    }
+
+    /// Returns the UID a user-originated signal reports for its sender.
+    pub fn sender_uid(&self) -> u32 {
+        // SAFETY: user-originated records populate `_kill.si_uid` (shared with
+        // `_sigchld._uid`) when they are constructed or copied from userspace.
+        unsafe { self.sifields()._kill._uid }
+    }
+
+    /// Returns the raw `si_signo` field without validating it.
+    ///
+    /// [`Self::signo`] panics on a value outside `1..=64`, which is reachable
+    /// from a user-supplied `siginfo` record. ABI paths that must compare or
+    /// reject the raw field — `pidfd_send_signal(2)` matching it against its
+    /// own `sig` argument — read it here instead.
+    pub fn raw_signo(&self) -> i32 {
+        self.header().si_signo
+    }
+
     /// Returns the signal code.
     pub fn code(&self) -> i32 {
         self.header().si_code
