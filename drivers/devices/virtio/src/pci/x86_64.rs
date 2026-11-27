@@ -60,6 +60,12 @@ impl PciIrqState {
     }
 
     /// Returns the sources to inspect for an interrupt delivered to this device.
+    ///
+    /// May run in hard IRQ or task context; no current process is required.
+    /// Does not sleep. Callers serialize access to the device transport, normally
+    /// with its `SpinNoIrq` device-state lock; IRQ/preemption-disable guards are
+    /// permitted. The `read_isr` callback must also be non-sleeping and must not
+    /// reacquire the caller-held device lock.
     pub(super) fn ack_interrupt(
         &self,
         read_isr: impl FnOnce() -> InterruptStatus,
