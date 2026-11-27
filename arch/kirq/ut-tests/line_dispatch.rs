@@ -615,7 +615,10 @@ fn handled_fasteoi_dispatch_clears_a_near_limit_unhandled_streak() {
     assert_eq!(completions, 1);
     // Handled service must clear the seeded streak rather than charge its
     // near-limit count and mask a line that is making progress.
-    assert_eq!(line.lock().unhandled_counts_for_tests(), (0, 0));
+    assert_eq!(
+        line.lock().unhandled_counts_for_tests(),
+        (crate::runtime::unhandled::UNCLAIMED_LIMIT - 1, 0, 11)
+    );
     assert_eq!(MASKS.load(Ordering::Relaxed), 0);
     assert_eq!(UNMASKS.load(Ordering::Relaxed), 0);
 }
@@ -636,7 +639,10 @@ fn handled_percpu_completion_clears_the_unhandled_streak() {
         .complete(|| {}),
         Some(virq)
     );
-    assert_eq!(line.lock().unhandled_counts_for_tests(), (0, 0));
+    assert_eq!(
+        line.lock().unhandled_counts_for_tests(),
+        (crate::runtime::unhandled::UNCLAIMED_LIMIT - 1, 0, 5)
+    );
 }
 
 #[def_test(serial)]

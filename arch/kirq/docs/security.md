@@ -489,10 +489,10 @@ remain execution-provider obligations; the query changes no context state.
 
 ## Test Audit Scope
 
-The test audit scope covers the guest cases and fixtures under `ut-tests/`, as well as the four host tests in
+The test audit scope covers the guest cases and fixtures under `ut-tests/`, as well as the eight host tests in
 `tests/host/unhandled.rs`. The guest modules keep their original visibility and
 `cfg(unittest)`; the host module uses `cfg(all(test, not(unittest)))`.
-The two unhandled-IRQ counting tests use a local `UnhandledIrqState` and do not register real IRQs.
+The unhandled-IRQ counting tests use a local `UnhandledIrqState` and do not register real IRQs.
 The migration preserves all test bodies, serial markers and cleanup sequences, and does not change production state or unsafe contracts.
 `ScopedHardIrqContext` is located in `ut-tests/bottom_half_context_test_support.rs`.
 The `with_nmi_context` fixture in the same file requires the caller to initialize CPU/current, exclude ordinary
@@ -1129,11 +1129,13 @@ they should be controlled by procfs/syslog permission policy.
   the line. Any visited shared action claiming an IRQ prevents an unhandled
   count, including a faulty always-claiming action; these diagnostics cannot
   establish that hardware was acknowledged.
-- Unhandled reports are bounded per consecutive-unhandled streak, not per unit
-  of time or across repeated descriptor recreation. A handled dispatch resets
-  the streak, so a line that still services some interrupts does not
-  accumulate isolated unclaimed events toward masking. Counters combine CPUs
-  and action-set changes within one streak. A suppressed tail has no public
+- Unhandled reports are sampled by the descriptor's lifetime unclaimed count,
+  with additional reports at consecutive masking boundaries. Successful service
+  resets only storm protection, retaining the sampling count and suppressed
+  tail, so alternating claims cannot restart the report burst or accumulate
+  isolated unclaimed events toward masking. This is not a time-based limit and
+  does not survive descriptor recreation. Counters combine CPUs and action-set
+  changes within one descriptor. A suppressed tail has no public
   query or teardown report and is discarded with the descriptor. Unknown-source,
   missing-descriptor, no-action admission and unsupported-thread warnings remain
   separate, so this change does not contain all IRQ-related log storms. A

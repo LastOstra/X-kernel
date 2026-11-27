@@ -647,18 +647,18 @@ the external test call paths of `context::test_support` and `softirq::test_suppo
 | `runtime_manager.rs` | 49 | None, 43 of them serial |
 | `rcu_irq_entry.rs` | 2 | None, 1 of them serial |
 | `rcu_context.rs` | 1 | None |
-| `unhandled_unittest.rs` | 6 | None |
+| `unhandled_unittest.rs` | 8 | None |
 | `irq_work.rs` | 6 | None, all serial |
 
-There are 13 guest modules in total (including 2 fixtures with zero test cases) and 105 test cases; x86_64 has 104 test cases.
+There are 13 guest modules in total (including 2 fixtures with zero test cases) and 107 test cases; x86_64 has 106 test cases.
 82 test cases remain serial, and there are no user test cases. All guest modules require `cfg(unittest)`.
 `context::test_support::with_nmi_context` retains the safety contract of the mainline; the newly added NMI classification
 test case verifies, while holding the ordinary context lock, that the query bypasses that lock. The separate mount of `tests_rcu_entry` retains
 the RCU watching balance checks for dedicated NMI and nested IRQ/NMI.
 
-The six test cases for unhandled IRQ counting also retain host coverage: `tests/host/unhandled.rs` uses
+The eight test cases for unhandled IRQ counting also retain host coverage: `tests/host/unhandled.rs` uses
 `#[test]`, and `ut-tests/unhandled_unittest.rs` uses `#[unittest::def_test]`.
-The two test bodies are identical and respectively verify the reporting boundary, suppression counting, saturation and masking semantics, and that a reset discards the whole streak; later changes must be kept in sync.
+The two test bodies are identical and respectively verify the reporting boundary, suppression counting, saturation and masking semantics, and that successful service resets storm protection without restarting sampling; later changes must be kept in sync.
 The host mount retains the module name `unhandled_unittest`, with the condition `all(test, not(unittest))`;
 the guest macro invocation has an additional outer `cfg(unittest)`, so a standalone host import of the production source does not need to resolve
 `unittest`, and the two mounts are mutually exclusive. The host tests were not converted to guest tests, and no public test API was introduced.
@@ -1882,8 +1882,8 @@ fanout extends the descriptor's consecutive-unhandled streak; any handled
 completion resets it. `HANDLED` with no source bits is still a claim; a claim is
 not proof that a device deasserted its IRQ.
 
-The streak count and pending suppressed-report count are saturating `u64`s owned
-by `IrqDescRuntimeState`. Accounting uses the retained Line's state critical
+The lifetime count, streak count, and pending suppressed-report count are
+saturating `u64`s owned by `IrqDescRuntimeState`. Accounting uses the retained Line's state critical
 section at execution-admission completion, without acquiring `IRQ_STATE`. This
 includes completed per-CPU dispatches: their guard enters the same critical
 section to account for or clear the streak instead of bypassing shared state.
@@ -1897,10 +1897,11 @@ is logged after releasing the Line lock and waking synchronization waiters.
 Consequently reports can appear out of order across CPUs, or after a later
 streak has begun. A virq and count are not a unique streak id.
 
-Reports occur at counts 1, 2, 4, ..., at every `UNCLAIMED_LIMIT` (100,000)
-boundary, and once at `u64::MAX`. Each report gives its current streak count
-and the number of earlier events suppressed since the previous scheduled
-report. This is event-count sampling, not a time-based rate limit. Reaching
+Reports occur at lifetime counts 1, 2, 4, ..., once at `u64::MAX`, and at
+every consecutive `UNCLAIMED_LIMIT` (100,000) boundary. Each report gives
+its lifetime count, current streak count, and the number of earlier events
+suppressed since the previous scheduled report. This is event-count sampling,
+not a time-based rate limit. Reaching
 `u64::MAX` marks a lower bound; later events never wrap or restart logging.
 Logging filters may hide a scheduled report, as with other `warn!` calls.
 
@@ -1913,9 +1914,10 @@ permanent policy: a subsequent successful registration auto-enables the line
 through the ordinary registration path, and a second unbroken storm is masked
 again at the next boundary.
 
-A handled dispatch resets the streak and its pending suppressed-report count,
-for a shared Line and for a per-CPU descriptor alike, so isolated unclaimed
-events separated by successful service cannot accumulate to the masking
+A handled dispatch resets only the streak, for a shared Line and for a
+per-CPU descriptor alike. The lifetime and suppressed-report counts survive
+successful service, preventing alternating handled and unhandled events from
+restarting the report burst. Isolated unclaimed events separated by successful service cannot accumulate to the masking
 threshold on a healthy line. Action additions/removals, descriptor metadata
 updates, and enable/disable do not reset the counters. Existing execution
 ownership prevents an old snapshot from being charged to a newly created

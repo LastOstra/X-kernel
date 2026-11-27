@@ -840,11 +840,11 @@ impl IrqStateDesc {
 
     /// Clears the consecutive-unhandled streak after a handled dispatch.
     pub(super) fn reset_unhandled_dispatch(&mut self) {
-        self.runtime.unhandled.reset()
+        self.runtime.unhandled.reset_streak()
     }
 
     #[cfg(unittest)]
-    pub(super) const fn unhandled_counts_for_tests(&self) -> (u64, u64) {
+    pub(super) const fn unhandled_counts_for_tests(&self) -> (u64, u64, u64) {
         self.runtime.unhandled.counts_for_tests()
     }
 
