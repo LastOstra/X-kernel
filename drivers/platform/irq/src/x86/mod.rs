@@ -34,6 +34,7 @@ pub(crate) use runtime::{configure_with, dispatch_irq_with, io_pin, prepare_regu
 pub use x86_apic::IoApicInitPolicy;
 
 unittest::path_mod_test!(mod tests, "../../ut-tests/x86.rs");
+unittest::path_mod_test!(mod tests_nmi, "../../ut-tests/x86_nmi.rs");
 unittest::path_mod_test!(mod acpi_madt_tests, "../../ut-tests/acpi_madt.rs");
 
 #[kiface::provide]
@@ -97,7 +98,7 @@ impl kirq::IntrManagerIf {
         #[cfg(not(unittest))]
         let _ = vector;
         #[cfg(unittest)]
-        tests::observe_native_nmi(vector);
+        tests_nmi::observe_native_nmi(vector);
     }
 
     /// # Safety
