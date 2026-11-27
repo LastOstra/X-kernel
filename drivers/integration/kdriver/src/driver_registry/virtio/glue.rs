@@ -36,6 +36,11 @@ cfg_if! {
                 Self::try_new_with_config_irq(transport, irq, None)
             }
 
+            /// Creates a network device with an optional dedicated configuration IRQ.
+            ///
+            /// Call in sleepable task context without device locks; IRQ registration
+            /// may sleep. The configuration callback later runs in hard IRQ context
+            /// and acquires the device's `SpinNoIrq` lock.
             pub(super) fn try_new_with_config_irq<T: virtio::Transport + 'static>(
                 transport: T,
                 irq: Option<driver_os_api::IrqResource>,
