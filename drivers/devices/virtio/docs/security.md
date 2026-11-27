@@ -161,10 +161,10 @@ transport. A remote CPU can spin only for a bounded configuration, queue, or ISR
 access.
 
 Before touching the transport, the handler validates the callback IRQ. It
-returns `IrqEvent::NOT_HANDLED` when the ISR is empty, preserving shared-line
-dispatch semantics. Queue or configuration interrupts return `HANDLED`. Only a
-queue interrupt invokes the input layer's `InputEventNotifier` to schedule
-deferred work. The handler does not allocate memory, access the VFS, copy
+returns `IrqEvent::NOT_HANDLED` when the transport reports no source, preserving
+INTx shared-line dispatch semantics. MSI-X identifies the device by its allocated
+message and requests both queue and configuration checks. Only a queue source
+invokes the input layer's `InputEventNotifier` to schedule deferred work. The handler does not allocate memory, access the VFS, copy
 events, or traverse wake lists. The host registers and releases the handler
 through `driver_os_api`; release waits for a running callback to finish before
 dropping the handler's `Arc`.
@@ -530,7 +530,7 @@ All manual `Send` and `Sync` implementations rely on these guarantees:
 | T-10 | A malicious VMM returns a forged 9p response | Medium | Data returned by `request()` violates the 9p protocol | The upper 9p filesystem validates response format; this module does not parse response content. |
 | T-11 | A malicious VMM returns an oversized `mount_tag` | Medium | `VirtIO9p::mount_tag()` returns an overlong string | `virtio-drivers` reads it from configuration space, whose field length is bounded by the device configuration contract. |
 | T-12 | The block layer does not enforce VirtIO read-only capability | Medium | The VMM negotiates `VIRTIO_BLK_F_RO`, but the block core treats the disk as writable | `VirtIoBlkDev` propagates inherent read-only capability to the block core and rejects writes again at the lower write entry. |
-| T-13 | The input handler claims a shared IRQ belonging to another device | Medium | The shared line fires while the input device's ISR is empty | The handler validates the configured IRQ, acknowledges only this device's ISR, and returns `NOT_HANDLED` when the status is empty. |
+| T-13 | The input handler claims a shared IRQ belonging to another device | Medium | The shared line fires while the input device's ISR is empty | The handler validates the configured IRQ. INTx reads this device's ISR and returns `NOT_HANDLED` when it is empty. MSI-X uses the device-owned message and checks its notification sources without reading ISR. |
 | T-14 | A vsock TX completion reports a different descriptor chain than the driver submitted | High | A malicious or broken device corrupts the used-ring id | `add_notify_wait_pop_checked` reports `WrongToken` with the published token; VSOCK resets the device, detaches the TX token with its original buffers, detaches all RX buffers, and poisons the socket so later queue operations return `IoError`; `Drop` cannot unshare them twice. |
 | T-15 | A DMA mapping or ring allocation leaks during destroy, construction failure or partial RX publication | Medium | An error path returns while a published buffer or ring is still owned | The device owner resets before releasing queues; `OwningQueue::fill` states the reset-before-drop obligation; detach clears slots so `Drop` is idempotent; tests compare share/unshare, alloc/dealloc and provider/bounce baselines. |
 
@@ -551,6 +551,12 @@ All manual `Send` and `Sync` implementations rely on these guarantees:
 | F-11 | A write is issued to an inherently read-only block device | An upper layer bypasses or has not yet established the block-device view | The write is rejected | The filesystem remains read-only and media is unmodified | 3 | Both polling and IRQ `write_block()` paths return `DriverError::ReadOnly` before submission. |
 | F-12 | Input IRQ registration fails | IRQ is absent or invalid, or the shared-action limit is reached | The input device cannot wake readers | Keyboard or mouse events are not published | 3 | Host activation propagates registration failure; VirtIO input provides no polling fallback. |
 | F-13 | Vsock TX packet pool exhausted | More data packets are in flight than the fixed pool can hold | `alloc_tx_buf()` returns `WouldBlock` until completion reclamation frees a slot; control packets are enqueued in `pending_controls` instead of being dropped | The socket layer applies backpressure or waits; control operations never lose their response | 3 | One slot and descriptor are reserved for control packets; `recycle_tx()` flushes pending controls and returns completed slots to the free list, waking TX waiters. |
+
+PCI MSI-X notifications do not use legacy ISR bits to establish ownership.
+The device-owned message covers both queues and configuration changes; returned
+source flags request inspection and are not evidence of a new completion.
+Queue consumers still validate used entries and device-specific configuration
+before publishing work. Closed or failed MSI-X transports report no sources.
 
 ## Failure Management
 
@@ -641,8 +647,9 @@ When modifying this crate, verify:
   behavior.
 - [ ] Every new panic path has a corresponding panic guard or equivalent
   protection.
-- [ ] The input IRQ handler acknowledges only this device's nonempty ISR and
-  never consumes events in hard-IRQ context.
+- [ ] The input IRQ handler filters INTx through this device's ISR, handles
+  device-owned MSI-X notifications without ISR reads, and never consumes
+  events in hard-IRQ context.
 
 ## IRQ-Driven RNG Safety Boundary
 

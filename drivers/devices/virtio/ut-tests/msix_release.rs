@@ -2,7 +2,7 @@
 // Copyright 2025 KylinSoft Co., Ltd. <https://www.kylinos.cn/>
 // See LICENSES for license details.
 
-//! Private MSI-X ownership tests; configuration accesses use RAM, not hardware.
+//! Private MSI-X state tests; configuration accesses use RAM, not hardware.
 
 use alloc::{boxed::Box, sync::Arc};
 use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -107,8 +107,24 @@ fn fixture() -> (
 #[def_test]
 fn configuration_failure_retains_allocation_until_teardown() {
     let (mut state, provider, config, bdf) = fixture();
+    let expected =
+        InterruptStatus::QUEUE_INTERRUPT | InterruptStatus::DEVICE_CONFIGURATION_INTERRUPT;
+    // A second notification can arrive after all ISR bits were cleared.
+    for _ in 0..2 {
+        assert_eq!(
+            state
+                .ack_interrupt(|| panic!("MSI-X must not read ISR"))
+                .bits(),
+            expected.bits()
+        );
+    }
     state.fail();
     state.fail();
+    assert!(
+        state
+            .ack_interrupt(|| panic!("failed transport must not read ISR"))
+            .is_empty()
+    );
     assert!(state.is_failed());
     assert!(state.msix_mut().is_none());
     assert_eq!(provider.attempts.load(Ordering::Relaxed), 0);
@@ -152,4 +168,17 @@ fn legacy_release_does_not_turn_transport_into_failed_msix() {
     assert_eq!(state.try_release(), Ok(()));
     state.fail();
     assert!(!state.is_failed());
+    let mut reads = 0;
+    for status in [InterruptStatus::empty(), InterruptStatus::QUEUE_INTERRUPT] {
+        assert_eq!(
+            state
+                .ack_interrupt(|| {
+                    reads += 1;
+                    status
+                })
+                .bits(),
+            status.bits()
+        );
+    }
+    assert_eq!(reads, 2);
 }

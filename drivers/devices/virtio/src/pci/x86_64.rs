@@ -13,7 +13,10 @@ use pci::{
 use safe_mmio::{UniqueMmioPointer, field, field_shared, fields::ReadPureWrite};
 use virtio_drivers::{
     PhysAddr,
-    transport::pci::bus::{Command, ConfigurationAccess, DeviceFunction, PciRoot},
+    transport::{
+        InterruptStatus,
+        pci::bus::{Command, ConfigurationAccess, DeviceFunction, PciRoot},
+    },
 };
 
 use crate::VirtIoHal;
@@ -54,6 +57,23 @@ impl PciIrqState {
 
     pub(super) fn is_failed(&self) -> bool {
         matches!(self, Self::Failed(_))
+    }
+
+    /// Returns the sources to inspect for an interrupt delivered to this device.
+    pub(super) fn ack_interrupt(
+        &self,
+        read_isr: impl FnOnce() -> InterruptStatus,
+    ) -> InterruptStatus {
+        match self {
+            Self::Legacy => read_isr(),
+            // Both table entries target the same device-owned message. ISR
+            // state is not authoritative for MSI-X: inspect queues and config,
+            // including when an earlier notification already drained the work.
+            Self::Msix(_) => {
+                InterruptStatus::QUEUE_INTERRUPT | InterruptStatus::DEVICE_CONFIGURATION_INTERRUPT
+            }
+            Self::Failed(_) => InterruptStatus::empty(),
+        }
     }
 
     pub(super) fn msix_mut(&mut self) -> Option<&mut PciMsixState> {

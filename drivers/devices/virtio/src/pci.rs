@@ -240,6 +240,12 @@ impl Transport for PciTransport {
     }
 
     fn ack_interrupt(&mut self) -> InterruptStatus {
+        #[cfg(target_arch = "x86_64")]
+        {
+            self.irq_state.ack_interrupt(|| self.inner.ack_interrupt())
+        }
+
+        #[cfg(not(target_arch = "x86_64"))]
         self.inner.ack_interrupt()
     }
 
