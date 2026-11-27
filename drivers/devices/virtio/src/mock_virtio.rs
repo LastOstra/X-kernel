@@ -107,6 +107,8 @@ pub struct MockTransport {
     pub config_read_count: Arc<AtomicUsize>,
     pub interrupt_ack_count: Arc<AtomicUsize>,
     pub interrupt_status: Arc<AtomicUsize>,
+    pub interrupt_mode: virtio_drivers::transport::InterruptMode,
+    pub queue_index: Option<u16>,
     pub queue: Option<Arc<kspin::SpinNoIrq<MockQueue>>>,
 }
 
@@ -137,6 +139,8 @@ impl MockTransport {
             interrupt_ack_count: Arc::new(AtomicUsize::new(0)),
             interrupt_status: Arc::new(AtomicUsize::new(0)),
             queue: None,
+            queue_index: None,
+            interrupt_mode: virtio_drivers::transport::InterruptMode::Register,
         }
     }
 }
@@ -183,13 +187,15 @@ impl Transport for MockTransport {
 
     fn queue_set(
         &mut self,
-        _queue: u16,
+        queue_index: u16,
         size: u32,
         descriptors: PhysAddr,
         driver_area: PhysAddr,
         device_area: PhysAddr,
     ) {
-        if let Some(queue) = &self.queue {
+        if let Some(queue) = &self.queue
+            && self.queue_index.is_none_or(|index| index == queue_index)
+        {
             *queue.lock() = MockQueue {
                 size: size as usize,
                 descriptors: descriptors as usize,
@@ -207,6 +213,10 @@ impl Transport for MockTransport {
 
     fn queue_used(&mut self, _queue: u16) -> bool {
         false
+    }
+
+    fn interrupt_mode(&self) -> virtio_drivers::transport::InterruptMode {
+        self.interrupt_mode
     }
 
     fn ack_interrupt(&mut self) -> InterruptStatus {

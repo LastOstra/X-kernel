@@ -18,7 +18,7 @@ mod x86_64;
 use virtio_drivers::{
     PhysAddr, Result as VirtIoResult,
     transport::{
-        DeviceStatus, DeviceType, InterruptStatus, Transport,
+        DeviceStatus, DeviceType, InterruptMode, InterruptStatus, Transport,
         pci::{
             PciTransport as RawPciTransport, VirtioPciError,
             bus::{Command, ConfigurationAccess, DeviceFunction, DeviceFunctionInfo, PciRoot},
@@ -29,13 +29,12 @@ use virtio_drivers::{
 use zerocopy::{FromBytes, Immutable, IntoBytes};
 
 #[cfg(target_arch = "x86_64")]
-use self::x86_64::{PciIrqState, PciMsixState, setup_msix};
+use self::x86_64::{PciMsixState, setup_msix};
 use crate::{VirtIoHal, as_device_kind};
 
 /// PCI transport wrapper with x86 MSI-X queue-vector setup.
 pub struct PciTransport {
     inner: RawPciTransport,
-    #[cfg(target_arch = "x86_64")]
     irq_state: PciIrqState,
 }
 
@@ -44,6 +43,34 @@ type PciMsixStateOption = Option<PciMsixState>;
 
 #[cfg(not(target_arch = "x86_64"))]
 type PciMsixStateOption = Option<()>;
+
+/// Interrupt delivery state, independent of the target architecture.
+enum PciIrqState {
+    Legacy,
+    #[cfg(target_arch = "x86_64")]
+    Msix(PciMsixState),
+    #[cfg(target_arch = "x86_64")]
+    Failed(Option<PciMsixState>),
+}
+
+#[cfg(not(target_arch = "x86_64"))]
+impl PciIrqState {
+    fn new(_msix: PciMsixStateOption) -> Self {
+        Self::Legacy
+    }
+}
+
+impl PciIrqState {
+    fn interrupt_mode(&self) -> InterruptMode {
+        match self {
+            Self::Legacy => InterruptMode::Register,
+            #[cfg(target_arch = "x86_64")]
+            Self::Msix(_) => InterruptMode::Msix,
+            #[cfg(target_arch = "x86_64")]
+            Self::Failed(_) => InterruptMode::Disabled,
+        }
+    }
+}
 
 impl PciTransport {
     /// Permanently close MSI-X delivery and release its vector allocation.
@@ -73,14 +100,6 @@ impl PciTransport {
     fn new_with_msix<H: VirtIoHal, C: ConfigurationAccess>(
         root: &mut PciRoot<C>,
         bdf: DeviceFunction,
-        #[cfg_attr(
-            not(target_arch = "x86_64"),
-            expect(
-                unused_variables,
-                reason = "CG-024-lint-exceptions: unused_variables: MSI-X transport setup is \
-                          implemented only on x86_64"
-            )
-        )]
         msix: PciMsixStateOption,
     ) -> Result<Self, VirtioPciError> {
         let inner = match RawPciTransport::new::<H, C>(root, bdf) {
@@ -95,7 +114,6 @@ impl PciTransport {
         };
         Ok(Self {
             inner,
-            #[cfg(target_arch = "x86_64")]
             irq_state: PciIrqState::new(msix),
         })
     }
@@ -239,14 +257,16 @@ impl Transport for PciTransport {
         self.inner.queue_used(queue)
     }
 
-    fn ack_interrupt(&mut self) -> InterruptStatus {
-        #[cfg(target_arch = "x86_64")]
-        {
-            self.irq_state.ack_interrupt(|| self.inner.ack_interrupt())
-        }
+    fn interrupt_mode(&self) -> InterruptMode {
+        self.irq_state.interrupt_mode()
+    }
 
-        #[cfg(not(target_arch = "x86_64"))]
-        self.inner.ack_interrupt()
+    fn ack_interrupt(&mut self) -> InterruptStatus {
+        if self.interrupt_mode() == InterruptMode::Register {
+            self.inner.ack_interrupt()
+        } else {
+            InterruptStatus::empty()
+        }
     }
 
     fn read_config_generation(&self) -> u32 {

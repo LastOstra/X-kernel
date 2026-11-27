@@ -1,9 +1,9 @@
-use super::{Config, EthernetAddress, Features, VirtioNetHdr, VirtioNetHdrLegacy};
+use super::{Config, EthernetAddress, Features, Status, VirtioNetHdr, VirtioNetHdrLegacy};
 use super::{MIN_BUFFER_LEN, QUEUE_RECEIVE, QUEUE_TRANSMIT, SUPPORTED_FEATURES};
 use crate::config::read_config;
 use crate::hal::Hal;
 use crate::queue::VirtQueue;
-use crate::transport::{InterruptStatus, Transport};
+use crate::transport::{InterruptMode, InterruptStatus, Transport};
 use crate::{Error, Result};
 use core::mem::size_of;
 use log::{debug, info, warn};
@@ -20,6 +20,9 @@ use zerocopy::IntoBytes;
 pub struct VirtIONetRaw<H: Hal, T: Transport, const QUEUE_SIZE: usize> {
     transport: T,
     mac: EthernetAddress,
+    status: Status,
+    has_status: bool,
+    config_generation: u32,
     recv_queue: VirtQueue<H, QUEUE_SIZE>,
     send_queue: VirtQueue<H, QUEUE_SIZE>,
     /// Whether `num_buffers` is missing in the `virtio_net_hdr` struct.
@@ -34,7 +37,13 @@ impl<H: Hal, T: Transport, const QUEUE_SIZE: usize> VirtIONetRaw<H, T, QUEUE_SIZ
 
         // Read configuration space.
         let mac = transport.read_consistent(|| read_config!(transport, Config, mac))?;
-        let status = read_config!(transport, Config, status)?;
+        let has_status = negotiated_features.contains(Features::STATUS);
+        let status = if has_status {
+            read_config!(transport, Config, status)?
+        } else {
+            Status::default()
+        };
+        let config_generation = transport.read_config_generation();
         debug!("Got MAC={:02x?}, status={:?}", mac, status);
 
         let send_queue = VirtQueue::new(
@@ -57,6 +66,9 @@ impl<H: Hal, T: Transport, const QUEUE_SIZE: usize> VirtIONetRaw<H, T, QUEUE_SIZ
         Ok(VirtIONetRaw {
             transport,
             mac,
+            status,
+            has_status,
+            config_generation,
             recv_queue,
             send_queue,
             legacy_header: !negotiated_features.contains(Features::VERSION_1)
@@ -67,6 +79,29 @@ impl<H: Hal, T: Transport, const QUEUE_SIZE: usize> VirtIONetRaw<H, T, QUEUE_SIZ
     /// Acknowledge interrupt.
     pub fn ack_interrupt(&mut self) -> InterruptStatus {
         self.transport.ack_interrupt()
+    }
+
+    /// Checks a delivered notification for work without consuming queue entries.
+    ///
+    /// Non-sleeping, valid in IRQ or task context under the device lock. MSI-X
+    /// does not acknowledge ISR; empty queues and unchanged config are unclaimed.
+    pub fn handle_interrupt(&mut self) -> Result<bool> {
+        match self.transport.interrupt_mode() {
+            InterruptMode::Disabled => Ok(false),
+            InterruptMode::Register => Ok(!self.transport.ack_interrupt().is_empty()),
+            InterruptMode::Msix => {
+                let generation = self.transport.read_config_generation();
+                let status = if self.has_status {
+                    read_config!(self.transport, Config, status)?
+                } else {
+                    self.status
+                };
+                let config_changed = generation != self.config_generation || status != self.status;
+                self.config_generation = generation;
+                self.status = status;
+                Ok(self.recv_queue.can_pop() || self.send_queue.can_pop() || config_changed)
+            }
+        }
     }
 
     /// Disable interrupts.

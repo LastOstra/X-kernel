@@ -13,10 +13,7 @@ use pci::{
 use safe_mmio::{UniqueMmioPointer, field, field_shared, fields::ReadPureWrite};
 use virtio_drivers::{
     PhysAddr,
-    transport::{
-        InterruptStatus,
-        pci::bus::{Command, ConfigurationAccess, DeviceFunction, PciRoot},
-    },
+    transport::pci::bus::{Command, ConfigurationAccess, DeviceFunction, PciRoot},
 };
 
 use crate::VirtIoHal;
@@ -38,14 +35,7 @@ pub(super) struct PciMsixState {
     msi: MsiResource,
 }
 
-/// Transport admission, separate from whether an allocation still needs release.
-/// Failed transports cannot reactivate MSI-X, including while retaining a retry owner.
-pub(super) enum PciIrqState {
-    Legacy,
-    Msix(PciMsixState),
-    // A failed transport must retain its allocation until action teardown.
-    Failed(Option<PciMsixState>),
-}
+use super::PciIrqState;
 
 impl PciIrqState {
     pub(super) fn new(msix: Option<PciMsixState>) -> Self {
@@ -57,29 +47,6 @@ impl PciIrqState {
 
     pub(super) fn is_failed(&self) -> bool {
         matches!(self, Self::Failed(_))
-    }
-
-    /// Returns the sources to inspect for an interrupt delivered to this device.
-    ///
-    /// May run in hard IRQ or task context; no current process is required.
-    /// Does not sleep. Callers serialize access to the device transport, normally
-    /// with its `SpinNoIrq` device-state lock; IRQ/preemption-disable guards are
-    /// permitted. The `read_isr` callback must also be non-sleeping and must not
-    /// reacquire the caller-held device lock.
-    pub(super) fn ack_interrupt(
-        &self,
-        read_isr: impl FnOnce() -> InterruptStatus,
-    ) -> InterruptStatus {
-        match self {
-            Self::Legacy => read_isr(),
-            // Both table entries target the same device-owned message. ISR
-            // state is not authoritative for MSI-X: inspect queues and config,
-            // including when an earlier notification already drained the work.
-            Self::Msix(_) => {
-                InterruptStatus::QUEUE_INTERRUPT | InterruptStatus::DEVICE_CONFIGURATION_INTERRUPT
-            }
-            Self::Failed(_) => InterruptStatus::empty(),
-        }
     }
 
     pub(super) fn msix_mut(&mut self) -> Option<&mut PciMsixState> {

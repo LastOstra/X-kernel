@@ -682,10 +682,12 @@ guards so the interrupt action is unregistered when the device is dropped.
 ### PCI Network Interrupt Sources
 
 Only PCI network devices currently use MSI-X on x86. Queue and configuration
-entries share one device-owned message, so `ack_interrupt()` returns both
-source flags without reading ISR. The flags request inspection and do not
-prove that work remains pending. `Failed` transports return no sources;
-INTx retains read-to-clear ISR acknowledgement and shared-line filtering.
+entries share one device-owned message. The transport exposes its interrupt
+mode separately from ISR acknowledgement. The network handler checks RX/TX
+used rings and configuration generation/status without reading ISR, and claims
+only pending completions or a changed configuration snapshot. Empty notifications
+remain unclaimed. Failed transports report disabled delivery; INTx retains
+read-to-clear ISR acknowledgement and shared-line filtering.
 
 ## Drop And Resource Release
 

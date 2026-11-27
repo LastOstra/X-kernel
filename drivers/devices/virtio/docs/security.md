@@ -50,9 +50,11 @@ the fallback neither registers a handler nor enables delivery. Unit tests use a
 recording mapper to check route metadata, nonidentity virtual IRQs, and failure
 without accessing PCI or interrupt-controller hardware.
 
-PCI network MSI-X messages belong to the device's allocated vector and do
-not use ISR bits to establish ownership. Both queue and configuration sources
-must be checked; source flags do not prove a new completion.
+PCI network MSI-X messages belong to the device's allocated vector. The handler
+does not read ISR or synthesize status bits: it claims only pending RX/TX
+completions or configuration generation/status changes. Empty notifications
+remain unclaimed so interrupt-core protection still sees them. Disabled
+transports report no work.
 
 PCI vsock currently has no ISR-acknowledgement path and relies on polling for
 transmit and receive progress. Probing must therefore disable INTx output for

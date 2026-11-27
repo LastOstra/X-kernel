@@ -297,3 +297,59 @@ fn test_virtio_net_concurrency_traits() {
     fn assert_send_sync<T: Send + Sync>() {}
     assert_send_sync::<VirtIoNetDev<MockHal, MockTransport, 32>>();
 }
+
+#[def_test]
+fn msix_notification_golden() {
+    use virtio_drivers::transport::{DeviceType, InterruptMode};
+
+    use crate::mock_virtio::MockQueue;
+
+    for queue_index in 0..2 {
+        let mut transport = MockTransport::new_with_type(DeviceType::Network);
+        transport.interrupt_mode = InterruptMode::Msix;
+        transport.features = 1 << 16;
+        transport.queue_index = Some(queue_index);
+        let queue = Arc::new(SpinNoIrq::new(MockQueue::default()));
+        transport.queue = Some(queue.clone());
+        let acks = transport.interrupt_ack_count.clone();
+        let config = transport.config_space.clone();
+        transport.interrupt_status.store(3, Ordering::Relaxed);
+        let mut dev =
+            VirtIoNetDev::<MockHal, MockTransport, 32>::try_new(transport, None, None).unwrap();
+        // Drive the local IRQ handle directly, without installing a global action.
+        dev.irq = Some(0);
+        let handle = VirtIoNetIrqHandle {
+            inner: dev.inner.clone(),
+            rx_scheduler: dev.rx_scheduler.clone(),
+            id: 0,
+            irq: 0,
+        };
+        assert!(!handle.ack_interrupt());
+        config.lock()[6] = 1;
+        assert!(handle.ack_interrupt());
+        assert!(!handle.ack_interrupt());
+        if queue_index == 1 {
+            dev.send(dev.alloc_tx_buf(64).unwrap()).unwrap();
+        }
+        let used = queue.lock().used;
+        assert!(used != 0);
+        // SAFETY: The live device owns this aligned, zero-initialized ring
+        // and submitted buffer 0; the test alone supplies its completed length.
+        unsafe {
+            core::ptr::write_volatile((used + 8) as *mut u32, 64);
+        }
+        // SAFETY: The same exclusively owned ring has an aligned used index.
+        // Publishing it makes completion 0 visible to the next handler call.
+        unsafe {
+            core::ptr::write_volatile((used + 2) as *mut u16, 1);
+        }
+        assert!(handle.ack_interrupt());
+        if queue_index == 0 {
+            dev.recycle_rx(dev.recv().unwrap()).unwrap();
+        } else {
+            dev.recycle_tx().unwrap();
+        }
+        assert!(!handle.ack_interrupt());
+        assert_eq!(acks.load(Ordering::Relaxed), 0);
+    }
+}

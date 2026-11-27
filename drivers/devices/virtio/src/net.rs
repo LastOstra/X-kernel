@@ -44,7 +44,7 @@ unsafe impl<H: Hal, T: Transport, const QS: usize> Sync for VirtIoNetIrqHandle<H
 
 impl<H: Hal, T: Transport, const QS: usize> VirtIoNetIrqAck for VirtIoNetIrqHandle<H, T, QS> {
     fn ack_interrupt(&self) -> bool {
-        !self.inner.lock().ack_interrupt().is_empty()
+        self.inner.lock().handle_interrupt().unwrap_or(false)
     }
 
     fn handle_id(&self) -> usize {
