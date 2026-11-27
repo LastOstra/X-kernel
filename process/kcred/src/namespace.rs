@@ -198,6 +198,7 @@ pub struct UserNamespace {
     /// Nesting depth in the user-namespace tree (initial namespace is 0).
     level: u32,
     owner_euid: Uid,
+    owner_egid: Gid,
     /// Whether the creator held `CAP_SETFCAP` in the parent when this namespace
     /// was created. Linux consults this when the creator later maps parent UID
     /// 0 into the namespace (`verify_root_map()`).
@@ -213,6 +214,7 @@ impl core::fmt::Debug for UserNamespace {
             .field("parent", &self.parent.as_ref().map(|parent| parent.id))
             .field("level", &self.level)
             .field("owner_euid", &self.owner_euid)
+            .field("owner_egid", &self.owner_egid)
             .field("parent_could_setfcap", &self.parent_could_setfcap)
             .finish_non_exhaustive()
     }
@@ -225,6 +227,7 @@ impl UserNamespace {
             parent: None,
             level: 0,
             owner_euid: 0,
+            owner_egid: 0,
             parent_could_setfcap: false,
             map_state: SpinNoPreempt::new(UserNamespaceMapState {
                 setgroups_allowed: true,
@@ -239,6 +242,11 @@ impl UserNamespace {
     /// `setgroups` policy, as Linux does in `create_user_ns()`. This operation
     /// only allocates namespace identity; it does not grant the caller
     /// capabilities or publish the namespace.
+    ///
+    /// `owner_euid`/`owner_egid` are initial-namespace IDs (Linux `kuid_t` /
+    /// `kgid_t`); a caller holding a namespace-local credential must map them
+    /// before calling. They are stored unchanged and compared against the
+    /// initial-namespace IDs used by the owner capability rule.
     ///
     /// `parent_could_setfcap` records whether the creator held `CAP_SETFCAP` in
     /// the parent. It is consulted only when the creator maps parent UID 0 into
@@ -268,6 +276,7 @@ impl UserNamespace {
             parent: Some(parent.clone()),
             level: parent.level + 1,
             owner_euid,
+            owner_egid,
             parent_could_setfcap,
             map_state: SpinNoPreempt::new(UserNamespaceMapState {
                 setgroups_allowed,
@@ -291,9 +300,16 @@ impl UserNamespace {
         self.level
     }
 
-    /// Returns the effective UID that owned the creating process.
+    /// Returns the effective UID that owned the creating process, in
+    /// initial-namespace coordinates.
     pub fn owner_euid(&self) -> Uid {
         self.owner_euid
+    }
+
+    /// Returns the effective GID that owned the creating process, in
+    /// initial-namespace coordinates.
+    pub fn owner_egid(&self) -> Gid {
+        self.owner_egid
     }
 
     /// Returns whether `root_id`, expressed in the initial user namespace,
@@ -475,27 +491,26 @@ impl UserNamespace {
         // the parent. For GIDs this shortcut requires that `setgroups(2)` has
         // already been disabled, since otherwise the process could drop groups.
         if extents.len() == 1 && extents[0].count() == 1 {
-            // Owner IDs are stored in initial-namespace coordinates (the
-            // contract `new_child` checks); comparing a re-projected value
-            // would treat the global ID as parent-local and fail for nested
-            // namespaces.
-            let owner = Some(self.owner_euid);
+            // The owner, the writer's IDs and the parent-mapped `outside` ID
+            // are all initial-namespace values. Only `outside` is a
+            // parent-local number and needs the parent map.
             let mapped = match kind {
                 MapKind::Uid => parent.map_uid_to_initial(extents[0].outside()),
                 MapKind::Gid => parent.map_gid_to_initial(extents[0].outside()),
             };
-            let writer_id = self.writer_id_in_initial(kind, writer);
+            let writer_id = self.writer_id_for_owner_self_map(kind, writer);
             let is_owner_self_map = match kind {
                 MapKind::Uid => matches!(
-                    (owner, mapped, writer_id),
-                    (Some(owner), Some(mapped), Some(writer_id))
-                        if owner == mapped && owner == writer_id
+                    mapped,
+                    Some(mapped) if mapped == self.owner_euid && writer_id == self.owner_euid
                 ),
-                // A GID map is authorized by the writer's own EGID, not by
-                // the namespace creator's UID; comparing UID to GID would
-                // require uid == gid.
+                // A GID map compares the parent-mapped GID against the
+                // writer's initial EGID, and still requires the namespace
+                // owner UID to be the writer's initial EUID. The owner GID is
+                // not the authorization key.
                 MapKind::Gid => {
-                    mapped.is_some() && mapped == writer_id && self.owner_euid == writer.euid()
+                    matches!(mapped, Some(mapped) if mapped == writer_id)
+                        && self.owner_euid == writer.euid()
                 }
             };
             if kind == MapKind::Uid && is_owner_self_map {
@@ -528,21 +543,17 @@ impl UserNamespace {
             .is_some_and(|parent| writer.has_cap_in(parent, CAP_SETFCAP))
     }
 
-    /// Translates the writer's effective ID into initial-namespace coordinates.
+    /// Returns the self-map writer's stored effective ID.
     ///
-    /// Credentials keep their numeric IDs when they enter a new user namespace,
-    /// before that namespace has a map. While the relevant map is still empty,
-    /// those numbers are therefore still expressed in the parent namespace. Once
-    /// the map is installed, the writer's own namespace is authoritative.
-    fn writer_id_in_initial(&self, kind: MapKind, writer: &Cred) -> Option<Uid> {
-        // Credentials store IDs in initial-namespace coordinates, including in
-        // the window between `clone(CLONE_NEWUSER)` and the first map write.
-        // Do not translate them through this namespace's (possibly empty) map
-        // or the parent again.
-        Some(match kind {
+    /// `Cred` stores initial-namespace IDs (`Kuid`/`Kgid`), so the writer's
+    /// value is already in the owner's frame and must not be mapped through a
+    /// user namespace again. Only the extent's parent-local `outside` number
+    /// needs translation.
+    fn writer_id_for_owner_self_map(&self, kind: MapKind, writer: &Cred) -> Uid {
+        match kind {
             MapKind::Uid => writer.euid(),
             MapKind::Gid => writer.egid(),
-        })
+        }
     }
 
     /// Applies a `/proc/<pid>/setgroups` write.

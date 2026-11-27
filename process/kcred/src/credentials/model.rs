@@ -22,6 +22,9 @@ pub enum PtraceAccessMode {
     RealCreds,
     /// Compare against caller filesystem IDs and effective capabilities.
     FsCreds,
+    /// Attach access (`PTRACE_MODE_ATTACH_REALCREDS`) using the caller's real
+    /// IDs and permitted capabilities.
+    Attach,
 }
 
 /// Identity changes an executable's set-ID bits request at `execve(2)`.
@@ -57,6 +60,11 @@ impl ExecSecurity {
 
 /// User/group identity and keep-capabilities state for a task credential.
 ///
+/// Every UID/GID field stores an initial-namespace ID (`Kuid`/`Kgid`). The
+/// syscall and `/proc` layers convert namespace-local values with
+/// `Kuid::from_inside` / `to_inside`; namespace-local numbers never enter this
+/// type, so stored IDs compare directly as kernel identities.
+///
 /// A committed credential is held through [`Arc<Cred>`] and treated as
 /// immutable. Credential transitions operate on an uncommitted clone returned
 /// by [`Cred::prepare`].
@@ -79,7 +87,7 @@ pub struct Cred {
     cap_ambient: CapSet,
     /// Capabilities allowed in file capability sets installed by exec.
     cap_bounding: CapSet,
-    /// User namespace in which the IDs and capability checks are interpreted.
+    /// User namespace that scopes capability checks and ID presentation.
     user_ns: Arc<UserNamespace>,
 }
 
@@ -103,11 +111,11 @@ impl Cred {
 
     /// Creates root credentials interpreted in `user_ns`.
     ///
-    /// All IDs are zero in `user_ns`, not in the initial namespace. The result
-    /// owns the full capability sets, which makes it the credential a task
-    /// receives immediately after creating a user namespace. This is a trusted
-    /// constructor: it neither maps the IDs nor grants the caller authority
-    /// over `user_ns`.
+    /// The stored IDs are initial-namespace zeros; `Cred` never stores
+    /// namespace-local values, so this is the identity of a global-root task
+    /// acting inside `user_ns`. The result owns the full capability sets.
+    /// This is a trusted constructor: it neither maps the IDs nor grants the
+    /// caller authority over `user_ns`.
     pub fn root_in_user_namespace(user_ns: Arc<UserNamespace>) -> Self {
         let mut cred = Self::new_in_user_namespace(0, 0, user_ns);
         cred.capabilities = CapSets::FULL_PRIVILEGED;
@@ -122,7 +130,8 @@ impl Cred {
     /// bounding sets become full in the new namespace, while the inheritable
     /// and ambient sets are cleared because their old values are only
     /// meaningful in the previous namespace. Securebits return to their
-    /// defaults for the same reason. IDs are left untouched.
+    /// defaults for the same reason. IDs are left untouched: they are initial-namespace values, so entering a
+    /// namespace never renumbers the identity.
     pub fn with_user_namespace(&self, user_ns: Arc<UserNamespace>) -> Self {
         let mut cred = self.prepare();
         cred.user_ns = user_ns;
@@ -143,13 +152,14 @@ impl Cred {
         Self::new_in_user_namespace(uid, gid, initial_user_namespace())
     }
 
-    /// Creates credentials with every user and group ID set to `uid` and `gid`
-    /// in `user_ns`.
+    /// Creates credentials whose stored IDs are `uid` and `gid` in
+    /// initial-namespace coordinates, interpreted in `user_ns`.
     ///
-    /// Capability sets follow the same rules as [`Self::new`]: a numeric-root
-    /// identity starts fully privileged inside `user_ns`. This trusted
-    /// constructor performs no authorization or ID mapping; the caller must
-    /// establish that the IDs are valid in `user_ns` before publishing.
+    /// `Cred` never stores namespace-local values, so `uid`/`gid` are taken as
+    /// global IDs and are not mapped by this constructor. Capability sets
+    /// follow the same rules as [`Self::new`]. This trusted constructor
+    /// performs no authorization; the caller must establish that the IDs are
+    /// valid for `user_ns` before publishing.
     pub fn new_in_user_namespace(uid: Uid, gid: Gid, user_ns: Arc<UserNamespace>) -> Self {
         Self {
             ruid: uid,
@@ -483,9 +493,11 @@ impl Cred {
             }
             // Rule 1: the creator of a user namespace owns all capabilities
             // inside it when checking from the namespace's direct parent.
+            // Both `owner_euid` and this credential's `euid` are
+            // initial-namespace IDs, so they compare directly.
             if let Some(parent) = namespace.parent()
                 && core::ptr::eq(&**parent, own_ns)
-                && namespace.owner_euid() == self.euid()
+                && self.euid() == namespace.owner_euid()
             {
                 return true;
             }
@@ -608,20 +620,23 @@ impl Cred {
             return true;
         }
         let (caller_uid, caller_gid) = match mode {
-            PtraceAccessMode::RealCreds => (self.ruid, self.rgid),
+            PtraceAccessMode::RealCreds | PtraceAccessMode::Attach => (self.ruid, self.rgid),
             PtraceAccessMode::FsCreds => (self.fsuid, self.fsgid),
         };
-        if target.ruid != caller_uid
-            || target.euid != caller_uid
-            || target.suid != caller_uid
-            || target.rgid != caller_gid
-            || target.egid != caller_gid
-            || target.sgid != caller_gid
+        // Linux compares one caller ID with all three target IDs. `Cred`
+        // stores initial-namespace IDs, so the stored values are the kernel
+        // identities and must not be mapped through a user namespace again.
+        if caller_uid != target.ruid
+            || caller_uid != target.euid
+            || caller_uid != target.suid
+            || caller_gid != target.rgid
+            || caller_gid != target.egid
+            || caller_gid != target.sgid
         {
             return false;
         }
         let caller_capabilities = match mode {
-            PtraceAccessMode::RealCreds => self.capabilities.permitted(),
+            PtraceAccessMode::RealCreds | PtraceAccessMode::Attach => self.capabilities.permitted(),
             PtraceAccessMode::FsCreds => self.capabilities.effective(),
         };
         target

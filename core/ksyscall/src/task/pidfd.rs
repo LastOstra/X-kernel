@@ -38,6 +38,7 @@ pub(crate) fn sys_pidfd_getfd(pidfd: i32, target_fd: i32, flags: u32) -> KResult
 
     let pidfd_file = kprocess::current_files().get_file(pidfd)?;
     let pidfd = PidFd::from_file(&pidfd_file)?;
+    pidfd.check_getfd_access()?;
     let file = pidfd.get_file(target_fd)?;
     kprocess::current_files()
         .add_file(file, true)
@@ -57,11 +58,17 @@ pub(crate) fn sys_pidfd_send_signal(
 
     let pidfd_file = kprocess::current_files().get_file(pidfd)?;
     let pidfd = PidFd::from_file(&pidfd_file)?;
-    let process = pidfd.live_process()?;
+    // Linux `pidfd_send_signal()` targets a task that still exists, including
+    // a waitable zombie; only a reaped identity is `ESRCH`. Do not use the
+    // live-only gate here: the retained leader credential authorizes the
+    // zombie, and the shared delivery helper discards the signal.
+    let process = pidfd.process().clone();
     let pid = process.pid();
 
     let sig = make_queue_signal_info(pid, signo, sig)?;
-    kprocess::process_signals::send_to_process_ref(process, sig)?;
+    let signo = sig.as_ref().map(ksignal::SignalInfo::signo);
+    kprocess::process_signals::check_process_ref_signal(&process, signo)?;
+    kprocess::process_signals::send_to_process_ref(&process, sig)?;
     Ok(0)
 }
 

@@ -356,14 +356,86 @@ fn nested_owner_can_write_its_own_single_extent_map() {
         .write_gid_map(&writer, &writer, alloc::vec![IdMapExtent::new(5, 1000, 1).unwrap()])
         .unwrap();
 
+    // The real creator has initial UID/GID 1000 (displayed as local 5 in the
+    // parent). Entering the child keeps that initial identity, and the
+    // namespace owner is recorded as initial 1000 too.
     let child = UserNamespace::new_child(&parent, 1000, 1000, false).unwrap();
-    let child_owner = Cred::new(1000, 1000).with_user_namespace(child.clone());
+    let creator = Cred::new(1000, 1000).with_user_namespace(child.clone());
     child
-        .write_uid_map(&child_owner, &child_owner,
+        .write_uid_map(&creator, &creator,
+            alloc::vec![IdMapExtent::new(7, 5, 1).unwrap()],
+        )
+        .unwrap();
+    child.set_setgroups_allowed(false).unwrap();
+    child
+        .write_gid_map(&creator, &creator,
             alloc::vec![IdMapExtent::new(7, 5, 1).unwrap()],
         )
         .unwrap();
     assert_eq!(child.map_uid_to_initial(7), Some(1000));
+    assert_eq!(child.map_gid_to_initial(7), Some(1000));
+
+    // A writer that stayed in the initial namespace can install the same map
+    // for a second child: the `outside` number is parent-local, while the
+    // writer and the owner are initial IDs.
+    let second_child = UserNamespace::new_child(&parent, 1000, 1000, false).unwrap();
+    let parent_writer = Cred::new(1000, 1000);
+    second_child
+        .write_uid_map(&parent_writer, &parent_writer, alloc::vec![IdMapExtent::new(7, 5, 1).unwrap()])
+        .unwrap();
+    second_child.set_setgroups_allowed(false).unwrap();
+    second_child
+        .write_gid_map(&parent_writer, &parent_writer, alloc::vec![IdMapExtent::new(7, 5, 1).unwrap()])
+        .unwrap();
+    assert_eq!(second_child.map_uid_to_initial(7), Some(1000));
+    assert_eq!(second_child.map_gid_to_initial(7), Some(1000));
+}
+
+#[def_test]
+fn nested_self_map_rejects_unmapped_writer_and_outside_ids() {
+    let writer = Cred::root();
+    let parent = UserNamespace::new_child(&initial_user_namespace(), 1000, 1000, false).unwrap();
+    parent
+        .write_uid_map(&writer, &writer, alloc::vec![IdMapExtent::new(5, 1000, 1).unwrap()])
+        .unwrap();
+    parent
+        .write_gid_map(&writer, &writer, alloc::vec![IdMapExtent::new(5, 1000, 1).unwrap()])
+        .unwrap();
+
+    // A writer with a different initial identity is not the owner, even
+    // though `outside = 5` still maps to the owner's initial 1000.
+    let child = UserNamespace::new_child(&parent, 1000, 1000, false).unwrap();
+    let stranger = Cred::new(2000, 2000).with_user_namespace(child.clone());
+    assert_eq!(
+        LinuxError::from(
+            child
+                .write_uid_map(&stranger, &stranger, alloc::vec![IdMapExtent::new(7, 5, 1).unwrap()])
+                .unwrap_err()
+        ),
+        LinuxError::EPERM
+    );
+
+    // `outside` must name a parent-local ID that maps to the writer; another
+    // number has no kernel identity and is rejected.
+    let child = UserNamespace::new_child(&parent, 1000, 1000, false).unwrap();
+    let creator = Cred::new(1000, 1000).with_user_namespace(child.clone());
+    assert_eq!(
+        LinuxError::from(
+            child
+                .write_uid_map(&creator, &creator, alloc::vec![IdMapExtent::new(7, 6, 1).unwrap()])
+                .unwrap_err()
+        ),
+        LinuxError::EPERM
+    );
+    child.set_setgroups_allowed(false).unwrap();
+    assert_eq!(
+        LinuxError::from(
+            child
+                .write_gid_map(&creator, &creator, alloc::vec![IdMapExtent::new(7, 6, 1).unwrap()])
+                .unwrap_err()
+        ),
+        LinuxError::EPERM
+    );
 }
 
 #[def_test]
@@ -399,9 +471,9 @@ fn capabilities_never_flow_toward_ancestors() {
         .unwrap();
     let grandchild = UserNamespace::new_child(&child, 1000, 1000, false).unwrap();
 
-    // A credential in the child namespace cannot administer the parent, even
-    // though the child namespace is fully privileged inside itself.
-    let child_root = Cred::root_in_user_namespace(child.clone());
+    // The creator's credential (initial 1000, displayed as local 0) cannot
+    // administer the parent, even though it is privileged inside the child.
+    let child_root = Cred::new(1000, 1000).with_user_namespace(child.clone());
     assert!(!child_root.has_cap_in(&initial, CAP_SYS_ADMIN));
 
     // Nor can it administer an unrelated sibling.
@@ -427,8 +499,8 @@ fn grandchild_owner_grant_requires_the_direct_parent() {
     let grandchild = UserNamespace::new_child(&child, 1000, 1000, false).unwrap();
 
     // The grandchild's owner grant is evaluated from its direct parent (the
-    // child namespace), where the owner's credential lives.
-    let child_root = Cred::root_in_user_namespace(child.clone());
+    // child namespace), where the creator's initial-1000 credential lives.
+    let child_root = Cred::new(1000, 1000).with_user_namespace(child.clone());
     assert!(child_root.has_cap_in(&grandchild, CAP_SYS_ADMIN));
 
     // The grandchild's indirect owner (UID 1000 created the child in the
@@ -494,4 +566,43 @@ fn gid_self_map_requires_the_namespace_owner() {
     namespace
         .write_gid_map(&root, &root, alloc::vec![IdMapExtent::new(0, 1000, 1).unwrap()])
         .unwrap();
+}
+
+#[def_test]
+fn nested_owner_rule_compares_kernel_ids() {
+    let writer = Cred::root();
+    let parent = UserNamespace::new_child(&initial_user_namespace(), 1000, 1000, false).unwrap();
+    let extents = || {
+        alloc::vec![
+            IdMapExtent::new(0, 1000, 1).unwrap(),
+            IdMapExtent::new(1000, 5000, 1).unwrap(),
+        ]
+    };
+    parent
+        .write_uid_map(&writer, &writer, extents())
+        .unwrap();
+    parent
+        .write_gid_map(&writer, &writer, extents())
+        .unwrap();
+
+    // The grandchild's owner is initial UID/GID 1000, recorded as such.
+    let grandchild = UserNamespace::new_child(&parent, 1000, 1000, false).unwrap();
+    assert_eq!(grandchild.owner_euid(), 1000);
+    assert_eq!(grandchild.owner_egid(), 1000);
+
+    let without_capabilities = |mut cred: Cred| {
+        cred.set_capabilities(CapSets::new(CapSet::EMPTY, CapSet::EMPTY, CapSet::EMPTY))
+            .unwrap();
+        cred
+    };
+
+    // Initial 1000 is the grandchild's owner: the rule grants from the direct
+    // parent even with an otherwise capability-less credential.
+    let owner = without_capabilities(Cred::new(1000, 1000).with_user_namespace(parent.clone()));
+    assert!(owner.has_cap_in(&grandchild, crate::CAP_SYS_ADMIN));
+
+    // Initial 5000 displays as local 1000 in the parent, but it is a different
+    // kernel identity and must not inherit the owner grant.
+    let unrelated = without_capabilities(Cred::new(5000, 5000).with_user_namespace(parent));
+    assert!(!unrelated.has_cap_in(&grandchild, crate::CAP_SYS_ADMIN));
 }

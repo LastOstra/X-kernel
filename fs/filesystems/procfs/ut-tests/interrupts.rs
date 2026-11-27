@@ -288,6 +288,9 @@ fn partial_read_pread_rewind_and_read_iter_agree() -> unittest::TestResult {
     let count = file.read_from(&mut pread, &mut pos).unwrap();
     assert_eq!(&pread[..count], &full.as_bytes()[..count]);
 
+    // Interrupt counts are live: a timer or IPI can advance between the two
+    // full reads. Compare the rows with the count columns masked instead of
+    // requiring identical counts.
     assert_eq!(file.llseek(0, 0).unwrap(), 0);
     let cpus = online_cpus();
     assert_eq!(

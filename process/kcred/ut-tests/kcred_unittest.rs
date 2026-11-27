@@ -1917,3 +1917,87 @@ fn scheduler_capability_is_scoped_to_the_target_user_namespace() {
     let target = Cred::root().with_user_namespace(child);
     assert!(caller.has_scheduler_capability_over(&target));
 }
+
+#[expect(
+    clippy::unwrap_used,
+    reason = "CG-021-no-panic-on-reachable-failure: test fixture: the map extents and the trusted \
+              namespace constructor only fail for invalid constants"
+)]
+fn mapped_child_namespace(owner: u32, inside: u32, outside: u32) -> Arc<UserNamespace> {
+    let child = UserNamespace::new_child(&initial_user_namespace(), owner, owner, false).unwrap();
+    child
+        .write_uid_map(
+            &Cred::root(),
+            &Cred::root(),
+            alloc::vec![IdMapExtent::new(inside, outside, 1).unwrap()],
+        )
+        .unwrap();
+    child
+        .write_gid_map(
+            &Cred::root(),
+            &Cred::root(),
+            alloc::vec![IdMapExtent::new(inside, outside, 1).unwrap()],
+        )
+        .unwrap();
+    child
+}
+
+#[def_test]
+fn entering_a_namespace_preserves_initial_ids() {
+    // The map makes initial 1000 display as local 0, but the credential keeps
+    // the initial identity; namespace-local values never enter `Cred`.
+    let child = mapped_child_namespace(0, 0, 1000);
+    let entered = Cred::new(1000, 1000).with_user_namespace(child.clone());
+    assert_eq!(entered.euid(), 1000);
+    assert_eq!(entered.egid(), 1000);
+    assert_eq!(child.map_uid_from_initial(entered.euid()), Some(0));
+    assert_eq!(child.map_gid_from_initial(entered.egid()), Some(0));
+}
+
+#[def_test]
+fn ptrace_identity_comparison_uses_initial_ids() {
+    // A and B are siblings with the same map (local 0 <-> initial 1000) but a
+    // different owner, so neither caller gains capability through ownership.
+    let first = mapped_child_namespace(2000, 0, 1000);
+    let second = mapped_child_namespace(2000, 0, 1000);
+
+    let caller = Cred::new(1000, 1000).with_user_namespace(first);
+    let mut target = Cred::new(1000, 1000).with_user_namespace(second);
+    target
+        .set_capabilities(CapSets::new(CapSet::EMPTY, CapSet::EMPTY, CapSet::EMPTY))
+        .unwrap();
+    assert!(caller.can_read_ptrace(&target, PtraceAccessMode::RealCreds));
+    assert!(caller.can_read_ptrace(&target, PtraceAccessMode::Attach));
+
+    // Same displayed local value 0, but a different initial identity.
+    let mut stranger =
+        Cred::new(2000, 2000).with_user_namespace(mapped_child_namespace(2000, 0, 2000));
+    stranger
+        .set_capabilities(CapSets::new(CapSet::EMPTY, CapSet::EMPTY, CapSet::EMPTY))
+        .unwrap();
+    assert!(!caller.can_read_ptrace(&stranger, PtraceAccessMode::RealCreds));
+
+    // GID identity is part of the check too.
+    let mut gid_mismatch =
+        Cred::new(1000, 3000).with_user_namespace(mapped_child_namespace(2000, 0, 1000));
+    gid_mismatch
+        .set_capabilities(CapSets::new(CapSet::EMPTY, CapSet::EMPTY, CapSet::EMPTY))
+        .unwrap();
+    assert!(!caller.can_read_ptrace(&gid_mismatch, PtraceAccessMode::RealCreds));
+
+    // Keep Linux's one-caller-ID rule: the caller's real UID must match all
+    // three target IDs, not each target ID position-wise.
+    let mut mixed = Cred::root();
+    mixed.set_resuid_unchecked(Some(1000), Some(1000), Some(1000));
+    mixed.set_resgid_unchecked(Some(1000), Some(1000), Some(1000));
+    mixed
+        .set_capabilities(CapSets::new(CapSet::EMPTY, CapSet::EMPTY, CapSet::EMPTY))
+        .unwrap();
+    let mut target = Cred::root();
+    target.set_resuid_unchecked(Some(1000), Some(0), Some(0));
+    target.set_resgid_unchecked(Some(1000), Some(1000), Some(1000));
+    target
+        .set_capabilities(CapSets::new(CapSet::EMPTY, CapSet::EMPTY, CapSet::EMPTY))
+        .unwrap();
+    assert!(!mixed.can_read_ptrace(&target, PtraceAccessMode::RealCreds));
+}

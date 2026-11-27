@@ -648,3 +648,110 @@ fn test_newuser_depth_is_reported_before_the_chroot_error() {
         Err(UnshareError::NoSpace)
     ));
 }
+
+#[def_test]
+fn test_nested_newuser_records_the_owner_in_initial_ids() {
+    // First level: local 0 <-> initial 1000. The creator's credential keeps
+    // initial 1000 (it displays as local 0), and the second-level owner must
+    // be recorded as that same initial 1000.
+    let writer = Cred::root();
+    let level1 = kcred::UserNamespace::new_child(&initial_user_namespace(), 1000, 1000, false)
+        .unwrap();
+    level1
+        .write_uid_map(
+            &writer,
+            &writer,
+            alloc::vec![kcred::IdMapExtent::new(0, 1000, 1).unwrap()],
+        )
+        .unwrap();
+    level1
+        .write_gid_map(
+            &writer,
+            &writer,
+            alloc::vec![kcred::IdMapExtent::new(0, 1000, 1).unwrap()],
+        )
+        .unwrap();
+
+    let proxy = make_nsproxy();
+    let fs = make_fs(&proxy);
+    let cred = Arc::new(Cred::new(1000, 1000).with_user_namespace(level1.clone()));
+    let context = UnshareContext {
+        cred: cred.clone(),
+        fs_shared_with_others: false,
+        unshare_fs: false,
+        unshare_files: false,
+        current_cgroup: Some(test_cgroup()),
+    };
+
+    let prepared = proxy
+        .prepare_unshare(NamespaceFlags::NEWUSER, context, &fs)
+        .expect("nested unshare(CLONE_NEWUSER) must be permitted");
+    let namespace = prepared.user_ns.clone().expect("NEWUSER reports its namespace");
+    assert_eq!(namespace.owner_euid(), 1000);
+    assert_eq!(namespace.owner_egid(), 1000);
+
+    // The real creator — initial 1000, displayed as local 0 in level 1 — must
+    // be able to install the second-level single-extent self-map for UID/GID.
+    namespace.set_setgroups_allowed(false).unwrap();
+    namespace
+        .write_uid_map(
+            &cred,
+            &cred,
+            alloc::vec![kcred::IdMapExtent::new(0, 0, 1).unwrap()],
+        )
+        .unwrap();
+    namespace
+        .write_gid_map(
+            &cred,
+            &cred,
+            alloc::vec![kcred::IdMapExtent::new(0, 0, 1).unwrap()],
+        )
+        .unwrap();
+    assert_eq!(namespace.map_uid_to_initial(0), Some(1000));
+    assert_eq!(namespace.map_gid_to_initial(0), Some(1000));
+
+    // clone(CLONE_NEWUSER) shares the same plan builder.
+    let (_, cloned) = proxy
+        .clone_for_child(
+            NamespaceFlags::NEWUSER,
+            NamespaceFsContext::Shared,
+            &cred,
+            Some(&test_cgroup()),
+        )
+        .expect("nested clone(CLONE_NEWUSER) must be permitted");
+    let cloned = cloned.expect("clone NEWUSER reports its namespace");
+    assert_eq!(cloned.owner_euid(), 1000);
+    assert_eq!(cloned.owner_egid(), 1000);
+    cloned.set_setgroups_allowed(false).unwrap();
+    cloned
+        .write_uid_map(
+            &cred,
+            &cred,
+            alloc::vec![kcred::IdMapExtent::new(0, 0, 1).unwrap()],
+        )
+        .unwrap();
+    cloned
+        .write_gid_map(
+            &cred,
+            &cred,
+            alloc::vec![kcred::IdMapExtent::new(0, 0, 1).unwrap()],
+        )
+        .unwrap();
+    assert_eq!(cloned.map_uid_to_initial(0), Some(1000));
+    assert_eq!(cloned.map_gid_to_initial(0), Some(1000));
+
+    // An owner identity the parent cannot map is rejected instead of being
+    // reinterpreted.
+    let unmapped = Arc::new(Cred::new(2000, 2000).with_user_namespace(level1));
+    let context = UnshareContext {
+        cred: unmapped,
+        fs_shared_with_others: false,
+        unshare_fs: false,
+        unshare_files: false,
+        current_cgroup: Some(test_cgroup()),
+    };
+    assert!(matches!(
+        proxy.prepare_unshare(NamespaceFlags::NEWUSER, context, &fs),
+        Err(UnshareError::NotPermitted)
+    ));
+}

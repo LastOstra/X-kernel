@@ -61,6 +61,8 @@ impl ExecMetadata {
 pub(super) struct ProcessPosixState {
     exec_metadata: RwLock<ExecMetadata>,
     oom_score_adj: AtomicI32,
+    /// Process dumpable flag (`PR_GET_DUMPABLE`/`PR_SET_DUMPABLE`).
+    dumpable: AtomicI32,
 }
 
 impl ProcessPosixState {
@@ -74,6 +76,7 @@ impl ProcessPosixState {
                 Arc::new(Vec::new()),
             )),
             oom_score_adj: AtomicI32::new(0),
+            dumpable: AtomicI32::new(crate::DUMPABLE_USER),
         }
     }
 
@@ -109,5 +112,15 @@ impl ProcessPosixState {
     /// Sets the process OOM score adjustment.
     pub(super) fn set_oom_score_adj(&self, value: i32) {
         self.oom_score_adj.store(value, Ordering::Relaxed);
+    }
+
+    /// Returns the process dumpable flag (Linux `SUID_DUMP_*` value).
+    pub(super) fn dumpable(&self) -> i32 {
+        self.dumpable.load(Ordering::Relaxed)
+    }
+
+    /// Sets the process dumpable flag.
+    pub(super) fn set_dumpable(&self, value: i32) {
+        self.dumpable.store(value, Ordering::Relaxed);
     }
 }

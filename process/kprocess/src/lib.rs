@@ -134,6 +134,12 @@ pub use timer_delivery::{
     dispatch_timer_delivery, init_timer_runtime, poll_cpu_timers_for, spawn_alarm_task,
 };
 
+/// Process dumpable value that denies unprivileged same-identity ptrace-style
+/// access (Linux `SUID_DUMP_DISABLE`).
+pub const DUMPABLE_DISABLED: i32 = 0;
+/// Process dumpable value that permits it (Linux `SUID_DUMP_USER`).
+pub const DUMPABLE_USER: i32 = 1;
+
 pub(crate) fn allocate_thread_task_number(
     active_ns: &alloc::sync::Arc<kidentity::PidNamespace>,
 ) -> kerrno::KResult<alloc::sync::Arc<kidentity::PidHandle>> {
@@ -221,6 +227,58 @@ pub fn publish_user_task_with(
     let prepared = publication::prepare_user_task(task);
     init(prepared.task())?;
     prepared.publish()
+}
+
+/// Creates a published user process that has exited but is not yet reaped.
+///
+/// The returned process keeps its published identity and retained leader
+/// credential, while its signal runtime is gone. Syscall layers that must
+/// distinguish a waitable zombie from a reaped process use this fixture to
+/// exercise their own entry point instead of the shared delivery helpers.
+///
+/// # Errors
+///
+/// Returns the same identity/page-table/thread preparation errors as a real
+/// user fork.
+///
+/// # Panics
+///
+/// Panics if the synthetic single thread does not remove the last published
+/// task, which would mean the fixture no longer models a zombie.
+#[cfg(unittest)]
+pub fn publish_test_zombie(pid: Pid) -> kerrno::KResult<alloc::sync::Arc<Process>> {
+    // The synthetic thread must carry the group identity itself: `exit_thread`
+    // retains the leader credential only for a task whose tid is the process
+    // pid, and that credential is what authorizes a zombie.
+    let task_number = kidentity::PidHandle::fixed_root(pid);
+    let process =
+        init_proc().fork_with_task_number(task_number.clone(), Some(ksignal::Signo::SIGCHLD));
+    let mut aspace = memspace::MmSpace::new_user_empty()?;
+    ksignal::map_signal_trampoline(&mut aspace)?;
+    let thread = build_process_thread(
+        process.clone(),
+        task_number.clone(),
+        alloc::string::String::from("[test-zombie]"),
+        alloc::sync::Arc::new(alloc::vec::Vec::new()),
+        alloc::sync::Arc::new(ksync::Mutex::new(aspace)),
+        fs_context::copy_init_fs_struct(),
+        ksignal::api::SignalActions::default(),
+        kcred::initial_cred(),
+    )?;
+    let task = ktask::TaskInner::new_user(
+        ktask::PreparedTaskEntry::new_nowait(|| {}).expect("test entry preparation"),
+        alloc::string::String::from("test-zombie"),
+        task_number,
+        thread,
+    );
+    let task = publish_user_task(task)?.activate();
+    let last = process.exit_thread(&task, 0, true);
+    process.exit_with_publication(ProcessExitPublication::WaitableZombie);
+    assert!(
+        last,
+        "the synthetic single thread must remove the last task"
+    );
+    Ok(process)
 }
 
 /// Builds a user thread bound to a freshly initialized process runtime.

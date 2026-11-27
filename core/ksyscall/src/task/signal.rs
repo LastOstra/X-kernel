@@ -145,41 +145,23 @@ pub(crate) fn sys_kill(pid: i32, signo: u32) -> KResult<isize> {
     debug!("sys_kill: pid = {pid}, signo = {signo}");
     let sig = make_siginfo(signo, SI_USER as _)?;
 
+    let signo = sig.as_ref().map(SignalInfo::signo);
     match pid {
         1.. => {
             let pid = translate_caller_pid(pid as _)?;
+            kprocess::process_signals::check_process_signal(pid, signo)?;
             kprocess::process_signals::send_to_process(pid, sig)?
         }
         0 => {
             let pgid = kprocess::current_user_thread().process().group().pgid();
-            kprocess::process_signals::send_to_process_group(pgid, sig)?;
+            kprocess::process_signals::send_to_process_group_checked(pgid, sig)?;
         }
         -1 => {
-            let current_pid = kprocess::current_user_thread().pid();
-            let mut first_error = None;
-            let targets = kprocess::process_signals::broadcast_process_targets(current_pid);
-
-            for proc in &targets {
-                if let Err(err) =
-                    kprocess::process_signals::send_to_process(proc.pid(), sig.clone())
-                {
-                    debug!("sys_kill(-1) failed for pid {}: {err:?}", proc.pid());
-                    if err != KError::OperationNotPermitted && first_error.is_none() {
-                        first_error = Some(err);
-                    }
-                }
-            }
-
-            if targets.is_empty() {
-                return Err(KError::NoSuchProcess);
-            }
-            if let Some(err) = first_error {
-                return Err(err);
-            }
+            kprocess::process_signals::send_to_all_processes_checked(sig)?;
         }
         ..-1 => {
             let pgid = pid.checked_neg().ok_or(KError::InvalidInput)? as Pid;
-            kprocess::process_signals::send_to_process_group(pgid, sig)?;
+            kprocess::process_signals::send_to_process_group_checked(pgid, sig)?;
         }
     }
     Ok(0)
@@ -190,6 +172,8 @@ pub(crate) fn sys_kill(pid: i32, signo: u32) -> KResult<isize> {
 /// See <https://man7.org/linux/man-pages/man2/tkill.2.html>.
 pub(crate) fn sys_tkill(tid: Pid, signo: u32) -> KResult<isize> {
     let sig = make_siginfo(signo, SI_TKILL)?;
+    let signo = sig.as_ref().map(SignalInfo::signo);
+    kprocess::process_signals::check_thread_signal(None, tid, signo)?;
     kprocess::process_signals::send_to_thread(None, tid, sig)?;
     Ok(0)
 }
@@ -200,6 +184,8 @@ pub(crate) fn sys_tkill(tid: Pid, signo: u32) -> KResult<isize> {
 pub(crate) fn sys_tgkill(tgid: Pid, tid: Pid, signo: u32) -> KResult<isize> {
     let sig = make_siginfo(signo, SI_TKILL)?;
     let tgid = translate_caller_pid(tgid)?;
+    let signo = sig.as_ref().map(SignalInfo::signo);
+    kprocess::process_signals::check_thread_signal(Some(tgid), tid, signo)?;
     kprocess::process_signals::send_to_thread(Some(tgid), tid, sig)?;
     Ok(0)
 }
@@ -237,6 +223,8 @@ pub(crate) fn sys_rt_sigqueueinfo(
 ) -> KResult<isize> {
     let tgid = translate_caller_pid(tgid)?;
     let sig = make_queue_signal_info(tgid, signo, sig)?;
+    let signo = sig.as_ref().map(SignalInfo::signo);
+    kprocess::process_signals::check_process_signal(tgid, signo)?;
     kprocess::process_signals::send_to_process(tgid, sig)?;
     Ok(0)
 }
@@ -252,6 +240,8 @@ pub(crate) fn sys_rt_tgsigqueueinfo(
 ) -> KResult<isize> {
     let tgid = translate_caller_pid(tgid)?;
     let sig = make_queue_signal_info(tgid, signo, sig)?;
+    let signo = sig.as_ref().map(SignalInfo::signo);
+    kprocess::process_signals::check_thread_signal(Some(tgid), tid, signo)?;
     kprocess::process_signals::send_to_thread(Some(tgid), tid, sig)?;
     Ok(0)
 }

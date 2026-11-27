@@ -722,6 +722,43 @@ impl Thread {
     }
 
     pub(super) fn commit_cred(&self, new: Cred) {
+        self.commit_cred_with_dumpable(new, None);
+    }
+
+    /// Commits `new` and publishes the resulting dumpable state first.
+    ///
+    /// `final_dumpable` overrides the dumpable result (`exec` supplies the
+    /// post-image state). Without it, a transition that changes an effective or
+    /// filesystem ID, switches the user namespace, or widens the permitted set
+    /// resets dumpability to the `fs.suid_dumpable` default (0), matching Linux
+    /// `commit_creds()`.
+    ///
+    /// The dumpable store happens before the new credential becomes visible:
+    /// readers snapshot the credential and then read dumpable, so the only
+    /// mixed state a concurrent observer can see is "old identity + new
+    /// (stricter) dumpable", never "new identity + stale dumpable=1".
+    pub(super) fn commit_cred_with_dumpable(&self, new: Cred, final_dumpable: Option<i32>) {
+        let dumpable = final_dumpable.or_else(|| {
+            let real_cred = self.real_cred.read();
+            let old = &*real_cred;
+            let reset = old.euid() != new.euid()
+                || old.egid() != new.egid()
+                || old.fsuid() != new.fsuid()
+                || old.fsgid() != new.fsgid()
+                || !new
+                    .capabilities()
+                    .permitted()
+                    .is_subset_of(old.capabilities().permitted())
+                || !Arc::ptr_eq(old.user_ns_arc(), new.user_ns_arc());
+            reset.then_some(crate::DUMPABLE_DISABLED)
+        });
+        // Take the process runtime outside the credential locks: the runtime
+        // upgrade may contend with exit paths that read credentials.
+        if let Some(value) = dumpable {
+            let _ = self.process.set_dumpable(value);
+        }
+        #[cfg(unittest)]
+        super::commit_probe::run(&self.process);
         let mut real_cred = self.real_cred.write();
         let mut cred = self.cred.write();
         assert!(

@@ -180,6 +180,22 @@ impl PidFd {
         }
     }
 
+    /// Checks Linux `ptrace_may_access(PTRACE_MODE_ATTACH_REALCREDS)` for
+    /// `pidfd_getfd(2)`: same-thread-group callers pass, otherwise the caller
+    /// needs matching real IDs and a capability superset (or `CAP_SYS_PTRACE`).
+    ///
+    /// # Errors
+    ///
+    /// Returns `NoSuchProcess` once the target is gone and
+    /// `OperationNotPermitted` when the ptrace access check denies the caller.
+    pub fn check_getfd_access(&self) -> KResult<()> {
+        let caller = crate::current_user_thread();
+        let target_process = self.live_process()?;
+        let task = lookup::task(target_process.pid())?;
+        let target = task.try_as_thread().ok_or(KError::OperationNotPermitted)?;
+        crate::ptrace::check_attach_real_creds_access(&caller, target)
+    }
+
     /// Gets a descriptor from the referenced thread-group leader's files.
     ///
     /// The leader's own binding is used because threads may hold different

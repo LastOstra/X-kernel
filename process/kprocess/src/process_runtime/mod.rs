@@ -391,6 +391,16 @@ impl ProcessRuntime {
         self.posix_state.set_oom_score_adj(value);
     }
 
+    /// Returns the process dumpable flag.
+    pub(crate) fn dumpable(&self) -> i32 {
+        self.posix_state.dumpable()
+    }
+
+    /// Sets the process dumpable flag.
+    pub(crate) fn set_dumpable(&self, value: i32) {
+        self.posix_state.set_dumpable(value);
+    }
+
     /// Updates the executable metadata snapshot after a successful exec.
     pub(crate) fn set_exec_metadata(
         &self,
@@ -821,6 +831,7 @@ fn finish_fork_runtime(
         fs_namespaces.nsproxy,
     )?;
     process_runtime.set_oom_score_adj(parent.oom_score_adj());
+    process_runtime.set_dumpable(parent.dumpable());
     process_runtime.set_heap_top(parent.heap_top());
     // Inherit the opened backing executable so `/proc/<pid>/exe` resolves in
     // forked children — runc/crun create their init via `fork` +

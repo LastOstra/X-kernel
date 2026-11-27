@@ -22,3 +22,5 @@ pub use current::{
 };
 pub use seccomp::SeccompContext;
 pub use task_ext::AsThread;
+
+unittest::path_mod_test!(pub(crate) mod commit_probe, "../../ut-tests/commit_probe.rs");

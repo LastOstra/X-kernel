@@ -585,17 +585,48 @@ impl Process {
             .map(|runtime| runtime.signal_manager().clone())
     }
 
-    /// Returns a stable objective credential snapshot for one published thread.
+    /// Returns the process dumpable flag (`PR_GET_DUMPABLE`).
     ///
     /// # Errors
     ///
-    /// Returns `KError::NoSuchProcess` when the process has no published thread
-    /// from which to take an objective credential snapshot.
+    /// Returns `KError::NoSuchProcess` when the process runtime is gone; a
+    /// caller that needs `ptrace`-style access must treat that as non-dumpable.
+    pub fn dumpable(&self) -> KResult<i32> {
+        Ok(self.runtime()?.dumpable())
+    }
+
+    /// Sets the process dumpable flag (`PR_SET_DUMPABLE`).
+    ///
+    /// # Errors
+    ///
+    /// Returns `KError::NoSuchProcess` when the process runtime is gone.
+    pub fn set_dumpable(&self, value: i32) -> KResult<()> {
+        self.runtime()?.set_dumpable(value);
+        Ok(())
+    }
+
+    /// Returns a stable objective credential snapshot of the thread group.
+    ///
+    /// The retained leader credential is preferred, so a process whose leader
+    /// has exited but whose membership is not yet reaped still has an
+    /// authorization identity. Otherwise the snapshot comes from one published
+    /// thread.
+    ///
+    /// # Errors
+    ///
+    /// Returns `KError::NoSuchProcess` when neither a retained leader
+    /// credential nor a published thread is available.
     pub fn credentials_snapshot(&self) -> KResult<Arc<Cred>> {
-        self.thread_tasks()
-            .into_iter()
-            .next()
-            .map(|task| task.as_thread().real_cred())
+        // Prefer the retained zombie-leader credential: Linux resolves the
+        // thread-group ID through the leader even after sibling threads have
+        // replaced it in live-task lookup. Otherwise use a published thread.
+        self.exited_leader_cred()
+            .or_else(|| {
+                self.thread_tasks()
+                    .into_iter()
+                    .next()
+                    .map(|task| task.as_thread().real_cred())
+            })
             .ok_or(KError::NoSuchProcess)
     }
 

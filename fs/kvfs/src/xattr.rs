@@ -30,6 +30,14 @@ const USER_PREFIX: &[u8] = b"user.";
 const TRUSTED_PREFIX: &[u8] = b"trusted.";
 const SECURITY_PREFIX: &[u8] = b"security.";
 const SYSTEM_PREFIX: &[u8] = b"system.";
+const POSIX_ACL_ACCESS: &[u8] = b"system.posix_acl_access";
+const POSIX_ACL_DEFAULT: &[u8] = b"system.posix_acl_default";
+
+/// POSIX ACL attributes are rejected until KVFS parses, enforces and applies
+/// the ACL mask; a stored-but-ignored ACL would silently misrepresent access.
+fn is_posix_acl_name(name: &[u8]) -> bool {
+    name == POSIX_ACL_ACCESS || name == POSIX_ACL_DEFAULT
+}
 
 bitflags::bitflags! {
     /// Creation policy for an extended-attribute update.
@@ -114,6 +122,16 @@ impl<'a> XattrNameRef<'a> {
     fn is_trusted(self) -> bool {
         self.starts_with(TRUSTED_PREFIX)
     }
+
+    fn is_posix_acl(self) -> bool {
+        self.equals(POSIX_ACL_ACCESS) || self.equals(POSIX_ACL_DEFAULT)
+    }
+
+    fn equals(self, name: &[u8]) -> bool {
+        self.encoded_len() == name.len()
+            && name.starts_with(self.first)
+            && &name[self.first.len()..] == self.second
+    }
 }
 
 /// Receives borrowed complete xattr names from an inode implementation.
@@ -133,7 +151,7 @@ struct CredentialFilteringSink<'a> {
 
 impl XattrNameSink for CredentialFilteringSink<'_> {
     fn emit(&mut self, name: XattrNameRef<'_>) -> VfsResult<()> {
-        if !self.can_read_trusted && name.is_trusted() {
+        if name.is_posix_acl() || (!self.can_read_trusted && name.is_trusted()) {
             return Ok(());
         }
         self.inner.emit(name)
@@ -178,6 +196,10 @@ fn check_xattr_permission(
 
     let name = name.as_bytes();
 
+    if is_posix_acl_name(name) {
+        return Err(VfsError::OperationNotSupported);
+    }
+
     // Linux delegates security.* authorization to LSM hooks. Until KVFS has
     // that hook boundary, require `CAP_SYS_ADMIN` for mutations instead of
     // letting a caller without that authority forge security data. The
@@ -201,8 +223,9 @@ fn check_xattr_permission(
         };
     }
 
-    // Linux leaves system.* authorization to the filesystem and ACL layers
-    // instead of applying generic inode DAC here.
+    // Linux leaves the remaining system.* authorization to the filesystem
+    // instead of applying generic inode DAC here. POSIX ACL names were
+    // rejected above because this VFS does not enforce or mask them yet.
     if name.starts_with(SYSTEM_PREFIX) {
         return Ok(());
     }

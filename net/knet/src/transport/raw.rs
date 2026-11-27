@@ -4,7 +4,7 @@
 
 //! Raw IP socket implementation for ICMP-style traffic.
 
-use alloc::vec;
+use alloc::{sync::Arc, vec};
 use core::{
     net::{Ipv4Addr, Ipv6Addr, SocketAddr},
     sync::atomic::{AtomicBool, Ordering},
@@ -46,6 +46,9 @@ pub(crate) fn new_raw_socket(
 /// A raw IP socket used for ICMP and ICMPv6 traffic.
 pub struct RawSocket {
     handle: SocketHandle,
+    /// Network namespace captured when the socket was created; low-port bind
+    /// authorization is evaluated against its owner.
+    net_ns: Option<Arc<kns::NetNamespace>>,
     ip_version: IpVersion,
     /// The IP protocol the socket was created for, reported by `SO_PROTOCOL`
     /// the way Linux keeps it in `sk_protocol`.
@@ -59,11 +62,34 @@ pub struct RawSocket {
 }
 
 impl RawSocket {
+    /// Returns the network namespace recorded at creation.
+    pub fn net_ns(&self) -> Option<&Arc<kns::NetNamespace>> {
+        self.net_ns.as_ref()
+    }
+
     pub fn new(ip_version: IpVersion, ip_protocol: IpProtocol) -> Self {
+        Self::new_with_net_ns(ip_version, ip_protocol, None)
+    }
+
+    /// Creates a raw socket fixed to `net_ns`.
+    pub fn new_in(
+        ip_version: IpVersion,
+        ip_protocol: IpProtocol,
+        net_ns: Arc<kns::NetNamespace>,
+    ) -> Self {
+        Self::new_with_net_ns(ip_version, ip_protocol, Some(net_ns))
+    }
+
+    fn new_with_net_ns(
+        ip_version: IpVersion,
+        ip_protocol: IpProtocol,
+        net_ns: Option<Arc<kns::NetNamespace>>,
+    ) -> Self {
         let handle = SOCKET_SET.add(new_raw_socket(ip_version, ip_protocol));
         let general = GeneralOptions::new();
         Self {
             handle,
+            net_ns,
             ip_version,
             ip_protocol: ip_protocol.into(),
             local_addr: RwLock::new(None),

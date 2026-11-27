@@ -6,7 +6,7 @@
 
 use alloc::sync::Arc;
 
-use kcred::{Cred, PtraceAccessMode};
+use kcred::{CAP_SYS_PTRACE, Cred, PtraceAccessMode};
 use kerrno::{KError, KResult};
 
 use crate::Thread;
@@ -29,9 +29,7 @@ pub fn check_read_real_creds_access(caller: &Thread, target: &Thread) -> KResult
         return Ok(());
     }
 
-    let caller_cred = caller.real_cred();
-    let target_cred = target.real_cred();
-    check_cross_process_read_access(&caller_cred, &target_cred, PtraceAccessMode::RealCreds)
+    check_cross_process_access(caller, target, PtraceAccessMode::RealCreds)
 }
 
 /// `PTRACE_MODE_READ_FSCREDS` semantics -- what Linux's `/proc/<pid>/fdinfo`
@@ -51,11 +49,54 @@ pub fn check_read_fs_creds_access(caller: &Thread, target: &Thread) -> KResult<(
         return Ok(());
     }
 
-    let caller_cred = caller.real_cred();
-    let target_cred = target.real_cred();
-    check_cross_process_read_access(&caller_cred, &target_cred, PtraceAccessMode::FsCreds)
+    check_cross_process_access(caller, target, PtraceAccessMode::FsCreds)
 }
 
+/// Checks Linux `PTRACE_MODE_ATTACH_REALCREDS` semantics for attaching to
+/// another process, as `pidfd_getfd(2)` requires.
+///
+/// In addition to the identity and capability check, a target that is not
+/// dumpable (`PR_SET_DUMPABLE, 0`, a secure exec, or a credential transition)
+/// requires `CAP_SYS_PTRACE` in its user namespace, as in Linux
+/// `ptrace_may_access()`.
+///
+/// # Errors
+///
+/// Returns [`KError::OperationNotPermitted`] when neither the identity and
+/// capability check nor the privileged override permits access.
+pub fn check_attach_real_creds_access(caller: &Thread, target: &Thread) -> KResult<()> {
+    if Arc::ptr_eq(caller.process(), target.process()) {
+        return Ok(());
+    }
+
+    check_cross_process_access(caller, target, PtraceAccessMode::Attach)
+}
+
+/// Applies the cross-thread-group access protocol shared by every ptrace mode.
+///
+/// Linux `ptrace_may_access()` tests dumpability before the identity and
+/// capability subset rules, so a non-dumpable target is only reachable with
+/// `CAP_SYS_PTRACE` over its user namespace.
+fn check_cross_process_access(
+    caller: &Thread,
+    target: &Thread,
+    mode: PtraceAccessMode,
+) -> KResult<()> {
+    let caller_cred = caller.real_cred();
+    let target_cred = target.real_cred();
+    if target
+        .process()
+        .dumpable()
+        .unwrap_or(crate::DUMPABLE_DISABLED)
+        != crate::DUMPABLE_USER
+        && !caller_cred.has_cap_in(target_cred.user_ns(), CAP_SYS_PTRACE)
+    {
+        return Err(KError::OperationNotPermitted);
+    }
+    check_cross_process_read_access(&caller_cred, &target_cred, mode)
+}
+
+/// Identity and capability-subset layer of the access protocol.
 fn check_cross_process_read_access(
     caller: &Cred,
     target: &Cred,

@@ -42,6 +42,22 @@ impl CurrentThread {
     pub fn commit_creds(&self, cred: Cred) {
         self.commit_cred(cred);
     }
+
+    /// Commits exec credentials and publishes the final image dumpable state
+    /// before the new identity becomes visible.
+    ///
+    /// `secure_exec` selects Linux `setup_new_exec()`'s non-dumpable result for
+    /// set-ID/file-capability execs; every other exec restores
+    /// `SUID_DUMP_USER`. Publishing dumpable first keeps a concurrent
+    /// ptrace-style observer from pairing the new identity with a stale value.
+    pub fn commit_exec_creds(&self, cred: Cred, secure_exec: bool) {
+        let dumpable = if secure_exec {
+            crate::DUMPABLE_DISABLED
+        } else {
+            crate::DUMPABLE_USER
+        };
+        self.commit_cred_with_dumpable(cred, Some(dumpable));
+    }
 }
 
 /// Returns a handle to the current task for user-thread access.

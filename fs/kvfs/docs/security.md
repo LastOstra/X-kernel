@@ -628,8 +628,10 @@ Locks constrain only cooperating callers; file reads and writes without an advis
   which must be filled in by subsequent backend sync implementations and persistence verification.
 
 - Effective process capabilities now cover file permissions, sticky directories,
-  xattr, chown/chmod, and related checks; LSM, POSIX ACL, user-namespace ID
-  mapping and idmapped mounts are not supported. KVFS stores and validates the
+  xattr, chown/chmod, and related checks; LSM, POSIX ACL and idmapped mounts are
+  not supported. User-namespace identity is handled by `kcred`: credentials and
+  on-disk metadata use initial-namespace IDs, while namespace-local values exist
+  only at the syscall and `/proc` presentation boundaries. KVFS stores and validates the
   `security.capability` attribute but does not interpret it: `execve(2)` decodes
   it through `kcred`. Ambient
   capabilities are not a separate filesystem input; they affect a check only
@@ -637,7 +639,10 @@ Locks constrain only cooperating callers; file reads and writes without an advis
   effective `CAP_SYS_ADMIN`, except `security.capability` mutation, which
   requires effective `CAP_SETFCAP` and a value that decodes as a supported
   revision; user xattr modification in a sticky directory
-  requires directory ownership or effective `CAP_FOWNER`. Content writes strip
+  requires directory ownership or effective `CAP_FOWNER`. The POSIX ACL names
+  `system.posix_acl_access` and `system.posix_acl_default` are rejected with
+  `OperationNotSupported` and hidden from listings until this VFS parses,
+  masks and enforces ACLs. Content writes strip
   set-UID always and set-GID when group-execute marks it as a privilege or the
   writer is outside the file's group, unless the writer holds effective
   `CAP_FSETID`, and drop `security.capability`; chown drops it before

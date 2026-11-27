@@ -361,15 +361,21 @@ publication is handled separately by ownership and `Once`.
 Capability sets, including ambient, exist. The `security.capability` wire format
 and its validation live in `file_caps`; `execve(2)` reads that attribute, the
 executable's set-ID bits and the mount's `nosuid` flag before the transition and
-passes the result as `ExecSecurity`. There are still no LSM hooks, user-ID
-mappings or idmapped mount rules in this crate, so a version 3 file capability
-owned by a foreign namespace is rejected, and set-ID elevation is
-namespace-blind because `UserNamespace` is not stored in `Cred`: capability
-authority remains global rather than namespace-scoped. `PR_SET_NO_NEW_PRIVS`
+passes the result as `ExecSecurity`. There are no LSM hooks or idmapped-mount rules in this
+crate, so a version 3 file capability owned by a foreign namespace is
+rejected. `Cred` records its `UserNamespace`, and every UID/GID field stores
+initial-namespace IDs: namespace-local values exist only at the syscall and
+`/proc` interfaces, which convert with `Kuid::from_inside` / `to_inside`.
+Capability authority is therefore namespace-scoped through `has_cap_in` while
+identity comparisons use the stored initial IDs directly. `PR_SET_NO_NEW_PRIVS`
 gates seccomp install and subjects exec identity changes and capability
 reconstruction to the downgrade path; the loader still samples file
-capabilities under it, because Linux applies them and relies on the clamp. `PR_SET_DUMPABLE` is still a stub, so a
-privileged exec does not lower dumpability.
+capabilities under it, because Linux applies them and relies on the clamp.
+Dumpability is tracked per process by `kprocess`: `PR_SET_DUMPABLE` records the
+flag, a credential change that alters an effective/filesystem ID or widens the
+permitted set clears it, and `execve(2)` restores `SUID_DUMP_USER` except for a
+secure exec. `ptrace`-style access checks require `CAP_SYS_PTRACE` over the
+target's user namespace when the target is not dumpable.
 Supplementary-group bounds and syscall sentinel decoding belong to `ksyscall`.
 Allocations are infallible API calls and are not mapped to a recoverable
 `NoMemory` result. ID exhaustion is unchecked.

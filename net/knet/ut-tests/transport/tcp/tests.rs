@@ -20,6 +20,21 @@ const PORT_START: u16 = 0xc000;
 const PORT_END: u16 = 0xffff;
 
 #[def_test]
+fn socket_records_its_creation_network_namespace() {
+    use alloc::sync::Arc;
+
+    let ns = Arc::new(kns::NetNamespace::new());
+    let socket = TcpSocket::new_in(ns.clone());
+    assert!(Arc::ptr_eq(
+        socket.net_ns().expect("creation namespace recorded"),
+        &ns
+    ));
+    // Sockets built without a current user process keep the legacy global
+    // behaviour and record no namespace.
+    assert!(TcpSocket::new().net_ns().is_none());
+}
+
+#[def_test]
 fn tcp_info_reports_unsupported_instead_of_an_empty_snapshot() {
     let socket = TcpSocket::new();
     assert_eq!(

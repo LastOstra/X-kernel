@@ -45,6 +45,9 @@ struct RecvErrorMsg<'a> {
 /// A UDP socket that provides POSIX-like APIs.
 pub struct UdpSocket {
     pub(super) pcb: Arc<UdpPcb>,
+    /// Network namespace captured when the socket was created; low-port bind
+    /// authorization is evaluated against its owner.
+    net_ns: Option<Arc<kns::NetNamespace>>,
 }
 
 impl UdpSocket {
@@ -56,11 +59,26 @@ impl UdpSocket {
                   default value"
     )]
     pub fn new() -> Self {
+        Self::new_with_net_ns(None)
+    }
+
+    /// Creates a UDP socket fixed to `net_ns`.
+    pub fn new_in(net_ns: Arc<kns::NetNamespace>) -> Self {
+        Self::new_with_net_ns(Some(net_ns))
+    }
+
+    fn new_with_net_ns(net_ns: Option<Arc<kns::NetNamespace>>) -> Self {
         registry::init_udp_registry();
         let state = UdpSocketState::new();
         Self {
             pcb: UdpPcb::new(state),
+            net_ns,
         }
+    }
+
+    /// Returns the network namespace recorded at creation.
+    pub fn net_ns(&self) -> Option<&Arc<kns::NetNamespace>> {
+        self.net_ns.as_ref()
     }
 
     pub(super) fn state(&self) -> &Arc<UdpSocketState> {

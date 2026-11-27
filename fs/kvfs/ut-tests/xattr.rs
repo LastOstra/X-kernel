@@ -2,7 +2,7 @@
 // Copyright 2025 KylinSoft Co., Ltd. <https://www.kylinos.cn/>
 // See LICENSES for license details.
 
-use alloc::{sync::Arc, vec};
+use alloc::{sync::Arc, vec, vec::Vec};
 
 use kcred::Cred;
 use kerrno::LinuxError;
@@ -10,8 +10,8 @@ use unittest::{assert, assert_eq, def_test};
 
 use super::{XattrAccess, XattrName, XattrNameRef, check_xattr_permission};
 use crate::{
-    FileOperations, InodeOperations, NodeFlags, NodePermission, NodeType, Umode, VfsInode,
-    VfsInodeInit,
+    FileOperations, InodeOperations, NodeFlags, NodePermission, NodeType, Umode, VfsError,
+    VfsInode, VfsInodeInit, XattrNameSink,
 };
 
 struct TestOps;
@@ -297,4 +297,68 @@ fn immutable_and_append_only_inodes_reject_all_xattr_mutations() {
             Ok(())
         );
     }
+}
+
+#[derive(Default)]
+struct CollectSink {
+    names: Vec<Vec<u8>>,
+}
+
+impl XattrNameSink for CollectSink {
+    fn emit(&mut self, name: XattrNameRef<'_>) -> crate::VfsResult<()> {
+        let mut bytes = Vec::new();
+        name.append_to(&mut bytes);
+        self.names.push(bytes);
+        Ok(())
+    }
+}
+
+#[def_test]
+fn posix_acl_attributes_are_rejected_until_supported() {
+    let inode = inode(NodeType::RegularFile, 0o644, 1000);
+    let cred = Cred::root();
+    let access = XattrName::new(b"system.posix_acl_access".to_vec()).unwrap();
+    let default = XattrName::new(b"system.posix_acl_default".to_vec()).unwrap();
+    let other_system = XattrName::new(b"system.other".to_vec()).unwrap();
+
+    for name in [&access, &default] {
+        assert_eq!(
+            check_xattr_permission(&inode, name, XattrAccess::Read, &cred),
+            Err(VfsError::OperationNotSupported)
+        );
+        assert_eq!(
+            check_xattr_permission(&inode, name, XattrAccess::Write, &cred),
+            Err(VfsError::OperationNotSupported)
+        );
+    }
+    // Other system.* names keep the Linux "delegate to the filesystem" rule.
+    assert_eq!(
+        check_xattr_permission(&inode, &other_system, XattrAccess::Write, &cred),
+        Ok(())
+    );
+}
+
+#[def_test]
+fn acl_names_are_hidden_from_xattr_listing() {
+    let mut collected = CollectSink::default();
+    {
+        let mut filter = super::CredentialFilteringSink {
+            inner: &mut collected,
+            can_read_trusted: true,
+        };
+        for name in [
+            b"user.test".as_slice(),
+            b"system.posix_acl_access",
+            b"system.posix_acl_default",
+            b"trusted.test",
+        ] {
+            filter
+                .emit(XattrNameRef::new(name).unwrap())
+                .expect("sink accepts names");
+        }
+    }
+    assert_eq!(
+        collected.names,
+        alloc::vec![b"user.test".to_vec(), b"trusted.test".to_vec()]
+    );
 }

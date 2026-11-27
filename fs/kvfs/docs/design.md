@@ -967,8 +967,11 @@ directory ownership or effective `CAP_FOWNER`. `trusted.*` is visible only to
 callers holding effective `CAP_SYS_ADMIN`. Reads of `security.*` retain the
 Linux VFS LSM delegation model, but until concrete LSM hooks are connected,
 set/remove require effective `CAP_SYS_ADMIN`, which approximately prevents
-unprivileged callers from forging security attributes; `system.*` remains
-delegated to the filesystem or ACL layer. Before any namespace branch, the
+unprivileged callers from forging security attributes; the remaining
+`system.*` names stay delegated to the filesystem. `system.posix_acl_access`
+and `system.posix_acl_default` are rejected with `OperationNotSupported` and
+hidden from listings because this VFS does not parse, mask or enforce ACLs yet;
+a stored-but-ignored ACL would misrepresent access. Before any namespace branch, the
 common write check rejects set/remove on inodes carrying
 `NodeFlags::IMMUTABLE` or `NodeFlags::APPEND_ONLY` with `EPERM`; reads are
 unaffected. Set/remove call the backend under the inode data lock, and each

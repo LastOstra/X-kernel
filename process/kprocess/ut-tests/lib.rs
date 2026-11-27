@@ -4,7 +4,7 @@
 
 use alloc::{format, string::String, sync::Arc, vec, vec::Vec};
 use core::{
-    sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering},
+    sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicU64, AtomicUsize, Ordering},
     task::{Context, RawWaker, RawWakerVTable, Waker},
 };
 
@@ -3530,6 +3530,7 @@ fn test_exited_leader_membership_survives_sibling_exit_until_reap() {
     let sibling = publish_test_thread(&process, sibling_number.root_nr());
     assert_eq!(procfs::thread_group_member_count(&process), 2);
 
+    let leader_cred = leader.as_thread().real_cred();
     assert!(!process.exit_thread(&leader, 0, true));
     assert_eq!(scheduler::process_task_count(&process), 1);
     assert_eq!(procfs::thread_group_member_count(&process), 2);
@@ -3538,14 +3539,629 @@ fn test_exited_leader_membership_survives_sibling_exit_until_reap() {
             .task(leader.as_thread().tid())
             .is_err()
     );
+    // The retained leader credential is the authorization basis even though
+    // the leader task no longer resolves.
+    let snapshot = process.credentials_snapshot().unwrap();
+    assert!(Arc::ptr_eq(&snapshot, &leader_cred));
+    assert!(
+        crate::process_signals::check_process_ref_signal(&process, None).is_ok(),
+        "signal 0 must still authorize through the retained leader credential"
+    );
 
     assert!(process.exit_thread(&sibling, 0, true));
     assert_eq!(scheduler::process_task_count(&process), 0);
     assert_eq!(procfs::thread_group_member_count(&process), 1);
     process.exit_with_publication(ProcessExitPublication::WaitableZombie);
     assert_eq!(procfs::thread_group_member_count(&process), 1);
+    // A zombie with no published task keeps the leader credential until reap.
+    let snapshot = process.credentials_snapshot().unwrap();
+    assert!(Arc::ptr_eq(&snapshot, &leader_cred));
     assert!(wait_reap::reap_zombie_process(&process));
     assert_eq!(procfs::thread_group_member_count(&process), 0);
+    assert!(process.credentials_snapshot().is_err());
+}
+
+#[def_test(user, serial)]
+fn test_process_signal_permission_compares_initial_ids() {
+    use kcred::{IdMapExtent, UserNamespace, initial_user_namespace};
+
+    // Two sibling namespaces with the same map, owned by a third identity so
+    // the sender's initial UID 1000 is not the owner of either.
+    let mapped_sibling = || {
+        let ns = UserNamespace::new_child(&initial_user_namespace(), 2000, 2000, false).unwrap();
+        ns.write_uid_map(
+            &Cred::root(),
+            &Cred::root(),
+            vec![IdMapExtent::new(0, 1000, 1).unwrap()],
+        )
+        .unwrap();
+        ns.write_gid_map(
+            &Cred::root(),
+            &Cred::root(),
+            vec![IdMapExtent::new(0, 1000, 1).unwrap()],
+        )
+        .unwrap();
+        ns
+    };
+    let capability_less = |ns| {
+        let mut cred = Cred::new(1000, 1000).with_user_namespace(ns);
+        cred.set_capabilities(CapSets::new(
+            kcred::CapSet::EMPTY,
+            kcred::CapSet::EMPTY,
+            kcred::CapSet::EMPTY,
+        ))
+        .unwrap();
+        cred
+    };
+
+    let (process, prepared) = build_prepared_test_user_task();
+    // Keep the publication guard alive: dropping `PublishedUserTask` rolls the
+    // TID registration back and hides the task from `thread_tasks()`.
+    let published = prepare_user_task(prepared).publish().unwrap();
+    let leader = published.task().clone();
+
+    // A sender with initial UID 1000 and no CAP_KILL.
+    let original = crate::current_cred();
+    crate::current_user_thread().commit_creds(Cred::new(1000, 1000));
+
+    // The target keeps initial UID 1000 inside a sibling namespace that
+    // displays it as local 0; the initial identities are equal.
+    leader
+        .as_thread()
+        .replace_cred_for_test(capability_less(mapped_sibling()));
+    assert!(
+        process_signals::check_process_ref_signal(&process, None).is_ok(),
+        "the same initial identity in a sibling namespace must authorize"
+    );
+
+    // Initial 2000 also displays as local 0 under the same map, but it is a
+    // different kernel identity and must not be authorized.
+    let mut stranger = Cred::new(2000, 2000).with_user_namespace(mapped_sibling());
+    stranger
+        .set_capabilities(CapSets::new(
+            kcred::CapSet::EMPTY,
+            kcred::CapSet::EMPTY,
+            kcred::CapSet::EMPTY,
+        ))
+        .unwrap();
+    leader.as_thread().replace_cred_for_test(stranger);
+    assert!(process_signals::check_process_ref_signal(&process, None).is_err());
+
+    crate::current_user_thread().commit_creds((*original).clone());
+}
+
+/// Creates a published fixture that leads its own session and process group.
+fn publish_group_leader(pid: crate::Pid) -> (Arc<Process>, ktask::KtaskRef, Arc<crate::ProcessGroup>) {
+    let process = ensure_init().fork(pid);
+    let task = publish_test_thread(&process, pid);
+    process_publication().publish_process_identity(&process);
+    let (_session, group) = process
+        .create_session()
+        .expect("fixture must create its own session");
+    (process, task, group)
+}
+
+fn usr1() -> Option<ksignal::SignalInfo> {
+    Some(ksignal::SignalInfo::new_kernel(Signo::SIGUSR1))
+}
+
+#[def_test(user, serial)]
+fn test_checked_group_signal_discards_authorized_zombie() {
+    let (zombie, zombie_task, group) = publish_group_leader(1_240);
+    let publication = process_publication();
+
+    assert!(zombie.exit_thread(&zombie_task, 0, true));
+    zombie.exit_with_publication(ProcessExitPublication::WaitableZombie);
+    drop(zombie_task);
+    assert!(zombie.is_waitable_zombie());
+    assert!(
+        zombie.signal_manager().is_err(),
+        "the last thread's exit must release the process runtime"
+    );
+
+    // A published, authorized zombie is a valid group target: Linux discards
+    // the signal and reports success for both signal 0 and a real signal.
+    assert!(process_signals::send_to_process_group_checked(group.pgid(), usr1()).is_ok());
+    assert!(process_signals::send_to_process_group_checked(group.pgid(), None).is_ok());
+
+    assert!(wait_reap::reap_zombie_process(&zombie));
+    let _ = publication.unpublish_process_if_matches(&zombie);
+    publication.cleanup();
+    assert!(
+        process_signals::send_to_process_group_checked(group.pgid(), usr1()).is_err(),
+        "a reaped process must stop resolving"
+    );
+}
+
+#[def_test(user, serial)]
+fn test_checked_group_signal_reaches_live_member_beside_zombie() {
+    let (zombie, zombie_task, group) = publish_group_leader(1_241);
+    let member = zombie.fork(1_242);
+    let member_task = publish_test_thread(&member, 1_242);
+    let publication = process_publication();
+    publication.publish_process_identity(&member);
+    assert_eq!(member.group().pgid(), group.pgid());
+
+    assert!(zombie.exit_thread(&zombie_task, 0, true));
+    zombie.exit_with_publication(ProcessExitPublication::WaitableZombie);
+    drop(zombie_task);
+    assert!(zombie.is_waitable_zombie());
+
+    assert!(process_signals::send_to_process_group_checked(group.pgid(), usr1()).is_ok());
+    let manager = member.signal_manager().expect("live member keeps its runtime");
+    assert!(
+        manager.pending().has(Signo::SIGUSR1)
+            || member_task
+                .as_thread()
+                .signal_manager()
+                .pending()
+                .has(Signo::SIGUSR1),
+        "the live member must receive the signal beside the discarded zombie copy"
+    );
+
+    assert!(wait_reap::reap_zombie_process(&zombie));
+    let _ = publication.unpublish_process_if_matches(&zombie);
+    assert!(
+        process_signals::send_to_process_group_checked(group.pgid(), usr1()).is_ok(),
+        "reaping the zombie must not disturb the surviving member"
+    );
+
+    assert!(member.exit_thread(&member_task, 0, true));
+    member.exit_with_publication(ProcessExitPublication::WaitableZombie);
+    assert!(wait_reap::reap_zombie_process(&member));
+    let _ = publication.unpublish_process_if_matches(&member);
+    publication.cleanup();
+}
+
+#[def_test(user, serial)]
+fn test_checked_group_signal_counts_authorized_zombie_as_permitted() {
+    let (zombie, zombie_task, group) = publish_group_leader(1_243);
+    let member = zombie.fork(1_244);
+    let member_task = publish_test_thread(&member, 1_244);
+    let publication = process_publication();
+    publication.publish_process_identity(&member);
+
+    // Authorize the zombie (UID 1000) and deny the live member (UID 2000)
+    // for a sender without CAP_KILL.
+    zombie_task
+        .as_thread()
+        .replace_cred_for_test(Cred::new(1000, 1000));
+    member_task
+        .as_thread()
+        .replace_cred_for_test(Cred::new(2000, 2000));
+    let original = crate::current_cred();
+    crate::current_user_thread().commit_creds(Cred::new(1000, 1000));
+
+    assert!(zombie.exit_thread(&zombie_task, 0, true));
+    zombie.exit_with_publication(ProcessExitPublication::WaitableZombie);
+    drop(zombie_task);
+    assert!(zombie.is_waitable_zombie());
+
+    assert!(
+        process_signals::send_to_process_group_checked(group.pgid(), usr1()).is_ok(),
+        "one authorized zombie target makes the group call succeed"
+    );
+    assert!(
+        !member
+            .signal_manager()
+            .expect("live member keeps its runtime")
+            .pending()
+            .has(Signo::SIGUSR1),
+        "the denied live member must be skipped"
+    );
+
+    crate::current_user_thread().commit_creds((*original).clone());
+
+    assert!(wait_reap::reap_zombie_process(&zombie));
+    let _ = publication.unpublish_process_if_matches(&zombie);
+    assert!(member.exit_thread(&member_task, 0, true));
+    member.exit_with_publication(ProcessExitPublication::WaitableZombie);
+    assert!(wait_reap::reap_zombie_process(&member));
+    let _ = publication.unpublish_process_if_matches(&member);
+    publication.cleanup();
+}
+
+#[def_test(user, serial)]
+fn test_broadcast_signal_counts_authorized_zombie() {
+    let publication = process_publication();
+    let init = ensure_init();
+
+    // The zombie is the only process with this identity.
+    let zombie = init.fork(1_260);
+    let zombie_task = publish_test_thread(&zombie, 1_260);
+    publication.publish_process_identity(&zombie);
+    zombie_task
+        .as_thread()
+        .replace_cred_for_test(Cred::new(4242, 4242));
+    assert!(zombie.exit_thread(&zombie_task, 0, true));
+    zombie.exit_with_publication(ProcessExitPublication::WaitableZombie);
+    drop(zombie_task);
+    assert!(zombie.is_waitable_zombie());
+
+    // A live member with another identity must be denied and must not mask the
+    // zombie's authorization.
+    let member = init.fork(1_261);
+    let member_task = publish_test_thread(&member, 1_261);
+    publication.publish_process_identity(&member);
+    member_task
+        .as_thread()
+        .replace_cred_for_test(Cred::new(5000, 5000));
+
+    let original = crate::current_cred();
+    crate::current_user_thread().commit_creds(Cred::new(4242, 4242));
+
+    assert!(process_signals::send_to_all_processes_checked(usr1()).is_ok());
+    assert!(process_signals::send_to_all_processes_checked(None).is_ok());
+
+    // Reaping removes the only authorized target; the denied live member
+    // keeps the target set non-empty, so the call reports EPERM rather than
+    // silently counting the zombie.
+    assert!(wait_reap::reap_zombie_process(&zombie));
+    let _ = publication.unpublish_process_if_matches(&zombie);
+    assert_eq!(
+        process_signals::send_to_all_processes_checked(usr1()),
+        Err(kerrno::KError::OperationNotPermitted)
+    );
+
+    crate::current_user_thread().commit_creds((*original).clone());
+
+    assert!(member.exit_thread(&member_task, 0, true));
+    member.exit_with_publication(ProcessExitPublication::WaitableZombie);
+    assert!(wait_reap::reap_zombie_process(&member));
+    let _ = publication.unpublish_process_if_matches(&member);
+    publication.cleanup();
+}
+
+#[def_test(user, serial)]
+fn test_checked_group_signal_keeps_partial_success() {
+    let publication = process_publication();
+
+    // A: a waitable zombie in group G whose signal is discarded successfully.
+    let (zombie, zombie_task, group) = publish_group_leader(1_262);
+    // B: an authorized member whose runtime is gone but which is not yet a
+    // waitable zombie, so delivery fails with NoSuchProcess.
+    let stalled = zombie.fork(1_263);
+    let stalled_task = publish_test_thread(&stalled, 1_263);
+    publication.publish_process_identity(&stalled);
+    for task in [&zombie_task, &stalled_task] {
+        task.as_thread()
+            .replace_cred_for_test(Cred::new(4244, 4244));
+    }
+    assert_eq!(stalled.group().pgid(), group.pgid());
+
+    assert!(stalled.exit_thread(&stalled_task, 0, true));
+    drop(stalled_task);
+    assert!(stalled.signal_manager().is_err());
+    assert!(!stalled.is_waitable_zombie());
+
+    assert!(zombie.exit_thread(&zombie_task, 0, true));
+    zombie.exit_with_publication(ProcessExitPublication::WaitableZombie);
+    drop(zombie_task);
+
+    let original = crate::current_cred();
+    crate::current_user_thread().commit_creds(Cred::new(4244, 4244));
+
+    // One successful delivery makes the group call succeed even though another
+    // authorized member's runtime disappeared before delivery.
+    assert!(process_signals::send_to_process_group_checked(group.pgid(), usr1()).is_ok());
+    // The broadcast has the same mixed set and the same rule.
+    assert!(process_signals::send_to_all_processes_checked(usr1()).is_ok());
+
+    // Reaping the only successful target leaves only the failing authorized
+    // target, so its delivery error surfaces again for both entry points.
+    assert!(wait_reap::reap_zombie_process(&zombie));
+    let _ = publication.unpublish_process_if_matches(&zombie);
+    assert_eq!(
+        process_signals::send_to_process_group_checked(group.pgid(), usr1()),
+        Err(kerrno::KError::NoSuchProcess)
+    );
+    assert_eq!(
+        process_signals::send_to_all_processes_checked(usr1()),
+        Err(kerrno::KError::NoSuchProcess)
+    );
+
+    crate::current_user_thread().commit_creds((*original).clone());
+
+    stalled.exit_with_publication(ProcessExitPublication::WaitableZombie);
+    assert!(wait_reap::reap_zombie_process(&stalled));
+    let _ = publication.unpublish_process_if_matches(&stalled);
+    publication.cleanup();
+}
+
+#[def_test(user, serial)]
+fn test_checked_group_signal_distinguishes_missing_and_denied() {
+    let publication = process_publication();
+
+    // A child creates the target group, then moves back out so the group can
+    // hold only fixtures this test controls.
+    let (leader, leader_task, leader_group) = publish_group_leader(1_266);
+    let creator = leader.fork(1_267);
+    let creator_task = publish_test_thread(&creator, 1_267);
+    publication.publish_process_identity(&creator);
+    let target_group = creator
+        .create_group()
+        .expect("a non-leader child must create a group");
+    assert!(creator.move_to_group(&leader_group));
+
+    // A member whose runtime is gone but which is still published and grouped:
+    // the permission check itself sees NoSuchProcess.
+    let vanished = leader.fork(1_268);
+    let vanished_task = publish_test_thread(&vanished, 1_268);
+    publication.publish_process_identity(&vanished);
+    vanished_task
+        .as_thread()
+        .replace_cred_for_test(Cred::new(4245, 4245));
+    assert!(vanished.move_to_group(&target_group));
+    assert!(vanished.exit_thread(&vanished_task, 0, true));
+    drop(vanished_task);
+    assert!(vanished.signal_manager().is_err());
+
+    let original = crate::current_cred();
+    crate::current_user_thread().commit_creds(Cred::new(4245, 4245));
+
+    // Signal 0 sees an existing, authorized target; a real signal reaches
+    // delivery and reports the vanished runtime.
+    assert!(
+        process_signals::send_to_process_group_checked(target_group.pgid(), None).is_ok()
+    );
+    assert_eq!(
+        process_signals::send_to_process_group_checked(target_group.pgid(), usr1()),
+        Err(kerrno::KError::NoSuchProcess)
+    );
+
+    // An empty group snapshot reports ESRCH too.
+    let (solo, solo_task, solo_group) = publish_group_leader(1_270);
+    assert!(solo.exit_thread(&solo_task, 0, true));
+    solo.exit_with_publication(ProcessExitPublication::WaitableZombie);
+    assert!(wait_reap::reap_zombie_process(&solo));
+    let _ = publication.unpublish_process_if_matches(&solo);
+    assert_eq!(
+        process_signals::send_to_process_group_checked(solo_group.pgid(), None),
+        Err(kerrno::KError::NoSuchProcess)
+    );
+    assert_eq!(
+        process_signals::send_to_process_group_checked(solo_group.pgid(), usr1()),
+        Err(kerrno::KError::NoSuchProcess)
+    );
+
+    // A published process with no thread has no retained credential, so the
+    // authorization check itself reports NoSuchProcess for the only member.
+    let credless = leader.fork(1_271);
+    publication.publish_process_identity(&credless);
+    let credless_group = credless
+        .create_group()
+        .expect("a threadless process can own a group");
+    assert!(credless.credentials_snapshot().is_err());
+    // The member exists in the snapshot but its retained credential is already
+    // gone, so both signal forms report the target set as missing.
+    assert_eq!(
+        process_signals::send_to_process_group_checked(credless_group.pgid(), None),
+        Err(kerrno::KError::NoSuchProcess)
+    );
+    assert_eq!(
+        process_signals::send_to_process_group_checked(credless_group.pgid(), usr1()),
+        Err(kerrno::KError::NoSuchProcess)
+    );
+
+    // A denied live member keeps EPERM precedence beside a missing one.
+    let denied = leader.fork(1_269);
+    let denied_task = publish_test_thread(&denied, 1_269);
+    publication.publish_process_identity(&denied);
+    denied_task
+        .as_thread()
+        .replace_cred_for_test(Cred::new(5000, 5000));
+    assert!(denied.move_to_group(&credless_group));
+    assert_eq!(
+        process_signals::send_to_process_group_checked(credless_group.pgid(), None),
+        Err(kerrno::KError::OperationNotPermitted)
+    );
+    assert_eq!(
+        process_signals::send_to_process_group_checked(credless_group.pgid(), usr1()),
+        Err(kerrno::KError::OperationNotPermitted)
+    );
+
+    crate::current_user_thread().commit_creds((*original).clone());
+
+    vanished.exit_with_publication(ProcessExitPublication::WaitableZombie);
+    assert!(wait_reap::reap_zombie_process(&vanished));
+    let _ = publication.unpublish_process_if_matches(&vanished);
+    assert!(denied.exit_thread(&denied_task, 0, true));
+    denied.exit_with_publication(ProcessExitPublication::WaitableZombie);
+    assert!(wait_reap::reap_zombie_process(&denied));
+    let _ = publication.unpublish_process_if_matches(&denied);
+    assert!(creator.exit_thread(&creator_task, 0, true));
+    creator.exit_with_publication(ProcessExitPublication::WaitableZombie);
+    assert!(wait_reap::reap_zombie_process(&creator));
+    let _ = publication.unpublish_process_if_matches(&creator);
+    assert!(leader.exit_thread(&leader_task, 0, true));
+    leader.exit_with_publication(ProcessExitPublication::WaitableZombie);
+    assert!(wait_reap::reap_zombie_process(&leader));
+    let _ = publication.unpublish_process_if_matches(&leader);
+    let _ = publication.unpublish_process_if_matches(&credless);
+    credless.discard_unpublished();
+    publication.cleanup();
+}
+
+static PRE_PUBLISH_DUMPABLE: AtomicI32 = AtomicI32::new(-1);
+
+fn record_pre_publish_dumpable(process: &Arc<Process>) {
+    PRE_PUBLISH_DUMPABLE.store(process.dumpable().unwrap_or(-1), Ordering::SeqCst);
+}
+
+#[def_test(user, serial)]
+fn test_credential_change_publishes_dumpable_before_new_identity() {
+    let original = crate::current_cred();
+    let process = crate::current_user_process();
+    process.set_dumpable(crate::DUMPABLE_USER).unwrap();
+
+    PRE_PUBLISH_DUMPABLE.store(-1, Ordering::SeqCst);
+    crate::thread::commit_probe::set(Some(record_pre_publish_dumpable));
+    crate::current_user_thread().commit_creds(Cred::new(1000, 1000));
+    crate::thread::commit_probe::set(None);
+
+    // The probe runs after the dumpable store and before publication, so a
+    // concurrent attach check can never pair the new identity with the old
+    // dumpable value.
+    assert_eq!(
+        PRE_PUBLISH_DUMPABLE.load(Ordering::SeqCst),
+        crate::DUMPABLE_DISABLED
+    );
+    assert_eq!(process.dumpable().unwrap(), crate::DUMPABLE_DISABLED);
+
+    crate::current_user_thread().commit_creds((*original).clone());
+    assert_eq!(process.dumpable().unwrap(), crate::DUMPABLE_DISABLED);
+    process.set_dumpable(crate::DUMPABLE_USER).unwrap();
+}
+
+#[def_test(user, serial)]
+fn test_dumpable_is_process_shared_and_fork_inherited() {
+    let (process, task) = build_prepared_test_user_task();
+    let thread = task.as_thread();
+
+    assert_eq!(process.dumpable().unwrap(), crate::DUMPABLE_USER);
+    process.set_dumpable(crate::DUMPABLE_DISABLED).unwrap();
+
+    let sibling = thread
+        .clone_thread_in_process()
+        .expect("same-process thread clone should prepare");
+    assert_eq!(sibling.process().dumpable().unwrap(), crate::DUMPABLE_DISABLED);
+
+    let child = thread
+        .fork_process_child(ProcessForkConfig {
+            parent: ForkParent::Caller,
+            address_space: ForkAddressSpace::Private,
+            fs: ForkFs::Private,
+            signal_actions: ForkSignalActions::Private,
+            fd_table: ForkFdTable::Private,
+            namespace_flags: kns::NamespaceFlags::empty(),
+            exit_signal: Some(ksignal::Signo::SIGCHLD),
+            cgroup_target: None,
+        })
+        .expect("process fork should prepare");
+    assert_eq!(child.process().dumpable().unwrap(), crate::DUMPABLE_DISABLED);
+
+    child.process().discard_unpublished();
+    process.discard_unpublished();
+}
+
+#[def_test(user, serial)]
+fn test_ptrace_attach_checks_target_dumpability() {
+    let (target_process, prepared) = build_prepared_test_user_task();
+    let published = prepare_user_task(prepared).publish().unwrap();
+    let target = published.task().clone();
+    let target_thread = target.as_thread();
+
+    // Same effective identity on both sides, no capabilities anywhere.
+    target_thread.replace_cred_for_test(Cred::new(1000, 1000));
+    let original = crate::current_cred();
+    crate::current_user_thread().commit_creds(Cred::new(1000, 1000));
+
+    // A credential change resets dumpability, so set the target state
+    // explicitly for each case.
+    target_process.set_dumpable(crate::DUMPABLE_USER).unwrap();
+    assert!(
+        crate::ptrace::check_attach_real_creds_access(
+            &crate::current_user_thread(),
+            target_thread
+        )
+        .is_ok(),
+        "a dumpable target with matching identity needs no capability"
+    );
+
+    target_process
+        .set_dumpable(crate::DUMPABLE_DISABLED)
+        .unwrap();
+    assert!(
+        crate::ptrace::check_attach_real_creds_access(
+            &crate::current_user_thread(),
+            target_thread
+        )
+        .is_err(),
+        "a non-dumpable target requires CAP_SYS_PTRACE"
+    );
+
+    // CAP_SYS_PTRACE over the target's user namespace overrides dumpability.
+    crate::current_user_thread().commit_creds(Cred::root());
+    assert!(
+        crate::ptrace::check_attach_real_creds_access(
+            &crate::current_user_thread(),
+            target_thread
+        )
+        .is_ok()
+    );
+
+    // Same thread group keeps the direct passthrough.
+    let self_thread = crate::current_user_thread();
+    assert!(
+        crate::ptrace::check_attach_real_creds_access(&self_thread, &self_thread).is_ok()
+    );
+
+    crate::current_user_thread().commit_creds((*original).clone());
+}
+
+#[def_test(user, serial)]
+fn test_pidfd_getfd_authorization_uses_initial_identity() {
+    use kcred::{IdMapExtent, UserNamespace, initial_user_namespace};
+
+    let mapped_sibling = || {
+        let ns = UserNamespace::new_child(&initial_user_namespace(), 2000, 2000, false).unwrap();
+        ns.write_uid_map(
+            &Cred::root(),
+            &Cred::root(),
+            vec![IdMapExtent::new(0, 1000, 1).unwrap()],
+        )
+        .unwrap();
+        ns.write_gid_map(
+            &Cred::root(),
+            &Cred::root(),
+            vec![IdMapExtent::new(0, 1000, 1).unwrap()],
+        )
+        .unwrap();
+        ns
+    };
+    let target_cred = |identity: u32, ns| {
+        let mut cred = Cred::new(identity, identity).with_user_namespace(ns);
+        cred.set_capabilities(CapSets::new(
+            kcred::CapSet::EMPTY,
+            kcred::CapSet::EMPTY,
+            kcred::CapSet::EMPTY,
+        ))
+        .unwrap();
+        cred
+    };
+
+    let (process, prepared) = build_prepared_test_user_task();
+    let published = prepare_user_task(prepared).publish().unwrap();
+    let target = published.task().clone();
+
+    let original = crate::current_cred();
+    crate::current_user_thread().commit_creds(Cred::new(1000, 1000));
+    let pidfd = crate::PidFd::new(&process);
+
+    // Same initial identity in a sibling namespace, target dumpable.
+    target
+        .as_thread()
+        .replace_cred_for_test(target_cred(1000, mapped_sibling()));
+    process.set_dumpable(crate::DUMPABLE_USER).unwrap();
+    assert!(pidfd.check_getfd_access().is_ok());
+
+    // Initial 2000 displays as local 0 too, but is a different identity.
+    target
+        .as_thread()
+        .replace_cred_for_test(target_cred(2000, mapped_sibling()));
+    process.set_dumpable(crate::DUMPABLE_USER).unwrap();
+    assert!(pidfd.check_getfd_access().is_err());
+
+    // Same identity but non-dumpable still needs CAP_SYS_PTRACE.
+    target
+        .as_thread()
+        .replace_cred_for_test(target_cred(1000, mapped_sibling()));
+    process
+        .set_dumpable(crate::DUMPABLE_DISABLED)
+        .unwrap();
+    assert!(pidfd.check_getfd_access().is_err());
+
+    crate::current_user_thread().commit_creds((*original).clone());
 }
 
 #[def_test(user, serial)]

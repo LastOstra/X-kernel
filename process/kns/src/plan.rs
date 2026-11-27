@@ -103,6 +103,9 @@ impl NamespacePlan {
         // A depth-exhausted namespace tree reports ENOSPC, matching Linux
         // `create_user_ns`.
         let user_ns = if flags.contains(NamespaceFlags::NEWUSER) {
+            // `Cred` already stores initial-namespace IDs, the same frame
+            // `new_child` records for `ns->owner`; pass them through and let
+            // the constructor reject an owner the parent cannot map.
             Some(
                 UserNamespace::new_child(
                     cred.user_ns_arc(),

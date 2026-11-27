@@ -547,6 +547,18 @@ pub enum Socket {
 }
 
 impl Socket {
+    /// Returns the network namespace captured at socket creation, if any.
+    pub fn net_ns(&self) -> Option<&Arc<kns::NetNamespace>> {
+        match self {
+            Self::Udp(socket) => socket.net_ns(),
+            Self::Tcp(socket) => socket.net_ns(),
+            Self::Raw(socket) => socket.net_ns(),
+            Self::Unix(_) | Self::Netlink(_) | Self::Packet(_) => None,
+            #[cfg(feature = "vsock")]
+            Self::Vsock(_) => None,
+        }
+    }
+
     /// Binds using the credential active at the syscall boundary.
     ///
     /// Netlink group subscriptions can require administrative privilege, so

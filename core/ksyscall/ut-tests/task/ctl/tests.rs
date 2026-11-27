@@ -133,6 +133,21 @@ fn prctl_get_dumpable_reports_default() {
 }
 
 #[def_test(user, serial)]
+fn prctl_dumpable_set_get_round_trip() {
+    assert_eq!(sys_prctl(PR_SET_DUMPABLE, 0, 0, 0, 0), Ok(0));
+    assert_eq!(sys_prctl(PR_GET_DUMPABLE, 0, 0, 0, 0), Ok(0));
+    assert_eq!(sys_prctl(PR_SET_DUMPABLE, 1, 0, 0, 0), Ok(0));
+    assert_eq!(sys_prctl(PR_GET_DUMPABLE, 0, 0, 0, 0), Ok(1));
+
+    // Linux accepts only SUID_DUMP_DISABLE/SUID_DUMP_USER.
+    assert_eq!(
+        sys_prctl(PR_SET_DUMPABLE, 2, 0, 0, 0),
+        Err(KError::InvalidInput)
+    );
+    assert_eq!(sys_prctl(PR_GET_DUMPABLE, 0, 0, 0, 0), Ok(1));
+}
+
+#[def_test(user, serial)]
 fn prctl_securebits_set_get_and_keep_caps_are_consistent() {
     assert_eq!(sys_prctl(PR_GET_SECUREBITS, 0, 0, 0, 0), Ok(0));
 

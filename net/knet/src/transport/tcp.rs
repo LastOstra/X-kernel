@@ -90,6 +90,9 @@ fn validate_keepalive_range(value: u32, max: u32) -> KResult<()> {
 /// A TCP socket that provides POSIX-like APIs.
 pub struct TcpSocket {
     state: StateLock,
+    /// Network namespace captured when the socket was created; low-port bind
+    /// authorization is evaluated against its owner.
+    net_ns: Option<Arc<kns::NetNamespace>>,
     handle: SocketHandle,
     bound_endpoint: Mutex<IpListenEndpoint>,
     accepted_remote_endpoint: Option<IpEndpoint>,
@@ -110,11 +113,21 @@ pub struct TcpSocket {
 }
 
 impl TcpSocket {
-    /// Creates a new TCP socket.
+    /// Creates a new TCP socket without a recorded network namespace.
     pub fn new() -> Self {
+        Self::new_with_net_ns(None)
+    }
+
+    /// Creates a TCP socket fixed to `net_ns`.
+    pub fn new_in(net_ns: Arc<kns::NetNamespace>) -> Self {
+        Self::new_with_net_ns(Some(net_ns))
+    }
+
+    fn new_with_net_ns(net_ns: Option<Arc<kns::NetNamespace>>) -> Self {
         let handle = SOCKET_SET.add(new_tcp_socket());
         Self {
             state: StateLock::new(State::Idle),
+            net_ns,
             handle,
             bound_endpoint: Mutex::new(empty_endpoint()),
             accepted_remote_endpoint: None,
@@ -137,9 +150,11 @@ impl TcpSocket {
         handle: SocketHandle,
         local_endpoint: IpEndpoint,
         remote_endpoint: IpEndpoint,
+        net_ns: Option<Arc<kns::NetNamespace>>,
     ) -> Self {
         let result = Self {
             state: StateLock::new(State::Connected),
+            net_ns,
             handle,
             bound_endpoint: Mutex::new(empty_endpoint()),
             accepted_remote_endpoint: Some(remote_endpoint),
@@ -158,6 +173,13 @@ impl TcpSocket {
         *result.bound_endpoint.lock() = bound_endpoint;
 
         result
+    }
+}
+
+impl TcpSocket {
+    /// Returns the network namespace recorded at creation.
+    pub fn net_ns(&self) -> Option<&Arc<kns::NetNamespace>> {
+        self.net_ns.as_ref()
     }
 }
 
@@ -806,6 +828,7 @@ impl SocketOps for TcpSocket {
             accepted.handle,
             accepted.local_endpoint,
             accepted.remote_endpoint,
+            self.net_ns.clone(),
         );
         connected.is_abortive_close.store(
             self.is_abortive_close.load(Ordering::Relaxed),

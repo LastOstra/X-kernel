@@ -290,7 +290,7 @@ fn finalize_exec_stack(
     prepared: &mut PreparedExecImage,
     thread: &kprocess::CurrentThread,
     exec_fs: &kprocess::ExecFsGuard,
-) -> KResult<kcred::Cred> {
+) -> KResult<(kcred::Cred, bool)> {
     let context = ExecContext {
         ids_allowed: !thread.no_new_privileges(),
         fs_shared: exec_fs.is_shared_with_other_process(),
@@ -300,8 +300,9 @@ fn finalize_exec_stack(
     // replaced: an effective file capability set that cannot be delivered must
     // fail the exec with `EPERM` while an errno is still returnable.
     let mut exec_cred = thread.prepare_creds();
-    exec_cred.apply_exec_with_security(!context.ids_allowed, context.fs_shared, security)?;
-    Ok(exec_cred)
+    let secure_exec =
+        exec_cred.apply_exec_with_security(!context.ids_allowed, context.fs_shared, security)?;
+    Ok((exec_cred, secure_exec))
 }
 
 /// Loads the prepared image into the process address space, registering its
@@ -412,7 +413,7 @@ fn exec_request(
     // clears `in_exec` on every error path below.
     let exec_fs = process.begin_exec()?;
     // One guard-time sample drives both the auxiliary vector and the commit.
-    let exec_cred = finalize_exec_stack(&mut prepared, &thread, &exec_fs)?;
+    let (exec_cred, secure_exec) = finalize_exec_stack(&mut prepared, &thread, &exec_fs)?;
     // Pin the backing executable for `/proc/<pid>/exe` before `prepared` is
     // consumed by installation.
     let exe_file = prepared.executable_file();
@@ -501,7 +502,11 @@ fn exec_request(
             return Ok(0);
         }
     };
-    thread.commit_creds(exec_cred);
+    // Linux `setup_new_exec()`: the new image is dumpable again unless this was
+    // a secure exec (set-ID, file capabilities or unsafe fs sharing). The
+    // dumpable state is published before the new credential so a concurrent
+    // attach check cannot observe the new identity with a stale value.
+    thread.commit_exec_creds(exec_cred, secure_exec);
     #[cfg(feature = "tee")]
     thread.reset_tee_session_after_exec();
 

@@ -221,9 +221,10 @@ pub(crate) fn sys_get_mempolicy(
 /// - PR_MCE_KILL: set the machine check exception policy
 /// - PR_SET_MM options: set various memory management options (start/end code/data/brk/stack)
 ///
-/// Many options below are answered with static defaults: this kernel has no
-/// dumpable flag. Capability, ambient-capability and secure-bits state is
-/// tracked per credential. Getters for unimplemented state return their
+/// Many options below are answered with static defaults. The process dumpable
+/// flag, capability, ambient-capability and secure-bits state are tracked
+/// explicitly (dumpable per process, the rest per credential). Getters for
+/// unimplemented state return their
 /// Linux default while setters are accepted as no-ops. This matches the behavior
 /// user space expects from a Linux-like kernel on these (often merely probed)
 /// options, and avoids noisy warnings for each unimplemented option.
@@ -367,10 +368,19 @@ pub(crate) fn sys_prctl(
             }
         }
         PR_MCE_KILL => {}
-        // We do not track the process dumpable flag; report the Linux default
-        // (`SUID_DUMP_USER` semantics observed by user space as dumpable=1).
-        PR_GET_DUMPABLE => return Ok(1),
-        PR_SET_DUMPABLE => {}
+        PR_GET_DUMPABLE => {
+            return kprocess::current_user_process()
+                .dumpable()
+                .map(|value| value as isize);
+        }
+        PR_SET_DUMPABLE => {
+            // Linux accepts only `SUID_DUMP_DISABLE`/`SUID_DUMP_USER`; other
+            // values, including `SUID_DUMP_ROOT`, are rejected as invalid.
+            if arg2 > 1 {
+                return Err(KError::InvalidInput);
+            }
+            kprocess::current_user_process().set_dumpable(arg2 as i32)?;
+        }
         PR_GET_SECUREBITS => return Ok(kprocess::current_cred().securebits() as isize),
         PR_SET_SECUREBITS => {
             super::credentials::update_current_cred(|cred| cred.set_securebits(arg2))?;

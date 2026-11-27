@@ -72,6 +72,9 @@ pub fn sys_socket(domain: u32, raw_ty: u32, proto: u32) -> KResult<isize> {
     }
 
     let cred = kprocess::current_cred();
+    // The socket fixes its network namespace at creation; later `setns` calls
+    // must not change which namespace authorizes its privileged operations.
+    let net_ns = kprocess::try_current_user_process().and_then(|process| process.net_ns().ok());
     // Create the appropriate socket type based on domain and type
     let socket = match (domain, ty) {
         (AF_INET, SOCK_STREAM) => {
@@ -79,14 +82,22 @@ pub fn sys_socket(domain: u32, raw_ty: u32, proto: u32) -> KResult<isize> {
             if proto != 0 && proto != IPPROTO_TCP as u32 {
                 return Err(KError::from(LinuxError::EPROTONOSUPPORT));
             }
-            knet::Socket::Tcp(KBox::new(TcpSocket::new())?)
+            let socket = match net_ns.clone() {
+                Some(net_ns) => TcpSocket::new_in(net_ns),
+                None => TcpSocket::new(),
+            };
+            knet::Socket::Tcp(KBox::new(socket)?)
         }
         (AF_INET, SOCK_DGRAM) => {
             // UDP socket - verify protocol if specified
             if proto != 0 && proto != IPPROTO_UDP as u32 {
                 return Err(KError::from(LinuxError::EPROTONOSUPPORT));
             }
-            knet::Socket::Udp(KBox::new(UdpSocket::new())?)
+            let socket = match net_ns.clone() {
+                Some(net_ns) => UdpSocket::new_in(net_ns),
+                None => UdpSocket::new(),
+            };
+            knet::Socket::Udp(KBox::new(socket)?)
         }
         (AF_INET, SOCK_RAW) => {
             // SOCK_RAW requires CAP_NET_RAW, matching Linux semantics.
@@ -94,7 +105,11 @@ pub fn sys_socket(domain: u32, raw_ty: u32, proto: u32) -> KResult<isize> {
                 return Err(KError::from(LinuxError::EPERM));
             }
             let ip_proto = inet_raw_protocol(proto)?;
-            knet::Socket::Raw(KBox::new(RawSocket::new(IpVersion::Ipv4, ip_proto))?)
+            let socket = match net_ns.clone() {
+                Some(net_ns) => RawSocket::new_in(IpVersion::Ipv4, ip_proto, net_ns),
+                None => RawSocket::new(IpVersion::Ipv4, ip_proto),
+            };
+            knet::Socket::Raw(KBox::new(socket)?)
         }
         // IPv6 is not exposed yet because the address family lacks full support.
         // The previous raw ICMPv6-only path was removed with this policy.
@@ -184,9 +199,39 @@ pub fn sys_bind(fd: i32, addr: UserConstPtr<sockaddr>, addrlen: u32) -> KResult<
         SocketAddrEx::read_from_user(addr, addrlen)?
     };
 
+    // Linux `inet_bind()`: a fixed port below 1024 requires effective
+    // `CAP_NET_BIND_SERVICE`; port zero asks for an ephemeral allocation.
+    if let SocketAddrEx::Ip(ip) = &addr {
+        let cred = kprocess::current_cred();
+        // Authorize against the namespace the socket was created in, not the
+        // caller's current one: `setns` does not move existing sockets.
+        let socket_owner = socket.net_ns().map(|namespace| namespace.owner().as_ref());
+        if !bind_port_permitted(ip.port(), &cred, socket_owner) {
+            return Err(KError::from(LinuxError::EACCES));
+        }
+    }
     socket.bind_with_cred(addr, &kprocess::current_cred())?;
 
     Ok(0)
+}
+
+/// Returns whether `cred` may bind a fixed `port` on a socket.
+///
+/// Port zero selects an ephemeral port and is always allowed; ports at or
+/// above 1024 are not privileged on Linux. `socket_owner` is the user
+/// namespace owning the socket's creation network namespace; sockets recorded
+/// without one fall back to the current network namespace.
+fn bind_port_permitted(
+    port: u16,
+    cred: &kcred::Cred,
+    socket_owner: Option<&kcred::UserNamespace>,
+) -> bool {
+    port == 0
+        || port >= 1024
+        || match socket_owner {
+            Some(owner) => cred.has_cap_in(owner, kcred::CAP_NET_BIND_SERVICE),
+            None => crate::net_capable(cred, kcred::CAP_NET_BIND_SERVICE),
+        }
 }
 
 /// Initiate a connection to a remote address

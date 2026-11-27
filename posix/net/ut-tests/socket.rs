@@ -16,6 +16,86 @@ use super::*;
 use crate::{sys_getpeername, sys_getsockname, sys_sendmmsg, sys_sendmsg, sys_sendto};
 
 #[def_test]
+fn privileged_bind_ports_require_net_bind_service() {
+    use kcred::Cred;
+
+    let unprivileged = Cred::new(1000, 100);
+    assert!(super::bind_port_permitted(0, &unprivileged, None));
+    assert!(super::bind_port_permitted(1024, &unprivileged, None));
+    assert!(!super::bind_port_permitted(80, &unprivileged, None));
+
+    let mut privileged = Cred::root();
+    privileged
+        .set_capabilities(kcred::CapSets::new(
+            kcred::CapSet::from_bits(1 << kcred::CAP_NET_BIND_SERVICE),
+            kcred::CapSet::from_bits(1 << kcred::CAP_NET_BIND_SERVICE),
+            kcred::CapSet::EMPTY,
+        ))
+        .unwrap();
+    assert!(super::bind_port_permitted(80, &privileged, None));
+}
+
+#[def_test]
+fn privileged_bind_uses_the_socket_creation_netns() {
+    use kcred::{CAP_NET_BIND_SERVICE, Cred, UserNamespace, initial_user_namespace};
+
+    // The caller entered a child user namespace where it holds the capability,
+    // but the socket belongs to the initial namespace.
+    let child = UserNamespace::new_child(&initial_user_namespace(), 1000, 1000, false).unwrap();
+    let entered = Cred::new(0, 0).with_user_namespace(child.clone());
+    assert!(entered.has_cap_in(&child, CAP_NET_BIND_SERVICE));
+
+    // The socket's namespace governs: the initial owner rejects the caller
+    // that is only privileged in the namespace it entered later.
+    assert!(!super::bind_port_permitted(
+        80,
+        &entered,
+        Some(&initial_user_namespace())
+    ));
+    // A socket created inside the child namespace does accept it.
+    assert!(super::bind_port_permitted(80, &entered, Some(&child)));
+    // Unprivileged ports are unaffected either way.
+    assert!(super::bind_port_permitted(1024, &entered, Some(&initial_user_namespace())));
+    assert!(super::bind_port_permitted(0, &entered, Some(&initial_user_namespace())));
+}
+
+#[def_test]
+fn privileged_bind_capability_is_scoped_to_the_netns_owner() {
+    use kcred::{CAP_NET_BIND_SERVICE, CapSet, CapSets, Cred, UserNamespace, initial_user_namespace};
+
+    // A netns owned by a child user namespace is administered from that
+    // namespace, not from the initial namespace.
+    let child = UserNamespace::new_child(&initial_user_namespace(), 1000, 1000, false).unwrap();
+    let mut child_cred = Cred::new(0, 0).with_user_namespace(child.clone());
+    assert!(crate::net_capable_in(&child, &child_cred, CAP_NET_BIND_SERVICE));
+
+    child_cred
+        .set_capabilities(CapSets::new(CapSet::EMPTY, CapSet::EMPTY, CapSet::EMPTY))
+        .unwrap();
+    assert!(!crate::net_capable_in(&child, &child_cred, CAP_NET_BIND_SERVICE));
+
+    // An initial-namespace caller administers the child-owned netns only with
+    // the capability in the initial namespace.
+    assert!(crate::net_capable_in(
+        &child,
+        &Cred::root(),
+        CAP_NET_BIND_SERVICE
+    ));
+    assert!(!crate::net_capable_in(
+        &child,
+        &Cred::new(2000, 2000),
+        CAP_NET_BIND_SERVICE
+    ));
+
+    // Authority does not flow from a child namespace up to the initial one.
+    assert!(!crate::net_capable_in(
+        &initial_user_namespace(),
+        &Cred::new(0, 0).with_user_namespace(child),
+        CAP_NET_BIND_SERVICE
+    ));
+}
+
+#[def_test]
 fn inet_raw_protocol_rejects_values_above_u8() {
     assert_eq!(inet_raw_protocol(0).unwrap(), IpProtocol::from(0));
     assert_eq!(inet_raw_protocol(255).unwrap(), IpProtocol::from(255));
