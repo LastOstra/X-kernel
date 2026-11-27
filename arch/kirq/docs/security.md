@@ -1607,3 +1607,20 @@ existing restart-limit fallback, progress requires the registered per-CPU daemon
 and advancing scheduler. A callback that continually republishes work can keep
 that CPU busy; the restart/reschedule limits provide handoff, not a latency bound
 or a repair for a non-terminating action.
+
+## Native NMI IPI mailbox
+
+With `nmi-ipi`, registration and restart run on the initialized target CPU with
+IRQ/preemption exclusion outside NMI. One owner serializes that management; the
+callback is a permanent, nonblocking `fn()` with no reclaimed captures. Release
+admission publishes its atomic code pointer; Acquire dispatch reads it only
+while enabled and pending. Reconstruction to `fn()` relies on this registration
+invariant. A single word combines enabled, pending and registration epoch, so
+shutdown cannot be undone by a sender using an old sampled epoch.
+
+Transport submission executes with local IRQ/migration exclusion outside NMI.
+The irqchip must supply genuine NMI delivery and bounded hardware polling without
+waiting for an interrupted software owner. Errors retain pending admission and
+may still deliver a hardware NMI. The unsafe dispatch entry requires an actual
+architecture NMI inside KIRQ's effective NMI scope; it cannot be used to fabricate
+NMI provenance. Quiescence is software suppression, not a hardware-drain barrier.

@@ -59,6 +59,8 @@ mod bottom_half;
 mod domain;
 pub mod irq_work;
 mod model;
+#[cfg(feature = "nmi-ipi")]
+pub mod nmi_ipi;
 mod runtime;
 
 #[doc(hidden)]

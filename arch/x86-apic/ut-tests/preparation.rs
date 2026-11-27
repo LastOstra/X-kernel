@@ -13,6 +13,7 @@ static VERIFIED_CPUS: AtomicUsize = AtomicUsize::new(0);
 /// The serial fixture must retain CPU/IRQ exclusion, own local ICR access,
 /// and install an NMI observer that increments `deliveries` on this CPU.
 /// Both GS bases must remain available through the assembly sequence.
+#[cfg(feature = "nmi")]
 pub unsafe fn self_nmi_with_swapped_gs(deliveries: &AtomicUsize) -> bool {
     use x86_64::{
         VirtAddr,
@@ -89,6 +90,7 @@ pub unsafe fn self_nmi_with_swapped_gs(deliveries: &AtomicUsize) -> bool {
 /// The serial fixture must pin this initialized CPU with preemption disabled,
 /// enter with IRQs masked, own local ICR access and retain the NMI observer.
 /// Kernel GS and the current stack must remain valid with ordinary IRQs enabled.
+#[cfg(feature = "nmi")]
 pub unsafe fn self_nmi_with_irqs_enabled(deliveries: &AtomicUsize) -> bool {
     // SAFETY: the fixture owns the local APIC and enters with IRQs masked.
     if super::with_local_apic(|lapic| unsafe { lapic.delivery_pending() }) {
@@ -152,6 +154,7 @@ pub unsafe fn self_nmi_with_irqs_enabled(deliveries: &AtomicUsize) -> bool {
 /// # Safety
 /// The serial probe owns this initialized CPU's ICR producer and has opened
 /// hardware NMI blocking by returning from its deliberate breakpoint.
+#[cfg(feature = "nmi")]
 pub unsafe fn send_test_self_nmi() {
     if super::IS_X2APIC.load(Ordering::Relaxed) {
         // SAFETY: boot selected this live x2APIC; self shorthand has no target

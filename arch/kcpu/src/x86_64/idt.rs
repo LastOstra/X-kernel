@@ -31,6 +31,7 @@ pub(super) fn init() {
         for i in 0..NUM_INT {
             // SAFETY: `ENTRIES[i]` are addresses from the assembly-defined `trap_handler_table`, each pointing to a valid trap entry stub.
             let opt = unsafe { entries[i].set_handler_addr(ENTRIES[i]) };
+            #[cfg(feature = "nmi")]
             if i == usize::from(super::nmi::VECTOR) {
                 // SAFETY: every CPU installs the dedicated stack in this TSS
                 // slot during GDT setup, before it loads this interrupt gate.

@@ -9,7 +9,10 @@
 //! selects the participating subsystems' SMP support. Runtime's local feature
 //! switches are not substitutes for these system-level selections.
 //! PMU, NMI and ARM timer recovery likewise select their runtime and provider
-//! capabilities here. Each kernel crate's `smp` feature controls only its own
+//! capabilities here. NMI requires exactly one periodic source (`nmi_pmu` or
+//! `nmi_ipi`); the latter assembles the common timer source, native transport and
+//! x86 entry together. NMI mode features alone do not supply a producer.
+//! Each kernel crate's `smp` feature controls only its own
 //! code; it must not forward SMP to dependencies or force it in dependency
 //! declarations. This crate selects platform, scheduler, lock, page-table and
 //! IPI-provider SMP support together. Enabling a leaf crate's `smp` feature
@@ -59,6 +62,9 @@
 //!     - `kwork_stall_check`: Link prepared workqueue stall inspection and enable
 //!       watchdog boot initialization; periodic inspection requires system integration.
 #![no_std]
+
+#[cfg(all(feature = "nmi", not(any(feature = "nmi_pmu", feature = "nmi_ipi"))))]
+compile_error!("NMI requires a periodic source: select nmi_pmu or nmi_ipi");
 
 // Link container-owned tests without a runtime dependency on the container.
 #[cfg(all(unittest, feature = "kernel-tests"))]

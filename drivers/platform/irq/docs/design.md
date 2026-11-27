@@ -1082,3 +1082,17 @@ unique completion obligation through unsafe `PendingIrq::new`. The matching
 generic entry safely consumes that owner without repeating the unsafe call.
 The raw provider qualifier is preserved by `kiface`, not replaced with
 additional controller locks. Private GIC completion is not a driver-facing API.
+
+## Native x86 NMI IPI transport
+
+`nmi-ipi` selects native NMI entry support and KIRQ's separate mailbox lifecycle.
+The provider translates a validated logical target to its firmware APIC ID and
+uses the bounded LAPIC NMI sender. Vector 2 dispatch consumes KIRQ pending NMI
+IPI work without ordinary LAPIC EOI. The periodic timer policy resides in the
+common `nmi-ipi` crate. Other architectures explicitly report unsupported until
+a genuine NMI IPI transport is supplied; ordinary SGIs/IPIs are not substituted.
+
+The NMI-enabled x86 backend also reserves ordinary vector 0xf4 for irq_work.
+Preparation validates it differs from the configured ordinary IPI vector. Actual
+delivery acknowledges its single LAPIC ISR entry and drains KIRQ irq_work under
+the common hardirq scope, without inventing an IRQ Line or NMI completion.

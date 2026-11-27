@@ -35,3 +35,12 @@ remain convenience calls; the wrapper uses kiface single-provider binding.
 ## Reset-aware x86 system sleep
 
 On x86, `sys::SystemSleepIf` re-exports the [system sleep contract](../../../util/kiface/crates/power-api/docs/design.md).
+
+## Source-neutral periodic NMI lifecycle
+
+A periodic source owns preparation, production, acknowledgment and stopping.
+PMU sources use a registered interrupt Line, while neighbor-IPI sources use
+KIRQ's native NMI mailbox and ordinary observer timers. A mechanism need not
+promote an IRQ: native x86 reports hardware capability without offering IRQ
+promotion. Per-CPU source shutdown means software admission has closed; each
+provider documents hardware delivery that may still be pending.

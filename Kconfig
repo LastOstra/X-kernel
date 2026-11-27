@@ -330,22 +330,22 @@ config KFEAT_PMU
     help
       Enable Performance Monitor Unit support for hardware performance
       counters.  This is a generic feature whose current implementation is
-      AArch64-only; when NMI support is enabled, the PMU also serves as the
-      periodic NMI source.
+      AArch64-only; select the PMU NMI source below to also use it for
+      periodic nonmaskable sampling.
 
 config KFEAT_NMI
     bool "NMI support"
-    depends on MACHINE_AARCH64_QEMU
+    depends on MACHINE_AARCH64_QEMU || (ARCH_X86_64 && NR_CPUS != 1)
     help
       Enable non-maskable interrupt (NMI) support.  The NMI mechanism
       (hardware NMI vs pseudo-NMI) is selected at build time below.
       Enabling NMI requires exactly one NMI source (selected below), so
       every NMI consumer is guaranteed a source at configuration time.
-      The mechanism is arch-neutral; current support is AArch64 QEMU only.
+      AArch64 selects its GIC mechanism; x86 uses native vector 2 and IST.
 
 choice
     prompt "NMI mechanism"
-    depends on KFEAT_NMI
+    depends on KFEAT_NMI && ARCH_AARCH64
     default KFEAT_NMI_MODE_PSEUDO
 
 config KFEAT_NMI_MODE_PSEUDO
@@ -367,7 +367,7 @@ endchoice
 
 choice
     prompt "NMI source"
-    depends on KFEAT_NMI
+    depends on KFEAT_NMI && ARCH_AARCH64
     default KFEAT_NMI_PMU
 
 config KFEAT_NMI_PMU
@@ -376,7 +376,22 @@ config KFEAT_NMI_PMU
     help
       Use the PMU cycle counter as the periodic NMI source.
 
-# Future NMI sources (e.g. SDEI) are added as additional choice members.
+endchoice
+
+choice
+    prompt "NMI source"
+    depends on KFEAT_NMI && ARCH_X86_64
+    default KFEAT_NMI_IPI
+
+config KFEAT_NMI_IPI
+    bool "Neighbor timer with NMI IPI"
+    depends on NR_CPUS != 1
+    help
+      Use a common timer-driven source: each CPU observes a neighbor and sends
+      NMI IPIs for periodic sampling. Requires at least two CPUs at runtime.
+      Cannot detect loss of timer IRQs on all CPUs. The common source is
+      architecture-neutral; currently only x86 supplies the NMI IPI transport.
+      A future x86 PMU backend belongs to this mutually exclusive source choice.
 
 endchoice
 

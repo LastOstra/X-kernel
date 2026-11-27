@@ -392,6 +392,48 @@ pub unsafe fn send_startup_ipi_raw(page: u8, target: RawCpuId) -> KResult {
     send_startup_command(IpiCommand::Startup(page), IpiTarget::Destination(target))
 }
 
+/// Notifies this CPU's reserved ordinary irq_work vector, including from NMI.
+///
+/// # Safety
+/// Call only after preparation published the permanent runtime handle and
+/// installed the fixed vector handler. Retain CPU pinning and IRQ exclusion.
+/// Only autonomous ICR hardware completion is awaited; no software owner or
+/// remote handler is awaited. A broken controller can prevent progress.
+#[cfg(feature = "nmi")]
+pub unsafe fn notify_local_irq_work() {
+    let pointer = local_apic_ptr();
+    // SAFETY: preparation and the caller retain this CPU's permanent runtime
+    // handle. The reference is shared even when NMI interrupts another sender.
+    let lapic = unsafe { &*pointer };
+    // This shorthand has no destination field to reject. Busy means only
+    // hardware delivery is outstanding; xAPIC writes never touch ICR2 here.
+    // SAFETY: the fixed handler is installed locally; the caller retains the
+    // source CPU and IRQ exclusion. Shorthand is safe in xAPIC NMI context.
+    while unsafe {
+        lapic.try_send_ipi(
+            IpiCommand::Fixed(crate::APIC_IRQ_WORK_VECTOR),
+            IpiTarget::ThisCpu,
+        )
+    }
+    .is_err()
+    {
+        core::hint::spin_loop();
+    }
+    // SAFETY: the same prepared CPU and mapping remain live. Complete the
+    // low-word shorthand before resuming any interrupted split ICR writer.
+    while unsafe { lapic.delivery_pending() } {
+        core::hint::spin_loop();
+    }
+}
+
+/// Reports whether this CPU has published its immutable runtime APIC handle.
+/// Call pinned after local interrupt-controller preparation.
+#[cfg(feature = "nmi")]
+pub fn local_nmi_ready() -> bool {
+    let _guard = kspin::NoPreempt::new();
+    !local_apic_ptr().is_null()
+}
+
 /// Sends a directed NMI with bounded hardware-idle/completion polling.
 /// Does not allocate or wait for a software owner. xAPIC requires ordinary
 /// context; x2APIC also supports NMI context through one complete MSR write.
@@ -410,6 +452,7 @@ pub unsafe fn send_startup_ipi_raw(page: u8, target: RawCpuId) -> KResult {
 /// rejects a destination wider than the selected mode can encode. xAPIC NMI
 /// context returns OperationNotSupported without a write. TimedOut means a
 /// submitted command may still be pending; the error does not cancel delivery.
+#[cfg(feature = "nmi")]
 pub unsafe fn try_send_nmi_raw(target: RawCpuId) -> KResult<()> {
     let destination = u32::try_from(target.as_usize()).map_err(|_| KError::InvalidInput)?;
     // SAFETY: the caller supplies the NMI entry, pinning and target contract.
@@ -426,6 +469,7 @@ pub unsafe fn try_send_nmi_raw(target: RawCpuId) -> KResult<()> {
 /// # Errors
 /// BadState or ResourceBusy means no command was submitted. TimedOut means a
 /// submitted command may still be pending; callers retain recovery ownership.
+#[cfg(feature = "nmi")]
 pub unsafe fn try_send_nmi_all_but_self() -> KResult<()> {
     // SAFETY: the caller validated the entry contract on every remote CPU.
     unsafe { try_send_nmi(IpiTarget::AllExcludingSelf) }
@@ -436,6 +480,7 @@ pub unsafe fn try_send_nmi_all_but_self() -> KResult<()> {
 /// # Safety
 /// Caller retains CPU pinning and IRQ exclusion and establishes ready NMI
 /// handlers on every destination, as required by the public NMI helpers.
+#[cfg(feature = "nmi")]
 unsafe fn try_send_nmi(target: IpiTarget) -> KResult<()> {
     let _guard = kspin::NoPreempt::new();
     let pointer = local_apic_ptr();
@@ -463,6 +508,7 @@ unsafe fn try_send_nmi(target: IpiTarget) -> KResult<()> {
 /// initialization and validation of LVTPC support. The caller must own LVTPC
 /// and its producer and serialize initial setup, quiescence and rearming.
 /// This operation does not stop counters. Panics on missing LAPIC preparation.
+#[cfg(feature = "nmi")]
 pub unsafe fn set_local_performance_nmi_enabled(enabled: bool) {
     let _guard = kspin::NoPreempt::new();
     let pointer = local_apic_ptr();

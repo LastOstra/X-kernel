@@ -479,3 +479,13 @@ address space into its task mutex. Runtime mapping updates open after CPU
 services are ready; IRQ readers use the cached kernel root. The host then prepares streaming DMA
 backing before publishing drivers. Failed preparation leaves IRQ streaming
 unavailable; a sleepable task can retry outside DMA metadata locks.
+
+## Neighbor NMI source probe
+
+The source-selected x86 test boot arms consumers only after all CPU services are
+ready. Its permanent one-shot irq_work nodes are submitted once from NMI and
+remain allocated; callbacks publish completion only in ordinary hardirq context.
+The probe blocks a peer's ordinary IRQ handling until a neighbor samples it, and
+relies on the external QEMU timeout for missing-delivery diagnosis. Source restart
+occurs only after every participant successfully stops. Production builds contain
+no probe code, nodes, timing assertions or test hooks.

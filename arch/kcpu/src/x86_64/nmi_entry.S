@@ -10,6 +10,7 @@
 # H-96: working return; H-136: immutable return; H-280: ExceptionContext.
 # Only the hardware/scratch landing area is overwritten on every arrival.
 .section .text
+.if {nmi_enabled}
 .Lx86_nmi_entry:
     cld
     push    rdx
@@ -34,7 +35,7 @@
     jmp     .Lnmi_first
 
 .Lnmi_nested:
-.if {unittest}
+.if {unittest} && {nmi_enabled}
     inc     qword ptr [rsp + 56]         # metadata counter, above IST top
 .endif
     # Replace the working return with a loop back to the immutable frame.
@@ -136,6 +137,7 @@
 .Lnmi_user_iret:
     iretq
 .Lx86_nmi_end:
+.endif
 
 .Lx86_nmi_halt:
     cli
@@ -143,7 +145,7 @@
     hlt
     jmp     .Lx86_nmi_halt_loop
 
-.if {unittest}
+.if {unittest} && {nmi_enabled}
 .global x86_nmi_test_nested_count
 .type x86_nmi_test_nested_count, @function
 x86_nmi_test_nested_count:
@@ -153,7 +155,7 @@ x86_nmi_test_nested_count:
 .size x86_nmi_test_nested_count, . - x86_nmi_test_nested_count
 .endif
 
-.if {unittest}
+.if {unittest} && {nmi_enabled}
 # Exercise the exact NMI user-return instruction with a deliberately bad CS,
 # using the same saved continuation and task-stack copy as the real entry.
 .global x86_nmi_test_bad_iret
@@ -180,7 +182,7 @@ x86_nmi_test_bad_iret:
 .size x86_nmi_test_bad_iret, . - x86_nmi_test_bad_iret
 .endif
 
-.if {unittest}
+.if {unittest} && {nmi_enabled}
 .global x86_nmi_test_user_origin
 .type x86_nmi_test_user_origin, @function
 x86_nmi_test_user_origin:
@@ -207,7 +209,7 @@ x86_nmi_test_user_origin:
 .size x86_nmi_test_user_origin, . - x86_nmi_test_user_origin
 .endif
 
-.if {unittest}
+.if {unittest} && {nmi_enabled}
 .Lnmi_test_user_done:
     pop     rax
     mov     gs:[offset __KCPU_SLOT_TSS + 4], rax

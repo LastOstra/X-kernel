@@ -39,3 +39,9 @@ its own stack. Its transfer callback never returns through the C ABI; it jumps
 into the production restore entry with a live aligned SavedCpu. Tests exclude
 IRQs/migration and retain both stacks/context until the wrapper returns. No
 Rust frame observes the intentionally corrupted callee-saved values.
+
+## Native NMI source selection
+
+The mechanism provider is feature-gated and never starts a producer. Native NMI
+requires initialized per-CPU IST/GS and immutable LAPIC runtime publication. Source delivery preparation is separate from mechanism capability. KIRQ validates local mailbox registration before the
+neighbor timer source may target a CPU; no ordinary IRQ EOI is issued for it.

@@ -10,6 +10,8 @@ repository.workspace = true
 
 [features]
 default = []
+nmi = ["x86_apic/nmi"]
+nmi-ipi = ["nmi", "kirq/nmi-ipi"]
 nmi-hardware = ["kplat/nmi"]
 nmi-pseudo = ["karch/nmi-pseudo", "kplat/nmi"]
 

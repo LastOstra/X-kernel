@@ -2861,3 +2861,15 @@ ordinary publication can take the fast path again. CPU pinning and IRQ masking
 cover pending/mask updates. Actions still run with preemption disabled and must
 not sleep, including when the caller is `ksoftirqd`. No new thread, worker pool,
 timer, or real-time priority guarantee is introduced.
+
+## Native NMI IPI admission
+
+The optional `nmi-ipi` feature adds a CPU-local mailbox, separate from IRQ Line
+promotion and ordinary IPI vectors. A privileged source registers one permanent
+callback per CPU. Requests publish a pending bit and use `NmiIpiTransportIf` to
+ring a bounded architectural NMI doorbell. An actual NMI entry consumes pending
+work inside KIRQ's NMI scope, without an ordinary IRQ completion cookie.
+Shutdown closes admission, clears pending and changes the registration epoch in
+one atomic operation. Requests sampled before close/restart fail revalidation.
+This is not a hardware drain guarantee; permanent function pointers remain valid
+for delayed arrivals. The periodic policy and timer ownership live in `nmi-ipi`.

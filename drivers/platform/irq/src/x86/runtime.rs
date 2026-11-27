@@ -320,6 +320,14 @@ pub(crate) fn notify_cpu(interrupt_id: usize, target: TargetCpu) {
 /// # Safety
 /// The caller must uphold [`kirq::IntrManagerIf::dispatch_irq`]'s contract.
 pub(crate) unsafe fn dispatch_irq(vector: usize) -> Option<kirq::PendingIrq> {
+    #[cfg(feature = "nmi")]
+    if vector == usize::from(x86_apic::APIC_IRQ_WORK_VECTOR) {
+        // This is an ordinary fixed IPI, so complete its LAPIC ISR entry once.
+        // KIRQ's common entry already established hardirq context for the drain.
+        x86_apic::end_of_interrupt();
+        kirq::irq_work::handle_irq();
+        return None;
+    }
     dispatch_irq_with(
         vector,
         |vector| {

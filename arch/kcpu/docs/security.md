@@ -599,3 +599,11 @@ alignment because hardware aligns RSP0 before saving a user exception frame.
 The assembly restores the previous TSS RSP0 before IRQs resume. These tests
 exercise frame/fault adaptation and user-origin dispatch latching, but do not
 claim actual NMI delivery from an executing user task.
+
+### NMI-disabled build
+
+Native x86 NMI stack/metadata, IST setup, dedicated dispatch and synthetic NMI
+fixtures are gated by `kcpu/nmi`. The disabled build neither reserves the 64 KiB
+CPU-local stack nor installs its IST pointer. Production sources must not send
+NMI before the matching entry feature and local readiness are established.
+Ordinary user-return fixup remains available independently of NMI.

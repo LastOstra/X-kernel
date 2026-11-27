@@ -385,3 +385,10 @@ For `park_cpu`, local IRQs and migration must be disabled on the target CPU,
 and device access must remain usable through context capture. Before `enter`,
 all NMI sources must also be quiesced. CPU affinity alone does not replace
 IRQ/migration exclusion.
+
+## Neighbor-IPI source terminal handling
+
+Terminal quiescence is compiled for either PMU or neighbor-IPI source. It does
+not wait for a remote target or promise physical NMI drain. Software admission
+suppresses callbacks after close, including hardware notifications already in
+flight. Source features are mutually exclusive.

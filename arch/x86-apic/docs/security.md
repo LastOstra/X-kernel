@@ -275,3 +275,13 @@ an initialized CPU with ordinary IRQs masked and has reopened NMI delivery by
 returning from a deliberate #BP. x2APIC uses the usual MFENCE/LFENCE ordering;
 xAPIC writes only ICR-low with self shorthand. The probe retains its observer
 and waits for the nested-entry counter, not a timer or callback recursion.
+
+## irq_work self doorbell
+
+The unsafe `notify_local_irq_work` primitive requires the prepared, permanent
+runtime owner, an installed fixed handler, CPU pinning and IRQ exclusion. It is
+NMI-safe because it borrows only shared register state and uses a destination-free
+self shorthand. No lock, allocator, logging, lazy initialization or remote
+completion is involved. Polling can wait indefinitely on broken ICR hardware; it
+never waits for a suspended software sender. Completing a submitted xAPIC
+shorthand before return protects the interrupted sender's split write.

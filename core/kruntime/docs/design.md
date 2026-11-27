@@ -742,3 +742,13 @@ address space into its task mutex. Runtime mapping updates open after CPU
 services are ready; IRQ readers use the cached kernel root. The host then prepares streaming DMA
 backing before publishing drivers. Failed preparation leaves IRQ streaming
 unavailable; a sleepable task can retry outside DMA metadata locks.
+
+## Neighbor NMI source integration
+
+`nmi-ipi` retains the architecture-neutral periodic-source provider. The ordinary
+boot requirement for local irq_work stays enforced: the x86 NMI-enabled irqchip
+prepares its reserved ordinary self-IPI before any NMI consumer is initialized.
+With this source selected in an x86 unit-test build, late init runs a separate
+hardware probe before entering the test runner. It verifies neighbor timer
+sampling of an IRQ-masked peer, NMI-to-hardirq work handoff, shutdown and restart.
+All source participants are disabled before ordinary tests start.

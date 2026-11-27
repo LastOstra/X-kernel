@@ -34,6 +34,9 @@
 
 extern crate alloc;
 
+#[cfg(all(feature = "nmi_pmu", feature = "nmi_ipi"))]
+compile_error!("select exactly one periodic NMI source: PMU or neighbor IPI");
+
 #[macro_use]
 extern crate log;
 
@@ -170,7 +173,7 @@ pub mod pmu {
 /// the intentional stop for a lockup and panic into a platform power-off.
 #[inline]
 pub fn quiesce_nmi() {
-    #[cfg(feature = "nmi_pmu")]
+    #[cfg(any(feature = "nmi_pmu", feature = "nmi_ipi"))]
     {
         // The periodic-source provider is per-CPU. Keep this CPU pinned while
         // it finds and stops the local source; its counter access is safe

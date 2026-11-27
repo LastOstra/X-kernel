@@ -1,0 +1,26 @@
+[package]
+name = "nmi-ipi"
+description = "Periodic NMI source driven by neighboring CPUs' timer interrupts"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+homepage.workspace = true
+repository.workspace = true
+
+[dependencies]
+kirq = { workspace = true, features = ["nmi-ipi"] }
+kplat = { workspace = true, features = ["nmi"] }
+khal = { workspace = true, features = ["nmi_ipi"] }
+ktask.workspace = true
+ktime_types.workspace = true
+kcpu_id_map.workspace = true
+kiface-cpu-api.workspace = true
+kspin.workspace = true
+lazyinit.workspace = true
+kiface.workspace = true
+kbuild_config.workspace = true
+unittest.workspace = true
+
+[lints]
+workspace = true

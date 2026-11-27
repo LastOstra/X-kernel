@@ -7,13 +7,16 @@
 use x86::{controlregs::cr2, irq::*};
 use x86_64::structures::idt::PageFaultErrorCode;
 
-use super::{ExceptionContext, gdt, nmi, userspace};
+#[cfg(feature = "nmi")]
+use super::nmi;
+use super::{ExceptionContext, gdt, userspace};
 use crate::excp::PageFaultFlags;
 
 core::arch::global_asm!(
     include_str!("excp.S"),
     include_str!("nmi_entry.S"),
     unittest = const cfg!(unittest) as usize,
+    nmi_enabled = const cfg!(feature = "nmi") as usize,
     trapframe_size = const core::mem::size_of::<ExceptionContext>(),
     kernel_rsp_to_trapframe_offset = const userspace::KERNEL_RSP_TO_TRAPFRAME_OFFSET,
     KDATA = const gdt::KDATA.0,
@@ -24,7 +27,7 @@ core::arch::global_asm!(
     UDATA = const gdt::UDATA.0,
     UCODE64 = const gdt::UCODE64.0,
     SYSCALL_VECTOR = const LEGACY_SYSCALL_VECTOR,
-    nmi_vector = const nmi::VECTOR,
+    nmi_vector = const 2,
     nmi_tss_ist_offset = const core::mem::offset_of!(x86_64::structures::tss::TaskStateSegment, interrupt_stack_table),
     vector_offset = const core::mem::offset_of!(ExceptionContext, vector),
     rip_offset = const core::mem::offset_of!(ExceptionContext, rip),
@@ -68,6 +71,7 @@ fn handle_page_fault(tf: &mut ExceptionContext) {
 /// Architecture-specific trap entry point.
 #[unsafe(no_mangle)]
 fn x86_trap_handler(tf: &mut ExceptionContext) {
+    #[cfg(feature = "nmi")]
     if tf.vector < u64::from(IRQ_VECTOR_START) && nmi::is_active() {
         // NMI can recover exception-table accesses and return from #BP, but
         // must never enter a page-fault path that allocates or schedules.
@@ -113,6 +117,7 @@ fn x86_trap_handler(tf: &mut ExceptionContext) {
 /// Dispatches the architectural NMI with its interrupted context published.
 // SAFETY: the dedicated assembly entry calls this symbol with a complete
 // ExceptionContext on a live CPU/task stack and the trusted GS base installed.
+#[cfg(feature = "nmi")]
 #[unsafe(no_mangle)]
 extern "C" fn x86_nmi_handler(tf: &ExceptionContext) {
     if !nmi::begin_dispatch() {

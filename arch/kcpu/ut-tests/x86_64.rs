@@ -6,6 +6,7 @@ use unittest::def_test;
 
 use super::ExceptionContext;
 
+#[cfg(feature = "nmi")]
 #[def_test]
 fn nmi_uses_a_present_interrupt_gate_and_dedicated_ist() {
     use x86_64::instructions::tables::sidt;
@@ -180,6 +181,7 @@ fn test_exec_reset_entry_can_be_reestablished() {
     assert_eq!(uctx.rsp, 0x3000);
 }
 
+#[cfg(feature = "nmi")]
 #[def_test(serial)]
 fn nmi_bad_user_iret_restores_kernel_gs_and_reports_user_exception() {
     use x86_64::{
@@ -215,6 +217,7 @@ fn nmi_bad_user_iret_restores_kernel_gs_and_reports_user_exception() {
     assert!(gs_restored);
 }
 
+#[cfg(feature = "nmi")]
 #[def_test(serial)]
 fn user_origin_nmi_moves_off_ist_and_preserves_invalid_user_target() {
     use x86_64::{

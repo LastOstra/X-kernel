@@ -13,8 +13,10 @@ description = "Generic kernel IRQ core"
 default = []
 irq_context_debug = []
 irq_stat = []
+nmi-ipi = ["dep:kerrno"]
 
 [dependencies]
+kerrno = { workspace = true, optional = true }
 fwnode.workspace = true
 irq_types.workspace = true
 kxarray.workspace = true

@@ -35,7 +35,7 @@ pub type NmiCb = fn();
 /// Runtime NMI capability reported by the platform.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum NmiMode {
-    /// True hardware NMI (GICv3.3 — cannot be masked by IRQ disable).
+    /// True hardware NMI (for example x86 vector 2 or GICv3.3 Superpriority).
     Hardware,
     /// Pseudo-NMI implemented via high-priority IRQ + PMR masking.
     Pseudo,
@@ -89,29 +89,24 @@ pub trait NmiMechanismIf {
 /// future sources) generates the events.  The platform implements this trait
 /// in the source's own subsystem.
 ///
-/// kiface allows exactly one provider per interface.  With a single source
-/// the platform implements this trait directly in the source backend; when a
-/// second source is added, the platform NMI module should become the sole
-/// provider and dispatch to per‑source backends.
+/// kiface requires one provider. System source features are mutually exclusive,
+/// so only the selected backend provides this interface; the mechanism module
+/// neither chooses a producer nor assumes that it is an ordinary IRQ.
 #[device_interface]
 pub trait PeriodicNmiSourceIf {
-    /// Arm a periodic NMI with period `period_ns`.
+    /// Arms this CPU's selected periodic NMI source with period `period_ns`.
     ///
-    /// Must be called on **each CPU** so every CPU arms its own source.
-    /// The provider keeps setup, rollback and producer start on the calling
-    /// CPU. This local exclusion does not serialize a remote source shutdown;
-    /// the source owner must exclude concurrent shutdown and restart.
-    /// This method never registers an IRQ-level handler: the line's
-    /// overflow-dispatch handler is registered exactly once by the PMU
-    /// feature init (`khal::pmu::register_overflow_dispatch`, backed by
-    /// `PmuInterruptIf::register_overflow_irq`) — as a normal IRQ handler in
-    /// pmu-only builds, or as an NMI handler with normal-IRQ fallback when
-    /// the PMU is the compiled NMI source.  This method only arms the local
-    /// CPU's source: it registers the consumer callback into the per-CPU
-    /// source state, prepares and enables local line delivery (e.g. PPI priority
-    /// / NMI attribute), and starts the counter. `handler` is invoked in NMI
-    /// context on each overflow.  Returns `false` if no periodic NMI source
-    /// is available or the local source is already armed.
+    /// Call on every participating CPU after local timer/interrupt services are
+    /// ready, outside NMI. The owner serializes local start/stop/restart. The
+    /// source publishes callback storage before starting production and owns
+    /// hardware setup, acknowledgment, rollback and stopping. KIRQ owns common
+    /// registration/admission/dispatch; a native NMI need not promote an IRQ.
+    ///
+    /// The consumer runs in NMI context. False reports unsupported hardware,
+    /// invalid parameters or an already armed source. PMU sources require their
+    /// overflow dispatch registration first. The neighbor-IPI source requires
+    /// two CPUs, periods >= 10 ms and working timer IRQs on at least one observer;
+    /// sampling may be delayed by one observation interval plus delivery latency.
     fn enable_periodic_nmi(period_ns: u64, handler: NmiCb) -> bool;
 
     /// Quiesce the calling CPU's periodic NMI source for a terminal stop.
@@ -129,15 +124,19 @@ pub trait PeriodicNmiSourceIf {
     /// The owner must serialize this operation against source start and other
     /// users of the same interrupt line. The provider pins the whole local
     /// transaction; task or ordinary IPI context is allowed, NMI is not.
-    /// True confirms producer stop and local controller teardown before local
-    /// callback storage is cleared. False retains storage for retry and does
-    /// not authorize handler removal or source reuse. Unsupported mechanisms
-    /// and shared source ownership are rejected before stopping production.
-    /// A prepared local line still needs teardown when no periodic counter was
-    /// armed; absence of a producer alone is not shutdown completion.
+    /// True confirms local production has stopped and callback admission is
+    /// closed. Line-backed sources must also complete local controller teardown
+    /// before clearing callback storage; a prepared line still needs teardown
+    /// when no counter was armed. Native IPI sources can retain hardware NMIs in
+    /// flight, with admission closed and permanent callback storage retained.
+    /// False retains storage for retry and does not authorize handler removal
+    /// or reuse. Unsupported mechanisms and shared Line ownership are rejected
+    /// before stopping production.
     ///
-    /// This neither broadcasts nor removes the Line's shared handler. The owner
-    /// must collect successful execution on every participant before removing
-    /// that handler. A later restart must prepare and enable local delivery again.
+    /// This does not broadcast. Line-backed sources retain their shared handler;
+    /// the owner must collect successful execution on every participant before
+    /// removing it. A restart must prepare and enable local delivery again.
+    /// For the neighbor-IPI source, collect successful shutdown on every original
+    /// participant before restarting any CPU, draining remote observer callbacks.
     fn shutdown_periodic_nmi() -> bool;
 }

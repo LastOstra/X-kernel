@@ -34,6 +34,7 @@ pub(crate) use runtime::{configure_with, dispatch_irq_with, io_pin, prepare_regu
 pub use x86_apic::IoApicInitPolicy;
 
 unittest::path_mod_test!(mod tests, "../../ut-tests/x86.rs");
+#[cfg(feature = "nmi")]
 unittest::path_mod_test!(mod tests_nmi, "../../ut-tests/x86_nmi.rs");
 unittest::path_mod_test!(mod acpi_madt_tests, "../../ut-tests/acpi_madt.rs");
 
@@ -72,6 +73,12 @@ impl kirq::IntrManagerIf {
     }
 
     fn prepare_local_irq_work() -> Option<fn()> {
+        #[cfg(feature = "nmi")]
+        if x86_apic::APIC_IRQ_WORK_VECTOR as usize != kbuild_config::IPI_IRQ
+            && x86_apic::local_nmi_ready()
+        {
+            return Some(notify_local_irq_work);
+        }
         None
     }
 
@@ -95,9 +102,14 @@ impl kirq::IntrManagerIf {
     /// # Safety
     /// The caller must uphold [`kirq::IntrManagerIf::dispatch_nmi`]'s contract.
     unsafe fn dispatch_nmi(vector: usize) {
-        #[cfg(not(unittest))]
+        #[cfg(feature = "nmi-ipi")]
+        if vector == 2 {
+            // SAFETY: the native vector-2 entry installed kernel GS; the HAL
+            // retains KIRQ NMI scope, CPU pinning and ordinary IRQ exclusion.
+            unsafe { kirq::nmi_ipi::dispatch() };
+        }
         let _ = vector;
-        #[cfg(unittest)]
+        #[cfg(all(unittest, feature = "nmi"))]
         tests_nmi::observe_native_nmi(vector);
     }
 
@@ -113,5 +125,32 @@ impl kirq::IntrManagerIf {
 
     fn set_prio(_irq: usize, _priority: u8) {
         debug!("x86 APIC priority programming is not implemented");
+    }
+}
+
+#[cfg(feature = "nmi")]
+fn notify_local_irq_work() {
+    // SAFETY: prepare_local_irq_work checked the permanent local APIC and the
+    // reserved vector. KIRQ retains CPU/IRQ exclusion on every notification.
+    unsafe { x86_apic::notify_local_irq_work() };
+}
+
+#[cfg(feature = "nmi-ipi")]
+#[kiface::provide]
+impl kirq::nmi_ipi::NmiIpiTransportIf {
+    fn prepare_local() -> bool {
+        // The platform prepares this CPU's LAPIC before runtime consumers.
+        // NMI entry/IST setup is selected by the same Cargo feature chain.
+        x86_apic::local_nmi_ready()
+    }
+
+    /// # Safety
+    /// The caller retains the prepared CPU, IRQ exclusion and registered target
+    /// required by KIRQ's NMI IPI transport contract.
+    unsafe fn send(target: kcpu_id_map::LogicalCpuId) -> kerrno::KResult<()> {
+        let raw = kcpu_id_map::raw_cpu_id(target).ok_or(kerrno::KError::InvalidInput)?;
+        // SAFETY: KIRQ publishes requests only to registered NMI targets. The
+        // caller is on a prepared CPU, pinned with IRQs masked outside NMI.
+        unsafe { x86_apic::try_send_nmi_raw(raw) }
     }
 }

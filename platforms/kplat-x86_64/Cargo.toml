@@ -18,6 +18,8 @@ fp-simd = ["kcpu/fp-simd", "kernel_boot/fp-simd"]
 rtc = ["rtc_driver/cmos"]
 smp = []
 vmm = []
+nmi = ["kplat/nmi", "kcpu/nmi", "irq_driver/nmi"]
+nmi-ipi = ["nmi", "irq_driver/nmi-ipi"]
 
 [dependencies]
 kernel_boot = { workspace = true }

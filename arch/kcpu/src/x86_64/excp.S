@@ -18,7 +18,7 @@
 
 .macro DEF_HANDLER, i
 .Ltrap_handler_\i:
-.if \i == {nmi_vector}
+.if \i == {nmi_vector} && {nmi_enabled}
     jmp     .Lx86_nmi_entry
 .elseif \i == 8 || (\i >= 10 && \i <= 14) || \i == 17 || \i == 21 || \i == 29 || \i == 30
     # error code pushed by CPU
@@ -81,6 +81,7 @@ trap_handler_table:
 # Unexpected faults in NMI glue must not reach Rust with an untrusted GS.
 # Identified user IRET faults are adapted separately before this check.
 .macro NMI_CHECK_GLUE_RIP
+.if {nmi_enabled}
     mov     rcx, [rsp + {rip_offset}]
     lea     rax, [rip + .Lx86_nmi_entry]
     cmp     rcx, rax
@@ -89,6 +90,7 @@ trap_handler_table:
     cmp     rcx, rax
     jb      .Lx86_nmi_halt
 .Lnmi_rip_outside_\@:
+.endif
 .endm
 
 .section .text
@@ -119,9 +121,11 @@ trap_handler_table:
     # A user IRET fault occurs before SWAPGS has been undone. Convert its
     # register frame back into the owning UserContext before calling Rust.
     mov     rax, [rsp + {rip_offset}]
+    .if {nmi_enabled}
     lea     rcx, [rip + .Lnmi_user_iret]
     cmp     rax, rcx
     je      .Lbad_user_iret
+    .endif
     lea     rcx, [rip + .Liret]
     cmp     rax, rcx
     je      .Lbad_user_iret

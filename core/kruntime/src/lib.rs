@@ -29,6 +29,8 @@
 #![cfg_attr(not(test), no_std)]
 
 extern crate alloc;
+#[cfg(feature = "nmi-ipi")]
+extern crate nmi_ipi as _;
 
 mod rcu;
 
@@ -70,6 +72,8 @@ pub fn run_boot_benchmarks() {
 
 unittest::path_mod_test!(tests_workqueue, "../ut-tests/tests_workqueue/mod.rs");
 unittest::path_mod_test!(tests_irq_startup, "../ut-tests/irq_startup.rs");
+#[cfg(all(feature = "nmi-ipi", target_arch = "x86_64"))]
+unittest::path_mod_test!(tests_nmi_ipi_probe, "../ut-tests/nmi_ipi_probe.rs");
 unittest::path_mod_test!(page_metadata_tests, "../ut-tests/page_metadata.rs");
 unittest::path_mod_test!(log_filter_tests, "../ut-tests/log_filter.rs");
 unittest::path_mod_test!(
@@ -442,6 +446,9 @@ fn late_init_main(cpu_id: kcpu_id_map::LogicalCpuId) {
     // also exist before the bridge starts.
     #[cfg(feature = "vsock_tipc_bridge")]
     knet::start_vsock_bridge();
+
+    #[cfg(all(unittest, feature = "nmi-ipi", target_arch = "x86_64"))]
+    tests_nmi_ipi_probe::run();
 
     // Spawn PID 1 after all PID-less late initialization has completed.
     // `enter()` returns after the init task has been published and activated.

@@ -588,8 +588,9 @@ frame into `UserContext`. Control resumes through its saved continuation, so
 The ordinary slow IRET path uses the same copy, while SYSRET retains its fast path.
 
 The NMI callback still reaches the HAL and KIRQ without ordinary IRQ
-completion or scheduling. x86 source dispatch remains empty in production
-pending PMU/watchdog integration. Guest tests exercise breakpoint return,
+completion or scheduling. With the neighbor source selected, x86 source dispatch
+consumes KIRQ NMI IPI requests; PMU integration remains separate. Guest tests
+exercise breakpoint return,
 exception-table fixup with CR2 preservation, hardware nested self-NMI replay,
 and synthetic user-origin / bad-IRET recovery. The invalid-CS fixture faults
 at IRET; the unmapped-RIP fixture faults on the first user instruction fetch.
@@ -597,3 +598,12 @@ The synthetic fixtures test
 the production return instructions and frame handoff, not delivery from a
 real running user task. The dedicated stack has no guard page; exhaustion or
 kernel memory corruption is outside the recovery contract.
+
+### Native x86 NMI feature selection
+
+The `nmi` feature selects the x86 IST allocation, TSS/IDT installation, dedicated
+entry assembly and NMI recovery probes. Without it, vector 2 retains the ordinary
+exception stub and no NMI stack template or dedicated handler is linked. The
+shared user-IRET fault adapter remains because ordinary user returns also need
+it. Mechanism selection does not select a producer: system Kconfig/Cargo must
+choose a periodic source separately.

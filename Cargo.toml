@@ -254,6 +254,7 @@ iov_iter = { path = "io/iov_iter" }
 knet = { path = "net/knet" }
 ktty = { path = "io/ktty" }
 watchdog = { path = "io/watchdog" }
+nmi-ipi = { path = "io/nmi-ipi" }
 
 # Internal: driver contracts and model
 block = { path = "drivers/contracts/block" }

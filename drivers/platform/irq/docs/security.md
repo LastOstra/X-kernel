@@ -196,9 +196,10 @@ error delivery captures controller status and acknowledges once in x86-apic.
 Neither path may fall through to generic completion or Action dispatch.
 
 The x86 `dispatch_nmi` callback inherits CPU pinning, IRQ exclusion and an
-active NMI scope from the architecture and the HAL bridge. In production
-it returns without claim, EOI, locks or logging. The guest fixture observes
-only pre-armed atomic state on its selected CPU.
+active NMI scope from the architecture and the HAL bridge. With `nmi-ipi`, it
+consumes KIRQ pending NMI IPI work without an ordinary IRQ claim or EOI. Source
+callbacks retain the NMI contract: no locks, allocation, scheduling or ordinary
+logging. The guest fixture also observes pre-armed atomic state on its CPU.
 
 Ordinary x86 IO-APIC/MSI claims transfer a single EOI cookie into KIRQ. Edge flow
 consumes it before handlers under the Line lock; level Fasteoi consumes it after
@@ -603,3 +604,12 @@ opens delivery with #BP, submits a hardware self-NMI and waits on a permanent
 same-CPU landing counter. The observer and counters remain live until the
 outer entry and its replay return; callback depth, effective NMI context, IRQ
 masking, alternate GS and the interrupted CR2 are checked before disarming.
+
+## NMI IPI transport ownership
+
+The x86 NMI IPI transport checks local immutable APIC publication before KIRQ
+opens target admission. Senders are pinned with IRQs masked outside NMI and use
+the existing bounded ICR protocol; timeout may leave delivery pending. Native
+NMI dispatch retains KIRQ's effective NMI scope and consumes no ordinary IRQ
+claim or LAPIC EOI obligation. `nmi` gates hardware NMI fixtures; the immutable
+LAPIC runtime access refactor remains active for ordinary IRQ/IPI operations.

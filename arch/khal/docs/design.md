@@ -141,8 +141,9 @@ exists. Early console and PMU discovery use allocation-free
 - `khal::nmi::enable_periodic_nmi(period_ns, cb)`: called per CPU; returning `false`
   means this CPU cannot be armed (mechanism unavailable or resource conflict), and the consumer should degrade explicitly.
 - `khal::quiesce_nmi()`: to be called only from the terminal halt path; it pins the current CPU with `NoPreempt`,
-  and stops the armed local periodic source while keeping the callback and the IRQ configuration. It is a no-op when there is no `nmi_pmu` source or the local
-  source is uninitialized, and must not re-arm after the call.
+  and quiesces the selected local periodic source without releasing its storage. It
+  is a no-op when neither `nmi_pmu` nor `nmi_ipi` is selected or the local source
+  is uninitialized, and must not re-arm after the call.
 - Local delivery preparation belongs to the periodic source backend. AArch64
   PMU calls `kirq::prepare_percpu_nmi` with its GIC descriptor; native sources
   need not promote an ordinary IRQ. Mechanism initialization/query and the
@@ -397,3 +398,9 @@ disabled. `enter` and `restore_cpus` run on the boot CPU with IRQs disabled,
 other CPUs held and logical time frozen; they never sleep. `finish` runs on
 the boot CPU after callback join and shared-device/time recovery, while the
 serialized platform ownership remains held.
+
+## Periodic NMI terminal quiescence
+
+`quiesce_nmi` covers both selected sources, `nmi_pmu` and `nmi_ipi`, retaining
+CPU pinning while the provider closes local production/admission. Selecting both
+is a compile error. The system feature assembly also rejects NMI with no source.

@@ -30,3 +30,11 @@ policy is tracked separately in kiface's capability audit.
 ## x86 system sleep
 
 On x86, `sys::SystemSleepIf` re-exports the [system sleep contract](../../../util/kiface/crates/power-api/docs/security.md).
+
+## Periodic NMI provider assumptions
+
+The provider contract does not assume PMU or IRQ promotion. A Line-backed source
+retains its Line teardown obligations; a native IPI source retains its pending
+delivery and callback-lifetime obligations. Source owners coordinate all CPU
+participants and serialize restart. NMI capability alone is not a running
+periodic source, nor proof of independent sampling when all timer IRQs stop.

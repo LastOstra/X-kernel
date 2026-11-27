@@ -473,3 +473,18 @@ regression exercises xAPIC; x2APIC coverage is limited to the host register mode
 The reference paths are Linux `arch/x86/kernel/apic/ipi.c`,
 `arch/x86/kernel/apic/x2apic_phys.c` and `arch/x86/kernel/smpboot.c`, checked at
 commit `65e4fd942f72a9dba0e4e257290c4fa1aa756854`.
+
+## NMI-to-ordinary-IRQ notification
+
+With `nmi`, the reserved vector 0xf4 provides the local irq_work doorbell. Its
+notifier borrows the published runtime handle and submits a fixed self shorthand,
+never an ordinary sender's destination register. x2APIC uses the existing ordered
+MSR write. xAPIC waits only for autonomous ICR idle/completion and completes the
+low-word shorthand before resuming an interrupted split writer. Unlike directed
+periodic-source sends, this infallible irq_work notification has no hardware
+timeout: a failed controller can prevent progress, as on the existing ordinary
+fixed-IPI path. It never waits for a software owner or the target handler.
+
+The `nmi` feature gates NMI senders, LVTPC NMI setup and hardware NMI fixtures.
+Ordinary LAPIC runtime handle sharing and fixed-IPI startup remain available
+without it; their aliasing and ICR invariants are architecture-wide.

@@ -10,6 +10,7 @@ repository.workspace = true
 
 [features]
 default = []
+nmi = []
 
 [dependencies]
 kalloc-types.workspace = true

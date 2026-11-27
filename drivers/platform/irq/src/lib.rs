@@ -45,3 +45,19 @@ pub mod gic;
 pub mod riscv;
 #[cfg(target_arch = "x86_64")]
 pub mod x86;
+
+// A generic periodic source must not mistake a maskable IPI for NMI delivery.
+#[cfg(all(feature = "nmi-ipi", not(target_arch = "x86_64")))]
+#[kiface::provide]
+impl kirq::nmi_ipi::NmiIpiTransportIf {
+    fn prepare_local() -> bool {
+        false
+    }
+
+    /// # Safety
+    /// The caller retains the prepared CPU, IRQ exclusion and registered target
+    /// required by KIRQ's NMI IPI transport contract.
+    unsafe fn send(_target: kcpu_id_map::LogicalCpuId) -> kerrno::KResult<()> {
+        Err(kerrno::KError::OperationNotSupported)
+    }
+}
