@@ -434,6 +434,7 @@ construct that lease.
 | `kill`, including group/broadcast, using SI_USER | Publish/coalesce the pending bit | Publish the bit without a detailed record |
 | `tkill` / `tgkill`, using SI_TKILL | Publish/coalesce the pending bit | Return WouldBlock (EAGAIN); publish nothing |
 | Validated `rt_sigqueueinfo` / `rt_tgsigqueueinfo` | Publish/coalesce the pending bit | SI_USER uses bit fallback; other admitted codes return WouldBlock |
+| `pidfd_send_signal` with NULL siginfo | Synthesize the kill-style SI_USER record and publish/coalesce the pending bit | Synthesize SI_USER, then follow the SI_USER fallback |
 | `pidfd_send_signal` with validated supplied siginfo | Same ordinary rule | Same code-dependent ordinary rule |
 | Kernel-only bit-preserving delivery, including SIGKILL and legacy itimers | Preserve the signal; SIGKILL needs no owner | Must be an explicitly audited kernel sender, not inferred from user-controlled SI_KERNEL |
 | Prepared POSIX timer lease | No owner allocation during submission | No owner allocation during submission |
@@ -444,11 +445,18 @@ branch rejects non-SI_USER codes. Do not infer identical resource semantics
 for all three kill-family syscalls. A queued syscall using a standard signo
 still follows standard coalescing, rather than requiring one record per send.
 
-The current pidfd adapter always calls `make_queue_signal_info`; unlike the
-Linux null-info branch, it does not separately synthesize kill siginfo for a
-nonzero signal. Preserve that unrelated input-validation behavior in this
-migration and track any compatibility correction separately. Signal-zero
-probes do not allocate or enter the pending queue. Preserve existing target,
+The pidfd adapter also accepts the NULL `siginfo` Linux allows. It
+synthesizes the `kill(2)`-style SI_USER record from the caller's PID and real
+UID before the ordinary permission and admission checks, so a pidfd-directed
+`SIGKILL` needs no payload; systemd kills that way, including the frozen
+user-namespace helper it terminates while setting up a unit. A supplied
+record must name the same signal as the `sig` argument (`EINVAL`), and its
+code follows the same sender rule as `rt_sigqueueinfo`: a kernel or
+`SI_TKILL` claim is only legal when the caller's TID is the thread the
+syscall names, so a non-leader thread can still queue such a record to
+itself but not to the rest of its group. Signal-zero probes still validate a
+supplied record but do not allocate or enter the pending queue.
+Preserve existing target,
 namespace, permission and payload checks before admission; this plan does not
 claim those checks already match Linux in every case.
 

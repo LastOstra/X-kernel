@@ -190,12 +190,31 @@ pub(crate) fn sys_tgkill(tgid: Pid, tid: Pid, signo: u32) -> KResult<isize> {
     Ok(0)
 }
 
+/// Rejects a user-supplied `siginfo` record unless its sender claim is one a
+/// plain caller may make.
+///
+/// Linux only lets a thread send a kernel-originated (`si_code >= 0`) or
+/// `SI_TKILL` record to itself; anything else would forge another sender.
+/// `target_id` is the identity that syscall compares with the caller's TID:
+/// the `rt_sigqueueinfo(2)` target, the `rt_tgsigqueueinfo(2)` thread, or the
+/// thread-group ID a pidfd names.
+fn check_queued_siginfo_authority(target_id: Pid, sig: &SignalInfo) -> KResult<()> {
+    if kprocess::current_user_thread().tid() != target_id
+        && (sig.code() >= 0 || sig.code() == SI_TKILL)
+    {
+        return Err(KError::OperationNotPermitted);
+    }
+    Ok(())
+}
+
 /// Builds a queued signal payload for `rt_sigqueueinfo`-style syscalls.
 ///
-/// `tgid` must already be in root space — callers that received it from user
-/// arguments translate it through [`translate_caller_pid`] first.
+/// `target_id` is the identity the calling syscall compares with the caller's
+/// TID and must use the same numbering as `current_user_thread()`. For
+/// `rt_sigqueueinfo(2)` that is the translated pid argument; for
+/// `rt_tgsigqueueinfo(2)` it is the target thread.
 pub(crate) fn make_queue_signal_info(
-    tgid: Pid,
+    target_id: Pid,
     signo: u32,
     sig: UserConstPtr<k_siginfo>,
 ) -> KResult<Option<SignalInfo>> {
@@ -206,11 +225,57 @@ pub(crate) fn make_queue_signal_info(
     let signo = Signo::from_raw(signo).ok_or(KError::InvalidInput)?;
     let mut sig: SignalInfo = sig.read_vm()?.into();
     sig.set_signo(signo);
-    if kprocess::current_user_thread().pid() != tgid && (sig.code() >= 0 || sig.code() == SI_TKILL)
-    {
-        return Err(KError::OperationNotPermitted);
-    }
+    check_queued_siginfo_authority(target_id, &sig)?;
     Ok(Some(sig))
+}
+
+/// Builds the signal payload for `pidfd_send_signal(2)`.
+///
+/// Unlike `rt_sigqueueinfo(2)`, Linux accepts a NULL `siginfo` here and
+/// synthesizes the `kill(2)`-style `SI_USER` record itself
+/// (`prepare_kill_siginfo`), so a pidfd-directed `SIGKILL` is valid on its
+/// own. systemd depends on that form for every pidfd kill, including the
+/// frozen user-namespace helper it must terminate while setting up a unit.
+///
+/// A supplied record must name the same signal as the syscall argument
+/// (`EINVAL`), and a kernel or `SI_TKILL` code is only accepted when the
+/// caller targets itself (`EPERM`). Signal zero still copies and validates a
+/// supplied record, including the sender rule, before it becomes a no-op
+/// probe.
+pub(crate) fn make_pidfd_signal_info(
+    tgid: Pid,
+    signo: u32,
+    sig: UserConstPtr<k_siginfo>,
+) -> KResult<Option<SignalInfo>> {
+    if signo == 0 {
+        // Linux copies the record and runs both checks before
+        // `kill_pid_info()` turns signal zero into a permission-only probe.
+        let Some(sig) = sig.check_non_null() else {
+            return Ok(None);
+        };
+        let info: SignalInfo = sig.read_vm()?.into();
+        if info.raw_signo() != 0 {
+            return Err(KError::InvalidInput);
+        }
+        check_queued_siginfo_authority(tgid, &info)?;
+        return Ok(None);
+    }
+
+    let signo = Signo::from_raw(signo).ok_or(KError::InvalidInput)?;
+    let Some(sig) = sig.check_non_null() else {
+        let current = kprocess::current_user_thread();
+        let mut info = SignalInfo::new_user(signo, SI_USER as _, current.pid());
+        // `prepare_kill_siginfo()` reports the sender's real UID as well.
+        info.set_sender_uid(kprocess::current_cred().ruid());
+        return Ok(Some(info));
+    };
+
+    let info: SignalInfo = sig.read_vm()?.into();
+    if info.raw_signo() != signo as i32 {
+        return Err(KError::InvalidInput);
+    }
+    check_queued_siginfo_authority(tgid, &info)?;
+    Ok(Some(info))
 }
 
 /// Queues a real-time signal with additional information to a process.
@@ -239,7 +304,9 @@ pub(crate) fn sys_rt_tgsigqueueinfo(
     sig: UserConstPtr<k_siginfo>,
 ) -> KResult<isize> {
     let tgid = translate_caller_pid(tgid)?;
-    let sig = make_queue_signal_info(tgid, signo, sig)?;
+    // Linux compares the sender's TID with the target *thread*, not with the
+    // thread group, so any thread may queue a kernel-code record to itself.
+    let sig = make_queue_signal_info(tid, signo, sig)?;
     let signo = sig.as_ref().map(SignalInfo::signo);
     kprocess::process_signals::check_thread_signal(Some(tgid), tid, signo)?;
     kprocess::process_signals::send_to_thread(Some(tgid), tid, sig)?;

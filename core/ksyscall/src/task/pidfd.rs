@@ -9,7 +9,7 @@ use kprocess::PidFd;
 use linux_raw_sys::general::O_RDWR;
 use posix_types::{UserConstPtr, k_siginfo};
 
-use super::make_queue_signal_info;
+use super::make_pidfd_signal_info;
 
 /// Create a process file descriptor for the specified process.
 pub(crate) fn sys_pidfd_open(pid: u32, flags: u32) -> KResult<isize> {
@@ -65,7 +65,7 @@ pub(crate) fn sys_pidfd_send_signal(
     let process = pidfd.process().clone();
     let pid = process.pid();
 
-    let sig = make_queue_signal_info(pid, signo, sig)?;
+    let sig = make_pidfd_signal_info(pid, signo, sig)?;
     let signo = sig.as_ref().map(ksignal::SignalInfo::signo);
     kprocess::process_signals::check_process_ref_signal(&process, signo)?;
     kprocess::process_signals::send_to_process_ref(&process, sig)?;
