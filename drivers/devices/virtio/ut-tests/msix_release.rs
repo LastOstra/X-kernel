@@ -2,7 +2,7 @@
 // Copyright 2025 KylinSoft Co., Ltd. <https://www.kylinos.cn/>
 // See LICENSES for license details.
 
-//! Private MSI-X state tests; configuration accesses use RAM, not hardware.
+//! Private MSI-X ownership tests; configuration accesses use RAM, not hardware.
 
 use alloc::{boxed::Box, sync::Arc};
 use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};

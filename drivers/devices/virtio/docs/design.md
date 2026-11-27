@@ -89,7 +89,7 @@ Feature flags select the device adapters compiled into the crate:
 | `lib.rs` | MMIO identification and transport construction (`identify_mmio_device` / `open_mmio_transport`), PCI probing (`probe_pci_device`), raw device-id to `DeviceKind` mapping, VirtIO-error to `DriverError` conversion, driver-neutral `PciProbeError`, and public re-exports |
 | `blk.rs` / `blk/requests.rs` | `VirtIoBlkDev` implements `BlockDeviceOperations` and manages admission, requests, and DMA reclamation |
 | `gpu.rs` | Wraps `VirtIOGpu` in `VirtIoGpuDev`, which implements `DisplayDevice` |
-| `input.rs` | Wraps `VirtIOInput` in `VirtIoInputDev`, which implements `InputDevice`; probes and caches static capability bitmaps and axis metadata, acknowledges transport notifications in IRQ context, and asks the input layer to drain events in task context |
+| `input.rs` | Wraps `VirtIOInput` in `VirtIoInputDev`, which implements `InputDevice`; probes and caches static capability bitmaps and axis metadata, acknowledges the ISR in IRQ context, and asks the input layer to drain events in task context |
 | `net.rs` | Wraps `VirtIONetRaw` in `VirtIoNetDev`, which implements `NetDevice` and manages RX/TX buffers, IRQ acknowledgement, and network RX scheduling |
 | `socket.rs` | Wraps `VirtIOSocket` in the raw packet adapter `VirtIoVsockDev`, which implements `VsockDevice`; connection state is owned by `VSOCK_CONN_MANAGER` in `net/knet` |
 | `virtio_9p.rs` | Wraps `VirtIO9p` in `VirtIo9pDev`, which implements `Virtio9pDevice` and provides `mount_tag()` and `request()` |
@@ -139,9 +139,8 @@ satisfy the following constraints:
   socket wake logic directly.
 - **The VirtIO input IRQ handler only acknowledges interrupts.**
   `VirtIoInputIrqHandler` may run in hard-IRQ context. It acquires the device's
-  `SpinNoIrq`, acknowledges transport notifications, and returns `NOT_HANDLED`
-  when no source belongs to this device. INTx reads and clears ISR; MSI-X
-  identifies sources through its device-owned message. It does not consume
+  `SpinNoIrq`, reads and clears the VirtIO ISR, and returns `NOT_HANDLED` when
+  the shared line reports no interrupt for this device. It does not consume
   input events, allocate memory, or enter the VFS. Queue consumption remains in
   task context.
 - **Shared safety depends on trait bounds and internal encapsulation.** blk
@@ -228,7 +227,7 @@ Empty ──device event──> HasEvent ──read_event──> Empty
 | Empty | WouldBlock | `read_event()` finds no queued event and returns `DriverError::WouldBlock` |
 | WouldBlock | HasEvent | The device produces a new event |
 
-> Input events are notification-driven: the IRQ handler acknowledges transport notifications and calls `InputEventNotifier`, after which `inputdev` calls `read_event()` in task context. `read_event()` pops events from the VirtIO queue without blocking and returns `WouldBlock` when none are pending.
+> Input events are notification-driven: the IRQ handler acks the ISR and calls `InputEventNotifier`, after which `inputdev` calls `read_event()` in task context. `read_event()` pops events from the VirtIO queue without blocking and returns `WouldBlock` when none are pending.
 
 ### Network Buffer State
 
@@ -491,10 +490,10 @@ never enter the per-axis query path.
 2. The host integration layer obtains `irq_handler()`, registers it through the
    `driver_os_api` contract, and only then publishes the class device.
 3. The hard-IRQ handler validates the callback IRQ, acknowledges the transport
-   notification under the shared `SpinNoIrq`, and claims the interrupt when
-   the transport reports sources to inspect. A queue source invokes the
-   installed `InputEventNotifier`; a shared MSI-X message may request a queue
-   check for a configuration change too. Only actual dequeues publish events.
+   ISR under the shared `SpinNoIrq`, and claims the interrupt only when the ISR
+   is nonempty. Only queue interrupts invoke the installed
+   `InputEventNotifier`; configuration interrupts never fabricate input-event
+   notifications.
 4. `inputdev` calls `read_event()` in task context, removes completed events
    with `pop_pending_event()`, resubmits descriptors, and distributes input
    frames to device files.
@@ -680,15 +679,13 @@ callback handle. When an interrupt arrives, the handler iterates over the
 handles and calls `ack_interrupt()`. `NET_IRQ_GUARDS` retains the `DevIrq`
 guards so the interrupt action is unregistered when the device is dropped.
 
-### PCI Interrupt Notification Sources
+### PCI Network Interrupt Sources
 
-The x86 PCI transport assigns configuration and queue MSI-X table entries to
-one device-owned message. On this IRQ, `ack_interrupt()` returns both source
-flags without reading the legacy ISR. Drivers inspect their queues and device
-configuration; the notification does not guarantee new work, since another
-handler or worker may already have consumed it. A failed or closed MSI-X
-transport returns no sources. INTx retains read-to-clear ISR acknowledgement
-and source filtering, including an empty result for another device's IRQ.
+Only PCI network devices currently use MSI-X on x86. Queue and configuration
+entries share one device-owned message, so `ack_interrupt()` returns both
+source flags without reading ISR. The flags request inspection and do not
+prove that work remains pending. `Failed` transports return no sources;
+INTx retains read-to-clear ISR acknowledgement and shared-line filtering.
 
 ## Drop And Resource Release
 
