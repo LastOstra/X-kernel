@@ -225,6 +225,7 @@ impl Transport for MockTransport {
     }
 
     fn read_config_generation(&self) -> u32 {
+        self.config_read_count.fetch_add(1, Ordering::Relaxed);
         0
     }
 

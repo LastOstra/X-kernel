@@ -313,6 +313,7 @@ fn msix_notification_golden() {
         transport.queue = Some(queue.clone());
         let acks = transport.interrupt_ack_count.clone();
         let config = transport.config_space.clone();
+        let config_reads = transport.config_read_count.clone();
         transport.interrupt_status.store(3, Ordering::Relaxed);
         let mut dev =
             VirtIoNetDev::<MockHal, MockTransport, 32>::try_new(transport, None, None).unwrap();
@@ -324,10 +325,13 @@ fn msix_notification_golden() {
             id: 0,
             irq: 0,
         };
+        let reads_before = config_reads.load(Ordering::Relaxed);
         assert!(!handle.ack_interrupt());
         config.lock()[6] = 1;
-        assert!(handle.ack_interrupt());
         assert!(!handle.ack_interrupt());
+        assert_eq!(config_reads.load(Ordering::Relaxed), reads_before);
+        assert!(handle.handle_config_interrupt());
+        assert!(!handle.handle_config_interrupt());
         if queue_index == 1 {
             dev.send(dev.alloc_tx_buf(64).unwrap()).unwrap();
         }
@@ -343,7 +347,9 @@ fn msix_notification_golden() {
         unsafe {
             core::ptr::write_volatile((used + 2) as *mut u16, 1);
         }
+        let reads_before = config_reads.load(Ordering::Relaxed);
         assert!(handle.ack_interrupt());
+        assert_eq!(config_reads.load(Ordering::Relaxed), reads_before);
         if queue_index == 0 {
             dev.recycle_rx(dev.recv().unwrap()).unwrap();
         } else {

@@ -73,7 +73,17 @@ impl PciIrqState {
 }
 
 impl PciTransport {
-    /// Permanently close MSI-X delivery and release its vector allocation.
+    /// Returns the separately allocated configuration IRQ, if MSI-X is active.
+    /// Non-sleeping; valid in task or IRQ context under transport serialization.
+    pub fn config_irq(&self) -> Option<IrqResource> {
+        match &self.irq_state {
+            #[cfg(target_arch = "x86_64")]
+            PciIrqState::Msix(msix) => msix.config_irq(),
+            _ => None,
+        }
+    }
+
+    /// Permanently close MSI-X delivery and release its vector allocations.
     ///
     /// Call after stopping device submissions, ordering already-issued messages,
     /// and draining/removing every IRQ action, in the provider's sleepable release
@@ -81,9 +91,10 @@ impl PciTransport {
     /// after calling it, including after a failed attempt.
     ///
     /// # Errors
-    /// On rejection the disabled transport retains its exact allocation for a
-    /// later retry. Drop uses the infallible release contract instead: it must
-    /// not silently discard a rejected allocation. Non-MSI transports are unchanged.
+    /// On rejection the disabled transport retains allocations still owned for a
+    /// later retry; allocations already released remain released. Drop uses the
+    /// infallible release contract instead: it must not silently discard a
+    /// rejected allocation. Non-MSI transports are unchanged.
     #[cfg(target_arch = "x86_64")]
     pub fn try_release_msix(&mut self) -> driver_os_api::ResResult<()> {
         self.irq_state.try_release()

@@ -33,11 +33,22 @@ cfg_if! {
                 transport: T,
                 irq: Option<driver_os_api::IrqResource>,
             ) -> DriverResult<kclass::prelude::NetDeviceImpl> {
-                Ok(Box::new(virtio::VirtIoNetDev::<VirtIoHalImpl, T, 64>::try_new(
-                    transport,
-                    irq,
-                    Some(crate::resource::resource_provider()),
-                )?))
+                Self::try_new_with_config_irq(transport, irq, None)
+            }
+
+            pub(super) fn try_new_with_config_irq<T: virtio::Transport + 'static>(
+                transport: T,
+                irq: Option<driver_os_api::IrqResource>,
+                config_irq: Option<driver_os_api::IrqResource>,
+            ) -> DriverResult<kclass::prelude::NetDeviceImpl> {
+                let provider = crate::resource::resource_provider();
+                let mut device = virtio::VirtIoNetDev::<VirtIoHalImpl, T, 64>::try_new(
+                    transport, irq, Some(provider),
+                )?;
+                if let Some(irq) = config_irq {
+                    device.register_config_irq(irq, provider)?;
+                }
+                Ok(Box::new(device))
             }
         }
     }

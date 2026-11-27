@@ -682,34 +682,34 @@ guards so the interrupt action is unregistered when the device is dropped.
 ### PCI Network Interrupt Sources
 
 Only PCI network devices currently use MSI-X on x86. Queue and configuration
-entries share one device-owned message. The transport exposes its interrupt
-mode separately from ISR acknowledgement. The network handler checks RX/TX
-used rings and configuration generation/status without reading ISR, and claims
-only pending completions or a changed configuration snapshot. Empty notifications
-remain unclaimed. Failed transports report disabled delivery; INTx retains
-read-to-clear ISR acknowledgement and shared-line filtering.
+entries target distinct device-owned messages. The queue handler checks only
+RX/TX used rings; a dedicated configuration action updates the generation/status
+snapshot. Neither reads ISR. Empty notifications remain unclaimed. Failed
+transports report disabled delivery; INTx retains register acknowledgement.
 
 ## Drop And Resource Release
 
 ### MSI-X Allocation Ownership
 
-`PciMsixState` retains the exact `MsiResource` returned by its provider. A
-configuration or vector failure disables MSI-X and moves that owner into
+`PciMsixState` retains separate queue and configuration `MsiResource` allocations.
+A configuration or vector failure disables MSI-X and moves those owners into
 `PciIrqState::Failed(Some(...))`; it does not release a vector that may still
 have an installed action. Repeated failure cannot discard the owner.
 
 The explicit x86 `PciTransport::try_release_msix` entry permanently closes
-MSI-X delivery before asking `IrqOp::try_free_msix` to release the allocation.
-Success consumes the allocation and leaves a terminal failed/closed transport.
-Rejection returns the original resource to the disabled transport for retry;
-it cannot resume configuration or queue-vector setup or reactivate MSI-X.
+MSI-X delivery before asking `IrqOp::try_free_msix` to release each allocation.
+Success consumes both allocations and leaves a terminal failed/closed transport.
+A rejected allocation is retained for retry; an earlier successful release is
+not repeated. The disabled transport cannot resume configuration or queue-vector
+setup or reactivate MSI-X.
 Repeated release after success is a no-op. Legacy transports are unchanged.
 
 The caller must first stop submissions, establish device/message quiescence,
 and detach/drain all IRQ actions in sleepable task context. MSI-X masking alone
-does not establish DMA or outstanding-message quiescence. The current network
-Drop path removes its registration before dropping transport fields, but this is
-not a general hot-unplug or reset protocol for every device class.
+does not establish DMA or outstanding-message quiescence. The network Drop path
+stops and resets the device before detaching and draining its configuration and
+queue actions, then releases transport fields and buffers.
+This is not a general hot-unplug protocol for every device class.
 
 Transport Drop and initialization rollback have no error-return channel. They
 use the provider's infallible `free_msix` contract, which does not return after

@@ -33,6 +33,7 @@ pub(super) struct PciMsixState {
     bdf: DeviceFunction,
     irq_provider: &'static dyn IrqOp,
     msi: MsiResource,
+    config_msi: Option<MsiResource>,
 }
 
 use super::PciIrqState;
@@ -71,6 +72,10 @@ impl PciIrqState {
         match state {
             Self::Msix(mut msix) | Self::Failed(Some(mut msix)) => {
                 msix.disable();
+                if let Err(error) = msix.try_release_config() {
+                    *self = Self::Failed(Some(msix));
+                    return Err(error);
+                }
                 match msix.irq_provider.try_free_msix(msix.msi) {
                     Ok(()) => Ok(()),
                     Err((error, resource)) => {
@@ -101,6 +106,23 @@ impl PciMsixState {
     const NO_VECTOR: u16 = 0xffff;
     const QUEUE_TABLE_ENTRY: u16 = 1;
 
+    pub(super) fn config_irq(&self) -> Option<IrqResource> {
+        self.config_msi.as_ref().map(|msi| msi.irq)
+    }
+
+    fn try_release_config(&mut self) -> ResResult<()> {
+        let Some(msi) = self.config_msi.take() else {
+            return Ok(());
+        };
+        match self.irq_provider.try_free_msix(msi) {
+            Ok(()) => Ok(()),
+            Err((error, msi)) => {
+                self.config_msi = Some(msi);
+                Err(error)
+            }
+        }
+    }
+
     pub(super) fn bdf(&self) -> DeviceFunction {
         self.bdf
     }
@@ -128,6 +150,9 @@ impl PciMsixState {
 
     pub(super) fn release(self) {
         self.disable();
+        if let Some(msi) = self.config_msi {
+            self.irq_provider.free_msix(msi);
+        }
         self.irq_provider.free_msix(self.msi);
     }
 
@@ -317,6 +342,28 @@ fn map_virtio_common_cfg<H: VirtIoHal, C: ConfigurationAccess>(
     Some(VirtioPciCommonCfg::new(common_cfg))
 }
 
+fn configure_msix_sources(
+    table: &MsixTable,
+    config_msi: &MsiResource,
+    queue_msi: &MsiResource,
+) -> Option<usize> {
+    [
+        (PciMsixState::CONFIG_TABLE_ENTRY as usize, config_msi),
+        (PciMsixState::QUEUE_TABLE_ENTRY as usize, queue_msi),
+    ]
+    .into_iter()
+    .find_map(|(entry, resource)| {
+        msix::configure_msix_entry(
+            table,
+            entry,
+            resource.message.address,
+            resource.message.data,
+        )
+        .is_none()
+        .then_some(entry)
+    })
+}
+
 pub(super) fn setup_msix<H: VirtIoHal, C: ConfigurationAccess>(
     root: &mut PciRoot<C>,
     bdf: DeviceFunction,
@@ -382,28 +429,31 @@ pub(super) fn setup_msix<H: VirtIoHal, C: ConfigurationAccess>(
         let table = unsafe { MsixTable::new(table_base, usize::from(cap.table_size)) };
 
         let msi = irq_provider.alloc_msix().ok()?;
-        Some((common_cfg, table, msi))
+        let config_msi = match irq_provider.alloc_msix() {
+            Ok(msi) => msi,
+            Err(_) => {
+                irq_provider.free_msix(msi);
+                return None;
+            }
+        };
+        Some((common_cfg, table, msi, config_msi))
     })();
-    let Some((common_cfg, table, msi)) = prepared else {
+    let Some((common_cfg, table, msi, config_msi)) = prepared else {
         root.set_command(bdf, command);
         return None;
     };
 
     msix::prepare_msix(root, config, bdf, &cap);
 
-    for entry in 0..usize::from(REQUIRED_MSIX_TABLE_ENTRIES) {
-        if msix::configure_msix_entry(&table, entry, msi.message.address, msi.message.data)
-            .is_some()
-        {
-            continue;
-        }
-
+    let failed_entry = configure_msix_sources(&table, &config_msi, &msi);
+    if let Some(entry) = failed_entry {
         log::warn!(
             "PCI virtio device at {:?}: MSI-X table entry {} is unavailable",
             bdf,
             entry
         );
         msix::disable_msix(root, config, bdf, &cap);
+        irq_provider.free_msix(config_msi);
         irq_provider.free_msix(msi);
         root.set_command(bdf, command);
         return None;
@@ -417,6 +467,7 @@ pub(super) fn setup_msix<H: VirtIoHal, C: ConfigurationAccess>(
         bdf,
         irq_provider,
         msi,
+        config_msi: Some(config_msi),
     };
 
     log::info!(

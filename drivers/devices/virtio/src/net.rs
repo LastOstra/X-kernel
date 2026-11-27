@@ -44,7 +44,7 @@ unsafe impl<H: Hal, T: Transport, const QS: usize> Sync for VirtIoNetIrqHandle<H
 
 impl<H: Hal, T: Transport, const QS: usize> VirtIoNetIrqAck for VirtIoNetIrqHandle<H, T, QS> {
     fn ack_interrupt(&self) -> bool {
-        self.inner.lock().handle_interrupt().unwrap_or(false)
+        self.inner.lock().handle_interrupt()
     }
 
     fn handle_id(&self) -> usize {
@@ -60,6 +60,14 @@ impl<H: Hal, T: Transport, const QS: usize> VirtIoNetIrqAck for VirtIoNetIrqHand
         if let Some(scheduler) = scheduler {
             scheduler.schedule_rx();
         }
+    }
+}
+
+impl<H: Hal, T: Transport, const QS: usize> VirtIoNetIrqHandle<H, T, QS> {
+    /// Runs in hard IRQ context without a current process and must not sleep.
+    /// Acquires the device's `SpinNoIrq`; callers must not already hold it.
+    fn handle_config_interrupt(&self) -> bool {
+        self.inner.lock().handle_config_interrupt().unwrap_or(false)
     }
 }
 
@@ -192,6 +200,7 @@ pub struct VirtIoNetDev<H: Hal, T: Transport, const QS: usize> {
     mac: MacAddress,
     irq: Option<usize>,
     irq_handle_id: Option<usize>,
+    config_irq_guard: Option<DevIrq>,
     rx_scheduler: Arc<SpinNoIrq<Option<Arc<dyn NetRxScheduler>>>>,
 }
 
@@ -216,6 +225,8 @@ unsafe impl<H: Hal, T: Transport, const QS: usize> Sync for VirtIoNetDev<H, T, Q
 
 impl<H: Hal, T: Transport, const QS: usize> Drop for VirtIoNetDev<H, T, QS> {
     fn drop(&mut self) {
+        self.inner.lock().shutdown();
+        drop(self.config_irq_guard.take());
         if let (Some(irq), Some(handle_id)) = (self.irq, self.irq_handle_id) {
             unregister_virtio_net_irq(irq, handle_id);
         }
@@ -223,6 +234,46 @@ impl<H: Hal, T: Transport, const QS: usize> Drop for VirtIoNetDev<H, T, QS> {
 }
 
 impl<H: Hal + 'static, T: Transport + 'static, const QS: usize> VirtIoNetDev<H, T, QS> {
+    /// Registers a dedicated MSI-X configuration IRQ during device activation.
+    ///
+    /// Call in sleepable task context without device locks. The callback runs
+    /// in hard IRQ context under the same device lock as queue access. Drop
+    /// detaches and drains this action before releasing the transport.
+    ///
+    /// # Errors
+    /// Returns `BadState` for repeated registration or `ResourceBusy` if the
+    /// provider rejects the action. Supply the transport's configuration IRQ.
+    pub fn register_config_irq(
+        &mut self,
+        irq: IrqResource,
+        provider: &'static dyn IrqOp,
+    ) -> DriverResult {
+        if self.config_irq_guard.is_some() {
+            return Err(DriverError::BadState);
+        }
+        let handle = Arc::new(VirtIoNetIrqHandle {
+            inner: self.inner.clone(),
+            rx_scheduler: self.rx_scheduler.clone(),
+            id: 0,
+            irq: irq.virq().raw(),
+        });
+        self.config_irq_guard = Some(
+            DevIrq::request_with(
+                provider,
+                irq,
+                Arc::new(move |line| {
+                    if line == handle.irq() && handle.handle_config_interrupt() {
+                        IrqEvent::HANDLED
+                    } else {
+                        IrqEvent::NOT_HANDLED
+                    }
+                }),
+            )
+            .map_err(|_| DriverError::ResourceBusy)?,
+        );
+        Ok(())
+    }
+
     /// Creates a new driver instance and initializes the device, or returns
     /// an error if any step fails.
     ///
@@ -317,6 +368,7 @@ impl<H: Hal + 'static, T: Transport + 'static, const QS: usize> VirtIoNetDev<H, 
             mac,
             irq,
             irq_handle_id,
+            config_irq_guard: None,
             rx_scheduler,
         })
     }
