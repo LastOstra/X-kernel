@@ -5,6 +5,8 @@
 //! Blocking wait queue built on event listeners and timers.
 
 use event_listener::{Event, listener};
+#[cfg(unittest)]
+use kalloc_types::KBox;
 use khal::time::monotonic_time;
 use ktime_types::TimeSpan;
 
@@ -37,6 +39,8 @@ unittest::path_mod_test!(tests, "../ut-tests/wait_queue.rs");
 /// ```
 pub struct WaitQueue {
     event: Event,
+    #[cfg(unittest)]
+    on_wait_until_registered: Option<KBox<dyn Fn() + Send + Sync>>,
 }
 
 impl Default for WaitQueue {
@@ -50,7 +54,17 @@ impl WaitQueue {
     pub const fn new() -> Self {
         Self {
             event: Event::new(),
+            #[cfg(unittest)]
+            on_wait_until_registered: None,
         }
+    }
+
+    /// Installs a test hook on this queue. Each pending `wait_until` calls it
+    /// after registering its listener and rechecking the predicate, with no
+    /// queue lock held. A notification during the hook reaches that listener.
+    #[cfg(unittest)]
+    pub fn on_wait_until_registered_for_test(&mut self, hook: KBox<dyn Fn() + Send + Sync>) {
+        self.on_wait_until_registered = Some(hook);
     }
 
     /// Blocks the current task and put it into the wait queue, until other task
@@ -77,6 +91,10 @@ impl WaitQueue {
                 listener!(self.event => listener);
                 if condition() {
                     break;
+                }
+                #[cfg(unittest)]
+                if let Some(hook) = &self.on_wait_until_registered {
+                    hook();
                 }
                 listener.await;
             }

@@ -110,14 +110,24 @@ fn commit_seals_admission_until_existing_handle_stops() {
     );
 }
 
-// The poll below assumes the two spawned tasks run promptly. Keep the test out
-// of the parallel pool so scheduler contention cannot exhaust the fixed window.
-#[def_test(serial)]
+#[def_test]
 fn abort_releases_both_commit_and_admission_waiters() {
-    let journal = Arc::new(JournalTransactions::new_with_credit_limit(
-        TransactionId::new(30),
-        3,
-    ));
+    use kalloc_types::KBox;
+    use ksync::Semaphore;
+
+    let mut journal = JournalTransactions::new_with_credit_limit(TransactionId::new(30), 3);
+    let registered = Arc::new(Semaphore::new(0));
+    let resume = Arc::new(Semaphore::new(0));
+    journal.state_waiters.on_wait_until_registered_for_test({
+        let registered = registered.clone();
+        let resume = resume.clone();
+        KBox::new(move || {
+            registered.release();
+            resume.acquire();
+        })
+        .expect("allocate journal waiter registration hook")
+    });
+    let journal = Arc::new(journal);
     let handle = journal.begin(JournalCredits::one()).unwrap();
     let transaction = handle.id();
     // Credit pressure seals even when a handle is still active.
@@ -125,60 +135,33 @@ fn abort_releases_both_commit_and_admission_waiters() {
         journal.prepare_reservation(JournalCredits::new(3)).unwrap(),
         Some(transaction)
     );
-    let commit_result = Arc::new(Mutex::new(None));
-    let begin_result = Arc::new(Mutex::new(None));
     let committer = {
         let journal = journal.clone();
-        let result = commit_result.clone();
         ktask::spawn(move || {
-            *lock(&result) = Some(journal.prepare_commit(transaction).map(|_| ()));
+            let result = journal.prepare_commit(transaction).map(|_| ());
+            assert!(journal.is_aborted(), "commit returned before abort");
+            assert_eq!(result, Err(Ext4Error::JournalAborted));
         })
     };
     let beginner = {
         let journal = journal.clone();
-        let result = begin_result.clone();
         ktask::spawn(move || {
-            *lock(&result) = Some(journal.begin(JournalCredits::one()).map(|_| ()));
+            let result = journal.begin(JournalCredits::one()).map(|_| ());
+            assert!(journal.is_aborted(), "admission returned before abort");
+            assert_eq!(result, Err(Ext4Error::JournalAborted));
         })
     };
-    // No other task owns these result locks or transaction state while we
-    // observe them. Blocked therefore means both reached the journal wait.
-    for _ in 0..100_000 {
-        if committer.state() == ktask::TaskState::Blocked
-            && beginner.state() == ktask::TaskState::Blocked
-        {
-            break;
-        }
-        ktask::yield_now();
-    }
-    let both_blocked = committer.state() == ktask::TaskState::Blocked
-        && beginner.state() == ktask::TaskState::Blocked;
+    registered.acquire();
+    registered.acquire();
     journal.abort(Ext4Error::OutOfBounds);
-    for _ in 0..100_000 {
-        if committer.state() == ktask::TaskState::Exited
-            && beginner.state() == ktask::TaskState::Exited
-        {
-            break;
-        }
-        ktask::yield_now();
-    }
-    let both_released = committer.state() == ktask::TaskState::Exited
-        && beginner.state() == ktask::TaskState::Exited;
-    // Rescue tasks if the notification regresses, so failure does not hang
-    // the entire kernel test suite.
-    journal.notify_state_waiters();
+    // Both listeners stay registered until resume. A second broadcast can
+    // therefore rescue and count exactly the notifications abort missed.
+    let missed_waiters = journal.state_waiters.notify_many(usize::MAX, false);
+    resume.release();
+    resume.release();
     committer.join();
     beginner.join();
-    assert!(both_blocked);
-    assert!(both_released);
-    assert_eq!(
-        lock(&commit_result).take().unwrap(),
-        Err(Ext4Error::JournalAborted)
-    );
-    assert_eq!(
-        lock(&begin_result).take().unwrap(),
-        Err(Ext4Error::JournalAborted)
-    );
+    assert_eq!(missed_waiters, 0, "abort must notify both journal waiters");
     handle.stop().unwrap();
 }
 
