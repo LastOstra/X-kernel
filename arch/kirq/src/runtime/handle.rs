@@ -99,6 +99,15 @@ impl IrqLineHandle {
         drop(removed);
     }
 
+    pub(crate) fn set_affinity_hint(&self, hint: Option<&KCpuMask>) -> Result<(), IrqDescError> {
+        let mut entry = self.line.lock();
+        if entry.is_retired() {
+            return Err(IrqDescError::UnknownIrq);
+        }
+        entry.set_affinity_hint(hint);
+        Ok(())
+    }
+
     /// Returns whether this Line has ever published an action.
     ///
     /// The fact is not cleared by action removal; it is a visibility input only.
@@ -130,6 +139,32 @@ impl IrqLineHandle {
             return Err(IrqAffinityError::Management(IrqDescError::UnknownIrq));
         }
         Ok(entry.affinity)
+    }
+
+    /// Returns the per-Line affinity hint, if one was published.
+    ///
+    /// The hint is advisory: it never changes requested/effective routing and
+    /// never grants user affinity permission. A retired or replaced identity
+    /// returns `UnknownIrq` and does not observe a same-virq successor.
+    pub fn affinity_hint(&self) -> Result<Option<KCpuMask>, IrqAffinityError> {
+        if crate::context::is_in_nmi() {
+            return Err(IrqAffinityError::Management(IrqDescError::InvalidContext {
+                operation: "query IRQ affinity hint",
+            }));
+        }
+        let state = IRQ_STATE.lock();
+        if !state
+            .descs
+            .get(&self.virq)
+            .is_some_and(|current| Arc::ptr_eq(&current, &self.line))
+        {
+            return Err(IrqAffinityError::Management(IrqDescError::UnknownIrq));
+        }
+        let entry = self.line.lock();
+        if entry.is_retired() {
+            return Err(IrqAffinityError::Management(IrqDescError::UnknownIrq));
+        }
+        Ok(entry.affinity_hint())
     }
 
     /// Reports whether this source has a static ordinary user-routing capability.

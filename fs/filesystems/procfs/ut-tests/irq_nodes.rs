@@ -352,6 +352,38 @@ fn directory_entries_report_consistent_labels_and_parents() {
 }
 
 #[def_test(serial)]
+fn affinity_hint_is_read_only_and_empty_when_unset() {
+    let virq = 0x710e;
+    let line = SyntheticLine::new(IrqDesc::from_virq(virq));
+    let dir = open_at(&irq_root().1, &format!("{virq}"), OpenFlags::empty());
+    let file = open_at(&dir, "affinity_hint", OpenFlags::empty());
+    assert_eq!(
+        file.path().getattr().unwrap().mode.permission().bits(),
+        0o444
+    );
+
+    let mut buf = [0u8; 128];
+    let mut pos = 0;
+    let len = file.read_from(&mut buf, &mut pos).unwrap();
+    let empty = expected_bitmap(kcpu_id_map::KCpuMask::new());
+    assert_eq!(&buf[..len], empty.as_bytes());
+    assert!(file.write(b"0\n").is_err());
+
+    let hint = cpu_mask(&[0]);
+    assert_eq!(kirq::set_irq_affinity_hint(virq, Some(&hint)), Ok(()));
+    let mut pos = 0;
+    let len = file.read_from(&mut buf, &mut pos).unwrap();
+    let expected = expected_bitmap(hint);
+    assert_eq!(&buf[..len], expected.as_bytes());
+
+    assert_eq!(kirq::set_irq_affinity_hint(virq, None), Ok(()));
+    let mut pos = 0;
+    let len = file.read_from(&mut buf, &mut pos).unwrap();
+    assert_eq!(&buf[..len], empty.as_bytes());
+    drop(line);
+}
+
+#[def_test(serial)]
 fn maximum_virq_is_enumerated() {
     let line = SyntheticLine::new(IrqDesc::from_virq(usize::MAX));
     let name = format!("{}", line.virq());

@@ -103,6 +103,7 @@ pub(super) struct IrqDescRuntimeState {
     teardown_depth: usize,
     is_msi: bool,
     oneshot_mask_pending: bool,
+    affinity_hint: Option<KCpuMask>,
     unhandled: UnhandledIrqState,
 }
 
@@ -122,8 +123,21 @@ impl IrqDescRuntimeState {
             teardown_depth: 0,
             is_msi: desc.flags.contains(IrqFlags::MSI),
             oneshot_mask_pending: false,
+            affinity_hint: None,
             unhandled: UnhandledIrqState::new(),
         }
+    }
+
+    pub(super) fn affinity_hint(&self) -> Option<KCpuMask> {
+        self.affinity_hint
+    }
+
+    pub(super) fn set_affinity_hint(&mut self, hint: Option<&KCpuMask>) {
+        self.affinity_hint = hint.copied();
+    }
+
+    pub(super) fn clear_affinity_hint(&mut self) {
+        self.affinity_hint = None;
     }
 
     fn remember_desc(&mut self, desc: IrqDesc) {
@@ -434,6 +448,18 @@ impl IrqStateDesc {
             is_replay_queued: false,
             local: [local::LocalControl::new(); kbuild_config::NR_CPUS],
         }
+    }
+
+    pub(super) fn affinity_hint(&self) -> Option<KCpuMask> {
+        self.runtime.affinity_hint()
+    }
+
+    pub(super) fn set_affinity_hint(&mut self, hint: Option<&KCpuMask>) {
+        self.runtime.set_affinity_hint(hint);
+    }
+
+    pub(super) fn clear_affinity_hint(&mut self) {
+        self.runtime.clear_affinity_hint();
     }
 
     pub(super) fn update_desc(&mut self, desc: IrqDesc) {

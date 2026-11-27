@@ -52,6 +52,13 @@ limitation remains documented and is not claimed as an OOM-safe boundary.
 
 ## IRQ affinity boundary
 
+`/proc/irq/<n>/affinity_hint` is a 0444, non-cacheable SeqFile. It is an
+advisory read only: no write path or shadow state exists. KIRQ owns the copied
+hint under the Line short lock; procfs formats it with the shared bitmap codec.
+An unset or empty hint renders a zero bitmap rather than `ENODATA`, matching
+Linux. Retirement removes the hint with the Line and an old inode never follows
+a same-virq successor.
+
 `/proc/irq/default_smp_affinity` is a 0644 SeqFile backed by KIRQ's global
 default. The procfs write path parses the bitmap and calls the checked KIRQ
 setter; it holds no shadow mask and does not enumerate or migrate Lines. Empty

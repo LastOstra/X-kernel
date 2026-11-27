@@ -211,6 +211,13 @@ impl IrqNamespace {
                 source_is_user_settable,
                 domain.clone(),
             )?,
+            new_affinity_file_inode(
+                self.fs.clone(),
+                handle.clone(),
+                AffinityFileKind::HintBitmap,
+                source_is_user_settable,
+                domain.clone(),
+            )?,
         ];
         let mut mapping = DirMapping::new();
         for (kind, inode) in AffinityFileKind::ALL.iter().zip(files.iter()) {

@@ -1746,6 +1746,7 @@ fn withdraw_action_on_line(
         return Ok(None);
     };
     if !entry.has_actions() {
+        entry.clear_affinity_hint();
         entry.cancel_pending_affinity();
     }
     let disable_plan = entry.prepare_disable_if_no_actions();

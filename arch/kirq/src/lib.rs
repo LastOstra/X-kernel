@@ -110,7 +110,7 @@ pub use runtime::manager::tests_irq;
 pub(crate) use runtime::{action, state};
 pub use runtime::{
     action::IrqActionToken,
-    affinity::{irq_affinity, set_irq_affinity},
+    affinity::{irq_affinity, set_irq_affinity, set_irq_affinity_hint},
     default_affinity::{default_smp_affinity, set_default_smp_affinity},
     entry::{generic_handle_irq, generic_handle_nmi, handle_irq, handle_nmi},
     handle::{IrqLineHandle, lookup_irq_line, next_irq_line},

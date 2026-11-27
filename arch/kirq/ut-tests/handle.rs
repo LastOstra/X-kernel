@@ -10,7 +10,7 @@ use unittest::{assert, assert_eq, def_test};
 
 use super::{IrqLineHandle, lookup_irq_line, next_irq_line};
 use crate::{
-    IrqLineRetirementObserver, IrqLineRetirementSubscription,
+    IrqLineRetirementObserver, IrqLineRetirementSubscription, set_irq_affinity_hint,
     Handler, IrqAffinityApplyError, IrqAffinityChip, IrqAffinityError, IrqAffinityPrepare,
     IrqDeferredAffinityChip, IrqDesc, IrqDescError, IrqEvent, IrqFlow, IrqRegisterOptions,
     LevelChip,
@@ -329,6 +329,118 @@ fn handle_deferred_error_and_failure_paths_release_admission() {
     let cleanup = with_retained_line(0x7e000066, &failed.line, ManagementMode::Task, |_, _| Ok(()));
     assert!(matches!(cleanup, Ok(Some(()))));
     assert!(failed.line.lock().is_unused());
+}
+
+#[def_test(serial)]
+fn affinity_hint_is_independent_of_routing_and_clearable() {
+    let virq = 0x7e000070;
+    let line = TestLine::new(virq);
+    line.with_affinity_chip();
+    let handle = line.handle();
+    let before = handle.irq_affinity().unwrap();
+    let hint = cpu_mask(1);
+    assert_eq!(set_irq_affinity_hint(virq, Some(&hint)), Ok(()));
+    assert_eq!(handle.affinity_hint(), Ok(Some(hint)));
+    assert_eq!(handle.irq_affinity().unwrap(), before);
+
+    let empty = kcpu_id_map::KCpuMask::new();
+    assert_eq!(set_irq_affinity_hint(virq, Some(&empty)), Ok(()));
+    assert_eq!(handle.affinity_hint(), Ok(Some(empty)));
+    assert_eq!(set_irq_affinity_hint(virq, None), Ok(()));
+    assert_eq!(handle.affinity_hint(), Ok(None));
+    assert_eq!(set_irq_affinity_hint(virq + 1, Some(&hint)), Err(IrqDescError::UnknownIrq));
+}
+
+#[def_test(serial)]
+fn affinity_hint_does_not_survive_retirement_or_reach_successor() {
+    let virq = 0x7e000071;
+    let old = TestLine::new(virq);
+    let old_handle = old.handle();
+    let hint = cpu_mask(0);
+    assert_eq!(set_irq_affinity_hint(virq, Some(&hint)), Ok(()));
+    old.mark_retired();
+    assert_eq!(
+        old_handle.affinity_hint(),
+        Err(IrqAffinityError::Management(IrqDescError::UnknownIrq))
+    );
+    drop(old);
+    let successor = TestLine::new(virq);
+    assert_eq!(successor.handle().affinity_hint(), Ok(None));
+}
+
+#[def_test(serial)]
+fn affinity_hint_setter_rejects_interrupt_and_bh_disabled_contexts() {
+    let virq = 0x7e000072;
+    let _line = TestLine::new(virq);
+    let hint = cpu_mask(0);
+    {
+        let _bh = crate::context::local_bh_disable();
+        assert!(matches!(
+            set_irq_affinity_hint(virq, Some(&hint)),
+            Err(IrqDescError::InvalidContext { .. })
+        ));
+    }
+    {
+        let _irq = crate::context::test_support::ScopedHardIrqContext::enter();
+        assert!(matches!(
+            set_irq_affinity_hint(virq, Some(&hint)),
+            Err(IrqDescError::InvalidContext { .. })
+        ));
+    }
+    {
+        let _pin = kspin::NoPreemptIrqSave::new();
+        // SAFETY: the test pins CPU/IRQ exclusion and enters the synthetic NMI
+        // watcher only for this non-scheduling context check.
+        let result = unsafe {
+            crate::context::test_support::with_nmi_context(|| {
+                set_irq_affinity_hint(virq, Some(&hint))
+            })
+        };
+        assert!(matches!(result, Err(IrqDescError::InvalidContext { .. })));
+    }
+    assert_eq!(set_irq_affinity_hint(virq, Some(&hint)), Ok(()));
+}
+
+#[def_test(serial)]
+fn affinity_hint_does_not_bypass_user_affinity_restriction() {
+    let virq = 0x7e000074;
+    let line = TestLine::new(virq);
+    line.with_affinity_chip();
+    let handler: Handler = Arc::new(|_| IrqEvent::HANDLED);
+    assert_eq!(
+        crate::try_register_with_options(
+            virq,
+            handler,
+            IrqRegisterOptions::disabled().restrict_user_affinity()
+        ),
+        Ok(true)
+    );
+    let handle = lookup_irq_line(virq).unwrap().unwrap();
+    let hint = cpu_mask(0);
+    assert_eq!(set_irq_affinity_hint(virq, Some(&hint)), Ok(()));
+    assert_eq!(handle.affinity_hint(), Ok(Some(hint)));
+    assert_eq!(
+        handle.check_user_affinity_change(),
+        Err(IrqAffinityError::UserRestricted)
+    );
+    assert_eq!(
+        handle.set_user_affinity(&hint),
+        Err(IrqAffinityError::UserRestricted)
+    );
+}
+
+#[def_test(serial)]
+fn affinity_hint_is_cleared_with_the_last_action() {
+    let virq = 0x7e000073;
+    let _line = TestLine::new(virq);
+    let hint = cpu_mask(0);
+    assert_eq!(set_irq_affinity_hint(virq, Some(&hint)), Ok(()));
+    let handler: Handler = Arc::new(|_| IrqEvent::HANDLED);
+    assert_eq!(crate::try_register_disabled(virq, handler), Ok(true));
+    let handle = lookup_irq_line(virq).unwrap().unwrap();
+    assert_eq!(handle.affinity_hint(), Ok(Some(hint)));
+    assert!(crate::try_free_irq(virq).is_ok());
+    assert_eq!(handle.affinity_hint(), Ok(None));
 }
 
 #[def_test(serial)]

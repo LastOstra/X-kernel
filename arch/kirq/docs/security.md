@@ -72,6 +72,17 @@ It uses quiescent fixture removal, not GP-delayed retirement, so the caller must
 exclude all borrowed readers of the removed key, not only active actions.
 It is not a production dynamic mapping-disposal API or proof of source vacancy.
 
+## Affinity Hint Boundary
+
+`IrqDescRuntimeState.affinity_hint` is an advisory copy, not a routing policy.
+The trusted `set_irq_affinity_hint` is task/control-only (the existing handle
+lookup rejects NMI, hardirq, BH-disabled and RCU-read contexts), takes only the
+Line short lock, and performs no user/restriction/capability check. It cannot
+program a controller, change requested/effective state, or authorize
+`set_user_affinity`; `restrict_user_affinity` remains effective independently.
+Last-action withdrawal clears the hint and retirement drops it with the Line;
+a same-virq successor never observes the predecessor's hint.
+
 ## Initial Policy And Retirement Notification
 
 An ordinary first action may establish a requested policy only after the CPU

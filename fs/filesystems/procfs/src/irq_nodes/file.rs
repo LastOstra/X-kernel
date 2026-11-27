@@ -24,7 +24,7 @@ use kvfs::{
 use super::error;
 
 pub(crate) const MAX_COMMAND_BYTES: usize = 128;
-pub(crate) const AFFINITY_FILE_COUNT: usize = 4;
+pub(crate) const AFFINITY_FILE_COUNT: usize = 5;
 const REQUESTED_MODE: NodePermission = NodePermission::from_bits_truncate(0o644);
 const READ_ONLY_MODE: NodePermission = NodePermission::from_bits_truncate(0o444);
 
@@ -34,6 +34,7 @@ pub(crate) enum AffinityFileKind {
     RequestedList,
     EffectiveBitmap,
     EffectiveList,
+    HintBitmap,
 }
 
 impl AffinityFileKind {
@@ -42,6 +43,7 @@ impl AffinityFileKind {
         Self::RequestedList,
         Self::EffectiveBitmap,
         Self::EffectiveList,
+        Self::HintBitmap,
     ];
 
     pub(crate) const fn name(self) -> &'static str {
@@ -50,6 +52,7 @@ impl AffinityFileKind {
             Self::RequestedList => "smp_affinity_list",
             Self::EffectiveBitmap => "effective_affinity",
             Self::EffectiveList => "effective_affinity_list",
+            Self::HintBitmap => "affinity_hint",
         }
     }
 
@@ -59,6 +62,10 @@ impl AffinityFileKind {
 
     const fn is_list(self) -> bool {
         matches!(self, Self::RequestedList | Self::EffectiveList)
+    }
+
+    const fn is_hint(self) -> bool {
+        matches!(self, Self::HintBitmap)
     }
 
     const fn mode(self, source_is_user_settable: bool) -> NodePermission {
@@ -90,6 +97,14 @@ impl SeqIterator for AffinityIter {
     }
 
     fn try_start(&mut self) -> VfsResult<Option<Self::Item>> {
+        if self.kind.is_hint() {
+            return Ok(Some(
+                self.handle
+                    .affinity_hint()
+                    .map_err(error::map_affinity_read)?
+                    .unwrap_or_default(),
+            ));
+        }
         let snapshot = self
             .handle
             .affinity_snapshot()

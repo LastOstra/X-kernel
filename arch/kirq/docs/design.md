@@ -136,7 +136,12 @@ label, not identity or permission. `is_same_line` compares the underlying Line,
 not the wrapper allocation; `is_current` checks the directory Arc and retired
 bit. `affinity_snapshot` copies the stored policy without a source-capability
 check, while the existing `irq_affinity` remains capability-gated. Neither
-query reads hardware or creates a mapping lease.
+query reads hardware or creates a mapping lease. `affinity_hint` is a separate
+advisory field in `IrqDescRuntimeState`, read under the same Line short lock;
+it never changes requested/effective routing and never grants a user write.
+The trusted `set_irq_affinity_hint` copies or clears it under that lock, without
+controller programming or management admission. A hint is cleared when the last
+action is withdrawn and dies with its Line; a successor starts unset.
 
 `has_action_history` records successful publication and survives action
 removal. It does not imply that an action is currently installed.

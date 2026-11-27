@@ -41,6 +41,23 @@ pub fn irq_affinity(virq: Virq) -> Result<IrqAffinitySnapshot, IrqAffinityError>
     snapshot_locked(&entry)
 }
 
+/// Publishes a per-Line affinity hint without changing routing.
+///
+/// This is a trusted kernel API: it performs no action/user-affinity admission
+/// and no source-capability check. `None` clears the hint; `Some(mask)` copies
+/// the advisory mask. The operation only takes the Line short lock and does
+/// not program a controller, so `restrict_user_affinity` and all requested/
+/// effective state remain untouched. It requires task/control context through
+/// [`lookup_irq_line`](super::handle::lookup_irq_line).
+///
+/// Behavior matches Linux `irq_update_affinity_hint` (hint-only). Linux's
+/// deprecated same-name alias `irq_set_affinity_hint` also sets affinity; this
+/// implementation deliberately does not.
+pub fn set_irq_affinity_hint(virq: Virq, hint: Option<&KCpuMask>) -> Result<(), IrqDescError> {
+    let handle = super::handle::lookup_irq_line(virq)?.ok_or(IrqDescError::UnknownIrq)?;
+    handle.set_affinity_hint(hint)
+}
+
 /// Applies an ordinary source's routing policy in sleepable context.
 ///
 /// The entire shared Line is routed, not one action. Only ready CPUs are offered
