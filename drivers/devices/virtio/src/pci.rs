@@ -18,7 +18,7 @@ mod x86_64;
 use virtio_drivers::{
     PhysAddr, Result as VirtIoResult,
     transport::{
-        DeviceStatus, DeviceType, InterruptStatus, Transport,
+        DeviceStatus, DeviceType, InterruptMode, InterruptStatus, Transport,
         pci::{
             PciTransport as RawPciTransport, VirtioPciError,
             bus::{Command, ConfigurationAccess, DeviceFunction, DeviceFunctionInfo, PciRoot},
@@ -29,13 +29,12 @@ use virtio_drivers::{
 use zerocopy::{FromBytes, Immutable, IntoBytes};
 
 #[cfg(target_arch = "x86_64")]
-use self::x86_64::{PciIrqState, PciMsixState, setup_msix};
+use self::x86_64::{PciMsixState, setup_msix};
 use crate::{VirtIoHal, as_device_kind};
 
 /// PCI transport wrapper with x86 MSI-X queue-vector setup.
 pub struct PciTransport {
     inner: RawPciTransport,
-    #[cfg(target_arch = "x86_64")]
     irq_state: PciIrqState,
 }
 
@@ -45,8 +44,46 @@ type PciMsixStateOption = Option<PciMsixState>;
 #[cfg(not(target_arch = "x86_64"))]
 type PciMsixStateOption = Option<()>;
 
+/// Interrupt delivery state, independent of the target architecture.
+enum PciIrqState {
+    Legacy,
+    #[cfg(target_arch = "x86_64")]
+    Msix(PciMsixState),
+    #[cfg(target_arch = "x86_64")]
+    Failed(Option<PciMsixState>),
+}
+
+#[cfg(not(target_arch = "x86_64"))]
+impl PciIrqState {
+    fn new(_msix: PciMsixStateOption) -> Self {
+        Self::Legacy
+    }
+}
+
+impl PciIrqState {
+    fn interrupt_mode(&self) -> InterruptMode {
+        match self {
+            Self::Legacy => InterruptMode::Register,
+            #[cfg(target_arch = "x86_64")]
+            Self::Msix(_) => InterruptMode::Msix,
+            #[cfg(target_arch = "x86_64")]
+            Self::Failed(_) => InterruptMode::Disabled,
+        }
+    }
+}
+
 impl PciTransport {
-    /// Permanently close MSI-X delivery and release its vector allocation.
+    /// Returns the separately allocated configuration IRQ, if MSI-X is active.
+    /// Non-sleeping; valid in task or IRQ context under transport serialization.
+    pub fn config_irq(&self) -> Option<IrqResource> {
+        match &self.irq_state {
+            #[cfg(target_arch = "x86_64")]
+            PciIrqState::Msix(msix) => msix.config_irq(),
+            _ => None,
+        }
+    }
+
+    /// Permanently close MSI-X delivery and release its vector allocations.
     ///
     /// Call after stopping device submissions, ordering already-issued messages,
     /// and draining/removing every IRQ action, in the provider's sleepable release
@@ -54,9 +91,10 @@ impl PciTransport {
     /// after calling it, including after a failed attempt.
     ///
     /// # Errors
-    /// On rejection the disabled transport retains its exact allocation for a
-    /// later retry. Drop uses the infallible release contract instead: it must
-    /// not silently discard a rejected allocation. Non-MSI transports are unchanged.
+    /// On rejection the disabled transport retains allocations still owned for a
+    /// later retry; allocations already released remain released. Drop uses the
+    /// infallible release contract instead: it must not silently discard a
+    /// rejected allocation. Non-MSI transports are unchanged.
     #[cfg(target_arch = "x86_64")]
     pub fn try_release_msix(&mut self) -> driver_os_api::ResResult<()> {
         self.irq_state.try_release()
@@ -73,14 +111,6 @@ impl PciTransport {
     fn new_with_msix<H: VirtIoHal, C: ConfigurationAccess>(
         root: &mut PciRoot<C>,
         bdf: DeviceFunction,
-        #[cfg_attr(
-            not(target_arch = "x86_64"),
-            expect(
-                unused_variables,
-                reason = "CG-024-lint-exceptions: unused_variables: MSI-X transport setup is \
-                          implemented only on x86_64"
-            )
-        )]
         msix: PciMsixStateOption,
     ) -> Result<Self, VirtioPciError> {
         let inner = match RawPciTransport::new::<H, C>(root, bdf) {
@@ -95,7 +125,6 @@ impl PciTransport {
         };
         Ok(Self {
             inner,
-            #[cfg(target_arch = "x86_64")]
             irq_state: PciIrqState::new(msix),
         })
     }
@@ -239,8 +268,16 @@ impl Transport for PciTransport {
         self.inner.queue_used(queue)
     }
 
+    fn interrupt_mode(&self) -> InterruptMode {
+        self.irq_state.interrupt_mode()
+    }
+
     fn ack_interrupt(&mut self) -> InterruptStatus {
-        self.inner.ack_interrupt()
+        if self.interrupt_mode() == InterruptMode::Register {
+            self.inner.ack_interrupt()
+        } else {
+            InterruptStatus::empty()
+        }
     }
 
     fn read_config_generation(&self) -> u32 {

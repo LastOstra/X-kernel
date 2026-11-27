@@ -335,6 +335,16 @@ fn activate_virtio_pci(
             .map(|_| VirtioBindingData::NoPrivateState);
     }
 
+    #[cfg(feature = "virtio-net")]
+    if device_kind == DeviceKind::Net {
+        let config_irq = transport.config_irq();
+        kclass::publish_net(
+            ctx,
+            glue::VirtIoNet::try_new_with_config_irq(transport, Some(irq), config_irq)?,
+        )?;
+        return Ok(VirtioBindingData::NoPrivateState);
+    }
+
     dispatch_virtio_try_new(ctx, device_kind, transport, Some(irq))
 }
 

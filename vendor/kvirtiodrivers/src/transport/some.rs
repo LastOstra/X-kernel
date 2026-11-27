@@ -107,6 +107,10 @@ impl Transport for SomeTransport<'_> {
         dispatch!(self, queue_used, queue)
     }
 
+    fn interrupt_mode(&self) -> super::InterruptMode {
+        dispatch!(self, interrupt_mode)
+    }
+
     fn ack_interrupt(&mut self) -> InterruptStatus {
         dispatch!(self, ack_interrupt)
     }

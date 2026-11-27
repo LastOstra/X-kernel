@@ -33,11 +33,27 @@ cfg_if! {
                 transport: T,
                 irq: Option<driver_os_api::IrqResource>,
             ) -> DriverResult<kclass::prelude::NetDeviceImpl> {
-                Ok(Box::new(virtio::VirtIoNetDev::<VirtIoHalImpl, T, 64>::try_new(
-                    transport,
-                    irq,
-                    Some(crate::resource::resource_provider()),
-                )?))
+                Self::try_new_with_config_irq(transport, irq, None)
+            }
+
+            /// Creates a network device with an optional dedicated configuration IRQ.
+            ///
+            /// Call in sleepable task context without device locks; IRQ registration
+            /// may sleep. The configuration callback later runs in hard IRQ context
+            /// and acquires the device's `SpinNoIrq` lock.
+            pub(super) fn try_new_with_config_irq<T: virtio::Transport + 'static>(
+                transport: T,
+                irq: Option<driver_os_api::IrqResource>,
+                config_irq: Option<driver_os_api::IrqResource>,
+            ) -> DriverResult<kclass::prelude::NetDeviceImpl> {
+                let provider = crate::resource::resource_provider();
+                let mut device = virtio::VirtIoNetDev::<VirtIoHalImpl, T, 64>::try_new(
+                    transport, irq, Some(provider),
+                )?;
+                if let Some(irq) = config_irq {
+                    device.register_config_irq(irq, provider)?;
+                }
+                Ok(Box::new(device))
             }
         }
     }

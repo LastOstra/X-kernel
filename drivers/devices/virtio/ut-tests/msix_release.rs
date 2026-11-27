@@ -5,7 +5,7 @@
 //! Private MSI-X ownership tests; configuration accesses use RAM, not hardware.
 
 use alloc::{boxed::Box, sync::Arc};
-use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use core::sync::atomic::{AtomicUsize, Ordering};
 
 use driver_os_api::{
     IrqHandler, IrqHandlerToken, IrqResource, IrqTrigger, MsiMessage, ResError, Virq,
@@ -15,7 +15,7 @@ use unittest::{assert, assert_eq, def_test};
 use super::*;
 
 struct ReleaseProvider {
-    can_release: AtomicBool,
+    blocked_irq: AtomicUsize,
     attempts: AtomicUsize,
     released: AtomicUsize,
     last_irq: AtomicUsize,
@@ -38,7 +38,8 @@ impl IrqOp for ReleaseProvider {
         self.attempts.fetch_add(1, Ordering::Relaxed);
         self.last_irq
             .store(resource.irq.virq().raw(), Ordering::Relaxed);
-        if !self.can_release.load(Ordering::Relaxed) {
+        let blocked_irq = self.blocked_irq.load(Ordering::Relaxed);
+        if blocked_irq == usize::MAX || blocked_irq == resource.irq.virq().raw() {
             return Err((ResError::Busy, resource));
         }
         self.released.fetch_add(1, Ordering::Relaxed);
@@ -64,7 +65,7 @@ fn fixture() -> (
     DeviceFunction,
 ) {
     let provider = Box::leak(Box::new(ReleaseProvider {
-        can_release: AtomicBool::new(false),
+        blocked_irq: AtomicUsize::new(usize::MAX),
         attempts: AtomicUsize::new(0),
         released: AtomicUsize::new(0),
         last_irq: AtomicUsize::new(0),
@@ -96,6 +97,10 @@ fn fixture() -> (
         },
         bdf,
         irq_provider: provider,
+        config_msi: Some(MsiResource::new(
+            IrqResource::plain(Virq::new(0x5a32), IrqTrigger::EdgeRising),
+            MsiMessage::new(0xfee0_0000, 0x92),
+        )),
         msi: MsiResource::new(
             IrqResource::plain(Virq::new(0x5a31), IrqTrigger::EdgeRising),
             MsiMessage::new(0xfee0_0000, 0x91),
@@ -107,43 +112,53 @@ fn fixture() -> (
 #[def_test]
 fn configuration_failure_retains_allocation_until_teardown() {
     let (mut state, provider, config, bdf) = fixture();
+    assert_eq!(
+        state.interrupt_mode(),
+        virtio_drivers::transport::InterruptMode::Msix
+    );
     state.fail();
     state.fail();
+    assert_eq!(
+        state.interrupt_mode(),
+        virtio_drivers::transport::InterruptMode::Disabled
+    );
     assert!(state.is_failed());
     assert!(state.msix_mut().is_none());
     assert_eq!(provider.attempts.load(Ordering::Relaxed), 0);
     assert_eq!(config.read_word(bdf, 0x40) & (3 << 30), 1 << 30);
 
-    provider.can_release.store(true, Ordering::Relaxed);
+    provider.blocked_irq.store(0, Ordering::Relaxed);
     state.release();
     state.release();
-    assert_eq!(provider.released.load(Ordering::Relaxed), 1);
+    assert_eq!(provider.released.load(Ordering::Relaxed), 2);
     assert_eq!(provider.last_irq.load(Ordering::Relaxed), 0x5a31);
 }
 
 #[def_test]
 fn rejected_release_retains_disabled_owner_for_retry() {
     let (mut state, provider, config, bdf) = fixture();
+    provider.blocked_irq.store(0x5a31, Ordering::Relaxed);
     assert_eq!(state.try_release(), Err(ResError::Busy));
     assert!(state.is_failed());
     assert!(state.msix_mut().is_none());
-    assert_eq!(provider.released.load(Ordering::Relaxed), 0);
+    assert_eq!(provider.released.load(Ordering::Relaxed), 1);
     assert_eq!(config.read_word(bdf, 0x40) & (3 << 30), 1 << 30);
     let PciIrqState::Failed(Some(msix)) = &state else {
         panic!("lost MSI-X owner")
     };
+    assert!(msix.config_msi.is_none());
     assert_eq!(msix.msi.irq.virq().raw(), 0x5a31);
     assert_eq!(msix.msi.message, MsiMessage::new(0xfee0_0000, 0x91));
 
     state.fail();
     assert_eq!(state.try_release(), Err(ResError::Busy));
-    provider.can_release.store(true, Ordering::Relaxed);
+    provider.blocked_irq.store(0, Ordering::Relaxed);
     assert_eq!(state.try_release(), Ok(()));
     assert!(state.is_failed());
     assert_eq!(state.try_release(), Ok(()));
     state.release();
-    assert_eq!(provider.attempts.load(Ordering::Relaxed), 3);
-    assert_eq!(provider.released.load(Ordering::Relaxed), 1);
+    assert_eq!(provider.attempts.load(Ordering::Relaxed), 4);
+    assert_eq!(provider.released.load(Ordering::Relaxed), 2);
 }
 
 #[def_test]
@@ -152,4 +167,8 @@ fn legacy_release_does_not_turn_transport_into_failed_msix() {
     assert_eq!(state.try_release(), Ok(()));
     state.fail();
     assert!(!state.is_failed());
+    assert_eq!(
+        state.interrupt_mode(),
+        virtio_drivers::transport::InterruptMode::Register
+    );
 }

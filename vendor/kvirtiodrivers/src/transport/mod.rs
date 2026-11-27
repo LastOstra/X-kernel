@@ -19,6 +19,17 @@ pub use some::SomeTransport;
 use thiserror::Error;
 use zerocopy::{FromBytes, Immutable, IntoBytes};
 
+/// How a device delivers interrupt notifications.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum InterruptMode {
+    /// A shared status register must be acknowledged.
+    Register,
+    /// The device uses MSI-X messages; inspect device work without reading ISR.
+    Msix,
+    /// Interrupt delivery has been permanently disabled after failure or release.
+    Disabled,
+}
+
 /// A VirtIO transport layer.
 pub trait Transport {
     /// Gets the device type.
@@ -88,6 +99,12 @@ pub trait Transport {
 
     /// Returns whether the queue is in use, i.e. has a nonzero PFN or is marked as ready.
     fn queue_used(&mut self, queue: u16) -> bool;
+
+    /// Returns the device's current interrupt mode. Non-sleeping; valid in IRQ
+    /// or task context under the caller's transport serialization.
+    fn interrupt_mode(&self) -> InterruptMode {
+        InterruptMode::Register
+    }
 
     /// Acknowledges an interrupt.
     ///

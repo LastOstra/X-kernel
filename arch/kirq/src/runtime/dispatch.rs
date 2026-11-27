@@ -528,11 +528,12 @@ fn report_finished(
     wake_execution_idle(wait_set);
     if let Some(report) = report {
         warn!(
-            "Unhandled IRQ {} (consecutive unhandled count={}, previous reports suppressed={}, \
-             count saturated={}; reports at powers of two, at the unclaimed limit, and first \
-             saturation)",
+            "Unhandled IRQ {} (total unhandled count={}, consecutive unhandled count={}, previous \
+             reports suppressed={}, count saturated={}; reports at lifetime powers of two, at the \
+             unclaimed streak limit, and first saturation)",
             virq,
             report.count,
+            report.consecutive,
             report.suppressed,
             report.count == u64::MAX,
         );

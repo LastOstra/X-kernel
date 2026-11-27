@@ -2,35 +2,31 @@
 // Copyright 2025 KylinSoft Co., Ltd. <https://www.kylinos.cn/>
 // See LICENSES for license details.
 
-//! Consecutive-unhandled accounting for descriptor-backed action fanout.
+//! Unclaimed-event sampling and consecutive-unclaimed storm protection.
 
 /// Consecutive unclaimed interrupts tolerated on one line before it is masked.
 ///
-/// A line that has produced this many consecutive interrupts nobody claims is
-/// not about to be claimed: either its handler was never installed or it
-/// answers `NotHandled` for a source it does not clear. Leaving it enabled
-/// costs the whole machine, not one peripheral. Matches the order of Linux's
-/// `note_interrupt` threshold, which likewise resets its spurious count when a
-/// dispatch is handled.
+/// Successful service breaks the streak so isolated unclaimed events cannot
+/// mask a line that is still making progress.
 pub(super) const UNCLAIMED_LIMIT: u64 = 100_000;
 
-/// Consecutive-event sampling state, serialized by the descriptor's owner.
+/// Diagnostic and protection counters serialized by the descriptor's owner.
 ///
-/// A handled dispatch resets this state, so isolated unclaimed events do not
-/// accumulate across correct service of the same line. Action changes and
-/// enable/disable do not reset it. Recreating the descriptor also starts a new
-/// count; no clock or hardware policy is used.
+/// Handled dispatches reset only the consecutive count. Sampling spans the
+/// descriptor's lifetime so alternating handled and unhandled dispatches do
+/// not restart the initial report burst.
 pub(super) struct UnhandledIrqState {
     count: u64,
+    consecutive: u64,
     suppressed: u64,
 }
 
 /// An owned summary that can be logged after releasing the IRQ state lock.
 pub(super) struct UnhandledIrqReport {
     pub(super) count: u64,
+    pub(super) consecutive: u64,
     pub(super) suppressed: u64,
-    /// The count reached another [`UNCLAIMED_LIMIT`] boundary; the line must
-    /// be masked rather than left to starve the machine.
+    /// The streak reached another [`UNCLAIMED_LIMIT`] boundary.
     pub(super) mask: bool,
 }
 
@@ -38,26 +34,29 @@ impl UnhandledIrqState {
     pub(super) const fn new() -> Self {
         Self {
             count: 0,
+            consecutive: 0,
             suppressed: 0,
         }
     }
 
     /// Records one fully unclaimed dispatch and optionally schedules a report.
     ///
-    /// Reports occur at counts 1, 2, 4, ..., at every [`UNCLAIMED_LIMIT`]
-    /// boundary, and once when the count saturates, so a streak of `N` events
-    /// emits at most `O(log N + N / UNCLAIMED_LIMIT)` reports instead of one
-    /// per interrupt. Counts at `u64::MAX` are lower bounds; saturation never
-    /// restarts the initial report burst.
+    /// Reports occur at lifetime counts 1, 2, 4, ..., once at saturation, and
+    /// whenever the consecutive streak requests masking. Saturated counts are
+    /// lower bounds and never restart the initial report burst.
     pub(super) fn record(&mut self) -> Option<UnhandledIrqReport> {
         let previous = self.count;
         self.count = self.count.saturating_add(1);
-        let mask = self.count != previous && self.count.is_multiple_of(UNCLAIMED_LIMIT);
-        if self.count != previous
-            && (self.count.is_power_of_two() || self.count == u64::MAX || mask)
+        let previous_consecutive = self.consecutive;
+        self.consecutive = self.consecutive.saturating_add(1);
+        let mask = self.consecutive != previous_consecutive
+            && self.consecutive.is_multiple_of(UNCLAIMED_LIMIT);
+        if mask
+            || (self.count != previous && (self.count.is_power_of_two() || self.count == u64::MAX))
         {
             let report = UnhandledIrqReport {
                 count: self.count,
+                consecutive: self.consecutive,
                 suppressed: self.suppressed,
                 mask,
             };
@@ -69,23 +68,20 @@ impl UnhandledIrqState {
         }
     }
 
-    /// Clears the streak after a handled dispatch.
-    ///
-    /// The next unclaimed event starts a new report sequence at count 1, and
-    /// only a new consecutive streak can reach [`UNCLAIMED_LIMIT`].
-    pub(super) fn reset(&mut self) {
-        self.count = 0;
-        self.suppressed = 0;
+    /// Clears storm protection after successful service, retaining log sampling.
+    pub(super) fn reset_streak(&mut self) {
+        self.consecutive = 0;
     }
 
     #[cfg(unittest)]
-    pub(super) const fn counts_for_tests(&self) -> (u64, u64) {
-        (self.count, self.suppressed)
+    pub(super) const fn counts_for_tests(&self) -> (u64, u64, u64) {
+        (self.count, self.consecutive, self.suppressed)
     }
 
     #[cfg(unittest)]
     pub(super) fn seed_for_tests(&mut self, count: u64, suppressed: u64) {
         self.count = count;
+        self.consecutive = count;
         self.suppressed = suppressed;
     }
 }
