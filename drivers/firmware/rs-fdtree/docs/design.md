@@ -101,6 +101,18 @@ index for phandle resolution. The device-tree fwnode backend builds the index
 lazily on first node access, because the backend and its root handle are
 published before allocator setup; its `root()` path stays allocation-free.
 
+When the `fwnode` feature is enabled, the same single traversal also builds
+`PhandleIndex`: a reverse index from `(target node, property name)` to the
+referring node and the raw cells following the phandle. It recognizes only the
+DT phandle primitive; it does not know controller bindings or property
+vocabularies. Entries are sorted so `referencers(target, property)` uses binary
+search rather than a second tree scan; dangling phandles are omitted and a
+missing target/property yields an empty iterator. `args` is the suffix between
+this phandle and the next recognized phandle in the same property. The caller
+still supplies binding-specific argument width; the index does not invent
+`#*-cells` policy. The index is available through `NodeIndex::phandle_index`
+and the fwnode backend's `phandle_index` method.
+
 ## Purpose
 
 `rs_fdtree` is a minimal, dependency-free, `no_std` parser for the Linux

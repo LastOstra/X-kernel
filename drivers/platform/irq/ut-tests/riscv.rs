@@ -725,8 +725,8 @@ fn plic_context_fixture(
 fn plic_region(
     bytes: &[u8],
 ) -> Result<Option<(memaddr::PhysAddr, usize, u32)>, super::firmware::PlicConfigError> {
-    let tree = rs_fdtree::LinuxFdt::new(bytes).unwrap();
-    let backend = rs_fdtree::DtBackend::new(tree);
+    let tree = fdtree_parser::LinuxFdt::new(bytes).unwrap();
+    let backend = fdtree_parser::DtBackend::new(tree);
     super::PlicConfig::from_fwnode(backend.root().unwrap()).map(|config| {
         config.map(|config| (config.paddr, config.size, config.sources.last))
     })
@@ -769,8 +769,8 @@ fn plic_discovery_honors_controller_and_availability_declarations() {
 fn parse_declarations(
     bytes: &[u8],
 ) -> Result<Vec<super::context::PlicContextDecl>, super::firmware::PlicConfigError> {
-    let tree = rs_fdtree::LinuxFdt::new(bytes).unwrap();
-    let backend = rs_fdtree::DtBackend::new(tree);
+    let tree = fdtree_parser::LinuxFdt::new(bytes).unwrap();
+    let backend = fdtree_parser::DtBackend::new(tree);
     let root = backend.root().unwrap();
     let plic = root
         .descendants()

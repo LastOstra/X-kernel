@@ -257,8 +257,28 @@ impl Its {
         self.phys_base + GITS_TRANSLATER_OFFSET
     }
 
+    pub fn ctlr(&self) -> u32 {
+        self.regs().CTLR.get()
+    }
+
+    pub fn iidr(&self) -> u32 {
+        self.regs().IIDR.get()
+    }
+
     pub fn typer(&self) -> u64 {
         self.regs().TYPER.get()
+    }
+
+    pub fn creadr(&self) -> u64 {
+        self.regs().CREADR.get()
+    }
+
+    /// Returns whether the ITS command queue reports a stalled reader.
+    ///
+    /// The GIC ITS architecture exposes no dedicated EROR register; command
+    /// queue failure is reported through `GITS_CREADR.Stalled`.
+    pub fn creadr_stalled(&self) -> bool {
+        self.regs().CREADR.is_set(CREADR::Stalled)
     }
 
     pub fn id_bits(&self) -> u8 {

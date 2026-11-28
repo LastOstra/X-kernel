@@ -14,13 +14,13 @@
 use ::fwnode::{
     FW_IRQ_SPEC_MAX_PARAMS, FwDmaError, FwDmaRange, FwDmaRanges, FwDmaWindow, FwError, FwIrqSpec,
     FwMmioResource, FwNode, FwNodeId, FwNodeOps, FwParams, FwProperty, FwPropertyValue,
-    FwReference, FwSource,
+    FwReference, FwReferencer, FwSource,
 };
 use lazyinit::LazyInit;
 
 use crate::{
     AddressError, AddressErrorReason, Cells, DeviceDmaError, DmaRangeError, DmaRanges, FdtNode,
-    LinuxFdt, NodeIndex, PropertyError, ReferenceError, cpu::CpuNode,
+    LinuxFdt, NodeIndex, PhandleIndex, PropertyError, ReferenceError, cpu::CpuNode,
 };
 
 /// A borrowed device tree implementing [`FwNodeOps`].
@@ -56,6 +56,13 @@ impl<'a> DtBackend<'a> {
                 return index;
             }
         }
+    }
+
+    /// Returns the phandle-reference index for this backend.
+    ///
+    /// The index is built from the same single traversal as the node index.
+    pub fn phandle_index(&self) -> &PhandleIndex<'a> {
+        self.index().phandle_index()
     }
 
     /// Returns a handle to the root node.
@@ -257,6 +264,26 @@ impl<'s, 'a: 's> FwNodeOps<'s> for DtBackend<'a> {
             node: self.fwnode(reference.node),
             args: params(reference.args)?,
         }))
+    }
+
+    fn referencers(
+        &self,
+        target: FwNodeId,
+        property: &str,
+        arg_cells: usize,
+        visitor: &mut dyn FnMut(FwReferencer),
+    ) -> Result<Option<()>, FwError> {
+        let iter = self
+            .phandle_index()
+            .referencers(target, property, arg_cells)?;
+        for referencer in iter {
+            let args = params(referencer.args)?;
+            visitor(FwReferencer {
+                referrer: referencer.referrer,
+                args,
+            });
+        }
+        Ok(Some(()))
     }
 }
 

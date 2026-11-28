@@ -2136,6 +2136,7 @@ dependencies = [
  "kcpu_id_map",
  "kcpu_slot",
  "kerrno",
+ "khal",
  "kiface",
  "kiface-cpu-api",
  "kirq",

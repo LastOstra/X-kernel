@@ -131,7 +131,7 @@ producer shutdown or completed remote quiescence. Completion timing is unchanged
 This analysis covers the entire crate: `src/lib.rs` (architecture
 dispatch), `src/gic/mod.rs`, `src/gic/xlate.rs`, `src/gic/spi.rs`,
 `src/gic/gicv2.rs`, `src/gic/gicv2/affinity.rs`, `src/gic/gicv3.rs`,
-`src/gic/nmi.rs` (AArch64 GIC),
+`src/gic/its.rs`, `src/gic/nmi.rs` (AArch64 GIC),
 `src/riscv/mod.rs`, `src/riscv/firmware.rs`, `src/riscv/context.rs`,
 `src/riscv/registers.rs`, `src/riscv/affinity.rs` and `src/riscv/legacy.rs`
 (PLIC), and
@@ -174,11 +174,55 @@ network/file data path in this crate.
   context-local stride and 15872-context bound. Without firmware, the legacy
   fixed address `0x0c00_0000`, register-layer source bound and explicit
   `hart_id * 2 + 1` declarations are retained.
+- **GICv3 ITS firmware description** (`gic/its.rs`): an enabled
+  `arm,gic-v3-its` node contributes its `reg` frame, `#msi-cells`, optional
+  `its-node` reference, GICv3/GICv4 ancestor and `msi-parent` consumer
+  references. `discover` rejects unavailable/ambiguous, malformed-reg,
+  non-one-cell and missing-parent declarations; consumer references are
+  retained as raw facts only, never translated. The ITS is an observation
+  source at this stage: discovery does not register a domain, allocate an LPI,
+  build a command queue or affect the existing INTID route.
 - **Controller MMIO windows**: mapped once through
   `memspace::iomap_device`; all later access stays inside the mapped
   apertures.
 
 ## Unsafe Code
+
+The GICv3 ITS probe at `gic::its::probe` has the following explicit SAFETY
+prerequisites: the firmware node matched an enabled `arm,gic-v3-its`; its `reg`
+base is nonzero; the first window is at least `ITS_MIN_FRAME` and covers
+`GITS_TRANSLATER`; `usize::try_from` rejected an unindexable window;
+`memspace::iomap_device` owns a live kernel-lifetime mapping; `Its::new` only
+builds a typed register view; and the probe performs read-only
+`CTLR`/`IIDR`/`TYPER`/`CREADR` accesses. No ITS register is written, no LPI is
+allocated, no command queue is built and no route is published.
+
+### GICv3 ITS probe boundary
+
+`gic::its::probe` creates `arm_gic_driver::v3::Its` over an ITS register frame
+with `unsafe { Its::new(...) }`. The explicit SAFETY prerequisites are:
+
+- `discover` matched an enabled `arm,gic-v3-its` firmware node;
+- its `reg` base is nonzero;
+- the first `reg` window is at least `ITS_MIN_FRAME` (0x10044) and covers
+  `GITS_TRANSLATER`;
+- `usize::try_from` rejected a window that cannot index host memory;
+- `memspace::iomap_device` owns a live page mapping of that frame for the
+  kernel lifetime;
+- `Its::new` only forms a typed register view over that mapping;
+- the probe performs read-only `CTLR`/`IIDR`/`TYPER`/`CREADR` accesses.
+
+The mapping is not released; no ITS register is written, no LPI is allocated,
+no command queue is built and no route is published.
+
+#### ITS validation failure results
+
+`discover` maps firmware facts to closed failures: availability errors and
+malformed `reg`/`#msi-cells`/`its-node`/consumer declarations are `Malformed`;
+multiple enabled ITS nodes, a missing GIC ancestor or exceeding the fixed
+consumer capacity are `Unsupported`; no enabled node is `Absent`. `probe`
+reports an unmappable frame as `ItsProbeError::Mapping`. These results are
+reported at boot and never activate an interrupt route.
 
 RISC-V source activation changes only the current hart's SIE source bits.
 Platform startup must retain the global SSTATUS.SIE mask across preparation

@@ -327,6 +327,28 @@ pub trait FwNodeOps<'a>: Sync + 'a {
         index: usize,
         arg_cells: usize,
     ) -> Result<Option<FwReference<'a>>, FwError>;
+
+    /// Visits referrers of `target` through `property`, if this backend
+    /// supports an allocation-free reverse-reference capability.
+    ///
+    /// `None` means the backend has no such capability; `Some(())` means the
+    /// traversal completed (possibly with no referrers). The caller supplies
+    /// `arg_cells`, the binding-declared width; the visitor receives exactly
+    /// that many raw cells following the phandle. Binding interpretation
+    /// remains the caller's responsibility.
+    ///
+    /// This is a neutral firmware capability: callers must not need to know a
+    /// concrete device-tree index type or a binding vocabulary to use it.
+    fn referencers(
+        &self,
+        target: FwNodeId,
+        property: &str,
+        arg_cells: usize,
+        visitor: &mut dyn FnMut(FwReferencer),
+    ) -> Result<Option<()>, FwError> {
+        let _ = (target, property, arg_cells, visitor);
+        Ok(None)
+    }
 }
 
 /// A copyable handle to one firmware node.
@@ -548,6 +570,21 @@ impl<'a> FwNode<'a> {
         arg_cells: usize,
     ) -> Result<Option<FwReference<'a>>, FwError> {
         self.ops.reference(self.id, property, index, arg_cells)
+    }
+
+    /// Visits referrers of `target` through `property`, when the backend
+    /// supports the neutral reverse-reference capability.
+    ///
+    /// The return value follows [`FwNodeOps::referencers`]: `None` means the
+    /// capability is absent, while `Some(())` means the traversal completed.
+    pub fn referencers(
+        self,
+        target: FwNodeId,
+        property: &str,
+        arg_cells: usize,
+        visitor: &mut dyn FnMut(FwReferencer),
+    ) -> Result<Option<()>, FwError> {
+        self.ops.referencers(target, property, arg_cells, visitor)
     }
 }
 
@@ -800,6 +837,15 @@ pub struct FwIrqSpec<'a> {
     pub controller: FwNode<'a>,
     /// Raw binding cells, in firmware order.
     pub params: FwParams,
+}
+
+/// One referrer returned by [`FwNodeOps::referencers`].
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct FwReferencer {
+    /// Node that contains the referencing property.
+    pub referrer: FwNodeId,
+    /// Raw cells following the phandle occurrence, up to the next reference.
+    pub args: FwParams,
 }
 
 /// One resolved firmware reference.

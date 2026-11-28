@@ -13,6 +13,7 @@ use xlate::GIC_XLATE;
 
 mod gicv2;
 mod gicv3;
+mod its;
 mod spi;
 
 use kirq::TargetCpu;
@@ -520,6 +521,9 @@ pub fn init_from_fwnode(root: fwnode::FwNode<'static>) -> Result<(), GicInitErro
         })?
         .ok_or(GicInitError::NoController)?;
     init(config)?;
+    // Probe the firmware-declared ITS after the GIC is usable, but publish no
+    // domain, LPI or route. The declaration remains private to irq-driver.
+    its::discover_and_report(root);
     // Boot wiring explicitly keeps the primary GIC on the legacy root. A future
     // second hardware instance must choose `IrqDomainTarget::New` on its own
     // initialization path instead of relying on family-based root selection.

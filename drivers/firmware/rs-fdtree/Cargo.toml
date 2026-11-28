@@ -30,6 +30,10 @@ required-features = ["fwnode"]
 name = "tests_index"
 required-features = ["alloc"]
 
+[[test]]
+name = "tests_phandle_index"
+required-features = ["fwnode"]
+
 [dependencies]
 fwnode = { workspace = true, optional = true }
 lazyinit = { workspace = true, optional = true }

@@ -6,7 +6,13 @@
 pub(crate) mod chosen;
 pub(crate) mod dice;
 pub(crate) mod interrupt;
+#[cfg(feature = "alloc")]
+pub(crate) mod phandle;
 
 pub use chosen::Chosen;
 pub use dice::Dice;
 pub use interrupt::InterruptController;
+#[cfg(feature = "alloc")]
+pub use phandle::NodeIndex;
+#[cfg(feature = "fwnode")]
+pub use phandle::{PhandleIndex, PhandleReferencer};

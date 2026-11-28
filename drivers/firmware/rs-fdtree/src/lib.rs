@@ -18,9 +18,9 @@ pub use dma::{
     parse_dma_ranges,
 };
 #[cfg(feature = "alloc")]
-mod index;
-#[cfg(feature = "alloc")]
-pub use index::NodeIndex;
+pub use kernel_nodes::NodeIndex;
+#[cfg(feature = "fwnode")]
+pub use kernel_nodes::{PhandleIndex, PhandleReferencer};
 
 #[cfg(feature = "fwnode")]
 mod fwnode_backend;

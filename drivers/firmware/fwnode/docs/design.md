@@ -90,6 +90,12 @@ drivers/firmware/fwnode/
   consumer's decision.
 - `FwIrqSpec` and `FwReference` pair a target `FwNode` with raw argument
   cells.
+- `FwNode::referencers(target, property, visitor)` is an optional neutral
+  reverse-reference capability. `None` means the backend does not provide it;
+  `Some(())` means traversal completed. The visitor receives
+  `FwReferencer { referrer, args }`, where `args` are raw cells following the
+  phandle. The contract does not know a DT index type or a binding vocabulary;
+  callers remain responsible for argument widths and interpretation.
 
 ## Contract Boundary
 

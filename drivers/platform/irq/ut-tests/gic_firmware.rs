@@ -82,8 +82,8 @@ fn cells(values: &[u32]) -> Vec<u8> {
 }
 
 fn config(bytes: &[u8]) -> Result<Option<super::GicConfig>, super::GicConfigError> {
-    let tree = rs_fdtree::LinuxFdt::new(bytes).unwrap();
-    let backend = rs_fdtree::DtBackend::new(tree);
+    let tree = fdtree_parser::LinuxFdt::new(bytes).unwrap();
+    let backend = fdtree_parser::DtBackend::new(tree);
     super::GicConfig::from_fwnode(backend.root().unwrap())
         .map(|selection| selection.map(|selection| selection.config))
 }

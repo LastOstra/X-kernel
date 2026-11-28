@@ -1067,3 +1067,47 @@ unique completion obligation through unsafe `PendingIrq::new`. The matching
 generic entry safely consumes that owner without repeating the unsafe call.
 The raw provider qualifier is preserved by `kiface`, not replaced with
 additional controller locks. Private GIC completion is not a driver-facing API.
+
+## GICv3 ITS discovery (B0c)
+
+`gic::its` is a private discovery/probe module. It is not an MSI domain, does
+not register with KIRQ, does not allocate an LPI, and does not touch the
+standard INTID range or the `MsiBackendIf`. Its output is a boot-time
+declaration whose values still require hardware validation.
+
+Discovery walks the firmware root for the Linux GICv3 ITS compatible string
+`arm,gic-v3-its`; the GICv4 ITS binding uses the same compatible. A
+single-instance first version has three explicit outcomes:
+
+- `Absent`: no enabled matching node;
+- `Malformed`: missing/short `reg`, missing or non-one `#msi-cells`, malformed
+  `msi-parent`, malformed optional `its-node`, or an unreadable property;
+- `Unsupported`: more than one ITS node, no GICv3/GICv4 ancestor, or more
+  `msi-parent` consumers than the fixed declaration retains.
+
+The canonical GICD relation is the ITS node's structural GICv3/GICv4 ancestor
+(matching the QEMU and Linux DT shape). An optional `its-node` reference, when
+present, must resolve to the same controller kind. The PCIe/eMMC-style
+`msi-parent = <&its N>` references are retained only as `(consumer, raw cells)`
+facts; they are never translated here. Consumer lookup uses the shared
+the backend's neutral reverse-reference index built during the backend's single node
+traversal, not a second descendants/property scan.
+
+Register probing maps the discovered ITS frame and reads only `CTLR`, `IIDR`,
+`TYPER`, and `CREADR`. `IIDR` is reported as ProductID/Variant/Revision using
+the Linux GICv3 ITS field layout; `TYPER` supplies device-ID bits, event-ID
+bits, ITT entry width, physical-LPI/PTA capabilities, and the hardware
+collection count. The ITS architecture has no dedicated EROR register: command
+queue failure is the `CREADR.Stalled` bit, which is reported as `stalled=`.
+No command queue is built and no command is issued.
+
+The boot line is deliberately a declaration, not a route:
+
+```text
+ITS: base=0x8080000 devbits=... evtbits=... nodes=N product=... ... stalled=...
+```
+
+`nodes=N` counts retained `msi-parent` consumers. QEMU `virt,gic-version=3`
+exposes an ITS at `0x8080000` with a PCIe `msi-map`; the current kernel still
+uses legacy PCI INTx for virtio. B1 will consume this discovery and decide the
+parent/domain/devid model; B0c does not pre-empt that design.
