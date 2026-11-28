@@ -4,7 +4,7 @@
 
 //! Linux-aligned VMA/backing descriptors.
 
-use alloc::{collections::BTreeMap, string::String, sync::Arc, vec::Vec};
+use alloc::{string::String, sync::Arc, vec::Vec};
 use core::{fmt, ops::Range};
 
 use anon::{AnonLineageId, AnonSharedObject};
@@ -25,6 +25,7 @@ use crate::{
         private::PrivateBackend,
         shared::{SharedBackend, SharedPages},
     },
+    gap_tree::{GapTree, GapValue},
 };
 
 /// VMA-side execution operations.
@@ -1018,46 +1019,50 @@ impl VmArea {
     }
 }
 
+/// A VMA occupies `[start, end)` under the key the set stores it at.
+impl GapValue for VmArea {
+    fn gap_end(&self) -> VirtAddr {
+        self.end()
+    }
+}
+
 /// Owned VMA metadata container maintained alongside the legacy `MemorySet`.
 pub struct VmAreaSet {
-    areas: BTreeMap<VirtAddr, VmArea>,
+    areas: GapTree<VmArea>,
 }
 
 impl VmAreaSet {
     /// Creates an empty VMA set.
     pub const fn new() -> Self {
         Self {
-            areas: BTreeMap::new(),
+            areas: GapTree::new(),
         }
     }
 
     /// Iterates all VMAs in ascending address order.
     pub fn iter(&self) -> impl Iterator<Item = &VmArea> {
-        self.areas.values()
+        self.areas.iter().map(|(_, area)| area)
     }
 
     /// Finds the VMA containing `addr`.
     pub fn find(&self, addr: VirtAddr) -> Option<&VmArea> {
-        let candidate = self
-            .areas
-            .range(..=addr)
-            .next_back()
-            .map(|(_, area)| area)?;
+        // Only the VMA that starts at or nearest below `addr` can contain it.
+        let (_, candidate) = self.areas.floor(addr)?;
         candidate.range().contains(addr).then_some(candidate)
     }
 
     /// Finds the VMA containing `addr`, or the first VMA after it.
     pub(crate) fn find_at_or_after(&self, addr: VirtAddr) -> Option<&VmArea> {
         self.find(addr)
-            .or_else(|| self.areas.range(addr..).next().map(|(_, area)| area))
+            .or_else(|| self.areas.ceil(addr).map(|(_, area)| area))
     }
 
     /// Iterates over the VMAs overlapping `range` in ascending address order.
     ///
     /// The VMAs are borrowed from the set, so a caller that keeps the set
     /// stable while it works needs no storage proportional to the number of
-    /// overlapping VMAs. A walk that changes the set re-looks up each VMA by
-    /// cursor (as Linux `mprotect`/`msync` do) instead of snapshotting.
+    /// overlapping VMAs. A walk that changes the set visits the affected run
+    /// in one traversal instead of snapshotting.
     pub(crate) fn overlapping(&self, range: VirtAddrRange) -> impl Iterator<Item = &VmArea> {
         // Only the VMA containing `range.start` can begin before it; every
         // other overlap starts inside the range. Clamping the window start to
@@ -1065,28 +1070,27 @@ impl VmAreaSet {
         // "empty range" with one degenerate window instead of a second
         // iterator, and a request that lies inside a hole longer than itself
         // finds its next candidate past `range.end`: that window has to be
-        // clamped, because `BTreeMap::range` rejects a reversed one.
+        // clamped, because an iterator whose end precedes its start is empty.
         let first = match self.find_at_or_after(range.start) {
             Some(area) if !range.is_empty() => area.start().min(range.end),
             _ => range.end,
         };
-        self.areas.range(first..range.end).map(|(_, area)| area)
+        self.areas
+            .iter_range(first, range.end)
+            .map(|(_, area)| area)
     }
 
     /// Returns whether `range` overlaps any existing VMA.
     pub fn overlaps(&self, range: VirtAddrRange) -> bool {
-        if let Some(area) = self
-            .areas
-            .range(..range.end)
-            .next_back()
-            .map(|(_, area)| area)
+        // A VMA that starts before `range.end` overlaps iff it reaches into
+        // the range; the nearest such candidate is the one below the end.
+        if let Some((_, area)) = self.areas.below(range.end)
             && area.end() > range.start
         {
             return true;
         }
         self.areas
-            .range(range.start..)
-            .next()
+            .ceil(range.start)
             .is_some_and(|(_, area)| area.start() < range.end)
     }
 
@@ -1101,16 +1105,13 @@ impl VmAreaSet {
         // forward iteration meets it again and the max() below leaves the
         // cursor unchanged, so no de-duplication is needed.
         let mut cursor = range.start;
-        if let Some((_, area)) = self.areas.range(..=range.start).next_back()
+        if let Some((_, area)) = self.areas.floor(range.start)
             && area.end() > range.start
         {
             cursor = area.end();
         }
-        for (start, area) in self.areas.range(range.start..) {
-            if *start >= range.end {
-                break;
-            }
-            if *start > cursor {
+        for (start, area) in self.areas.iter_range(range.start, range.end) {
+            if start > cursor {
                 return false;
             }
             cursor = cursor.max(area.end());
@@ -1122,6 +1123,16 @@ impl VmAreaSet {
     }
 
     /// Finds a free range that can accommodate `size` bytes within `limit`.
+    ///
+    /// The gap to place the mapping in is taken from the tree's cached gaps,
+    /// which costs one descent instead of a walk over the VMAs below the
+    /// answer. A gap whose start is not aligned only serves the request when
+    /// the alignment slack still leaves `size` bytes in it; otherwise the
+    /// search resumes past the interval that closed the gap, so every retry
+    /// starts strictly above the last one and skips the prefix already ruled
+    /// out. Both are cheap here because VMA ends keep the mapping granularity,
+    /// so the first gap normally answers. A zero-length request has no address
+    /// and is rejected.
     pub fn find_free_area(
         &self,
         hint: VirtAddr,
@@ -1129,36 +1140,33 @@ impl VmAreaSet {
         limit: VirtAddrRange,
         align: usize,
     ) -> Option<VirtAddr> {
-        if !size.is_multiple_of(align) {
+        if size == 0 || !size.is_multiple_of(align) {
             return None;
         }
-        let mut last_end = hint.max(limit.start).align_up(align);
-        if let Some((_, area)) = self.areas.range(..last_end).last() {
-            last_end = last_end.max(area.end()).align_up(align);
-        }
-        for (&addr, area) in self.areas.range(last_end..) {
-            if last_end.checked_add(size).is_some_and(|end| end <= addr) {
-                return Some(last_end);
+        let mut from = hint.max(limit.start).align_up(align);
+        while let Some((gap, gap_end)) = self.areas.lowest_gap(from, limit.end, size) {
+            let start = gap.align_up(align);
+            if start.checked_add(size).is_some_and(|end| end <= gap_end) {
+                return Some(start);
             }
-            last_end = area.end().align_up(align);
+            // The gap held `size` bytes but not the slack to align them, so
+            // the answer lies beyond the interval that closed this gap.
+            from = gap_end;
         }
-        if last_end
-            .checked_add(size)
-            .is_some_and(|end| end <= limit.end)
-        {
-            Some(last_end)
-        } else {
-            None
-        }
+        None
     }
 
-    /// Inserts a new VMA and panics if it overlaps existing areas.
+    /// Inserts a new VMA and panics if it is empty or overlaps existing areas.
     pub fn insert(&mut self, area: VmArea) {
         assert!(self.try_insert(area).is_ok());
     }
 
-    /// Attempts to insert a new VMA while preserving the non-overlap invariant.
+    /// Attempts to insert a new VMA while preserving the set's invariants:
+    /// every stored interval is non-empty and no two intervals overlap.
     pub fn try_insert(&mut self, area: VmArea) -> KResult {
+        if area.size() == 0 {
+            return Err(kerrno::KError::InvalidInput);
+        }
         if self.overlaps(area.range()) {
             return Err(kerrno::KError::AlreadyExists);
         }
@@ -1178,30 +1186,33 @@ impl VmAreaSet {
         can_merge: impl Fn(&VmArea, &VmArea) -> bool,
     ) -> Option<VirtAddr> {
         let mut current_start = start;
-        let current = self.areas.get(&current_start)?;
+        let current = self.areas.get(current_start)?;
 
-        if let Some((&left_start, left)) = self.areas.range(..current_start).next_back()
+        if let Some((left_start, left)) = self.areas.below(current_start)
             && left.end() == current.start()
             && can_merge(left, current)
         {
-            let current = self.areas.remove(&current_start)?;
-            self.areas
-                .get_mut(&left_start)
-                .expect("left VMA must still exist")
-                .set_end(current.end());
+            let current = self.areas.remove(current_start)?;
+            let merged = self
+                .areas
+                .update(left_start, |left| left.set_end(current.end()));
+            debug_assert!(merged.is_some(), "left VMA must still exist");
             current_start = left_start;
         }
 
-        let current_end = self.areas.get(&current_start)?.end();
-        if let Some((&right_start, right)) = self.areas.range(current_end..).next()
+        let current_end = self.areas.get(current_start)?.end();
+        if let Some((right_start, right)) = self.areas.ceil(current_end)
             && right.start() == current_end
-            && can_merge(self.areas.get(&current_start)?, right)
+            && self
+                .areas
+                .get(current_start)
+                .is_some_and(|current| can_merge(current, right))
         {
-            let right = self.areas.remove(&right_start)?;
-            self.areas
-                .get_mut(&current_start)
-                .expect("current VMA must still exist")
-                .set_end(right.end());
+            let right = self.areas.remove(right_start)?;
+            let merged = self
+                .areas
+                .update(current_start, |current| current.set_end(right.end()));
+            debug_assert!(merged.is_some(), "current VMA must still exist");
         }
 
         Some(current_start)
@@ -1232,28 +1243,22 @@ impl VmAreaSet {
         let end = range.end;
 
         // Contained VMAs form a contiguous key run from `start`; peel them off the
-        // front so a single-VMA unmap is O(log n), not a full-tree `retain` scan
-        // (Linux's maple-tree range erase). Boundary VMAs are split below.
-        while let Some((&key, _)) = self
+        // front so a single-VMA unmap is O(log n), not a full-tree scan. A
+        // contained VMA starts below `end` by that test itself, so `ceil` alone
+        // picks it. Boundary VMAs are split below.
+        while let Some(key) = self
             .areas
-            .range(start..end)
-            .next()
+            .ceil(start)
             .filter(|(_, area)| area.end() <= end)
+            .map(|(key, _)| key)
         {
-            self.areas.remove(&key);
+            self.areas.remove(key);
         }
 
-        let before_key = self.areas.range(..start).next_back().map(|(&key, _)| key);
-        if let Some(before_start) = before_key {
+        if let Some(before_start) = self.areas.below(start).map(|(key, _)| key) {
             let mut split_right = None;
             let mut remove_before = false;
-            {
-                #[expect(
-                    clippy::unwrap_used,
-                    reason = "CG-021-no-panic-on-reachable-failure: before_start came from this \
-                              map and no entry was removed before acquiring its mutable reference"
-                )]
-                let before = self.areas.get_mut(&before_start).unwrap();
+            self.areas.update(before_start, |before| {
                 let before_end = before.end();
                 if before_end > start {
                     if before_end <= end {
@@ -1264,37 +1269,29 @@ impl VmAreaSet {
                     }
                     remove_before = before.size() == 0;
                 }
-            }
+            });
             if remove_before {
-                self.areas.remove(&before_start);
+                self.areas.remove(before_start);
             }
             if let Some(right) = split_right {
                 self.areas.insert(right.start(), right);
             }
         }
 
-        let after_key = self.areas.range(start..).next().map(|(&key, _)| key);
-        if let Some(after_start) = after_key {
-            #[expect(
-                clippy::unwrap_used,
-                reason = "CG-021-no-panic-on-reachable-failure: after_start was just obtained \
-                          from this map with no intervening mutation"
-            )]
-            let after_end = self.areas.get(&after_start).unwrap().end();
-            if after_start < end {
-                #[expect(
-                    clippy::unwrap_used,
-                    reason = "CG-021-no-panic-on-reachable-failure: after_start was just found in \
-                              this map and the shared lookup cannot remove it"
-                )]
-                let mut new_area = self.areas.remove(&after_start).unwrap();
-                let delta_pages = ((end - after_start) / PAGE_SIZE_4K) as u64;
-                new_area.page_offset += delta_pages;
-                new_area.file = new_area.shifted_file_mapping(delta_pages);
-                new_area.range.start = end;
-                if new_area.start() < after_end {
-                    self.areas.insert(new_area.start(), new_area);
-                }
+        let after = self
+            .areas
+            .ceil(start)
+            .filter(|(_, area)| area.start() < end)
+            .map(|(key, area)| (key, area.end()));
+        if let Some((after_start, after_end)) = after
+            && let Some(mut new_area) = self.areas.remove(after_start)
+        {
+            let delta_pages = ((end - after_start) / PAGE_SIZE_4K) as u64;
+            new_area.page_offset += delta_pages;
+            new_area.file = new_area.shifted_file_mapping(delta_pages);
+            new_area.range.start = end;
+            if new_area.start() < after_end {
+                self.areas.insert(new_area.start(), new_area);
             }
         }
     }
@@ -1308,64 +1305,69 @@ impl VmAreaSet {
         }
         let end = start + size;
         // A request may begin inside its predecessor. Include that VMA only
-        // when it overlaps, so per-VMA commits never rescan unrelated prefixes.
+        // when it overlaps, so the visited run is exactly that predecessor
+        // plus the VMAs whose start lies in the request.
         let first_start = self
             .areas
-            .range(..=start)
-            .next_back()
+            .floor(start)
             .filter(|(_, area)| area.end() > start)
-            .map_or(start, |(&area_start, _)| area_start);
+            .map_or(start, |(area_start, _)| area_start);
         let mut to_insert = Vec::new();
-        for (&area_start, area) in self.areas.range_mut(first_start..end) {
-            let area_end = area.end();
+        // Split products join the set only after the walk, so the stored keys
+        // stay intact while the run is visited in one traversal that advances
+        // by key rather than by interval end.
+        self.areas
+            .update_range(first_start, end, |area_start, area| {
+                let area_end = area.end();
+                if area_start >= start && area_end <= end {
+                    area.set_flags(new_flags);
+                } else if area_start < start && area_end > end {
+                    #[expect(
+                        clippy::unwrap_used,
+                        reason = "CG-021-no-panic-on-reachable-failure: the overlap branches \
+                                  prove end lies strictly inside this VMA"
+                    )]
+                    let right = area.split(end).unwrap();
+                    area.set_end(start);
 
-            if area_start >= start && area_end <= end {
-                area.set_flags(new_flags);
-            } else if area_start < start && area_end > end {
-                #[expect(
-                    clippy::unwrap_used,
-                    reason = "CG-021-no-panic-on-reachable-failure: the overlap branches prove \
-                              end lies strictly inside this VMA"
-                )]
-                let right = area.split(end).unwrap();
-                area.set_end(start);
-
-                let middle = VmArea::new(
-                    start,
-                    size,
-                    new_flags,
-                    area.max_flags(),
-                    area.backing(),
-                    area.page_offset + ((start - area_start) / PAGE_SIZE_4K) as u64,
-                    area.shifted_file_mapping(((start - area_start) / PAGE_SIZE_4K) as u64),
-                )
-                .with_inheritance(area.inheritance())
-                .with_noreserve(area.is_noreserve)
-                .with_accounted(area.is_accounted)
-                .with_runtime(area.runtime().cloned());
-                to_insert.push((right.start(), right));
-                to_insert.push((middle.start(), middle));
-            } else if area_end > end {
-                #[expect(
-                    clippy::unwrap_used,
-                    reason = "CG-021-no-panic-on-reachable-failure: the overlap branches prove \
-                              end lies strictly inside this VMA"
-                )]
-                let right = area.split(end).unwrap();
-                area.set_flags(new_flags);
-                to_insert.push((right.start(), right));
-            } else {
-                #[expect(
-                    clippy::unwrap_used,
-                    reason = "CG-021-no-panic-on-reachable-failure: the preceding overlap \
-                              branches leave only a VMA with start strictly inside its range"
-                )]
-                let mut right = area.split(start).unwrap();
-                right.set_flags(new_flags);
-                to_insert.push((right.start(), right));
-            }
+                    let middle = VmArea::new(
+                        start,
+                        size,
+                        new_flags,
+                        area.max_flags(),
+                        area.backing(),
+                        area.page_offset + ((start - area_start) / PAGE_SIZE_4K) as u64,
+                        area.shifted_file_mapping(((start - area_start) / PAGE_SIZE_4K) as u64),
+                    )
+                    .with_inheritance(area.inheritance())
+                    .with_noreserve(area.is_noreserve)
+                    .with_accounted(area.is_accounted)
+                    .with_runtime(area.runtime().cloned());
+                    to_insert.push((right.start(), right));
+                    to_insert.push((middle.start(), middle));
+                } else if area_end > end {
+                    #[expect(
+                        clippy::unwrap_used,
+                        reason = "CG-021-no-panic-on-reachable-failure: the overlap branches \
+                                  prove end lies strictly inside this VMA"
+                    )]
+                    let right = area.split(end).unwrap();
+                    area.set_flags(new_flags);
+                    to_insert.push((right.start(), right));
+                } else {
+                    #[expect(
+                        clippy::unwrap_used,
+                        reason = "CG-021-no-panic-on-reachable-failure: the preceding overlap \
+                                  branches leave only a VMA with start strictly inside its range"
+                    )]
+                    let mut right = area.split(start).unwrap();
+                    right.set_flags(new_flags);
+                    to_insert.push((right.start(), right));
+                }
+            });
+        for (key, area) in to_insert {
+            self.areas.insert(key, area);
         }
-        self.areas.extend(to_insert);
     }
 
     /// Extends the VMA starting at `start`.
@@ -1373,19 +1375,25 @@ impl VmAreaSet {
         if additional == 0 {
             return;
         }
-        let area = self
-            .areas
-            .get_mut(&start)
-            .expect("vma metadata must exist for extend");
-        let new_end = area.end().wrapping_add(additional);
         assert!(is_aligned_4k(additional));
-        area.set_end(new_end);
+        #[expect(
+            clippy::unwrap_used,
+            reason = "CG-021-no-panic-on-reachable-failure: callers extend a VMA they just \
+                      resolved in this set"
+        )]
+        self.areas
+            .update(start, |area| {
+                let new_end = area.end().wrapping_add(additional);
+                area.set_end(new_end);
+            })
+            .unwrap();
     }
 
     pub(crate) fn account_range(&mut self, range: VirtAddrRange) {
-        for (_, vma) in self.areas.range_mut(range.start..range.end) {
-            vma.set_accounted(true);
-        }
+        // Marking a VMA leaves its bounds and key alone, so the whole run of
+        // covered VMAs is visited in one traversal.
+        self.areas
+            .update_range(range.start, range.end, |_, vma| vma.set_accounted(true));
     }
 
     /// Clears all metadata.

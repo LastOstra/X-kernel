@@ -196,8 +196,9 @@ user word access and fault-in.
 ### VMA insertion
 
 1. The caller constructs a `VmArea` and the corresponding `VmRuntimeRef`, and `MmSpace::map_runtime_vma()` validates the range.
-2. `install_runtime_mapping()` checks for VMA overlap before modifying the page table or registering the incoming object view,
+2. `install_runtime_mapping()` rejects an empty range with `InvalidInput` and checks for VMA overlap before modifying the page table or registering the incoming object view,
    returns `AlreadyExists` on overlap, and preserves the content, permissions, and range of the already installed mapping.
+   `VmAreaSet::try_insert()` enforces the same two invariants for every other insertion path: a stored VMA is non-empty and overlaps no other.
 3. The runtime performs an eager map or prepares the lazy fault path.
 4. The file/anon object view is registered using the current `mm_id` and `InvalidateHandle`, and then the VMA is published.
 5. The internal assertion in `VmAreaSet::insert()` protects the exclusive-modification invariant that has already passed the pre-check.
@@ -211,10 +212,13 @@ This protection does not explain why the upper layer chose the overlapping addre
 - `VmAreaSet::unmap()` supports exact removal, front/back trim, and middle split.
 - `VmAreaSet::protect()` supports partial range split and updates only the current permission.
   It locates the first intersecting VMA by tree key, including a containing
-  predecessor when the request starts inside a VMA, and bounds mutable traversal
-  by the request end. Per-VMA commits therefore do not repeatedly scan unrelated
-  prefixes. With M total VMAs and N affected VMAs, sequential metadata commits
-  cost O(N log M) tree lookup/split work rather than O(N²) prefix visits.
+  predecessor when the request starts inside a VMA, and visits the affected run
+  in a single in-order traversal bounded by the request end. Split products are
+  inserted after the walk, so the stored keys stay intact while the run is
+  visited and the traversal advances by key rather than by interval end. With M
+  total VMAs and N affected VMAs, a batch commit costs O(log M + N): one descent
+  to the window plus the run itself, not a fresh tree lookup per VMA.
+  `VmAreaSet::account_range()` marks its run through the same traversal.
 - Protection changes use each runtime's actual PTE flags. Empty PTE flags
   follow the zap/TLB/runtime-notification contract even when the VMA request
   itself is nonempty; a later error cannot retain tokens for cleared prefixes.

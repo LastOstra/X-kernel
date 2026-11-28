@@ -23,6 +23,7 @@ mod commit;
 mod cpu_residency;
 mod dma_mapping;
 mod fault;
+mod gap_tree;
 mod iomap;
 mod lifetime;
 mod vma;

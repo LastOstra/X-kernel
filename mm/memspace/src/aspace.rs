@@ -505,12 +505,15 @@ impl MmSpace {
         is_new: bool,
         charge: CommitCharge,
     ) -> KResult {
-        // Refuse an overlapping range before the page table is touched and
-        // before object views are registered, so a rejected mapping leaves no
-        // partial state behind. Callers reach this from syscall paths (`brk`,
-        // `mmap`, `mremap`), where an overlap depends on the address-space
-        // state a user process drove it into, so it is a recoverable error and
-        // not a kernel invariant worth panicking over.
+        // Refuse an empty or overlapping range before the page table is touched
+        // and before object views are registered, so a rejected mapping leaves
+        // no partial state behind. Callers reach this from syscall paths
+        // (`brk`, `mmap`, `mremap`), where an overlap depends on the
+        // address-space state a user process drove it into, so it is a
+        // recoverable error and not a kernel invariant worth panicking over.
+        if vma.size() == 0 {
+            return Err(KError::InvalidInput);
+        }
         if self.vmas.overlaps(vma.range()) {
             return Err(KError::AlreadyExists);
         }

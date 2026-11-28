@@ -136,6 +136,20 @@ fn vma_set_rejects_overlapping_insert() {
 }
 
 #[def_test]
+fn vma_set_rejects_empty_insert() {
+    let mut set = VmAreaSet::new();
+    // An empty interval in a hole passes the overlap test, so the set itself
+    // must refuse it: a stored VMA always covers at least one byte.
+    assert_eq!(
+        set.try_insert(test_area(0x1000, 0, 0)),
+        Err(KError::InvalidInput)
+    );
+    assert_eq!(set.iter().count(), 0);
+    set.try_insert(test_area(0x1000, PAGE_SIZE_4K, 0))
+        .expect("non-empty insert must succeed");
+}
+
+#[def_test]
 fn vma_set_middle_unmap_splits_and_preserves_offsets() {
     let mut set = VmAreaSet::new();
     set.insert(test_area(0x1000, PAGE_SIZE_4K * 4, 10));
@@ -571,4 +585,91 @@ fn fully_covered_range_requires_an_unbroken_mapping() {
     assert!(areas.is_fully_covered(VirtAddrRange::from_start_size(vaddr(0x1000), 0x2000)));
     // A range running past the last area is not covered.
     assert!(!areas.is_fully_covered(VirtAddrRange::from_start_size(vaddr(0x5000), 0x2000)));
+}
+
+/// Huge-page alignment, far coarser than the 4K granularity of the gaps below.
+const HUGE_PAGE: usize = 0x200000;
+
+#[def_test]
+fn find_free_area_retries_past_unaligned_holes() {
+    let mut set = VmAreaSet::new();
+    // Three consecutive holes each exactly huge-page wide but starting one
+    // page past an alignment boundary, so aligning consumes the whole hole;
+    // the fourth hole is wide enough to keep the slack.
+    for start in [0x0, 0x201000, 0x402000, 0x800000] {
+        set.insert(test_area(start, PAGE_SIZE_4K, 0));
+    }
+    let limit = VirtAddrRange::from_start_size(vaddr(0), 0x1000000);
+    assert_eq!(
+        set.find_free_area(vaddr(0), HUGE_PAGE, limit, HUGE_PAGE),
+        Some(vaddr(0x600000))
+    );
+}
+
+#[def_test]
+fn find_free_area_keeps_an_exact_aligned_fit() {
+    let mut set = VmAreaSet::new();
+    set.insert(test_area(0x0, PAGE_SIZE_4K, 0));
+    set.insert(test_area(0x400000, PAGE_SIZE_4K, 0));
+    let limit = VirtAddrRange::from_start_size(vaddr(0), 0x1000000);
+    // The aligned start lands exactly on the closing interval: a search that
+    // reserved alignment slack up front would reject this fit.
+    assert_eq!(
+        set.find_free_area(vaddr(0), HUGE_PAGE, limit, HUGE_PAGE),
+        Some(vaddr(0x200000))
+    );
+}
+
+#[def_test]
+fn find_free_area_returns_none_without_an_aligned_hole() {
+    let mut set = VmAreaSet::new();
+    set.insert(test_area(0x0, PAGE_SIZE_4K, 0));
+    set.insert(test_area(0x201000, PAGE_SIZE_4K, 0));
+    // The only hole is huge-page wide but unaligned, and the window ends at
+    // the next interval, so no retry has anywhere to go.
+    let limit = VirtAddrRange::from_start_size(vaddr(0), 0x202000);
+    assert_eq!(
+        set.find_free_area(vaddr(0), HUGE_PAGE, limit, HUGE_PAGE),
+        None
+    );
+}
+
+#[def_test]
+fn find_free_area_high_hint_skips_fragmentation() {
+    let mut set = VmAreaSet::new();
+    // A fragmented low region: 512 page-sized VMAs separated by page-sized
+    // holes, every one of them a candidate for a page-sized request.
+    const COUNT: usize = 512;
+    const TOP: usize = 0x1000 + COUNT * 0x2000;
+    for index in 0..COUNT {
+        set.insert(test_area(0x1000 + index * 0x2000, PAGE_SIZE_4K, 0));
+    }
+    let limit = VirtAddrRange::from_start_size(vaddr(0), TOP + 0x10000);
+    // A hint above the whole run answers from the tail without walking the
+    // fragmentation below it.
+    assert_eq!(
+        set.find_free_area(vaddr(TOP), PAGE_SIZE_4K, limit, PAGE_SIZE_4K),
+        Some(vaddr(TOP))
+    );
+    // A hint below the run still takes the first hole.
+    assert_eq!(
+        set.find_free_area(vaddr(0), PAGE_SIZE_4K, limit, PAGE_SIZE_4K),
+        Some(vaddr(0))
+    );
+}
+
+#[def_test]
+fn find_free_area_rejects_zero_and_misaligned_size() {
+    let set = VmAreaSet::new();
+    let limit = VirtAddrRange::from_start_size(vaddr(0), 0x10000);
+    // A zero-length request has no address, even when the window's end is not
+    // aligned to the request's alignment.
+    assert_eq!(set.find_free_area(vaddr(0), 0, limit, PAGE_SIZE_4K), None);
+    let unaligned = VirtAddrRange::from_start_size(vaddr(0), 0x1001);
+    assert_eq!(set.find_free_area(vaddr(0), 0, unaligned, PAGE_SIZE_4K), None);
+    // A size that is not a multiple of the alignment cannot be placed.
+    assert_eq!(
+        set.find_free_area(vaddr(0), PAGE_SIZE_4K, limit, HUGE_PAGE),
+        None
+    );
 }
