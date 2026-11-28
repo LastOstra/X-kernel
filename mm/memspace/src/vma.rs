@@ -1240,8 +1240,17 @@ impl VmAreaSet {
         let range = VirtAddrRange::from_start_size(start, size);
         let end = range.end;
 
-        self.areas
-            .retain(|_, area| !area.range().contained_in(range));
+        // Contained VMAs form a contiguous key run from `start`; peel them off the
+        // front so a single-VMA unmap is O(log n), not a full-tree `retain` scan
+        // (Linux's maple-tree range erase). Boundary VMAs are split below.
+        while let Some((&key, _)) = self
+            .areas
+            .range(start..end)
+            .next()
+            .filter(|(_, area)| area.end() <= end)
+        {
+            self.areas.remove(&key);
+        }
 
         let before_key = self.areas.range(..start).next_back().map(|(&key, _)| key);
         if let Some(before_start) = before_key {
