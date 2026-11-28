@@ -1056,8 +1056,8 @@ impl VmAreaSet {
     ///
     /// The VMAs are borrowed from the set, so a caller that keeps the set
     /// stable while it works needs no storage proportional to the number of
-    /// overlapping VMAs. Use [`Self::collect_overlapping`] instead when the
-    /// walk itself has to change the set.
+    /// overlapping VMAs. A walk that changes the set re-looks up each VMA by
+    /// cursor (as Linux `mprotect`/`msync` do) instead of snapshotting.
     pub(crate) fn overlapping(&self, range: VirtAddrRange) -> impl Iterator<Item = &VmArea> {
         // Only the VMA containing `range.start` can begin before it; every
         // other overlap starts inside the range. Clamping the window start to
@@ -1119,15 +1119,6 @@ impl VmAreaSet {
             }
         }
         cursor >= range.end
-    }
-
-    /// Collects cloned VMAs overlapping `range` in ascending address order.
-    ///
-    /// The clone is what lets a caller mutate the set while acting on the
-    /// result; a caller that keeps the set stable should borrow through
-    /// [`Self::overlapping`] and allocate nothing.
-    pub fn collect_overlapping(&self, range: VirtAddrRange) -> Vec<VmArea> {
-        self.overlapping(range).cloned().collect()
     }
 
     /// Finds a free range that can accommodate `size` bytes within `limit`.

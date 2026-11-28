@@ -188,7 +188,7 @@ fn vma_set_exact_unmap_removes_only_target_area() {
 }
 
 #[def_test]
-fn vma_set_overlapping_walk_matches_the_cloned_snapshot() {
+fn vma_set_overlapping_walk_covers_the_window() {
     fn overlap_starts(set: &VmAreaSet, start: usize, size: usize) -> alloc::vec::Vec<usize> {
         set.overlapping(VirtAddrRange::from_start_size(vaddr(start), size))
             .map(|area| area.start().as_usize())
@@ -231,22 +231,24 @@ fn vma_set_overlapping_walk_matches_the_cloned_snapshot() {
         alloc::vec![0x20000]
     );
 
-    // The borrowing walk and the cloning snapshot cover the same window.
-    for (start, size) in [
-        (0x1000, PAGE_SIZE_4K * 10),
-        (0x4000, PAGE_SIZE_4K * 5),
-        (0xc000, PAGE_SIZE_4K * 2),
-        (0xc000, PAGE_SIZE_4K * 21),
-        (0x2000, PAGE_SIZE_4K * 3),
-    ] {
-        let range = VirtAddrRange::from_start_size(vaddr(start), size);
-        let snapshot = set
-            .collect_overlapping(range)
-            .iter()
-            .map(|area| area.start().as_usize())
-            .collect::<alloc::vec::Vec<_>>();
-        assert_eq!(snapshot, overlap_starts(&set, start, size));
-    }
+    // The borrowing walk covers each window without cloning the VMAs.
+    assert_eq!(
+        overlap_starts(&set, 0x1000, PAGE_SIZE_4K * 10),
+        alloc::vec![0x1000, 0x6000, 0x9000]
+    );
+    assert_eq!(
+        overlap_starts(&set, 0x4000, PAGE_SIZE_4K * 5),
+        alloc::vec![0x1000, 0x6000]
+    );
+    assert_eq!(overlap_starts(&set, 0xc000, PAGE_SIZE_4K * 2), alloc::vec![]);
+    assert_eq!(
+        overlap_starts(&set, 0xc000, PAGE_SIZE_4K * 21),
+        alloc::vec![0x20000]
+    );
+    assert_eq!(
+        overlap_starts(&set, 0x2000, PAGE_SIZE_4K * 3),
+        alloc::vec![0x1000]
+    );
 }
 
 #[def_test]

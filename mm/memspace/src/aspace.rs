@@ -350,7 +350,6 @@ impl MmSpace {
     }
 
     fn overlap_matches_invalidate(
-        &self,
         vma: &VmArea,
         overlap: VirtAddrRange,
         request: &ObjectInvalidateRequest,
@@ -369,7 +368,7 @@ impl MmSpace {
     }
 
     fn zap_present_range(
-        &mut self,
+        pgtbl: &mut PageTable,
         range: VirtAddrRange,
         page_size: PageSize,
         runtime: Option<&VmRuntimeRef>,
@@ -377,7 +376,7 @@ impl MmSpace {
         let mut cleared_pages = 0;
         let mut first_error = None;
         {
-            let mut modify = self.pgtbl.modify();
+            let mut modify = pgtbl.modify();
             for vaddr in pages_in(range, page_size)? {
                 match modify.unmap(vaddr) {
                     Ok(_) | Err(PagingError::NotMapped) => cleared_pages += 1,
@@ -412,24 +411,23 @@ impl MmSpace {
             hit.vma_len(),
         );
 
-        let overlaps = self
-            .vmas
-            .collect_overlapping(range)
-            .into_iter()
-            .filter_map(|vma| {
-                let overlap = VirtAddrRange::new(
-                    VirtAddr::from_usize(hit.vma_start() as usize).max(vma.start()),
-                    range.end.min(vma.end()),
-                );
-                if overlap.is_empty() || !self.overlap_matches_invalidate(&vma, overlap, request) {
-                    return None;
-                }
-                Some((overlap, vma.backing().page_size(), vma.runtime().cloned()))
-            })
-            .collect::<Vec<_>>();
-
-        for (range, page_size, runtime) in overlaps {
-            self.zap_present_range(range, page_size, runtime.as_ref())?;
+        // The set stays stable while zapping, so borrow the overlapping VMAs
+        // and act on each in place (the `remove_mapping_range` model) instead
+        // of snapshotting them into a vector sized by the mapping count.
+        for vma in self.vmas.overlapping(range) {
+            let overlap = VirtAddrRange::new(
+                VirtAddr::from_usize(hit.vma_start() as usize).max(vma.start()),
+                range.end.min(vma.end()),
+            );
+            if overlap.is_empty() || !Self::overlap_matches_invalidate(vma, overlap, request) {
+                continue;
+            }
+            Self::zap_present_range(
+                &mut self.pgtbl,
+                overlap,
+                vma.backing().page_size(),
+                vma.runtime(),
+            )?;
         }
         Ok(())
     }
@@ -598,10 +596,17 @@ impl MmSpace {
         flags: MappingFlags,
     ) -> KResult {
         let range = VirtAddrRange::from_start_size(start, size);
-        let overlapped_vmas = self.vmas.collect_overlapping(range);
-        for vma in &overlapped_vmas {
+        // `protect`/`account_range` reshape the set, so re-look up each VMA by
+        // cursor (Linux `mprotect_fixup` walks the maple tree in place) rather
+        // than snapshotting the overlapping VMAs.
+        let mut cursor = start;
+        while cursor < range.end {
+            let vma = self
+                .vmas
+                .find_at_or_after(cursor)
+                .ok_or(KError::BadAddress)?;
             let protect_range =
-                VirtAddrRange::new(start.max(vma.start()), range.end.min(vma.end()));
+                VirtAddrRange::new(cursor.max(vma.start()), range.end.min(vma.end()));
             let runtime = vma.runtime().cloned().ok_or(KError::BadAddress)?;
             let page_size = vma.backing().page_size();
             let needs_charge = !vma.is_accounted() && vma.needs_commitment(flags);
@@ -617,7 +622,7 @@ impl MmSpace {
                 result?
             };
             if pte_flags.is_empty() {
-                self.zap_present_range(protect_range, page_size, Some(&runtime))?;
+                Self::zap_present_range(&mut self.pgtbl, protect_range, page_size, Some(&runtime))?;
             } else {
                 let mut modify = self.pgtbl.modify();
                 let result =
@@ -631,6 +636,7 @@ impl MmSpace {
                 self.vmas.account_range(protect_range);
             }
             charge.commit();
+            cursor = protect_range.end;
         }
         Ok(())
     }
@@ -950,53 +956,22 @@ impl MmSpace {
         Some(vma.clone())
     }
 
-    fn clone_vmas<'a>(&self, vmas: impl IntoIterator<Item = &'a VmArea>) -> KResult<Vec<VmArea>> {
-        vmas.into_iter()
-            .map(|vma| {
-                self.clone_vma_for_runtime(vma).ok_or_else(|| {
-                    warn!("could not clone VMA metadata at {:?}", vma.start());
-                    KError::BadAddress
-                })
-            })
-            .collect()
-    }
-
-    fn covering_vmas_in_range(&self, range: VirtAddrRange) -> KResult<Vec<VmArea>> {
+    /// Validates that `range` lies in this address space and is fully covered,
+    /// without cloning the covered VMAs: callers borrow [`VmAreaSet::overlapping`]
+    /// and walk in place, as Linux walks the maple tree.
+    fn require_covered(&self, range: VirtAddrRange) -> KResult {
         if range.is_empty() {
-            return Ok(Vec::new());
+            return Ok(());
         }
         if !self.range.contains(range.start) || self.range.end < range.end {
             return Err(KError::NoMemory);
         }
         // The hole verdict has a single implementation
-        // (`VmAreaSet::is_fully_covered`); the VMA list is collected only
-        // once the range is known to be covered.
+        // (`VmAreaSet::is_fully_covered`).
         if !self.vmas.is_fully_covered(range) {
             return Err(KError::NoMemory);
         }
-        Ok(self.vmas.collect_overlapping(range))
-    }
-
-    fn snapshot_vmas_in_range(
-        &self,
-        start: VirtAddr,
-        size: usize,
-    ) -> KResult<Vec<(VmArea, VirtAddrRange)>> {
-        self.validate_region(start, size)?;
-        let end = start + size;
-        let mut overlaps = Vec::new();
-        let overlapped_vmas = self.covering_vmas_in_range(VirtAddrRange::new(start, end))?;
-        let mut cursor = start;
-        for vma in &overlapped_vmas {
-            overlaps.push(VirtAddrRange::new(
-                cursor.max(vma.start()),
-                vma.end().min(end),
-            ));
-            cursor = vma.end();
-        }
-
-        let vmas = self.clone_vmas(overlapped_vmas.iter())?;
-        Ok(vmas.into_iter().zip(overlaps).collect())
+        Ok(())
     }
 
     fn relocated_mapping_from_snapshot(
@@ -1182,10 +1157,11 @@ impl MmSpace {
     pub(crate) fn unmap_kernel_linear(&mut self, start: VirtAddr, size_bytes: usize) -> KResult {
         self.validate_region(start, size_bytes)?;
         let range = VirtAddrRange::from_start_size(start, size_bytes);
-        let vmas = self.covering_vmas_in_range(range)?;
+        self.require_covered(range)?;
         if size_bytes == 0
-            || vmas
-                .iter()
+            || self
+                .vmas
+                .overlapping(range)
                 .any(|vma| vma.backing().kind() != VmBackingKind::Linear)
         {
             return Err(KError::InvalidInput);
@@ -1350,9 +1326,10 @@ impl MmSpace {
         };
         // Resolve every fallible source-metadata operation before publishing
         // the destination. Retirement cannot fail after PTE transfer commits.
+        self.require_covered(source_range)?;
         let retirement = self
-            .covering_vmas_in_range(source_range)?
-            .iter()
+            .vmas
+            .overlapping(source_range)
             .map(|vma| {
                 let overlap = VirtAddrRange::new(
                     source_range.start.max(vma.start()),
@@ -1417,22 +1394,26 @@ impl MmSpace {
         self.drain_pending_invalidations();
         self.validate_region(start, size)?;
         let end = start + size;
-        let overlapped_vmas = self.covering_vmas_in_range(VirtAddrRange::new(start, end))?;
+        let range = VirtAddrRange::new(start, end);
+        self.require_covered(range)?;
+        // handle_fault needs the whole address space mutably, so re-look up
+        // each VMA by cursor and clone just that one (the fault path already
+        // clones per fault) instead of snapshotting every covered VMA.
         let mut cursor = start;
-
-        for vma in overlapped_vmas {
-            let range = VirtAddrRange::new(cursor.max(vma.start()), vma.end().min(end));
-            for vaddr in pages_in(range, vma.backing().page_size())? {
+        while cursor < end {
+            let vma = self
+                .vmas
+                .find_at_or_after(cursor)
+                .cloned()
+                .ok_or(KError::NoMemory)?;
+            let vma_range = VirtAddrRange::new(cursor.max(vma.start()), vma.end().min(end));
+            for vaddr in pages_in(vma_range, vma.backing().page_size())? {
                 let outcome = vma.handle_fault(self, FaultContext::new(vaddr, access_flags));
                 Self::page_fault_outcome_to_error(outcome)?;
             }
             cursor = vma.end();
             assert!(cursor.is_aligned_4k());
-            if cursor >= end {
-                break;
-            }
         }
-
         Ok(())
     }
 
@@ -1452,12 +1433,18 @@ impl MmSpace {
     /// faults can re-evaluate current object state after truncate or invalidate.
     pub fn invalidate_present(&mut self, start: VirtAddr, size: usize) -> KResult {
         self.drain_pending_invalidations();
-        let overlaps = self
-            .snapshot_vmas_in_range(start, size)?
-            .into_iter()
-            .collect::<Vec<_>>();
-        for (vma, range) in overlaps {
-            self.zap_present_range(range, vma.backing().page_size(), vma.runtime())?;
+        self.validate_region(start, size)?;
+        let range = VirtAddrRange::from_start_size(start, size);
+        self.require_covered(range)?;
+        for vma in self.vmas.overlapping(range) {
+            let overlap = VirtAddrRange::new(start.max(vma.start()), range.end.min(vma.end()));
+            let runtime = vma.runtime().ok_or(KError::BadAddress)?;
+            Self::zap_present_range(
+                &mut self.pgtbl,
+                overlap,
+                vma.backing().page_size(),
+                Some(runtime),
+            )?;
         }
         Ok(())
     }
@@ -1547,12 +1534,14 @@ impl MmSpace {
     pub fn protect(&mut self, start: VirtAddr, size: usize, flags: MappingFlags) -> KResult {
         self.drain_pending_invalidations();
         self.validate_region(start, size)?;
-        let overlapped_vmas =
-            self.covering_vmas_in_range(VirtAddrRange::from_start_size(start, size))?;
-        for vma in &overlapped_vmas {
-            if !vma.allows_protection(flags) {
-                return Err(KError::PermissionDenied);
-            }
+        let range = VirtAddrRange::from_start_size(start, size);
+        self.require_covered(range)?;
+        if self
+            .vmas
+            .overlapping(range)
+            .any(|vma| !vma.allows_protection(flags))
+        {
+            return Err(KError::PermissionDenied);
         }
         self.protect_mapping_range(start, size, flags)
     }
@@ -1570,8 +1559,8 @@ impl MmSpace {
             return Err(KError::InvalidInput);
         }
         let range = VirtAddrRange::from_start_size(start, size);
-        let vmas = self.covering_vmas_in_range(range)?;
-        if vmas.iter().any(|vma| {
+        self.require_covered(range)?;
+        if self.vmas.overlapping(range).any(|vma| {
             vma.backing().kind() != VmBackingKind::Linear || !vma.allows_protection(flags)
         }) {
             return Err(KError::PermissionDenied);
@@ -1619,10 +1608,13 @@ impl MmSpace {
         self.drain_pending_invalidations();
         self.validate_region(start, size)?;
         let range = VirtAddrRange::from_start_size(start, size);
-        let overlapped_vmas = self.covering_vmas_in_range(range)?;
+        self.require_covered(range)?;
         let mut handled = false;
+        // Borrow the overlapping VMAs while holding the page-table modify guard
+        // (disjoint fields): Linux `madvise` walks the maple tree in place with
+        // no VMA snapshot, so a fragmented heap cannot OOM-panic the guest here.
         let mut pgtbl = self.pgtbl.modify();
-        for vma in overlapped_vmas {
+        for vma in self.vmas.overlapping(range) {
             let overlap = VirtAddrRange::new(start.max(vma.start()), range.end.min(vma.end()));
             if overlap.is_empty() {
                 continue;
@@ -1630,7 +1622,7 @@ impl MmSpace {
             let Some(runtime) = vma.runtime() else {
                 continue;
             };
-            handled |= runtime.madvise_dontneed(&vma, overlap, &mut pgtbl)?;
+            handled |= runtime.madvise_dontneed(vma, overlap, &mut pgtbl)?;
         }
         pgtbl.finish();
         drop(pgtbl);
@@ -1809,15 +1801,12 @@ impl MmSpace {
         let Some(range) = VirtAddrRange::try_from_start_size(start, size) else {
             return false;
         };
-        let Ok(overlapped_vmas) = self.covering_vmas_in_range(range) else {
+        if self.require_covered(range).is_err() {
             return false;
-        };
-        for vma in overlapped_vmas {
-            if !vma.flags().contains(access_flags) {
-                return false;
-            }
         }
-        true
+        self.vmas
+            .overlapping(range)
+            .all(|vma| vma.flags().contains(access_flags))
     }
 
     fn finish_backend_fault(
