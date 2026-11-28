@@ -394,22 +394,29 @@ Safety rationale:
 - There is no unsafe register access in this phase, so no MMIO mapping
   validity or register semantics are assumed here.
 
-### 5. VirtIO MMIO Identification During Driver Activation
+### 5. VirtIO MMIO Identification During Transport Binding
 
-Location: `src/driver_registry/virtio/mod.rs` (`activate_virtio_mmio`)
+Location: `src/driver_registry/virtio/mod.rs`
+(`VirtioMmioTransportDriver::probe_device`)
 
 ```rust
-let claim = crate::resource::claim_mmio_region(mmio, "virtio-mmio-probe")?;
-let regs = crate::iomap_mmio(mmio.base, mmio.size, "virtio-mmio-probe")?;
+let claim = crate::resource::claim_mmio_region(mmio, "virtio-mmio-transport")?;
+let regs = crate::iomap_mmio(mmio.base, mmio.size, "virtio-mmio-transport")?;
 let access = MappedMmio {
     regs,
     mapping: MmioMapping::new(VirtAddr::from_mut_ptr(regs.as_ptr()), claim),
 };
-activate_mmio_with(device, device_kind, vtype, mmio.size, access)
-// identify (read-only) -> classify
-//   no match: `access` drops, releasing the claim and mapping reference
-//   match: `access.open()` moves both into `OwnedMmioTransport`
+let identification = access.identify(mmio.size)?;   // read-only header
+if identification.device_id == 0 { return Err(Unsupported); }
+let transport = access.open(mmio.size)?;            // moves claim+mapping in
+insert_capability(device.id(), binding, Arc::new(MmioCapability::new(...)))
 ```
+
+Function drivers never run this path: the parent guard rejects the parentless
+transport descriptor, and a function descriptor that still carries MMIO
+resources fails closed with `BadState` instead of claiming the range. Functions
+reach registers only through the transport-owned `TransportLease` after a
+`Ready` dependency edge.
 
 Invariants:
 
@@ -424,7 +431,8 @@ Invariants:
   and a new descriptor for the same firmware range therefore have unrelated
   locks and could otherwise access the same registers.
   The shared `driver_os_api::MmioClaimOp` contract closes that path:
-  `activate_virtio_mmio` claims `[base, base + size)` through
+  the transport driver's probe (`VirtioMmioTransportDriver::probe_device`)
+  claims `[base, base + size)` through
   `resource::claim_mmio_region` before the first register read, and the host
   provider's table rejects any overlapping live claim with `ResourceBusy`
   without touching the registers. The claim is released only after the
@@ -459,9 +467,19 @@ Invariants:
   magic and protocol version, and reads only `magic`, `version` and
   `device_id`. It constructs no `MmioTransport`, so it cannot write
   `DeviceStatus`; identification never resets the device.
-- The raw device id is compared with the driver's declared type before any
-  transport exists. An empty slot (id 0), a different known type, or an
-  unknown id returns `Unsupported` with no side effect.
+- Identification happens once, in the transport binding: an empty slot
+  (device id 0 behind a valid header) returns `Unsupported`; the concrete
+  type is recorded in the capability and each function candidate compares it
+  against its declared type there, so a wrong candidate is rejected without
+  touching registers.
+- Transport-side idle slots are the same expected negative path, with two
+  distinct error shapes: a slot whose header magic/version is wrong (nothing
+  attached) fails identification and maps to `DriverError::Io` via
+  `mmio_error`; a slot with a valid header but device id 0 returns
+  `Unsupported`. Both keep the transport descriptor unbound (candidate
+  rejection, no register side effect beyond the read-only header, no claim
+  leak). A boot log full of `Io`/`Unsupported` probe failures for unused
+  MMIO slots is normal, not a regression signal.
 - `open_mmio_transport` runs only after an exact id match, with the same
   region, size and claim preconditions identification already checked.
 
@@ -477,7 +495,12 @@ Safety rationale:
 
 Callers:
 
-- `activate_virtio_mmio`, through `activate_virtio_device` and the VirtIO driver's `probe_device`.
+- `VirtioMmioTransportDriver::probe_device`, through `activate_virtio_device`
+  and the transport driver's `probe_device`. After the transport/function
+  split this is the only path that maps and identifies an MMIO range;
+  `activate_virtio_mmio` is the function-side activation, which obtains a
+  `TransportLease` from the capability table and never touches the unsafe
+  identification boundary.
 
 ### 6. AHCI Driver Probe
 
@@ -696,7 +719,7 @@ Impact levels:
 | F-08 | Static device MMIO mapping fails | Invalid `kbuild_config` address or absent hardware | The static device unavailable | Other devices on the same bus unaffected | 3 | `iomap_first_mmio` returns an error, and probe fails. |
 | F-09 | Bus-type matcher is not ready when a driver registers | `register_bus_type` runs after driver registration | No device matches the driver | Devices enter the unclaimed list | 2 | `default_bus_manager` registers bus-type matchers before bus backends; drivers are then registered in `DeviceManager::new`. |
 | F-10 | Rescan produces duplicate device descriptors | The backend uses the default `rescan` hook and reruns full `enumerate` | `kdevice` may reject duplicates or create redundant descriptors | Incomplete hot-plug support | 3 | Default `rescan` reruns `enumerate`; backends may override it with incremental scanning. |
-| F-11 | VirtIO transport type differs from the driver's declaration | Reported `DeviceKind` (PCI) or raw MMIO device id differs from the matched driver's `device_type` | Driver probe returns `Unsupported` before constructing a transport | The device enters the unclaimed list | 4 | `activate_virtio_pci` revalidates the transport type; `activate_virtio_mmio` compares the read-only raw id and only then opens the transport. |
+| F-11 | VirtIO transport type differs from the driver's declaration | Reported `DeviceKind` (PCI) or raw MMIO device id differs from the matched driver's `device_type` | Driver probe returns `Unsupported` before constructing a transport | The device enters the unclaimed list | 4 | `activate_virtio_pci` revalidates the transport type; on MMIO the transport probe rejects an empty slot (raw id 0) before opening the transport, and each function candidate compares the capability-recorded device type without touching registers. |
 | F-12 | Quiesce fails to stop device interrupts | Incorrect bus backend `quiesce` implementation or delayed hardware response | Interrupts continue arriving during shutdown | IRQ handlers may access released resources | 2 | Devres resources are released during remove, not quiesce; quiesce only masks interrupt sources. |
 | F-13 | A device reaches probe without a firmware node | Static registration, PCI enumeration or adoption intentionally passes `None`, or discovery had no node | Probe cannot read firmware properties | Driver must rely on static configuration or fail with its own error; no incorrect association is invented | 4 | `None` is the documented normal case; probe queries firmware only when a handle is present and never falls back to a name/compatible lookup. |
 

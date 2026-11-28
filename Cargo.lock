@@ -2503,6 +2503,7 @@ dependencies = [
  "unittest",
  "virtio",
  "vsock",
+ "zerocopy",
 ]
 
 [[package]]

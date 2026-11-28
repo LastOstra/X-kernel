@@ -190,8 +190,29 @@ pub(crate) fn add(
     ctx: &ProbeContext<'_>,
     supplier: SupplierRef,
 ) -> Result<DependencyResult, DriverError> {
-    let consumer = ctx.device().id();
-    let consumer_binding = ctx.binding().clone();
+    add_core(ctx.device().id(), Some(ctx.binding().clone()), supplier)
+}
+
+/// Replay one dependency declaration without a live probe context, against
+/// the consumer's current binding if it still has one. Unit tests use this to
+/// re-add the same pair while a removed edge sits in the `remove_edges` drop
+/// window, where the probe path cannot re-enter.
+#[cfg(unittest)]
+pub fn add_dependency_for_tests(
+    consumer: DeviceId,
+    supplier: SupplierRef,
+) -> Result<DependencyResult, DriverError> {
+    let consumer_binding = crate::find_device(consumer)
+        .and_then(|device| device.binding_ref())
+        .ok_or(DriverError::BadState)?;
+    add_core(consumer, Some(consumer_binding), supplier)
+}
+
+fn add_core(
+    consumer: DeviceId,
+    consumer_binding: Option<BindingRef>,
+    supplier: SupplierRef,
+) -> Result<DependencyResult, DriverError> {
     let supplier_id = supplier.device_id();
 
     let exiting = EXITING.lock();
@@ -219,7 +240,7 @@ pub(crate) fn add(
             if slot.state == EdgeState::SupplierUnbind {
                 return Ok(DependencyResult::Waiting);
             }
-            slot.consumer_binding = Some(consumer_binding);
+            slot.consumer_binding = consumer_binding;
             slot.supplier_binding = supplier_binding;
             slot.state = if slot.supplier_binding.is_some() {
                 EdgeState::ConsumerProbe
@@ -240,7 +261,7 @@ pub(crate) fn add(
     };
     let edge = Edge {
         consumer,
-        consumer_binding: Some(consumer_binding),
+        consumer_binding,
         supplier,
         supplier_binding,
         state,

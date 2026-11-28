@@ -991,7 +991,8 @@ impl SupplierRef {
         self.device.id()
     }
 
-    pub(crate) fn binding_ref(&self) -> Option<crate::BindingRef> {
+    /// Exact binding generation captured when this handle was created.
+    pub fn binding_ref(&self) -> Option<crate::BindingRef> {
         self.binding.clone()
     }
 

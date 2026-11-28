@@ -85,6 +85,11 @@ impl BindingRef {
     /// A lock-free observation of this exact runtime. It does not read the
     /// parent object's current slot, so it keeps reporting A after a
     /// replacement binding B is installed.
+    /// Whether both handles name the exact same binding instance.
+    pub fn same_instance(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.runtime, &other.runtime)
+    }
+
     pub fn state(&self) -> DeviceState {
         self.runtime.state()
     }

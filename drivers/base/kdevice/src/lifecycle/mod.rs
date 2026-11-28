@@ -551,7 +551,13 @@ fn probe_desc_round(
                     Some(supplier.clone()),
                 ) {
                     Ok(request) => request,
-                    Err(DriverError::ResourceBusy) => return Ok(ProbeOutcome::Deferred),
+                    Err(DriverError::ResourceBusy) => {
+                        log::warn!(
+                            "deferred cancelled for descriptor {:?}: supplier removed",
+                            desc.id()
+                        );
+                        return Ok(ProbeOutcome::Unclaimed);
+                    }
                     Err(error) => return Err(error),
                 };
                 let _ = request;
@@ -589,7 +595,6 @@ fn probe_desc_round(
                 );
             }
         }
-        driver.attach_device(device.id());
         announce_device_matched(device.as_ref());
         announce_device_bound(device.as_ref(), driver.device_kind());
         dispatch_device_event(DeviceEvent::Published { id: device.id() });
@@ -614,7 +619,13 @@ fn probe_desc_round(
             deferred_supplier.clone(),
         ) {
             Ok(request) => request,
-            Err(DriverError::ResourceBusy) => return Ok(ProbeOutcome::Deferred),
+            Err(DriverError::ResourceBusy) => {
+                log::warn!(
+                    "deferred cancelled for descriptor {:?}: supplier removed",
+                    desc.id()
+                );
+                return Ok(ProbeOutcome::Unclaimed);
+            }
             Err(error) => return Err(error),
         };
         let _ = request;
@@ -906,7 +917,6 @@ pub fn adopt_active_device(
             );
         }
     }
-    driver.attach_device(device.id());
 
     #[cfg(unittest)]
     test_hooks::pause(test_hooks::BindingPause::AdoptionBeforeActivate {
@@ -1055,9 +1065,6 @@ fn remove_device_from_index(
     // lets the bus decide whether another device still uses this driver.
     if let Some(bus) = &bus {
         bus.detach_device_and_orphan_driver(id, driver.as_ref().map(|driver| driver.id()));
-    }
-    if let Some(driver) = driver {
-        driver.detach_device(id);
     }
     // Clear bound-driver metadata only after the bus no longer lists the
     // device. Topology is preserved on unbind and removed on unregister.

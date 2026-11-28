@@ -126,6 +126,7 @@ net = { workspace = true, optional = true }
 pci = { workspace = true }
 vsock = { workspace = true, optional = true }
 virtio = { workspace = true, optional = true }
+zerocopy.workspace = true
 khal = { workspace = true }
 rs_fdtree = { workspace = true, features = ["fwnode"] }
 ktime_types = { workspace = true }

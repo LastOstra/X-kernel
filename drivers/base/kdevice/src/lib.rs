@@ -156,7 +156,7 @@ pub use lifecycle::dependency::test_hooks as dependency_test_hooks;
 #[cfg(unittest)]
 #[doc(hidden)]
 pub use lifecycle::dependency::{
-    edge_count_for_tests as dependency_edge_count_for_tests,
+    add_dependency_for_tests, edge_count_for_tests as dependency_edge_count_for_tests,
     forget_consumer_for_tests as forget_dependency_consumer_for_tests,
 };
 #[cfg(unittest)]
@@ -174,6 +174,11 @@ pub use lifecycle::{
     unregister_device_desc,
 };
 pub(crate) use registry::device_registry;
+/// Snapshot every live device object as a strong handle.
+pub fn live_device_objects() -> alloc::vec::Vec<alloc::sync::Arc<DeviceObject>> {
+    registry::live_device_objects()
+}
+
 /// Look up a controlled supplier handle. This is a transition bridge for
 /// existing ID-based callers; new probe code should use `parent_supplier` or a
 /// handle it already owns.

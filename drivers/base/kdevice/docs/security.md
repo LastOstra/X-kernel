@@ -534,3 +534,14 @@ remove-error handling are unchanged.
   momentarily holding G", so it must not be used as an owner check. The
   test-only drop-window hook parks after unlinking, before dropping, to prove
   unrelated edges remain visible.
+
+## Transport capability lock order (M2-S2)
+
+The virtio-mmio capability table lives in kdriver and is keyed by
+`(DeviceId, BindingRef)`. Its lock order is `D(function) -> Cap`; the table
+never takes a descriptor, registry, ledger, or deferred lock while held. A
+`TransportLease` register access takes only the capability's
+`SpinNoIrq<TransportCore>` in a short MMIO critical section. Capability entries
+are inserted by the transport probe before it returns Active, and removed by
+the transport `remove` only after the M2-S1 propagation has unbound every
+function consumer.

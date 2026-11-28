@@ -1567,3 +1567,75 @@ fn dependency_ledger_reports_no_memory_when_slots_are_full() -> unittest::TestRe
     );
     unittest::TestResult::Ok
 }
+
+#[def_test(serial)]
+fn drop_window_replayed_add_keeps_single_edge() -> unittest::TestResult {
+    // B34 (replay half): the same (consumer, supplier) pair may be re-added
+    // while its previous edge still exists only as a pending drop. Edge
+    // teardown must not blind-clear by id pair; the replayed edge survives.
+    let bus = begin_deferred_test("dependency-replay-bus");
+    let _supplier_driver = register_driver_object(driver(
+        "dependency-replay-s",
+        "dependency-replay-s",
+        |_| Ok(()),
+    ));
+    let supplier = desc(bus.id(), "dependency-replay-s", 0x8400);
+    assert_eq!(
+        probe_device_desc(supplier.id()).unwrap(),
+        ProbeOutcome::Activated
+    );
+    let s_dev = supplier.device_id();
+    let _consumer_driver = register_driver_object(driver(
+        "dependency-replay-c",
+        "dependency-replay-c",
+        move |ctx| {
+            let supplier =
+                kdevice::lookup_supplier_ref(s_dev).ok_or(DriverError::InvalidInput)?;
+            let _ = ctx.add_dependency(supplier)?;
+            Ok(())
+        },
+    ));
+    let consumer = desc(bus.id(), "dependency-replay-c", 0x8401);
+    assert_eq!(
+        probe_device_desc(consumer.id()).unwrap(),
+        ProbeOutcome::Activated
+    );
+    let c_dev = consumer.device_id();
+    assert_eq!(kdevice::dependency_edge_count_for_tests(c_dev, s_dev), 1);
+
+    let entered = Arc::new(Semaphore::new(0));
+    let release = Arc::new(Semaphore::new(0));
+    let (he, hr) = (entered.clone(), release.clone());
+    kdevice::dependency_test_hooks::install_drop_hook(Arc::new(move || {
+        he.release();
+        hr.acquire();
+    }));
+    let drop_task = ktask::spawn(move || {
+        kdevice::forget_dependency_consumer_for_tests(c_dev);
+    });
+    assert!(wait_permit(&entered), "drop window must be open");
+    assert_eq!(
+        kdevice::dependency_edge_count_for_tests(c_dev, s_dev),
+        0,
+        "the old edge must be unlinked while it is pending drop"
+    );
+    assert_eq!(
+        kdevice::add_dependency_for_tests(c_dev, kdevice::lookup_supplier_ref(s_dev).unwrap())
+            .unwrap(),
+        kdevice::DependencyResult::Ready,
+        "replaying the add inside the window must re-establish the pair"
+    );
+    assert_eq!(kdevice::dependency_edge_count_for_tests(c_dev, s_dev), 1);
+    release.release();
+    let _ = drop_task.join();
+    kdevice::dependency_test_hooks::clear_drop_hook();
+    assert_eq!(
+        kdevice::dependency_edge_count_for_tests(c_dev, s_dev),
+        1,
+        "pending-drop teardown must not blind-clear the replayed edge"
+    );
+
+    remove_device_managed(c_dev).unwrap();
+    remove_device_managed(s_dev).unwrap();
+    unittest::TestResult::Ok
+}

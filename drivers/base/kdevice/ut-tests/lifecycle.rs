@@ -2573,3 +2573,176 @@ fn pm_type_mismatch_does_not_invoke_driver() {
 
     remove_device_managed(device.id()).unwrap();
 }
+
+#[def_test(serial)]
+fn driver_bound_devices_projection_matches_bus() {
+    // B33/C5: the driver no longer keeps a `bound_devices` copy. Its snapshot
+    // is a registry projection and must equal the bus inventory and the
+    // device records filtered by driver id, across bind and removal.
+    let bus = reset_model();
+    let a = register_driver_object(platform_driver(
+        "project-a",
+        crate::CompatibleAliasMatcher("project-a"),
+        |_| Ok(()),
+    ));
+    let b = register_driver_object(platform_driver(
+        "project-b",
+        crate::CompatibleAliasMatcher("project-b"),
+        |_| Ok(()),
+    ));
+    let a1 = platform_desc(&bus, 71, "project-a");
+    let a2 = platform_desc(&bus, 72, "project-a");
+    let b1 = platform_desc(&bus, 73, "project-b");
+    let orphan = platform_desc(&bus, 74, "project-orphan");
+    for candidate in [&a1, &a2, &b1] {
+        assert_eq!(
+            probe_device_desc(candidate.id()).unwrap(),
+            ProbeOutcome::Activated
+        );
+    }
+    assert_eq!(
+        probe_device_desc(orphan.id()).unwrap(),
+        ProbeOutcome::Unmatched
+    );
+
+    let sorted = |mut ids: Vec<crate::DeviceId>| {
+        ids.sort_unstable();
+        ids
+    };
+    let bus_bound = |driver_id: crate::DriverId| {
+        sorted(
+            bus.devices_snapshot()
+                .iter()
+                .filter(|device| device.record_snapshot().driver_id == Some(driver_id))
+                .map(|device| device.id())
+                .collect(),
+        )
+    };
+    let records_bound = |driver_id: crate::DriverId| {
+        sorted(
+            crate::device_records_snapshot()
+                .iter()
+                .filter(|record| record.driver_id == Some(driver_id))
+                .map(|record| record.id)
+                .collect(),
+        )
+    };
+
+    assert_eq!(a.bound_devices_snapshot(), bus_bound(a.id()));
+    assert_eq!(a.bound_devices_snapshot(), records_bound(a.id()));
+    assert_eq!(
+        a.bound_devices_snapshot(),
+        sorted(alloc::vec![a1.device_id(), a2.device_id()])
+    );
+    assert_eq!(b.bound_devices_snapshot(), bus_bound(b.id()));
+    assert_eq!(b.bound_devices_snapshot(), records_bound(b.id()));
+    assert_eq!(b.bound_devices_snapshot(), alloc::vec![b1.device_id()]);
+
+    remove_device_managed(a1.device_id()).unwrap();
+    assert_eq!(a.bound_devices_snapshot(), bus_bound(a.id()));
+    assert_eq!(a.bound_devices_snapshot(), records_bound(a.id()));
+    assert_eq!(a.bound_devices_snapshot(), alloc::vec![a2.device_id()]);
+
+    remove_device_managed(a2.device_id()).unwrap();
+    assert!(a.bound_devices_snapshot().is_empty());
+    assert!(bus_bound(a.id()).is_empty());
+    remove_device_managed(b1.device_id()).unwrap();
+    assert!(b.bound_devices_snapshot().is_empty());
+    // The orphan never entered any projection.
+    assert!(bus_bound(crate::DriverId::new(999_999)).is_empty());
+}
+
+#[def_test]
+fn ledger_critical_sections_avoid_registry_lookups() {
+    // Mechanism replacement for the try_lock guard dropped by !1516: while a
+    // dependency-ledger guard (LEDGER/EXITING) is held, the ledger must not
+    // resolve ids through the registry. A runtime owner probe reintroduced the
+    // cross-thread false positives that killed the old guard, so the check is
+    // a static shape scan over the shipped source: inside every function that
+    // takes a ledger guard, from the lock acquisition until the guard is
+    // explicitly dropped or the function ends, no registry lookup call may
+    // appear. Reordering a lookup back under the guard fails this test.
+    //
+    // Registry-name list contract: any NEW registry by-name/by-id lookup API
+    // must be registered in FORBIDDEN in the same commit that introduces it —
+    // the scan only catches literal spellings it knows about.
+    // Scanner contract (do not "fix" this by reformatting): a guard is
+    // considered released only by a line starting with `drop(` or by the end
+    // of the function body. Code that needs to consult the registry early
+    // must release the guard with an explicit `drop(<guard>)` first; relying
+    // on an inner-block scope end without the explicit drop reads as still
+    // holding the guard and fails the scan (conservative by design).
+    const SRC: &str = include_str!("../src/lifecycle/dependency.rs");
+    const FORBIDDEN: [&str; 12] = [
+        "find_device(",
+        "find_device_desc(",
+        "find_driver(",
+        "find_driver_by_name(",
+        "find_bus(",
+        "find_bus_by_name(",
+        "find_bus_type(",
+        "device_objects_snapshot(",
+        "live_device_objects(",
+        "device_records_snapshot(",
+        "device_descs_snapshot(",
+        "lookup_supplier_ref(",
+    ];
+    let mut violations: Vec<(&str, &str)> = Vec::new();
+    let mut held = false;
+    let mut depth = 0usize;
+    let mut opened = false;
+    let mut fn_name = "<file>";
+    for line in SRC.lines() {
+        let trimmed = line.trim();
+        let is_fn_head = trimmed.starts_with("fn ")
+            || trimmed.starts_with("pub fn ")
+            || trimmed.starts_with("pub(crate) fn ")
+            || trimmed.starts_with("const fn ")
+            || trimmed.starts_with("pub(crate) const fn ");
+        if is_fn_head {
+            fn_name = trimmed
+                .trim_start_matches("pub(crate) ")
+                .trim_start_matches("pub ")
+                .trim_start_matches("const ")
+                .trim_start_matches("fn ")
+                .split('(')
+                .next()
+                .unwrap_or(trimmed);
+            held = false;
+            depth = 0;
+            opened = false;
+        }
+        if !opened && is_fn_head && !trimmed.contains('{') {
+            continue; // multi-line signature: wait for the opening brace
+        }
+        depth += trimmed.matches('{').count();
+        if depth > 0 {
+            opened = true;
+        }
+        let takes_guard = (trimmed.contains("LEDGER") || trimmed.contains("EXITING"))
+            && trimmed.contains(".lock()");
+        if takes_guard {
+            held = true;
+        }
+        if held {
+            for token in FORBIDDEN {
+                if trimmed.contains(token) {
+                    violations.push((fn_name, token));
+                }
+            }
+            if trimmed.starts_with("drop(") {
+                held = false; // guard released explicitly; rest of the body is safe
+            }
+        }
+        depth = depth.saturating_sub(trimmed.matches('}').count());
+        if opened && depth == 0 {
+            held = false; // guard scope ends with the function
+            opened = false;
+            fn_name = "<file>";
+        }
+    }
+    assert!(
+        violations.is_empty(),
+        "registry lookups inside dependency-ledger guard scopes: {violations:?}"
+    );
+}

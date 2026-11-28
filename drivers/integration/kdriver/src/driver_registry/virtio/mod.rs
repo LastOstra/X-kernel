@@ -8,9 +8,8 @@
 //! [`DeviceDriver`] impls that match the optional VirtIO type carried by the
 //! PCI or platform identity produced during discovery.
 
-pub(crate) mod ids;
+use super::virtio_ids as ids;
 
-#[cfg(feature = "virtio")]
 mod glue;
 
 #[cfg(feature = "virtio-gpu")]
@@ -22,19 +21,17 @@ mod block;
 #[cfg(feature = "virtio-input")]
 mod input;
 
-#[cfg(feature = "virtio")]
+use alloc::sync::Arc;
+
 use driver_base::{DeviceKind, DriverError, DriverResult};
-#[cfg(feature = "virtio")]
-use driver_os_api::{IrqResource, MmioClaim};
-#[cfg(feature = "virtio")]
+use driver_os_api::{DmaInfo, IrqResource, MmioClaim};
 use kdevice::{
     BusTypeId, DeviceDesc, DeviceDriver, DeviceLocation, DeviceMatcher, DeviceObject,
     FirmwareMatchSpec, MatchResult, VirtioTypeMatcher,
 };
+use zerocopy::{FromBytes, Immutable, IntoBytes};
 
-#[cfg(feature = "virtio")]
 use self::ids::{VIRTIO_MMIO_COMPATIBLE, virtio_type};
-#[cfg(feature = "virtio")]
 use crate::driver_registry::BoxedDriver;
 
 // ---------------------------------------------------------------------------
@@ -48,21 +45,37 @@ use crate::driver_registry::BoxedDriver;
 /// `virtio,mmio` firmware identity; the concrete type is decided during probe.
 enum VirtioMatcher {
     Pci(VirtioTypeMatcher),
-    Mmio(FirmwareMatchSpec),
+    /// Platform transport owner: parentless virtio-mmio descriptor.
+    MmioTransport(FirmwareMatchSpec),
+    /// Platform function: child of a virtio-mmio transport descriptor. The
+    /// parent guard is the whole point: a function driver must never claim the
+    /// parentless transport descriptor, even when the transport probe fails.
+    MmioFunction(FirmwareMatchSpec),
 }
 
 impl DeviceMatcher for VirtioMatcher {
     fn matches(&self, desc: &DeviceDesc) -> MatchResult {
         match self {
             Self::Pci(matcher) => matcher.matches(desc),
-            Self::Mmio(matcher) => matcher.matches(desc),
+            Self::MmioTransport(matcher) => {
+                if desc.parent().is_some() {
+                    return MatchResult::NoMatch;
+                }
+                matcher.matches(desc)
+            }
+            Self::MmioFunction(matcher) => {
+                if desc.parent().is_none() {
+                    return MatchResult::NoMatch;
+                }
+                matcher.matches(desc)
+            }
         }
     }
 
     fn firmware_spec(&self) -> Option<&FirmwareMatchSpec> {
         match self {
             Self::Pci(_) => None,
-            Self::Mmio(spec) => Some(spec),
+            Self::MmioTransport(spec) | Self::MmioFunction(spec) => Some(spec),
         }
     }
 }
@@ -161,6 +174,116 @@ impl DeviceDriver for VirtioDriver {
     }
 }
 
+struct VirtioMmioTransportDriver {
+    matcher: VirtioMatcher,
+}
+
+impl DeviceDriver for VirtioMmioTransportDriver {
+    type Data = ();
+
+    fn name(&self) -> &'static str {
+        "virtio-mmio-transport"
+    }
+
+    fn device_kind(&self) -> DeviceKind {
+        DeviceKind::Bus
+    }
+
+    fn bus_types(&self) -> &'static [BusTypeId] {
+        &[BusTypeId::PLATFORM]
+    }
+
+    fn matcher(&self) -> &dyn DeviceMatcher {
+        &self.matcher
+    }
+
+    fn probe_device(&self, ctx: &kdevice::ProbeContext<'_>) -> DriverResult<()> {
+        let device = ctx.device();
+        let Some(mmio) = device.first_mmio() else {
+            return Err(DriverError::Unsupported);
+        };
+        let claim = crate::resource::claim_mmio_region(mmio, "virtio-mmio-transport")?;
+        #[cfg(unittest)]
+        if let Some(access) = virtio_mmio_support::fixture_for(mmio.base) {
+            let mut access = access.with_claim(claim);
+            let identification = access.identify(mmio.size)?;
+            if identification.device_id == 0 {
+                return Err(DriverError::Unsupported);
+            }
+            let transport = access.open(mmio.size)?;
+            let capability = MmioCapability::new(
+                MmioTransportCore::Fixture(transport),
+                identification.device_id,
+                device.first_irq(),
+                device.dma(),
+            );
+            return insert_capability(device.id(), ctx.binding().clone(), Arc::new(capability));
+        }
+        let regs = crate::iomap_mmio(mmio.base, mmio.size, "virtio-mmio-transport")?;
+        let mut access = MappedMmio {
+            regs,
+            mapping: MmioMapping::new(memaddr::VirtAddr::from_mut_ptr(regs.as_ptr()), claim),
+        };
+        let identification = access.identify(mmio.size)?;
+        if identification.device_id == 0 {
+            return Err(DriverError::Unsupported);
+        }
+        let transport = access.open(mmio.size)?;
+        let capability = MmioCapability::new(
+            MmioTransportCore::Real(transport),
+            identification.device_id,
+            device.first_irq(),
+            device.dma(),
+        );
+        insert_capability(device.id(), ctx.binding().clone(), Arc::new(capability))
+    }
+
+    fn remove(
+        &self,
+        ctx: &kdevice::RemoveContext<'_>,
+        _data: Option<&mut Self::Data>,
+    ) -> DriverResult<()> {
+        remove_capability(ctx.device().id(), ctx.binding());
+        Ok(())
+    }
+
+    // The transport owner holds only the mapping and range claim; it drives no
+    // device state of its own. Its function consumers suspend first (PM depth)
+    // and quiesce the device through their own bindings, so a bound transport
+    // must not veto system sleep. Keeping the mapping across S3 is the
+    // firmware/function-domain contract; the full MMIO register-retention audit
+    // across the VirtIO driver family is tracked for M5, not claimed here.
+    fn supports_suspend(&self) -> bool {
+        true
+    }
+
+    fn suspend(
+        &self,
+        _ctx: &kdevice::PmContext<'_>,
+        _data: Option<&mut Self::Data>,
+    ) -> DriverResult<()> {
+        Ok(())
+    }
+
+    fn resume(
+        &self,
+        _ctx: &kdevice::PmContext<'_>,
+        _data: Option<&mut Self::Data>,
+    ) -> DriverResult<()> {
+        Ok(())
+    }
+}
+
+fn virtio_mmio_transport_descriptor() -> BoxedDriver {
+    BoxedDriver::new(VirtioMmioTransportDriver {
+        matcher: VirtioMatcher::MmioTransport(FirmwareMatchSpec {
+            alias: "virtio-mmio-transport",
+            dt_compatibles: &[VIRTIO_MMIO_COMPATIBLE],
+            acpi_ids: &[],
+        }),
+    })
+}
+
 fn make_virtio_driver(
     name: &'static str,
     kind: DeviceKind,
@@ -170,7 +293,7 @@ fn make_virtio_driver(
     let matcher = if bus_type == BusTypeId::PCI {
         VirtioMatcher::Pci(VirtioTypeMatcher { device_type })
     } else {
-        VirtioMatcher::Mmio(FirmwareMatchSpec {
+        VirtioMatcher::MmioFunction(FirmwareMatchSpec {
             // The alias is only consulted for platform-static devices; using
             // the driver name keeps this matcher from matching one by accident.
             alias: name,
@@ -210,7 +333,6 @@ macro_rules! virtio_driver_pair {
 /// The PCI path already knows the VirtIO type from config space; the platform
 /// path must identify the device from its read-only MMIO header before it can
 /// decide.
-#[cfg(feature = "virtio")]
 #[expect(
     clippy::allow_attributes,
     reason = "CG-024-lint-exceptions: Device activation inputs are used only by enabled VirtIO \
@@ -245,7 +367,6 @@ fn activate_virtio_device(
 // PCI transport activate + dispatch
 // ---------------------------------------------------------------------------
 
-#[cfg(feature = "virtio")]
 fn activate_virtio_pci(
     ctx: &kdevice::ProbeContext<'_>,
     device_kind: DeviceKind,
@@ -345,7 +466,7 @@ fn activate_virtio_pci(
         return Ok(VirtioBindingData::NoPrivateState);
     }
 
-    dispatch_virtio_try_new(ctx, device_kind, transport, Some(irq))
+    dispatch_virtio_try_new(ctx, device_kind, transport, Some(irq), ctx.device().dma())
 }
 
 /// Arm this function after its handler is live. LIFO cleanup masks just the
@@ -367,7 +488,6 @@ fn arm_pci_intx(
 /// The discovery status stored on the device is driver-neutral; this policy
 /// layer is the only place that relates it to the activation failure. The
 /// detailed firmware error was logged by the PCI INTx resolver.
-#[cfg(feature = "virtio")]
 fn no_interrupt_error(device: &DeviceObject, device_kind: DeviceKind) -> DriverError {
     #[cfg(target_arch = "x86_64")]
     {
@@ -414,30 +534,7 @@ fn no_interrupt_error(device: &DeviceObject, device_kind: DeviceKind) -> DriverE
     }
 }
 
-/// Decision made from a read-only MMIO header read.
-#[cfg(feature = "virtio")]
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-enum MmioMatch {
-    /// The header reports the type this driver handles.
-    Match,
-    /// The header reports no device (VirtIO device ID 0).
-    EmptySlot,
-    /// The header reports a different, supported device.
-    Mismatch { found: u32 },
-}
-
-/// Classifies a raw MMIO device ID against the type a driver declares.
-#[cfg(feature = "virtio")]
-fn classify_mmio_device(device_id: u32, expected: u32) -> MmioMatch {
-    match device_id {
-        0 => MmioMatch::EmptySlot,
-        found if found == expected => MmioMatch::Match,
-        found => MmioMatch::Mismatch { found },
-    }
-}
-
 /// Converts a read-only identification error into a driver error.
-#[cfg(feature = "virtio")]
 fn mmio_error(error: virtio::MmioError) -> DriverError {
     match error {
         virtio::MmioError::MmioRegionTooSmall | virtio::MmioError::Misaligned => {
@@ -456,13 +553,11 @@ fn mmio_error(error: virtio::MmioError) -> DriverError {
 /// register access and its `Drop` reset; failed probes drop it on return.
 /// The claim is released after `iounmap` because fields drop in declaration
 /// order after this type's `Drop` body.
-#[cfg(feature = "virtio")]
 struct MmioMapping {
     vaddr: memaddr::VirtAddr,
     _claim: MmioClaim,
 }
 
-#[cfg(feature = "virtio")]
 impl MmioMapping {
     fn new(vaddr: memaddr::VirtAddr, claim: MmioClaim) -> Self {
         Self {
@@ -472,10 +567,393 @@ impl MmioMapping {
     }
 }
 
-#[cfg(feature = "virtio")]
 impl Drop for MmioMapping {
     fn drop(&mut self) {
         let _ = memspace::iounmap(self.vaddr);
+    }
+}
+
+#[cfg(feature = "virtio")]
+enum MmioTransportCore {
+    Real(virtio::OwnedMmioTransport<MmioMapping>),
+    #[cfg(unittest)]
+    Fixture(virtio_mmio_support::FixtureTransport),
+}
+
+#[cfg(feature = "virtio")]
+impl virtio::Transport for MmioTransportCore {
+    fn device_type(&self) -> virtio::DeviceType {
+        match self {
+            Self::Real(t) => t.device_type(),
+            #[cfg(unittest)]
+            Self::Fixture(t) => t.device_type(),
+        }
+    }
+
+    fn read_device_features(&mut self) -> u64 {
+        match self {
+            Self::Real(t) => t.read_device_features(),
+            #[cfg(unittest)]
+            Self::Fixture(t) => t.read_device_features(),
+        }
+    }
+
+    fn write_driver_features(&mut self, f: u64) {
+        match self {
+            Self::Real(t) => t.write_driver_features(f),
+            #[cfg(unittest)]
+            Self::Fixture(t) => t.write_driver_features(f),
+        }
+    }
+
+    fn max_queue_size(&mut self, q: u16) -> u32 {
+        match self {
+            Self::Real(t) => t.max_queue_size(q),
+            #[cfg(unittest)]
+            Self::Fixture(t) => t.max_queue_size(q),
+        }
+    }
+
+    fn notify(&mut self, q: u16) {
+        match self {
+            Self::Real(t) => t.notify(q),
+            #[cfg(unittest)]
+            Self::Fixture(t) => t.notify(q),
+        }
+    }
+
+    fn get_status(&self) -> virtio::DeviceStatus {
+        match self {
+            Self::Real(t) => t.get_status(),
+            #[cfg(unittest)]
+            Self::Fixture(t) => t.get_status(),
+        }
+    }
+
+    fn set_status(&mut self, s: virtio::DeviceStatus) {
+        match self {
+            Self::Real(t) => t.set_status(s),
+            #[cfg(unittest)]
+            Self::Fixture(t) => t.set_status(s),
+        }
+    }
+
+    fn set_guest_page_size(&mut self, s: u32) {
+        match self {
+            Self::Real(t) => t.set_guest_page_size(s),
+            #[cfg(unittest)]
+            Self::Fixture(t) => t.set_guest_page_size(s),
+        }
+    }
+
+    fn requires_legacy_layout(&self) -> bool {
+        match self {
+            Self::Real(t) => t.requires_legacy_layout(),
+            #[cfg(unittest)]
+            Self::Fixture(t) => t.requires_legacy_layout(),
+        }
+    }
+
+    fn queue_set(
+        &mut self,
+        q: u16,
+        size_elements: u32,
+        d: virtio::PhysAddr,
+        dr: virtio::PhysAddr,
+        de: virtio::PhysAddr,
+    ) {
+        match self {
+            Self::Real(t) => t.queue_set(q, size_elements, d, dr, de),
+            #[cfg(unittest)]
+            Self::Fixture(t) => t.queue_set(q, size_elements, d, dr, de),
+        }
+    }
+
+    fn queue_unset(&mut self, q: u16) {
+        match self {
+            Self::Real(t) => t.queue_unset(q),
+            #[cfg(unittest)]
+            Self::Fixture(t) => t.queue_unset(q),
+        }
+    }
+
+    fn queue_used(&mut self, q: u16) -> bool {
+        match self {
+            Self::Real(t) => t.queue_used(q),
+            #[cfg(unittest)]
+            Self::Fixture(t) => t.queue_used(q),
+        }
+    }
+
+    /// Acknowledges pending interrupts. Reachable from IRQ context through a
+    /// function lease: a single register access, never sleeps, never
+    /// allocates, holds no locks above the `SpinNoIrq` core.
+    fn ack_interrupt(&mut self) -> virtio::InterruptStatus {
+        match self {
+            Self::Real(t) => t.ack_interrupt(),
+            #[cfg(unittest)]
+            Self::Fixture(t) => t.ack_interrupt(),
+        }
+    }
+
+    fn read_config_generation(&self) -> u32 {
+        match self {
+            Self::Real(t) => t.read_config_generation(),
+            #[cfg(unittest)]
+            Self::Fixture(t) => t.read_config_generation(),
+        }
+    }
+
+    fn read_config_space<U: FromBytes + IntoBytes>(
+        &self,
+        offset_bytes: usize,
+    ) -> virtio::VirtioResult<U> {
+        match self {
+            Self::Real(t) => t.read_config_space(offset_bytes),
+            #[cfg(unittest)]
+            Self::Fixture(t) => t.read_config_space(offset_bytes),
+        }
+    }
+
+    fn write_config_space<U: IntoBytes + Immutable>(
+        &mut self,
+        offset_bytes: usize,
+        value: U,
+    ) -> virtio::VirtioResult<()> {
+        match self {
+            Self::Real(t) => t.write_config_space(offset_bytes, value),
+            #[cfg(unittest)]
+            Self::Fixture(t) => t.write_config_space(offset_bytes, value),
+        }
+    }
+}
+
+/// Shared register core retained by the transport binding.
+pub(crate) struct MmioCapability<T: virtio::Transport> {
+    core: Arc<kspin::SpinNoIrq<T>>,
+    device_type: u32,
+    irq: Option<IrqResource>,
+    /// Firmware DMA view fixed at transport discovery (design §3): functions
+    /// allocate their own queues against this view; the transport never owns
+    /// DMA buffers itself.
+    dma: Option<DmaInfo>,
+}
+
+impl<T: virtio::Transport + Send + 'static> MmioCapability<T> {
+    pub(crate) fn new(
+        core: T,
+        device_type: u32,
+        irq: Option<IrqResource>,
+        dma: Option<DmaInfo>,
+    ) -> Self {
+        Self {
+            core: Arc::new(kspin::SpinNoIrq::new(core)),
+            device_type,
+            irq,
+            dma,
+        }
+    }
+
+    /// Firmware DMA view carried by the transport descriptor.
+    pub(crate) fn dma_view(&self) -> Option<DmaInfo> {
+        self.dma
+    }
+
+    pub(crate) fn device_type(&self) -> u32 {
+        self.device_type
+    }
+
+    pub(crate) fn irq(&self) -> Option<IrqResource> {
+        self.irq
+    }
+
+    pub(crate) fn lease(&self) -> TransportLease<T> {
+        TransportLease {
+            core: self.core.clone(),
+        }
+    }
+}
+
+#[cfg(feature = "virtio")]
+pub(crate) const MAX_MMIO_TRANSPORTS: usize = 64;
+
+#[cfg(feature = "virtio")]
+struct CapabilitySlot {
+    device: kdevice::DeviceId,
+    binding: kdevice::BindingRef,
+    capability: Arc<MmioCapability<MmioTransportCore>>,
+}
+
+#[cfg(feature = "virtio")]
+kspin::static_lock! {
+    static MMIO_CAPABILITIES: kspin::SpinNoPreempt<[Option<CapabilitySlot>; MAX_MMIO_TRANSPORTS]> =
+        kspin::SpinNoPreempt::new([const { None }; MAX_MMIO_TRANSPORTS]);
+}
+
+#[cfg(feature = "virtio")]
+fn insert_capability(
+    device: kdevice::DeviceId,
+    binding: kdevice::BindingRef,
+    capability: Arc<MmioCapability<MmioTransportCore>>,
+) -> DriverResult<()> {
+    let mut table = MMIO_CAPABILITIES.lock();
+    if table
+        .iter()
+        .flatten()
+        .any(|slot| slot.device == device && slot.binding.same_instance(&binding))
+    {
+        return Err(DriverError::BadState);
+    }
+    let Some(slot) = table.iter_mut().find(|slot| slot.is_none()) else {
+        return Err(DriverError::NoMemory);
+    };
+    *slot = Some(CapabilitySlot {
+        device,
+        binding,
+        capability,
+    });
+    Ok(())
+}
+
+#[cfg(feature = "virtio")]
+fn remove_capability(device: kdevice::DeviceId, binding: &kdevice::BindingRef) {
+    let removed = {
+        let mut table = MMIO_CAPABILITIES.lock();
+        let mut removed = None;
+        for slot in table.iter_mut() {
+            if slot.as_ref().is_some_and(|current| {
+                current.device == device && current.binding.same_instance(binding)
+            }) {
+                removed = slot.take();
+                break;
+            }
+        }
+        removed
+    };
+    drop(removed);
+}
+
+#[cfg(feature = "virtio")]
+fn capability_for_supplier(
+    supplier: &kdevice::SupplierRef,
+) -> Option<Arc<MmioCapability<MmioTransportCore>>> {
+    let binding = supplier.binding_ref()?;
+    let table = MMIO_CAPABILITIES.lock();
+    table.iter().flatten().find_map(|slot| {
+        (slot.device == supplier.device_id() && slot.binding.same_instance(&binding))
+            .then(|| slot.capability.clone())
+    })
+}
+
+#[cfg(unittest)]
+pub(crate) fn reset_capabilities_for_tests() {
+    // Detach under the lock, drop outside it: the last `Arc` reference
+    // releases the transport mapping and its range claim, which must not run
+    // inside the capability-table spinlock.
+    let mut old = [const { None }; MAX_MMIO_TRANSPORTS];
+    {
+        let mut table = MMIO_CAPABILITIES.lock();
+        core::mem::swap(&mut *table, &mut old);
+    }
+    drop(old);
+}
+
+/// Function-side handle over a capability owned by the transport binding.
+///
+/// # Execution context
+///
+/// Every method is reachable from IRQ context (queue interrupt handlers own a
+/// lease, and `ack_interrupt` by definition runs in a handler). All access is
+/// a single register read or write serialized on the `SpinNoIrq` core, so it
+/// never sleeps, never allocates, and is safe to call from task or interrupt
+/// context with interrupts disabled. Callers must not hold the device
+/// descriptor lock, the capability table, or any registry lock while calling
+/// (lock order §6: `D(function) -> Cap -> Irq core` only).
+pub(crate) struct TransportLease<T: virtio::Transport> {
+    core: Arc<kspin::SpinNoIrq<T>>,
+}
+
+impl<T: virtio::Transport> virtio::Transport for TransportLease<T> {
+    fn device_type(&self) -> virtio::DeviceType {
+        self.core.lock().device_type()
+    }
+
+    fn read_device_features(&mut self) -> u64 {
+        self.core.lock().read_device_features()
+    }
+
+    fn write_driver_features(&mut self, driver_features: u64) {
+        self.core.lock().write_driver_features(driver_features);
+    }
+
+    fn max_queue_size(&mut self, queue: u16) -> u32 {
+        self.core.lock().max_queue_size(queue)
+    }
+
+    fn notify(&mut self, queue: u16) {
+        self.core.lock().notify(queue);
+    }
+
+    fn get_status(&self) -> virtio::DeviceStatus {
+        self.core.lock().get_status()
+    }
+
+    fn set_status(&mut self, status: virtio::DeviceStatus) {
+        self.core.lock().set_status(status);
+    }
+
+    fn set_guest_page_size(&mut self, guest_page_size: u32) {
+        self.core.lock().set_guest_page_size(guest_page_size);
+    }
+
+    fn requires_legacy_layout(&self) -> bool {
+        self.core.lock().requires_legacy_layout()
+    }
+
+    fn queue_set(
+        &mut self,
+        queue: u16,
+        size_elements: u32,
+        descriptors: virtio::PhysAddr,
+        driver_area: virtio::PhysAddr,
+        device_area: virtio::PhysAddr,
+    ) {
+        self.core
+            .lock()
+            .queue_set(queue, size_elements, descriptors, driver_area, device_area);
+    }
+
+    fn queue_unset(&mut self, queue: u16) {
+        self.core.lock().queue_unset(queue);
+    }
+
+    fn queue_used(&mut self, queue: u16) -> bool {
+        self.core.lock().queue_used(queue)
+    }
+
+    /// See [`TransportLease`] execution-context contract: IRQ-reachable,
+    /// single register access under the `SpinNoIrq` core, no sleeping.
+    fn ack_interrupt(&mut self) -> virtio::InterruptStatus {
+        self.core.lock().ack_interrupt()
+    }
+
+    fn read_config_generation(&self) -> u32 {
+        self.core.lock().read_config_generation()
+    }
+
+    fn read_config_space<U: FromBytes + IntoBytes>(
+        &self,
+        offset_bytes: usize,
+    ) -> virtio::VirtioResult<U> {
+        self.core.lock().read_config_space(offset_bytes)
+    }
+
+    fn write_config_space<U: IntoBytes + Immutable>(
+        &mut self,
+        offset_bytes: usize,
+        value: U,
+    ) -> virtio::VirtioResult<()> {
+        self.core.lock().write_config_space(offset_bytes, value)
     }
 }
 
@@ -485,7 +963,6 @@ impl Drop for MmioMapping {
 /// [`MmioClaim`] on its range; unit tests substitute a fixture so the real
 /// candidate chain, claim ordering and decision order can be exercised without
 /// hardware.
-#[cfg(feature = "virtio")]
 trait MmioAccess {
     /// Transport opened by [`MmioAccess::open`].
     type Transport: virtio::Transport + Send + 'static;
@@ -495,25 +972,14 @@ trait MmioAccess {
 
     /// Opens the transport. Must only be called after identification matched.
     fn open(self, size: usize) -> DriverResult<Self::Transport>;
-
-    /// Whether this access source is the synthetic unit-test fixture.
-    ///
-    /// Only used to select a test-only counting HAL for the same production
-    /// driver construction. The production implementation keeps this false.
-    #[cfg(unittest)]
-    fn is_fixture(&self) -> bool {
-        false
-    }
 }
 
 /// A mapped MMIO region plus the reference that keeps it mapped.
-#[cfg(feature = "virtio")]
 struct MappedMmio {
     regs: core::ptr::NonNull<u8>,
     mapping: MmioMapping,
 }
 
-#[cfg(feature = "virtio")]
 impl MmioAccess for MappedMmio {
     type Transport = virtio::OwnedMmioTransport<MmioMapping>;
 
@@ -548,141 +1014,103 @@ impl MmioAccess for MappedMmio {
     }
 }
 
-/// Runs the shared MMIO decision sequence: identify read-only, reject a
-/// non-matching ID, and only then open the transport and dispatch it.
+/// Activate a platform VirtIO function through its transport's capability.
 ///
-/// `access` only abstracts the mapping and transport source. In particular,
-/// `open` is not called unless the raw device ID matched, so a wrong candidate
-/// cannot construct a transport whose `Drop` resets the device.
-#[cfg(feature = "virtio")]
-fn activate_mmio_with<A: MmioAccess>(
-    ctx: &kdevice::ProbeContext<'_>,
-    device_kind: DeviceKind,
-    vtype: u32,
-    size: usize,
-    mut access: A,
-) -> DriverResult<VirtioBindingData> {
-    let device = ctx.device();
-    let identification = access.identify(size)?;
-
-    match classify_mmio_device(identification.device_id, vtype) {
-        MmioMatch::Match => {}
-        MmioMatch::EmptySlot => {
-            log::debug!(
-                "virtio {device_kind:?} at {:?}: empty MMIO slot",
-                device.location()
-            );
-            return Err(DriverError::Unsupported);
-        }
-        MmioMatch::Mismatch { found } => {
-            log::debug!(
-                "virtio {device_kind:?} at {:?}: device ID {found} is not virtio type {vtype}",
-                device.location()
-            );
-            return Err(DriverError::Unsupported);
-        }
-    }
-
-    #[cfg(unittest)]
-    let fixture = access.is_fixture();
-    let irq = device.first_irq();
-    let transport = access.open(size)?;
-    #[cfg(unittest)]
-    if fixture {
-        return dispatch_fixture_try_new(ctx, device_kind, transport, irq);
-    }
-    dispatch_virtio_try_new(ctx, device_kind, transport, irq)
-}
-
-/// Dispatches a fixture-opened transport.
+/// A function descriptor is constructed without MMIO resources: every register
+/// access goes through the transport-owned [`TransportLease`] after the
+/// dependency edge reaches Ready. The type check happens against the
+/// capability's recorded device type, so a wrong candidate never opens the
+/// transport (whose `Drop` resets the device) and never touches registers.
 ///
-/// VSOCK uses the counting wrapper over the production HAL so the test can
-/// attribute DMA calls to this scenario; every other device keeps the
-/// production dispatch unchanged.
-#[cfg(all(feature = "virtio", unittest))]
-#[expect(
-    clippy::allow_attributes,
-    reason = "CG-024-lint-exceptions: Dylint lint is unknown to ordinary Clippy"
-)]
-#[allow(
-    unknown_lints,
-    std_box_in_kernel_tests,
-    reason = "CG-049-no-std-box-in-kernel-tests: the fixture dispatch transfers the production \
-              boxed VsockDeviceImpl from the counting-HAL constructor to kclass publication"
-)]
-fn dispatch_fixture_try_new<T: virtio::Transport + Send + 'static>(
-    ctx: &kdevice::ProbeContext<'_>,
-    kind: DeviceKind,
-    transport: T,
-    irq: Option<IrqResource>,
-) -> DriverResult<VirtioBindingData> {
-    match kind {
-        #[cfg(feature = "virtio-socket")]
-        DeviceKind::Vsock => {
-            use glue::VirtIoSocket;
-            kclass::publish_vsock(ctx, VirtIoSocket::try_new_counting(transport, irq)?)?;
-            Ok(VirtioBindingData::NoPrivateState)
-        }
-        _ => dispatch_virtio_try_new(ctx, kind, transport, irq),
-    }
-}
-
-/// Activate a platform VirtIO device after identifying it read-only.
-///
-/// Every enabled MMIO driver matches every `virtio,mmio` descriptor, so this
-/// runs for each candidate in registration order. Until the device ID matches,
-/// only the magic/version/ID fields are read; the transport (whose `Drop`
-/// resets the device) is constructed only for the driver that owns the device.
-#[cfg(feature = "virtio")]
+/// Fail-closed contract: a function descriptor that still carries an MMIO
+/// resource would let the probe claim the transport range directly, bypassing
+/// the transport/function split. That is an invariant violation, never a
+/// production state, so it returns `BadState` instead of mapping anything.
 fn activate_virtio_mmio(
     ctx: &kdevice::ProbeContext<'_>,
     device_kind: DeviceKind,
     vtype: u32,
 ) -> DriverResult<VirtioBindingData> {
     let device = ctx.device();
-    let Some(mmio) = device.first_mmio() else {
+    if device.first_mmio().is_some() {
         log::warn!(
-            "virtio {device_kind:?} at {:?}: platform device has no MMIO resource",
+            "virtio {device_kind:?} at {:?}: function descriptor carries MMIO; refusing to claim \
+             the transport range directly",
             device.location()
         );
-        return Err(DriverError::InvalidInput);
-    };
-
-    // Claim the physical range through the shared resource contract before any
-    // register access. The descriptor binding lock cannot establish physical
-    // exclusivity: a rescan may register a second descriptor with a fresh lock
-    // for the same firmware node while a live transport still owns the range.
-    let claim =
-        crate::resource::claim_mmio_region(mmio, "virtio-mmio-probe").inspect_err(|error| {
-            log::warn!(
-                "virtio {device_kind:?} at {:?}: cannot claim MMIO region {:#x}+{:#x}: {error:?}",
-                device.location(),
-                mmio.base,
-                mmio.size,
-            );
-        })?;
-
-    // The unit-test fixture replaces only the register source. It receives the
-    // production claim, so the claim-before-access order stays under test.
-    #[cfg(unittest)]
-    if let Some(access) = virtio_mmio_support::fixture_for(mmio.base) {
-        return activate_mmio_with(ctx, device_kind, vtype, mmio.size, access.with_claim(claim));
+        return Err(DriverError::BadState);
     }
-
-    let regs = crate::iomap_mmio(mmio.base, mmio.size, "virtio-mmio-probe")?;
-    let access = MappedMmio {
-        regs,
-        mapping: MmioMapping::new(memaddr::VirtAddr::from_mut_ptr(regs.as_ptr()), claim),
-    };
-    activate_mmio_with(ctx, device_kind, vtype, mmio.size, access)
+    let supplier = ctx.parent_supplier().ok_or(DriverError::InvalidInput)?;
+    match ctx.add_dependency(supplier.clone())? {
+        kdevice::DependencyResult::Ready => {}
+        kdevice::DependencyResult::Waiting => return Err(DriverError::Deferred),
+    }
+    // A `Ready` edge means the transport is bound, and transport bind inserts
+    // the capability before returning, so a miss here is an invariant
+    // violation, not a retry condition. Reporting `Deferred` would launder the
+    // violation into unbounded requeue (the M1 contract forbids it): fail
+    // closed with `BadState` per design §6.1.
+    let capability = capability_for_supplier(&supplier).ok_or(DriverError::BadState)?;
+    if capability.device_type() != vtype {
+        log::debug!(
+            "virtio {device_kind:?} at {:?}: transport capability type {} is not virtio type \
+             {vtype}",
+            device.location(),
+            capability.device_type()
+        );
+        return Err(DriverError::Unsupported);
+    }
+    dispatch_virtio_try_new(
+        ctx,
+        device_kind,
+        capability.lease(),
+        capability.irq(),
+        capability.dma_view(),
+    )
 }
 
-#[cfg(feature = "virtio")]
+/// Selects the RNG DMA construction path (design §3).
+///
+/// An MMIO function descriptor carries no resources of its own: its DMA view
+/// arrives through the transport capability. A PCI endpoint keeps its own
+/// descriptor view and the plain constructor (`Ok(None)`). An MMIO function
+/// without a resolved view is refused — the round-2 regression read the
+/// resource-less function descriptor here and silently returned
+/// `Unsupported` for every MMIO RNG. This helper is the only consumer of the
+/// dispatch's `dma_view` parameter; bypassing it makes the helper dead code,
+/// which the denied `dead_code` lint turns into a build failure.
+#[cfg(feature = "virtio-rng")]
+fn rng_dma_view(
+    location: &DeviceLocation,
+    dma_view: Option<DmaInfo>,
+) -> Result<Option<DmaInfo>, DriverError> {
+    match (location, dma_view) {
+        (DeviceLocation::Pci { .. }, _) => Ok(None),
+        (_, Some(info)) => Ok(Some(info)),
+        (_, None) => {
+            log::warn!("virtio-rng: platform function has no resolved firmware DMA view");
+            Err(DriverError::Unsupported)
+        }
+    }
+}
+
+/// `dma_view` carries the resolved firmware DMA window for the function:
+/// MMIO functions receive it from the transport capability (their own
+/// descriptor holds no resources), PCI endpoints from their own descriptor.
+#[cfg_attr(
+    not(feature = "virtio-rng"),
+    expect(
+        unused_variables,
+        reason = "CG-024-lint-exceptions: dma_view is consumed only by the virtio-rng dispatch \
+                  arm; the hit exists exactly in configurations without that feature"
+    )
+)]
 fn dispatch_virtio_try_new<T: virtio::Transport + Send + 'static>(
     ctx: &kdevice::ProbeContext<'_>,
     kind: DeviceKind,
     transport: T,
     irq: Option<IrqResource>,
+    dma_view: Option<DmaInfo>,
 ) -> DriverResult<VirtioBindingData> {
     match kind {
         #[cfg(feature = "virtio-net")]
@@ -706,6 +1134,12 @@ fn dispatch_virtio_try_new<T: virtio::Transport + Send + 'static>(
         #[cfg(feature = "virtio-socket")]
         DeviceKind::Vsock => {
             use glue::VirtIoSocket;
+            // Unit-test scenarios always run the counting HAL wrapper so the
+            // claim/DMA scenarios can attribute buffer traffic; counting is a
+            // transparent superset of the production HAL.
+            #[cfg(unittest)]
+            kclass::publish_vsock(ctx, VirtIoSocket::try_new_counting(transport, irq)?)?;
+            #[cfg(not(unittest))]
             kclass::publish_vsock(ctx, VirtIoSocket::try_new(transport, irq)?)?;
             Ok(VirtioBindingData::NoPrivateState)
         }
@@ -719,16 +1153,9 @@ fn dispatch_virtio_try_new<T: virtio::Transport + Send + 'static>(
         DeviceKind::Hwrng => {
             use glue::VirtIoRng;
 
-            let device = match (ctx.device().location(), ctx.device().dma()) {
-                (DeviceLocation::Mmio { .. }, Some(info)) => {
-                    VirtIoRng::try_new_with_dma(transport, irq, info)?
-                }
-                (DeviceLocation::Mmio { .. }, None) => {
-                    log::warn!("virtio-rng: platform device has no resolved firmware DMA view");
-                    return Err(DriverError::Unsupported);
-                }
-                (DeviceLocation::Pci { .. }, _) => VirtIoRng::try_new(transport, irq)?,
-                _ => return Err(DriverError::Unsupported),
+            let device = match rng_dma_view(&ctx.device().location(), dma_view)? {
+                Some(info) => VirtIoRng::try_new_with_dma(transport, irq, info)?,
+                None => VirtIoRng::try_new(transport, irq)?,
             };
             kclass::publish_hwrng(ctx, device)?;
             Ok(VirtioBindingData::NoPrivateState)
@@ -812,6 +1239,7 @@ virtio_driver_pair!(
 );
 
 const DRIVER_FACTORIES: &[crate::driver_registry::DriverFactory] = &[
+    virtio_mmio_transport_descriptor,
     #[cfg(feature = "virtio-net")]
     virtio_net_pci_descriptor,
     #[cfg(feature = "virtio-net")]
@@ -843,7 +1271,6 @@ const DRIVER_FACTORIES: &[crate::driver_registry::DriverFactory] = &[
 ];
 
 /// Register all enabled VirtIO drivers with the given registrar.
-#[cfg(feature = "virtio")]
 pub(crate) fn register_all(registrar: &mut crate::driver_registry::DriverRegistrar) {
     crate::driver_registry::register_factories(registrar, DRIVER_FACTORIES);
 }
@@ -865,7 +1292,6 @@ pub(crate) fn register_all(registrar: &mut crate::driver_registry::DriverRegistr
 /// caller, so the definition is expected to be dead there. `unittest` alone is
 /// not a caller either: the input test module that names it is gated on
 /// `virtio-input` as well.
-#[cfg(feature = "virtio")]
 #[cfg_attr(
     not(any(feature = "virtio-gpu", feature = "virtio-input")),
     expect(
@@ -896,13 +1322,13 @@ pub(super) fn set_pci_intx_disabled(
     config.write_halfword(bdf, STATUS_COMMAND_OFFSET, command);
 }
 
-#[cfg(all(feature = "virtio", unittest))]
+#[cfg(unittest)]
 unittest::path_mod_test!(
     virtio_mmio_support,
     "../../../ut-tests/virtio_mmio_support.rs"
 );
 
-#[cfg(all(feature = "virtio", feature = "virtio-socket", unittest))]
+#[cfg(all(feature = "virtio-socket", unittest))]
 unittest::path_mod_test!(
     virtio_mmio_claim_unittest,
     "../../../ut-tests/virtio_mmio_claim.rs"

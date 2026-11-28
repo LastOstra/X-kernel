@@ -8,7 +8,6 @@ use alloc::vec::Vec;
 use core::sync::atomic::{AtomicU64, Ordering};
 
 use driver_base::{DeviceKind, DriverResult};
-use kspin::SpinNoPreempt;
 
 use crate::{
     BusTypeId, DeviceDesc, DeviceId, DeviceIdentity, DiscoveryOrigin, TransportInfo,
@@ -349,7 +348,6 @@ pub trait DeviceDriver: Send + Sync {
 pub struct DriverObject {
     id: DriverId,
     ops: BoxedDriver,
-    bound_devices: SpinNoPreempt<Vec<DeviceId>>,
     probe: ProbeCounters,
 }
 
@@ -364,7 +362,6 @@ impl DriverObject {
         Self {
             id,
             ops,
-            bound_devices: SpinNoPreempt::new(Vec::new()),
             probe: ProbeCounters::new(),
         }
     }
@@ -451,25 +448,20 @@ impl DriverObject {
         self.ops.erased().bus_types()
     }
 
-    /// Record a bound device.
-    pub(crate) fn attach_device(&self, id: DeviceId) {
-        let mut devices = self.bound_devices.lock();
-        if !devices.contains(&id) {
-            devices.push(id);
-        }
-    }
-
-    /// Drop a bound device association.
-    pub(crate) fn detach_device(&self, id: DeviceId) {
-        let mut devices = self.bound_devices.lock();
-        if let Some(pos) = devices.iter().position(|current| *current == id) {
-            devices.swap_remove(pos);
-        }
-    }
-
-    /// Snapshot bound device IDs.
+    /// Snapshot bound device IDs by projecting the registry's stable objects.
     pub fn bound_devices_snapshot(&self) -> Vec<DeviceId> {
-        self.bound_devices.lock().clone()
+        let mut ids: Vec<DeviceId> = crate::live_device_objects()
+            .iter()
+            .filter(|device| {
+                device
+                    .record_snapshot()
+                    .driver_id
+                    .is_some_and(|driver| driver == self.id)
+            })
+            .map(|device| device.id())
+            .collect();
+        ids.sort_unstable();
+        ids
     }
 
     /// Record one dispatched probe attempt against this driver.

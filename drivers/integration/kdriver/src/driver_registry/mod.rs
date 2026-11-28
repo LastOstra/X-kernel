@@ -12,6 +12,10 @@ pub(crate) mod block;
 pub(crate) mod char;
 pub(crate) mod firmware_specs;
 pub(crate) mod net;
+#[path = "virtio/ids.rs"]
+pub(crate) mod virtio_ids;
+
+#[cfg(feature = "virtio")]
 pub(crate) mod virtio;
 
 /// Convenience type alias for a shared driver implementation.

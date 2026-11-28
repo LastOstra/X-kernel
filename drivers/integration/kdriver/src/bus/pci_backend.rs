@@ -29,7 +29,7 @@ use smallvec::SmallVec;
 
 use super::{backend::BusBackend, pci_support::configure_pci_device_if_needed};
 use crate::{
-    driver_registry::virtio::ids::{VIRTIO_PCI_VENDOR_ID, pci_device_id_to_virtio_type},
+    driver_registry::virtio_ids::{VIRTIO_PCI_VENDOR_ID, pci_device_id_to_virtio_type},
     enumeration::EnumerationContext,
 };
 

@@ -58,14 +58,15 @@ impl PowerDevices {
             return Err(DriverError::Unsupported);
         }
         let records = kdevice::device_records_snapshot();
+        let objects = kdevice::live_device_objects();
         let mut devices = Vec::new();
         let mut pci_states = Vec::new();
         let mut config = None;
-        for record in &records {
+        for device in &objects {
+            let record = device.record_snapshot();
             let Some(driver_id) = record.driver_id else {
                 continue;
             };
-            let device = kdevice::find_device(record.id).ok_or(DriverError::BadState)?;
             let driver = kdevice::find_driver(driver_id).ok_or(DriverError::BadState)?;
             let binding = device.binding_ref().ok_or(DriverError::BadState)?;
             if binding.driver_id() != driver_id {
@@ -128,7 +129,7 @@ impl PowerDevices {
                 });
             }
             devices.push(Participant {
-                device,
+                device: device.clone(),
                 driver,
                 binding,
                 depth,

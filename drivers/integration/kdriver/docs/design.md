@@ -1033,3 +1033,36 @@ controlled handle; no raw parent ID is consumed by the driver. Bridge removal
 marks the edge `SUPPLIER_UNBIND`, unbinds the endpoint, and only then releases
 the bridge. Endpoint probe returns `Deferred` if the bridge is exiting or not
 yet bound.
+
+## VirtIO MMIO transport/function split (M2-S2)
+
+A firmware `virtio,mmio` node now yields two platform descriptors. The
+parentless transport descriptor owns the MMIO range, IRQ resource and DMA view;
+the child function descriptor carries no resources and is matched by the
+existing `virtio-*-mmio` drivers through a parent guard.
+
+The built-in transport driver claims/maps the range, identifies the read-only
+header and publishes an `MmioCapability` in a fixed 64-slot table keyed by the
+exact `(DeviceId, BindingRef)`. The table itself is guarded by a
+`SpinNoPreempt` lock held only for slot insert/lookup/remove; removal matches
+the exact binding token, never a bare `DeviceId`, and a full table fails the
+transport probe with `NoMemory` instead of degrading. `TransportLease`
+serializes every register access through the `Arc<SpinNoIrq<MmioTransportCore>>`
+inside the capability: the lock is IRQ-safe, held only for single register
+reads/writes, and never covers queue allocation or sleeping. Lock order is
+`D(function) -> Cap -> Irq core`; the capability lock and the register core
+never acquire descriptor, registry, ledger or deferred locks. Function probe
+first calls `ProbeContext::add_dependency(parent)`; only a `Ready` edge may
+obtain a `TransportLease`. A function never maps or claims the transport range.
+
+Transport exit uses the M2-S1 restart loop: mark `SUPPLIER_UNBIND`, force the
+function consumer out (publication revoked first), and only then remove the
+transport binding and its capability table entry. A missing capability after a
+`Ready` edge is `BadState`; a transport that is not yet bound yields `Waiting`.
+
+For system sleep, the transport owner opts into suspend with no-op callbacks:
+it holds only the mapping and range claim, and its function consumers suspend
+before it by the PM depth order, so a bound transport must not veto
+`PowerDevices::prepare`. Keeping the MMIO registers valid across S3 is the
+firmware/function-domain contract; the full register-retention audit across the
+VirtIO driver family is an M5 item, not claimed here.

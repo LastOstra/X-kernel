@@ -508,6 +508,9 @@ impl Fixture {
     }
 }
 
+pub(super) type FixtureTransport =
+    OwnedMmioTransport<(MmioClaim, ReleaseNotification), MockTransport>;
+
 /// Signals only after the owned transport and its MMIO claim have been dropped.
 pub(super) struct ReleaseNotification(Arc<kcompletion::Completion>);
 
@@ -563,9 +566,5 @@ impl MmioAccess for Fixture {
             transport,
             (claim, ReleaseNotification(self.released)),
         ))
-    }
-
-    fn is_fixture(&self) -> bool {
-        true
     }
 }

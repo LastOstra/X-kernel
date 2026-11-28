@@ -196,35 +196,58 @@ fn firmware_device_helper_registers_described_mmio_without_transport() {
     backend
         .register_firmware_device(&mut context, bus_id, &described)
         .unwrap();
-    assert_eq!(context.registered_count(), 1);
+    assert_eq!(context.registered_count(), 2);
 
     let descs = kdevice::device_descs_snapshot();
-    assert_eq!(descs.len(), 1);
-    let desc = &descs[0];
+    assert_eq!(descs.len(), 2);
+    let transport = descs.iter().find(|desc| desc.parent().is_none()).unwrap();
     assert_eq!(
-        desc.location(),
+        transport.location(),
         DeviceLocation::Mmio {
             base: 0x2000_0000,
             size: 0x1000,
         }
     );
     assert_eq!(
-        desc.identity(),
+        transport.identity(),
         DeviceIdentity::Platform(PlatformIdentity {
-            alias: None,
+            alias: Some("virtio-mmio-transport"),
             firmware_id: Some(VIRTIO_MMIO_COMPATIBLE),
         })
     );
     // Discovery records only the description; the VirtIO type is identified
     // later, during probe.
-    assert_eq!(desc.transport(), None);
-    assert_eq!(desc.resources().len(), 1);
+    assert_eq!(transport.transport(), None);
+    assert_eq!(transport.resources().len(), 1);
     assert!(matches!(
-        desc.resources()[0],
+        transport.resources()[0],
         ResourceDesc::Mmio(MmioRegion {
             base: 0x2000_0000,
             size: 0x1000,
         })
+    ));
+    // F3 nail: the function child is pinned by identity, not just counted.
+    // A regression that drops the parent link, the alias, or leaks resources
+    // into the child must fail here.
+    let function = descs
+        .iter()
+        .find(|desc| desc.parent().is_some())
+        .expect("the transport descriptor must gain a function child");
+    assert_eq!(function.parent(), Some(transport.device_id()));
+    assert_eq!(
+        function.identity(),
+        DeviceIdentity::Platform(PlatformIdentity {
+            alias: Some("virtio-mmio-function"),
+            firmware_id: Some(VIRTIO_MMIO_COMPATIBLE),
+        })
+    );
+    assert!(
+        function.resources().is_empty(),
+        "the function descriptor never carries transport resources"
+    );
+    assert!(matches!(
+        function.location(),
+        DeviceLocation::FirmwareNode { .. }
     ));
     // The descriptor-level firmware-node accessor is device-core-internal, so
     // the node association is covered by the probe-path test instead.

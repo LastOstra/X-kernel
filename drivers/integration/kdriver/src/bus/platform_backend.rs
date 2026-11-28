@@ -22,9 +22,7 @@ use khal::firmware::devices as fw;
 use smallvec::smallvec;
 
 use super::{backend::BusBackend, local_id::LocalIdAlloc};
-use crate::{
-    driver_registry::virtio::ids::VIRTIO_MMIO_COMPATIBLE, enumeration::EnumerationContext,
-};
+use crate::{driver_registry::virtio_ids::VIRTIO_MMIO_COMPATIBLE, enumeration::EnumerationContext};
 
 /// Address capability of a modern direct virtio-mmio transport.
 ///
@@ -107,13 +105,21 @@ impl PlatformBackend {
     ///
     /// The MMIO declaration is validated before any other side effect: a
     /// malformed declaration rejects the node without allocating an id or
-    /// mapping an IRQ. `virtio,mmio` nodes are registered from their
-    /// description alone — with an MMIO range they receive a `Mmio` location,
-    /// without one a `FirmwareNode` location. No register is accessed here;
-    /// the function driver identifies the device during probe. IRQ, DMA and
-    /// registration failures return the error so the caller can keep the first
-    /// one while continuing to the remaining nodes. The firmware node already
-    /// carried by `dev` is stored as-is; this path never searches nodes again.
+    /// mapping an IRQ. A `virtio,mmio` node with an MMIO range yields a pair
+    /// of descriptors — a parentless `Mmio`-located transport descriptor
+    /// carrying the resources, and a resource-less `FirmwareNode`-located
+    /// function child parented to it (all-or-nothing, see below); without an
+    /// MMIO range it yields a single `FirmwareNode` descriptor. No register
+    /// is accessed here; the transport driver identifies the device during
+    /// probe. IRQ, DMA and registration failures return the error so the
+    /// caller can keep the first one while continuing to the remaining nodes.
+    /// The firmware node already carried by `dev` is stored as-is; this path
+    /// never searches nodes again.
+    #[expect(
+        clippy::too_many_lines,
+        reason = "single discovery transaction validates, maps IRQ/DMA, and registers \
+                  transport/function descriptors as an all-or-nothing pair"
+    )]
     fn register_firmware_device(
         &mut self,
         context: &mut EnumerationContext,
@@ -166,6 +172,65 @@ impl PlatformBackend {
         }
 
         let dma = firmware_dma_view(dev);
+        if dev.firmware_id == VIRTIO_MMIO_COMPATIBLE
+            && let Some(mmio) = mmio
+        {
+            // Allocate the function descriptor's location id before any
+            // publication: an allocator failure then leaves no side effect to
+            // undo, so the transport/function pair registers all-or-nothing.
+            let function_location = DeviceLocation::FirmwareNode {
+                id: self.id_alloc.alloc()?,
+            };
+            let transport_spec = kdevice::DeviceDescSpec {
+                bus_id,
+                parent: None,
+                location: DeviceLocation::Mmio {
+                    base: mmio.base,
+                    size: mmio.size,
+                },
+                origin: discovery_origin(dev.source),
+                identity: DeviceIdentity::Platform(PlatformIdentity {
+                    alias: Some("virtio-mmio-transport"),
+                    firmware_id: Some(dev.firmware_id),
+                }),
+                transport: None,
+                resources,
+                dma,
+                intx: None,
+                firmware_node: Some(dev.node),
+            };
+            let transport = context.register_device(transport_spec)?;
+            let Some(transport_device) =
+                kdevice::find_device_desc(transport).map(|desc| desc.device_id())
+            else {
+                // Unreachable in practice: descriptor registration publishes
+                // the descriptor before returning its id. Roll back anyway so
+                // no error path can leave a half pair behind.
+                let _ = kdevice::unregister_device_desc(transport);
+                return Err(driver_base::DriverError::BadState);
+            };
+            let function_spec = kdevice::DeviceDescSpec {
+                bus_id,
+                parent: Some(transport_device),
+                location: function_location,
+                origin: discovery_origin(dev.source),
+                identity: DeviceIdentity::Platform(PlatformIdentity {
+                    alias: Some("virtio-mmio-function"),
+                    firmware_id: Some(dev.firmware_id),
+                }),
+                transport: None,
+                resources: smallvec![],
+                dma: None,
+                intx: None,
+                firmware_node: Some(dev.node),
+            };
+            if let Err(error) = context.register_device(function_spec) {
+                let _ = kdevice::unregister_device_desc(transport);
+                return Err(error);
+            }
+            return Ok(());
+        }
+
         let spec = kdevice::DeviceDescSpec {
             bus_id,
             parent: None,

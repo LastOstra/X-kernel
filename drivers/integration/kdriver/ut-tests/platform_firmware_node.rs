@@ -401,38 +401,62 @@ fn real_dt_virtio_mmio_is_registered_as_a_description_only() {
     backend
         .register_firmware_device(&mut context, bus_id, &device)
         .unwrap();
-    assert_eq!(context.registered_count(), 1);
+    assert_eq!(context.registered_count(), 2);
 
     let descs = kdevice::device_descs_snapshot();
-    assert_eq!(descs.len(), 1);
-    let desc = &descs[0];
+    assert_eq!(descs.len(), 2);
+    let transport = descs.iter().find(|desc| desc.parent().is_none()).unwrap();
     assert_eq!(
-        desc.location(),
+        transport.location(),
         DeviceLocation::Mmio {
             base: 0x1000,
             size: 0x200,
         }
     );
     assert_eq!(
-        desc.identity(),
+        transport.identity(),
         DeviceIdentity::Platform(PlatformIdentity {
-            alias: None,
+            alias: Some("virtio-mmio-transport"),
             firmware_id: Some(VIRTIO_MMIO_COMPATIBLE),
         })
     );
     // Discovery describes the node; it does not read the device header. The
     // descriptor-level firmware-node accessor is device-core-internal; the
     // node association is covered by the probe-path test above.
-    assert_eq!(desc.transport(), None);
-    assert_eq!(desc.resources().len(), 1);
+    assert_eq!(transport.transport(), None);
+    assert_eq!(transport.resources().len(), 1);
+    // F3 nail: the function child descriptor is pinned by identity. Its
+    // parent link is what activate_virtio_mmio consumes (parent_supplier +
+    // capability), so a dropped parent or leaked resource is a behavioural
+    // regression and must fail here, not silently pass on the count alone.
+    let function = descs
+        .iter()
+        .find(|desc| desc.parent().is_some())
+        .expect("the transport descriptor must gain a function child");
+    assert_eq!(function.parent(), Some(transport.device_id()));
+    assert_eq!(
+        function.identity(),
+        DeviceIdentity::Platform(PlatformIdentity {
+            alias: Some("virtio-mmio-function"),
+            firmware_id: Some(VIRTIO_MMIO_COMPATIBLE),
+        })
+    );
+    assert!(
+        function.resources().is_empty(),
+        "the function descriptor never carries transport resources"
+    );
+    assert!(matches!(
+        function.location(),
+        DeviceLocation::FirmwareNode { .. }
+    ));
 
     // No driver in this test claims the descriptor, so probing it binds
     // nothing — the description alone is the discovery result. The stable
     // object registered with the descriptor remains, unbound (`Discovered`).
     assert_eq!(context.probe_pending(), 0);
-    assert_eq!(context.unclaimed_count(), 1);
+    assert_eq!(context.unclaimed_count(), 2);
     let records = kdevice::device_records_snapshot();
-    assert_eq!(records.len(), 1);
+    assert_eq!(records.len(), 2);
     assert_eq!(records[0].state, kdevice::DeviceState::Discovered);
     assert_eq!(records[0].driver_id, None);
 }

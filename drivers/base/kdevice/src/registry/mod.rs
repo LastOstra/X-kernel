@@ -455,7 +455,7 @@ impl DeviceRegistry {
     /// a record reads each object's slot and relations spinlocks, and holding
     /// the registry spinlock across those reads would invert the documented
     /// lock order.
-    pub(crate) fn device_objects_snapshot(&self) -> Vec<Arc<DeviceObject>> {
+    pub(crate) fn live_device_objects(&self) -> Vec<Arc<DeviceObject>> {
         self.devices.values().cloned().collect()
     }
 
@@ -487,6 +487,11 @@ pub(crate) fn device_registry() -> SpinNoPreemptGuard<'static, DeviceRegistry> {
 /// Register a bus type object with a custom matcher in the global registry.
 pub fn register_bus_type(bus_type: Arc<BusTypeObject>) {
     device_registry().register_bus_type(bus_type);
+}
+
+/// Snapshot all live device objects.
+pub(crate) fn live_device_objects() -> Vec<Arc<DeviceObject>> {
+    device_registry().live_device_objects()
 }
 
 /// Find a device object by ID.
@@ -529,7 +534,7 @@ pub fn device_descs_snapshot() -> Vec<DeviceDesc> {
 /// The object set is collected under the registry lock, then each record is
 /// built outside it. The result is a grouped, non-atomic view.
 pub fn device_records_snapshot() -> Vec<DeviceRecord> {
-    let devices = device_registry().device_objects_snapshot();
+    let devices = device_registry().live_device_objects();
     devices
         .iter()
         .map(|device| device.record_snapshot())

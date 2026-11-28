@@ -1073,3 +1073,17 @@ they are exhausted rather than silently dropping a dependency. Removal takes
 matching slots under the ledger lock but drops the nodes after releasing it.
 Lock order is descriptor binding → ledger; the ledger never takes registry,
 descriptor, or deferred locks while held.
+
+## Transport/function dependency split (M2-S2)
+
+`virtio,mmio` discovery registers a parentless transport descriptor and a child
+function descriptor. The transport descriptor owns MMIO/IRQ/DMA resources; the
+function descriptor is resource-free. The transport driver is a built-in
+platform driver, registered before enumeration, so a function never probes
+without its transport supplier present.
+
+Function probes declare the parent through `ProbeContext::add_dependency` and
+obtain the transport capability only after `DependencyResult::Ready`. The
+capability table is keyed by exact binding generation; stale generations are
+rejected. Transport removal follows the M2-S1 `SUPPLIER_UNBIND` restart loop and
+deletes the capability entry only after the function consumer is silent.

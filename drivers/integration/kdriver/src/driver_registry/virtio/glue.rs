@@ -64,6 +64,7 @@ cfg_if! {
         pub(super) struct VirtIoSocket;
 
         impl VirtIoSocket {
+            #[cfg(not(unittest))]
             pub(super) fn try_new<T: virtio::Transport + 'static>(
                 transport: T,
                 _irq: Option<driver_os_api::IrqResource>,
@@ -77,9 +78,9 @@ cfg_if! {
             /// Constructs a socket through the test counting HAL.
             ///
             /// Everything else, including the production HAL, the RX buffer
-            /// size and the provider/bounce-pool paths, is identical to
-            /// [`Self::try_new`]. Only the synthetic MMIO fixture dispatches
-            /// here, so the caller attributes these counts to that scenario.
+            /// size and the provider/bounce-pool paths, is identical to the
+            /// production constructor. Unit-test dispatch always routes VSOCK
+            /// here so the fixture scenarios can attribute these counts.
             #[cfg(unittest)]
             #[expect(
                 clippy::allow_attributes,

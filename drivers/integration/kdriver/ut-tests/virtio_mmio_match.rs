@@ -2,19 +2,23 @@
 // Copyright 2025 KylinSoft Co., Ltd. <https://www.kylinos.cn/>
 // See LICENSES for license details.
 
-//! Matching and raw-ID classification for VirtIO MMIO drivers.
+//! Matching for the split VirtIO MMIO roles.
 //!
-//! Platform descriptors carry only the `virtio,mmio` firmware identity; the
-//! concrete device is decided from a read-only header read during probe.
+//! Platform descriptors carry only the `virtio,mmio` firmware identity. The
+//! role is decided by the matcher: the transport owner claims parentless
+//! descriptors, function drivers only claim children of a transport. The
+//! concrete device type is decided from the transport capability during probe.
+
+use alloc::vec::Vec;
 
 use driver_base::DeviceKind;
 use kdevice::{
     BusTypeId, DeviceDesc, DeviceDescSpec, DeviceIdentity, DeviceLocation, DiscoveryOrigin,
     MatchResult, PciIdentity, PlatformIdentity, ResourceSet, TransportInfo, device_desc_add,
 };
-use unittest::{assert_eq, def_test};
+use unittest::{assert, assert_eq, def_test};
 
-use super::{MmioMatch, classify_mmio_device, make_virtio_driver};
+use super::make_virtio_driver;
 use crate::driver_registry::virtio::ids::{VIRTIO_MMIO_COMPATIBLE, virtio_type};
 
 fn mmio_desc(bus_id: kdevice::BusId) -> DeviceDesc {
@@ -68,40 +72,61 @@ fn pci_desc(bus_id: kdevice::BusId, device_type: u32) -> DeviceDesc {
     .unwrap()
 }
 
-#[def_test]
-fn raw_ids_classify_before_any_transport_is_built() {
-    assert_eq!(classify_mmio_device(0, virtio_type::BLOCK), MmioMatch::EmptySlot);
-    assert_eq!(classify_mmio_device(virtio_type::BLOCK, virtio_type::BLOCK), MmioMatch::Match);
-    assert_eq!(
-        classify_mmio_device(virtio_type::NET, virtio_type::BLOCK),
-        MmioMatch::Mismatch {
-            found: virtio_type::NET
-        }
-    );
-    assert_eq!(
-        classify_mmio_device(0xffff_ffff, virtio_type::BLOCK),
-        MmioMatch::Mismatch { found: 0xffff_ffff }
-    );
-}
-
 #[def_test(serial)]
-fn platform_driver_matches_a_transportless_mmio_descriptor() {
-    let _guard = super::virtio_mmio_support::MMIO_FIXTURE_LOCK.lock();
-    let (_bus_type, bus) = kdevice::reset_and_setup_platform_bus_for_tests("virtio-mmio-match-bus");
-    let desc = mmio_desc(bus.id());
-    assert_eq!(desc.transport(), None);
+fn function_driver_never_matches_transport_desc() {
+    // B35: the parent guard is the F1 regression nail. A function driver must
+    // never claim the parentless transport descriptor, even when the transport
+    // probe failed and the descriptor is still probeable; only the transport
+    // owner matches it. The transport owner likewise never matches a child.
+    let (_bus_type, bus) = kdevice::reset_and_setup_platform_bus_for_tests("virtio-mmio-role-bus");
+    let transport = mmio_desc(bus.id());
+    let function = device_desc_add(DeviceDescSpec {
+        bus_id: bus.id(),
+        parent: Some(transport.device_id()),
+        location: DeviceLocation::FirmwareNode { id: 0x9301 },
+        origin: DiscoveryOrigin::DeviceTree,
+        identity: DeviceIdentity::Platform(PlatformIdentity {
+            alias: Some("virtio-mmio-function"),
+            firmware_id: Some(VIRTIO_MMIO_COMPATIBLE),
+        }),
+        transport: None,
+        resources: ResourceSet::new(),
+        dma: None,
+        intx: None,
+        firmware_node: None,
+    })
+    .unwrap();
 
-    let driver = make_virtio_driver(
+    let function_driver = make_virtio_driver(
         "virtio-blk-mmio",
         DeviceKind::Block,
         virtio_type::BLOCK,
         BusTypeId::PLATFORM,
     );
-    assert_eq!(driver.matcher().matches(&desc), MatchResult::Match);
-    let spec = driver
+    let transport_driver = crate::driver_registry::virtio::virtio_mmio_transport_descriptor();
+
+    assert_eq!(
+        function_driver.matcher().matches(&transport),
+        MatchResult::NoMatch,
+        "function drivers must not match the parentless transport descriptor"
+    );
+    assert_eq!(
+        function_driver.matcher().matches(&function),
+        MatchResult::Match
+    );
+    assert_eq!(
+        transport_driver.matcher().matches(&transport),
+        MatchResult::Match
+    );
+    assert_eq!(
+        transport_driver.matcher().matches(&function),
+        MatchResult::NoMatch,
+        "the transport owner must not match a child descriptor"
+    );
+    let spec = function_driver
         .matcher()
         .firmware_spec()
-        .expect("MMIO driver must expose a firmware spec");
+        .expect("MMIO function driver must expose a firmware spec");
     assert_eq!(spec.dt_compatibles, &[VIRTIO_MMIO_COMPATIBLE]);
     assert!(spec.acpi_ids.is_empty());
 }
@@ -129,24 +154,26 @@ pub(super) fn run_wrong_candidate_scenario() -> unittest::TestResult {
     const FIRST_MMIO_BASE: usize = 0x5b00_0000;
     const FIRST_MMIO_SIZE: usize = 0x200;
 
-    /// Removes the published test device and clears the fixture table even if
-    /// an assertion fails. Created right after the fixture is installed, so it
-    /// also covers a failure before any device is published.
+    /// Removes the published devices and clears the fixture table even if an
+    /// assertion fails. Created right after the fixture is installed, so it
+    /// also covers a failure before any device is published. Tracked ids are
+    /// removed in reverse order so a function consumer is torn down before
+    /// its transport supplier.
     struct Cleanup {
-        device: Option<kdevice::DeviceId>,
+        devices: Vec<kdevice::DeviceId>,
     }
 
     impl Cleanup {
         fn new() -> Self {
-            Self { device: None }
+            Self { devices: Vec::new() }
         }
 
         fn track(&mut self, id: kdevice::DeviceId) {
-            self.device = Some(id);
+            self.devices.push(id);
         }
 
         fn remove(&mut self) {
-            if let Some(id) = self.device.take() {
+            while let Some(id) = self.devices.pop() {
                 if let Err(error) = remove_device_managed(id) {
                     log::warn!("failed to remove MMIO chain test device {id:?}: {error:?}");
                 }
@@ -169,6 +196,11 @@ pub(super) fn run_wrong_candidate_scenario() -> unittest::TestResult {
     let (_bus_type, bus) = kdevice::reset_and_setup_platform_bus_for_tests("virtio-mmio-chain-bus");
     kclass::reinstall_event_bridge_for_tests();
 
+    // The transport owner binds the parentless descriptor and publishes the
+    // capability that every function candidate reads.
+    let _transport_owner = register_driver_object(
+        crate::driver_registry::virtio::virtio_mmio_transport_descriptor(),
+    );
     // Register the candidate that must be rejected before the one that owns
     // the device, so the round really probes a wrong candidate first.
     let wrong = register_driver_object(make_virtio_driver(
@@ -190,14 +222,14 @@ pub(super) fn run_wrong_candidate_scenario() -> unittest::TestResult {
         virtio::DeviceType::Socket,
     );
     // The fixture is installed: create the cleanup guard before anything else
-    // can fail, and attach the published device once it exists.
+    // can fail, and attach the published devices once they exist.
     let mut cleanup = Cleanup::new();
     let mut resources = ResourceSet::new();
     resources.push(kdevice::ResourceDesc::Mmio(kdevice::MmioRegion::new(
         FIRST_MMIO_BASE,
         FIRST_MMIO_SIZE,
     )));
-    let desc = device_desc_add(DeviceDescSpec {
+    let transport = device_desc_add(DeviceDescSpec {
         bus_id: bus.id(),
         parent: None,
         location: DeviceLocation::Mmio {
@@ -206,11 +238,27 @@ pub(super) fn run_wrong_candidate_scenario() -> unittest::TestResult {
         },
         origin: DiscoveryOrigin::DeviceTree,
         identity: DeviceIdentity::Platform(PlatformIdentity {
-            alias: None,
+            alias: Some("virtio-mmio-transport"),
             firmware_id: Some(VIRTIO_MMIO_COMPATIBLE),
         }),
         transport: None,
         resources,
+        dma: None,
+        intx: None,
+        firmware_node: None,
+    })
+    .unwrap();
+    let function = device_desc_add(DeviceDescSpec {
+        bus_id: bus.id(),
+        parent: Some(transport.device_id()),
+        location: DeviceLocation::FirmwareNode { id: 0x9302 },
+        origin: DiscoveryOrigin::DeviceTree,
+        identity: DeviceIdentity::Platform(PlatformIdentity {
+            alias: Some("virtio-mmio-function"),
+            firmware_id: Some(VIRTIO_MMIO_COMPATIBLE),
+        }),
+        transport: None,
+        resources: ResourceSet::new(),
         dma: None,
         intx: None,
         firmware_node: None,
@@ -224,14 +272,19 @@ pub(super) fn run_wrong_candidate_scenario() -> unittest::TestResult {
     let hwrng_before = kclass::hwrng_devices().len();
     let dma_before = super::virtio_mmio_support::DmaSnapshot::capture();
 
-    let outcome = probe_device_desc(desc.id()).unwrap();
+    // The transport binds first: it owns the range claim, the identification,
+    // and the capability. Registers are touched exactly once here.
+    assert_eq!(
+        probe_device_desc(transport.id()).unwrap(),
+        ProbeOutcome::Activated
+    );
+
+    // The wrong candidate checks the capability type without any register
+    // access; only the matching candidate dispatches the device.
+    let outcome = probe_device_desc(function.id()).unwrap();
     let hwrng_after = kclass::hwrng_devices();
-    // Hand the published device to the guard before the first assertion.
-    let records = kdevice::device_records_snapshot();
-    let device_id = records
-        .first()
-        .map(|record| record.id)
-        .expect("the matching candidate must publish the probed device");
+    let device_id = function.device_id();
+    cleanup.track(transport.device_id());
     cleanup.track(device_id);
 
     assert_eq!(outcome, ProbeOutcome::Activated);
@@ -275,8 +328,9 @@ pub(super) fn run_wrong_candidate_scenario() -> unittest::TestResult {
         "only queue rings and the one-time bounce backing may be live: {probe_dma:?}"
     );
 
-    // Both candidates were really probed once, in registration order, and only
-    // the matching one opened a transport.
+    // Both function candidates were really probed once, in registration
+    // order, and the transport was identified and opened exactly once: the
+    // wrong candidate never reaches the registers through the lease.
     assert_eq!(
         wrong.probe_stats(),
         ProbeStats {
@@ -295,18 +349,12 @@ pub(super) fn run_wrong_candidate_scenario() -> unittest::TestResult {
     );
     assert_eq!(handle.opens(), 1);
     let events = handle.events();
-    assert_eq!(
-        events.as_slice(),
-        &[Event::Identify, Event::Identify, Event::Open]
-    );
+    assert_eq!(events.as_slice(), &[Event::Identify, Event::Open]);
     // The header starts with non-zero status bits and no access may clear
-    // them: identification is read-only, and only the matching candidate
-    // constructs a transport.
+    // them: identification is read-only, and only the binding transport
+    // owner constructs the device-resetting wrapper.
     let status_after_identify = handle.status_after_identify();
-    assert_eq!(
-        status_after_identify.as_slice(),
-        &[INITIAL_STATUS, INITIAL_STATUS]
-    );
+    assert_eq!(status_after_identify.as_slice(), &[INITIAL_STATUS]);
     let status_at_open = handle.status_at_open();
     assert_eq!(status_at_open.as_slice(), &[INITIAL_STATUS]);
     assert_eq!(handle.status(), INITIAL_STATUS);
@@ -318,31 +366,42 @@ pub(super) fn run_wrong_candidate_scenario() -> unittest::TestResult {
     assert!(wrong.bound_devices_snapshot().is_empty());
     assert_eq!(right.bound_devices_snapshot().len(), 1);
 
-    assert_eq!(records.len(), 1);
+    let records = kdevice::device_records_snapshot();
+    assert_eq!(records.len(), 2, "transport and function are separate devices");
     let published = vsock_after
         .iter()
         .find(|device| device.parent().id() == device_id)
-        .expect("the matching candidate must publish the probed device");
+        .expect("the matching candidate must publish on the function device");
     assert_eq!(published.driver_name(), "virtio-vsock-mmio-chain");
 
-    // Release the test's own snapshots first, then remove the device and its
-    // class entry explicitly. The registry reset cleared kclass's one-shot
-    // `Removed` subscription, so `Cleanup` withdraws the class entry itself.
+    // Release the test's own snapshots first, then remove the devices (child
+    // first) and their class entries explicitly. The registry reset cleared
+    // kclass's one-shot `Removed` subscription, so `Cleanup` withdraws the
+    // class entries itself.
     drop(vsock_after);
     drop(hwrng_after);
     drop(records);
     cleanup.remove();
     assert_eq!(kclass::vsock_devices().len(), vsock_before);
     assert_eq!(kclass::hwrng_devices().len(), hwrng_before);
-    // Unbind keeps the stable device object and requeues its descriptor.
+    // Unbind keeps both stable device objects and requeues their descriptors.
     let records_after_unbind = kdevice::device_records_snapshot();
-    assert_eq!(records_after_unbind.len(), 1);
-    assert_eq!(records_after_unbind[0].id, device_id);
-    assert_eq!(
-        records_after_unbind[0].state,
-        kdevice::DeviceState::Discovered
-    );
-    assert!(records_after_unbind[0].driver_name.is_none());
+    assert_eq!(records_after_unbind.len(), 2);
+    let transport_device = transport.device_id();
+    for record in records_after_unbind
+        .iter()
+        .filter(|record| record.id == device_id || record.id == transport_device)
+    {
+        assert_eq!(
+            record.state,
+            kdevice::DeviceState::Discovered,
+            "unbind returns the stable object to the unbound state"
+        );
+        assert!(
+            record.driver_name.is_none(),
+            "unbind clears the binding metadata"
+        );
+    }
     assert!(kdevice::find_device(device_id).is_some());
     assert!(right.bound_devices_snapshot().is_empty());
 
@@ -391,8 +450,9 @@ pub(super) fn run_wrong_candidate_scenario() -> unittest::TestResult {
         Some(&virtio::DeviceStatus::empty())
     );
 
-    // Dropping the class runtime released the transport and its range claim,
-    // even though the descriptor and candidate drivers are still registered.
+    // Dropping the lease and the class runtime released the transport and its
+    // range claim, even though both descriptors and the candidate drivers are
+    // still registered.
     let reacquired = crate::resource::claim_mmio_region(
         kdevice::MmioRegion::new(FIRST_MMIO_BASE, FIRST_MMIO_SIZE),
         "chain-test-reacquired",
@@ -429,4 +489,243 @@ fn pci_driver_still_matches_by_transport_type_only() {
         MatchResult::NoMatch
     );
     assert!(driver.matcher().firmware_spec().is_none());
+}
+
+#[cfg(feature = "virtio-socket")]
+#[def_test(serial)]
+fn transport_supplier_activates_function_and_exit_orders() -> unittest::TestResult {
+    use kdevice::{ProbeOutcome, probe_device_desc, register_driver_object, remove_device_managed};
+    const BASE: usize = 0x5b30_0000;
+    const SIZE: usize = 0x200;
+    let _guard = super::virtio_mmio_support::MMIO_FIXTURE_LOCK.lock();
+    crate::driver_registry::virtio::reset_capabilities_for_tests();
+    let (_bus_type, bus) = kdevice::reset_and_setup_platform_bus_for_tests("virtio-mmio-split-bus");
+    let _fixture = super::virtio_mmio_support::install(BASE, virtio_type::VSOCK, virtio::DeviceType::Socket);
+    let _transport_driver = register_driver_object(crate::driver_registry::virtio::virtio_mmio_transport_descriptor());
+    let _function_driver = register_driver_object(make_virtio_driver("virtio-vsock-mmio-split", DeviceKind::Vsock, virtio_type::VSOCK, BusTypeId::PLATFORM));
+    let mut resources = ResourceSet::new();
+    resources.push(kdevice::ResourceDesc::Mmio(kdevice::MmioRegion::new(BASE, SIZE)));
+    let transport = device_desc_add(DeviceDescSpec {
+        bus_id: bus.id(), parent: None, location: DeviceLocation::Mmio { base: BASE, size: SIZE },
+        origin: DiscoveryOrigin::DeviceTree,
+        identity: DeviceIdentity::Platform(PlatformIdentity { alias: Some("virtio-mmio-transport"), firmware_id: Some(VIRTIO_MMIO_COMPATIBLE) }),
+        transport: None, resources, dma: None, intx: None, firmware_node: None,
+    }).unwrap();
+    let transport_device = kdevice::find_device_desc(transport.id()).unwrap().device_id();
+    assert_eq!(probe_device_desc(transport.id()).unwrap(), ProbeOutcome::Activated);
+    let function = device_desc_add(DeviceDescSpec {
+        bus_id: bus.id(), parent: Some(transport_device), location: DeviceLocation::FirmwareNode { id: 0x9101 },
+        origin: DiscoveryOrigin::DeviceTree,
+        identity: DeviceIdentity::Platform(PlatformIdentity { alias: Some("virtio-mmio-function"), firmware_id: Some(VIRTIO_MMIO_COMPATIBLE) }),
+        transport: None, resources: ResourceSet::new(), dma: None, intx: None, firmware_node: None,
+    }).unwrap();
+    let function_device = function.device_id();
+    assert_eq!(probe_device_desc(function.id()).unwrap(), ProbeOutcome::Activated);
+    assert_eq!(kdevice::dependency_edge_count_for_tests(function_device, transport_device), 1);
+    let events = alloc::sync::Arc::new(ksync::Mutex::new(alloc::vec::Vec::new()));
+    let event_sink = events.clone();
+    kdevice::subscribe_device_removed(alloc::sync::Arc::new(move |id| {
+        event_sink.lock().push(id);
+    }));
+    remove_device_managed(transport_device).unwrap();
+    assert_ne!(kdevice::find_device(function_device).unwrap().state(), kdevice::DeviceState::Active);
+    assert_eq!(kdevice::dependency_edge_count_for_tests(function_device, transport_device), 0);
+    let events = events.lock();
+    let function_pos = events.iter().position(|id| *id == function_device);
+    let transport_pos = events.iter().position(|id| *id == transport_device);
+    assert!(function_pos.is_some() && transport_pos.is_some());
+    assert!(function_pos < transport_pos, "function Removed must precede transport Removed");
+    drop(events);
+    kclass::remove_class_device_for_tests(function_device);
+    crate::driver_registry::virtio::reset_capabilities_for_tests();
+    unittest::TestResult::Ok
+}
+
+#[cfg(feature = "virtio-socket")]
+#[def_test(serial)]
+fn function_defers_until_transport_binds() -> unittest::TestResult {
+    use kdevice::{ProbeOutcome, probe_device_desc, register_driver_object};
+    const BASE: usize = 0x5b40_0000;
+    const SIZE: usize = 0x200;
+    let _guard = super::virtio_mmio_support::MMIO_FIXTURE_LOCK.lock();
+    crate::driver_registry::virtio::reset_capabilities_for_tests();
+    let (_bt, bus) = kdevice::reset_and_setup_platform_bus_for_tests("virtio-mmio-wait-bus");
+    let _fixture = super::virtio_mmio_support::install(BASE, virtio_type::VSOCK, virtio::DeviceType::Socket);
+    let _td = register_driver_object(crate::driver_registry::virtio::virtio_mmio_transport_descriptor());
+    let _fd = register_driver_object(make_virtio_driver("virtio-vsock-mmio-wait", DeviceKind::Vsock, virtio_type::VSOCK, BusTypeId::PLATFORM));
+    let mut res = ResourceSet::new();
+    res.push(kdevice::ResourceDesc::Mmio(kdevice::MmioRegion::new(BASE, SIZE)));
+    let t = device_desc_add(DeviceDescSpec { bus_id: bus.id(), parent: None, location: DeviceLocation::Mmio { base: BASE, size: SIZE }, origin: DiscoveryOrigin::DeviceTree, identity: DeviceIdentity::Platform(PlatformIdentity { alias: Some("virtio-mmio-transport"), firmware_id: Some(VIRTIO_MMIO_COMPATIBLE) }), transport: None, resources: res, dma: None, intx: None, firmware_node: None }).unwrap();
+    let tid = kdevice::find_device_desc(t.id()).unwrap().device_id();
+    let f = device_desc_add(DeviceDescSpec { bus_id: bus.id(), parent: Some(tid), location: DeviceLocation::FirmwareNode { id: 0x9201 }, origin: DiscoveryOrigin::DeviceTree, identity: DeviceIdentity::Platform(PlatformIdentity { alias: Some("virtio-mmio-function"), firmware_id: Some(VIRTIO_MMIO_COMPATIBLE) }), transport: None, resources: ResourceSet::new(), dma: None, intx: None, firmware_node: None }).unwrap();
+    assert_eq!(probe_device_desc(f.id()).unwrap(), ProbeOutcome::Deferred);
+    assert_eq!(probe_device_desc(t.id()).unwrap(), ProbeOutcome::Activated);
+    assert!(matches!(
+        probe_device_desc(f.id()).unwrap(),
+        ProbeOutcome::Activated | ProbeOutcome::Skipped
+    ));
+    kclass::remove_class_device_for_tests(f.device_id());
+    crate::driver_registry::virtio::reset_capabilities_for_tests();
+    super::virtio_mmio_support::clear();
+    unittest::TestResult::Ok
+}
+
+#[def_test(serial)]
+fn bound_transport_owner_keeps_sleep_prepare_usable() -> unittest::TestResult {
+    // O1 regression nail: a bound virtio-mmio transport owner holds only the
+    // mapping and range claim, so it must not veto system sleep. Before the
+    // fix `supports_suspend` was false and `PowerDevices::prepare` returned
+    // `Unsupported` whenever any transport was Active.
+    const BASE: usize = 0x5b50_0000;
+    const SIZE: usize = 0x200;
+    let _guard = super::virtio_mmio_support::MMIO_FIXTURE_LOCK.lock();
+    crate::driver_registry::virtio::reset_capabilities_for_tests();
+    let (_bus_type, bus) = kdevice::reset_and_setup_platform_bus_for_tests("virtio-mmio-pm-bus");
+    let _fixture = super::virtio_mmio_support::install(
+        BASE,
+        virtio_type::VSOCK,
+        virtio::DeviceType::Socket,
+    );
+    let _transport_driver = kdevice::register_driver_object(
+        crate::driver_registry::virtio::virtio_mmio_transport_descriptor(),
+    );
+    let mut resources = kdevice::ResourceSet::new();
+    resources.push(kdevice::ResourceDesc::Mmio(kdevice::MmioRegion::new(
+        BASE, SIZE,
+    )));
+    let transport = device_desc_add(DeviceDescSpec {
+        bus_id: bus.id(),
+        parent: None,
+        location: DeviceLocation::Mmio { base: BASE, size: SIZE },
+        origin: DiscoveryOrigin::DeviceTree,
+        identity: DeviceIdentity::Platform(PlatformIdentity {
+            alias: Some("virtio-mmio-transport"),
+            firmware_id: Some(VIRTIO_MMIO_COMPATIBLE),
+        }),
+        transport: None,
+        resources,
+        dma: None,
+        intx: None,
+        firmware_node: None,
+    })
+    .unwrap();
+    assert_eq!(
+        kdevice::probe_device_desc(transport.id()).unwrap(),
+        kdevice::ProbeOutcome::Activated
+    );
+
+    // The transport is the only bound participant; prepare must accept it.
+    let power = crate::power::PowerDevices::prepare();
+    assert!(
+        power.is_ok(),
+        "a bound transport owner must not veto system sleep"
+    );
+    drop(power);
+
+    kdevice::remove_device_managed(transport.device_id()).unwrap();
+    crate::driver_registry::virtio::reset_capabilities_for_tests();
+    super::virtio_mmio_support::clear();
+    unittest::TestResult::Ok
+}
+
+#[def_test(serial)]
+fn transport_capability_carries_firmware_dma_view() -> unittest::TestResult {
+    // Producer-side half of the round-2 High finding: the split moved the DMA
+    // view to the transport descriptor, and the RNG dispatch once kept
+    // reading it from the function's own (resource-less) descriptor, so
+    // virtio-rng on the MMIO chain could never activate. The capability must
+    // carry the transport descriptor's firmware DMA view (design §3).
+    // The consumer side is pinned by the rng_dma_view unit tests below plus
+    // the denied dead_code lint (bypassing the helper fails the build);
+    // end-to-end activation needs a real IRQ and is nailed by the aarch64
+    // MMIO runtime evidence (virtio-rng listed as an entropy source).
+    const BASE: usize = 0x5b60_0000;
+    const SIZE: usize = 0x200;
+    let _guard = super::virtio_mmio_support::MMIO_FIXTURE_LOCK.lock();
+    crate::driver_registry::virtio::reset_capabilities_for_tests();
+    let (_bus_type, bus) = kdevice::reset_and_setup_platform_bus_for_tests("virtio-mmio-dma-bus");
+    let _fixture = super::virtio_mmio_support::install(
+        BASE,
+        virtio_type::RNG,
+        virtio::DeviceType::EntropySource,
+    );
+    let _transport_driver = kdevice::register_driver_object(
+        crate::driver_registry::virtio::virtio_mmio_transport_descriptor(),
+    );
+    let mut resources = ResourceSet::new();
+    resources.push(kdevice::ResourceDesc::Mmio(kdevice::MmioRegion::new(
+        BASE, SIZE,
+    )));
+    let dma = driver_os_api::DmaInfo::new(0xffff_ffff, driver_os_api::DmaWindow::IDENTITY, true)
+        .expect("identity DMA window");
+    let transport = device_desc_add(DeviceDescSpec {
+        bus_id: bus.id(),
+        parent: None,
+        location: DeviceLocation::Mmio { base: BASE, size: SIZE },
+        origin: DiscoveryOrigin::DeviceTree,
+        identity: DeviceIdentity::Platform(PlatformIdentity {
+            alias: Some("virtio-mmio-transport"),
+            firmware_id: Some(VIRTIO_MMIO_COMPATIBLE),
+        }),
+        transport: None,
+        resources,
+        dma: Some(dma),
+        intx: None,
+        firmware_node: None,
+    })
+    .unwrap();
+
+    assert_eq!(
+        kdevice::probe_device_desc(transport.id()).unwrap(),
+        kdevice::ProbeOutcome::Activated
+    );
+    let supplier = kdevice::lookup_supplier_ref(transport.device_id())
+        .expect("bound transport yields a supplier handle");
+    let capability = super::capability_for_supplier(&supplier)
+        .expect("bound transport publishes its capability");
+    assert_eq!(
+        capability.dma_view(),
+        Some(dma),
+        "the capability must carry the transport descriptor's firmware DMA view"
+    );
+    assert_eq!(capability.device_type(), virtio_type::RNG);
+
+    drop(capability);
+    drop(supplier);
+    kdevice::remove_device_managed(transport.device_id()).unwrap();
+    crate::driver_registry::virtio::reset_capabilities_for_tests();
+    super::virtio_mmio_support::clear();
+    unittest::TestResult::Ok
+}
+
+#[cfg(feature = "virtio-rng")]
+#[def_test]
+fn rng_dma_view_selects_by_location_and_view() {
+    use driver_base::DriverError;
+    use kdevice::DeviceLocation;
+
+    let dma = driver_os_api::DmaInfo::new(0xffff_ffff, driver_os_api::DmaWindow::IDENTITY, true)
+        .expect("identity DMA window");
+    let mmio = DeviceLocation::FirmwareNode { id: 1 };
+    // MMIO function with the transport capability's view: use it.
+    assert_eq!(
+        super::rng_dma_view(&mmio, Some(dma)).unwrap(),
+        Some(dma),
+        "the capability DMA view must reach the RNG constructor"
+    );
+    // MMIO function without a view: refuse instead of silently degrading —
+    // this is the exact arm the round-2 regression fell into.
+    assert!(matches!(
+        super::rng_dma_view(&mmio, None),
+        Err(DriverError::Unsupported)
+    ));
+    // PCI endpoint keeps its own descriptor view and the plain constructor.
+    let pci = DeviceLocation::Pci {
+        segment: 0,
+        bus: 0,
+        device: 1,
+        function: 0,
+    };
+    assert_eq!(super::rng_dma_view(&pci, None).unwrap(), None);
+    assert_eq!(super::rng_dma_view(&pci, Some(dma)).unwrap(), None);
 }

@@ -13,6 +13,8 @@
 //! repeatedly, in both orders, inside one kernel instance. Each scenario must
 //! release its class runtime and range claim before the next one starts.
 
+use alloc::vec::Vec;
+
 use driver_base::{DeviceKind, DriverError};
 use kdevice::{
     BusTypeId, DeviceDescSpec, DeviceIdentity, DeviceLocation, DiscoveryOrigin, MmioRegion,
@@ -27,22 +29,24 @@ use crate::driver_registry::virtio::ids::{VIRTIO_MMIO_COMPATIBLE, virtio_type};
 const CLAIM_BASE: usize = 0x5a00_0000;
 const CLAIM_SIZE: usize = 0x200;
 
-/// Removes the published device and clears the fixture table on every exit.
+/// Removes the published devices and clears the fixture table on every exit.
+/// Tracked ids are removed in reverse order so a function consumer is torn
+/// down before its transport supplier.
 struct Cleanup {
-    device: Option<kdevice::DeviceId>,
+    devices: Vec<kdevice::DeviceId>,
 }
 
 impl Cleanup {
     fn new() -> Self {
-        Self { device: None }
+        Self { devices: Vec::new() }
     }
 
     fn track(&mut self, id: kdevice::DeviceId) {
-        self.device = Some(id);
+        self.devices.push(id);
     }
 
     fn remove(&mut self) {
-        if let Some(id) = self.device.take() {
+        while let Some(id) = self.devices.pop() {
             if let Err(error) = remove_device_managed(id) {
                 log::warn!("failed to remove MMIO claim test device {id:?}: {error:?}");
             }
@@ -115,6 +119,9 @@ fn run_claim_scenario(has_retained_reader: bool) -> unittest::TestResult {
 
     let (_bus_type, bus) = kdevice::reset_and_setup_platform_bus_for_tests("virtio-mmio-claim-bus");
     kclass::reinstall_event_bridge_for_tests();
+    let transport_owner = register_driver_object(
+        crate::driver_registry::virtio::virtio_mmio_transport_descriptor(),
+    );
     let driver = register_driver_object(make_virtio_driver(
         "virtio-vsock-mmio-claim",
         DeviceKind::Vsock,
@@ -128,29 +135,50 @@ fn run_claim_scenario(has_retained_reader: bool) -> unittest::TestResult {
     );
 
     // The guard exists before the first fallible operation so a panic cannot
-    // leave the fixture installed or the published device behind.
+    // leave the fixture installed or the published devices behind.
     let mut cleanup = Cleanup::new();
 
+    // Two descriptors for the same firmware range: a live transport pair
+    // (transport + function) owns the range; a duplicate parentless
+    // descriptor must be refused by the claim contract before the fixture is
+    // consulted, and function drivers never match it (parent guard).
     let first = mmio_desc(bus.id());
+    let function = device_desc_add(DeviceDescSpec {
+        bus_id: bus.id(),
+        parent: Some(first.device_id()),
+        location: DeviceLocation::FirmwareNode { id: 0x9401 },
+        origin: DiscoveryOrigin::DeviceTree,
+        identity: DeviceIdentity::Platform(PlatformIdentity {
+            alias: Some("virtio-mmio-function"),
+            firmware_id: Some(VIRTIO_MMIO_COMPATIBLE),
+        }),
+        transport: None,
+        resources: ResourceSet::new(),
+        dma: None,
+        intx: None,
+        firmware_node: None,
+    })
+    .unwrap();
     let second = mmio_desc(bus.id());
     let vsock_before = kclass::vsock_devices().len();
     let dma_before = virtio_mmio_support::DmaSnapshot::capture();
 
-    let outcome = probe_device_desc(first.id()).unwrap();
-    // The records snapshot feeds the guard before any assertion can fail.
-    // Both descriptors own a stable device object from `device_desc_add`
-    // onwards, so select the probed one by its descriptor's device id.
-    let records = kdevice::device_records_snapshot();
-    let device_id = first.device_id();
-    cleanup.track(device_id);
-    assert!(
-        records.iter().any(|record| record.id == device_id),
-        "the first descriptor must publish a device"
+    assert_eq!(
+        probe_device_desc(first.id()).unwrap(),
+        ProbeOutcome::Activated,
+        "the transport owner binds the range carrier"
     );
+    let outcome = probe_device_desc(function.id()).unwrap();
+    let device_id = function.device_id();
+    cleanup.track(first.device_id());
+    cleanup.track(device_id);
 
     assert_eq!(outcome, ProbeOutcome::Activated);
 
-    // Snapshot the live device's DMA footprint before anything can release it.
+    // The production HAL layer saw exactly the device's DMA traffic: the 128
+    // RX buffers of the real 8192-byte configuration and the two ring blocks
+    // of each of the three queues. Nothing was released while the device owns
+    // them.
     let hal_after_probe = virtio_mmio_support::counts();
     assert_eq!(hal_after_probe.share_calls, 128);
     assert_eq!(hal_after_probe.share_bytes, 128 * 8192);
@@ -179,56 +207,31 @@ fn run_claim_scenario(has_retained_reader: bool) -> unittest::TestResult {
         "only queue rings and the one-time bounce backing may be live: {probe_dma:?}"
     );
 
+    // The owner is alive: a second descriptor for the same firmware range must
+    // be refused before the fixture is consulted, so the device sees no second
+    // identification or open. The function driver never claims the duplicate
+    // transport descriptor; only the transport owner is even tried.
+    assert_eq!(
+        probe_device_desc(second.id()).unwrap(),
+        ProbeOutcome::Unclaimed
+    );
     assert_eq!(
         driver.probe_stats(),
         ProbeStats {
             attempts: 1,
             failures: 0,
             deferred: 0,
-        }
+        },
+        "the duplicate descriptor is refused by the parent guard before probing"
     );
-    assert_eq!(handle.opens(), 1);
-    let events = handle.events();
-    assert_eq!(events.as_slice(), &[Event::Identify, Event::Open]);
-    let status_after_identify = handle.status_after_identify();
-    assert_eq!(status_after_identify.as_slice(), &[INITIAL_STATUS]);
-    let status_at_open = handle.status_at_open();
-    assert_eq!(status_at_open.as_slice(), &[INITIAL_STATUS]);
-    assert_eq!(handle.status(), INITIAL_STATUS);
-    assert_eq!(kclass::vsock_devices().len(), vsock_before + 1);
     assert_eq!(
-        records.len(),
-        2,
-        "each descriptor owns one stable device object"
-    );
-    let first_record = records
-        .iter()
-        .find(|record| record.id == device_id)
-        .expect("the probed descriptor's record exists");
-    assert_eq!(first_record.driver_name, Some("virtio-vsock-mmio-claim"));
-    let second_record = records
-        .iter()
-        .find(|record| record.id == second.device_id())
-        .expect("the refused descriptor keeps its stable object");
-    assert_eq!(
-        second_record.state,
-        kdevice::DeviceState::Discovered,
-        "the refused probe leaves the stable object unbound"
-    );
-    assert!(second_record.driver_name.is_none());
-
-    // The owner is alive: a second descriptor for the same firmware node must
-    // be refused before the fixture is consulted, so the device sees no second
-    // identification or open.
-    let outcome = probe_device_desc(second.id()).unwrap();
-    assert_eq!(outcome, ProbeOutcome::Unclaimed);
-    assert_eq!(
-        driver.probe_stats(),
+        transport_owner.probe_stats(),
         ProbeStats {
             attempts: 2,
             failures: 1,
             deferred: 0,
-        }
+        },
+        "the transport owner is tried for the duplicate and loses the claim race"
     );
     assert_eq!(handle.opens(), 1);
     let events_after_second = handle.events();
@@ -248,16 +251,26 @@ fn run_claim_scenario(has_retained_reader: bool) -> unittest::TestResult {
     let records_after_second = kdevice::device_records_snapshot();
     assert_eq!(
         records_after_second.len(),
-        2,
-        "both descriptors keep their stable device objects"
+        3,
+        "all three descriptors keep their stable device objects"
     );
+    let second_record = records_after_second
+        .iter()
+        .find(|record| record.id == second.device_id())
+        .expect("the refused descriptor keeps its stable object");
+    assert_eq!(
+        second_record.state,
+        kdevice::DeviceState::Discovered,
+        "the refused probe leaves the stable object unbound"
+    );
+    assert!(second_record.driver_name.is_none());
     assert_eq!(
         records_after_second
             .iter()
             .filter(|record| record.driver_name == Some("virtio-vsock-mmio-claim"))
             .count(),
         1,
-        "the refused descriptor never gains a binding"
+        "the refused descriptor never gains a function binding"
     );
     assert_eq!(driver.bound_devices_snapshot().len(), 1);
 
@@ -279,15 +292,15 @@ fn run_claim_scenario(has_retained_reader: bool) -> unittest::TestResult {
     ));
 
     // Removing the class entry withdraws publication, but an in-flight reader
-    // can retain the transport and claim. Cleanup removes the entry explicitly
-    // because the test registry reset cleared kclass's `Removed` subscription.
+    // can retain the transport lease and claim. Cleanup removes the entries
+    // explicitly because the test registry reset cleared kclass's `Removed`
+    // subscription.
     let reader = has_retained_reader.then(|| {
         kclass::vsock_devices()
             .into_iter()
             .find(|device| device.id() == device_id)
             .expect("the available publication has a reader handle")
     });
-    drop(records);
     cleanup.remove();
     if reader.is_some() {
         assert!(matches!(
@@ -300,10 +313,10 @@ fn run_claim_scenario(has_retained_reader: bool) -> unittest::TestResult {
         assert_eq!(virtio_mmio_support::counts().unshare_calls, 0);
     }
     assert_eq!(kclass::vsock_devices().len(), vsock_before);
-    // Unbind keeps both stable objects and requeues their descriptors; only
-    // unregister (or a registry reset) removes them.
+    // Unbind keeps all three stable objects and requeues their descriptors;
+    // only unregister (or a registry reset) removes them.
     let records_after_unbind = kdevice::device_records_snapshot();
-    assert_eq!(records_after_unbind.len(), 2);
+    assert_eq!(records_after_unbind.len(), 3);
     for record in &records_after_unbind {
         assert_eq!(
             record.state,
@@ -318,6 +331,7 @@ fn run_claim_scenario(has_retained_reader: bool) -> unittest::TestResult {
     assert!(kdevice::find_device(device_id).is_some());
     assert!(kdevice::find_device(second.device_id()).is_some());
     assert!(driver.bound_devices_snapshot().is_empty());
+    assert!(transport_owner.bound_devices_snapshot().is_empty());
 
     let reader_task = reader.map(|reader| {
         // Model a poller preempted while retaining the old publication. Pin
