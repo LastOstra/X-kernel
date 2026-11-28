@@ -24,6 +24,8 @@ extern crate kworkqueue_ng;
 mod image_metadata;
 mod runtime;
 #[cfg(feature = "unittest")]
+mod unittest_hang;
+#[cfg(feature = "unittest")]
 unittest::path_mod_test!(unittest_simple, "../ut-tests/simple.rs");
 
 #[kiface::provide]
@@ -214,11 +216,17 @@ fn kernel_main() {
         // Run serial tests sequentially first
         if !serial_tests.is_empty() {
             unittest::ktest_println!("  Running {} serial test(s)...", serial_tests.len());
-            for test in &serial_tests {
+            // A stuck serial test stops every later result line, so watch the
+            // phase and dump all task backtraces instead of leaving CI with a
+            // silent timeout.
+            let stuck_watch = unittest_hang::StuckTestWatch::start(serial_tests);
+            for (index, test) in stuck_watch.tests().iter().enumerate() {
                 let module_name = test.module;
                 let test_name = test.name();
                 print_test_start(module_name, test_name);
+                stuck_watch.enter(index);
                 let result = test.run();
+                stuck_watch.leave();
                 print_test_result(module_name, test_name, result);
                 match result {
                     TestResult::Ok => {

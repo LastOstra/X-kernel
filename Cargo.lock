@@ -1501,6 +1501,7 @@ dependencies = [
  "kruntime",
  "ksyscall",
  "ktask",
+ "ktime_types",
  "kuaccess",
  "kvfs",
  "kworkerpool_ng",

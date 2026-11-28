@@ -11,6 +11,7 @@ homepage.workspace = true
 unittest = [
     "kfeat/kernel-tests",
     "kruntime/irq-work-test",
+    "dep:ktime_types",
     "dep:kworkerpool_ng",
     "dep:kworkqueue_ng",
     "dep:kworkng",
@@ -40,6 +41,7 @@ kernel-image-metadata = { workspace = true, features = ["kernel"] }
 kcpu_id_map.workspace = true
 linux-raw-sys.workspace = true
 posix-process.workspace = true
+ktime_types = { workspace = true, optional = true }
 kworkerpool_ng = { workspace = true, optional = true }
 kworkqueue_ng = { workspace = true, optional = true, features = ["stall-check", "self-wait-check"] }
 kworkng = { workspace = true, optional = true, features = ["self-wait-check"] }

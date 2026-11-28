@@ -1215,6 +1215,21 @@ pub fn sched_stats_text() -> alloc::string::String {
     crate::run_queue::sched_stats_text()
 }
 
+/// Dumps every task's backtrace through the shared snapshot service.
+///
+/// Task snapshot support is an independently configured kernel capability
+/// (`KFEAT_SNAPSHOT`, assembled by `kfeat/snapshot`), so this entry point is
+/// always available and degrades to a no-op when the resolved configuration
+/// left it disabled. Consumers therefore state their need without forcing the
+/// capability into their own feature list. `reason` labels the dump on the
+/// console.
+pub fn trigger_task_snapshot(reason: &str) {
+    #[cfg(feature = "snapshot")]
+    crate::snapshot::trigger(reason);
+    #[cfg(not(feature = "snapshot"))]
+    let _ = reason;
+}
+
 unittest::path_mod_test!(tests_api, "../ut-tests/api/tests_api.rs");
 
 /// Returns `true` when no suspicious long lock-waits are observed on this CPU.
