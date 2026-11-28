@@ -123,14 +123,14 @@ impl InterruptsIter {
             }
             #[cfg(unittest)]
             if let Some(error) = take_forced_stats_error_for_tests() {
-                return Err(map_stats_error(error));
+                return Err(super::error::map_stats(error));
             }
             let snapshot = match handle.stats_snapshot() {
                 Ok(snapshot) => snapshot,
                 // A retirement/replacement between enumeration and snapshot is
                 // a weak row disappearance, not the end of the file.
                 Err(IrqStatsError::UnknownIrq) => continue,
-                Err(error) => return Err(map_stats_error(error)),
+                Err(error) => return Err(super::error::map_stats(error)),
             };
             if snapshot.class() != IrqStatsClass::Countable {
                 continue;
@@ -210,16 +210,6 @@ fn take_forced_stats_error_for_tests() -> Option<IrqStatsError> {
         4 => Some(IrqStatsError::InvalidContext),
         5 => Some(IrqStatsError::UnknownIrq),
         _ => None,
-    }
-}
-
-fn map_stats_error(error: IrqStatsError) -> VfsError {
-    match error {
-        IrqStatsError::UnknownIrq => VfsError::NotFound,
-        IrqStatsError::NoMemory => VfsError::NoMemory,
-        IrqStatsError::CapacityChanged => VfsError::WouldBlock,
-        IrqStatsError::Overflow => VfsError::from(LinuxError::EOVERFLOW),
-        IrqStatsError::InvalidContext => VfsError::Io,
     }
 }
 

@@ -50,6 +50,14 @@ does not create a second IRQ registry. As with the underlying statistics,
 `Vec::try_reserve` cannot guarantee a return from real allocator OOM; that
 limitation remains documented and is not claimed as an OOM-safe boundary.
 
+## IRQ spurious diagnostics
+
+`/proc/irq/<n>/spurious` is a 0444, non-cacheable SeqFile. KIRQ owns both
+counters; procfs only copies and formats `count`, `unhandled`, and `streak`.
+There is no write path, no timestamp clock, and no new diagnostic state. The
+file keeps the retained-Line identity rule, so retirement returns NotFound and
+a same-virq successor cannot be observed.
+
 ## IRQ affinity boundary
 
 `/proc/irq/<n>/affinity_hint` is a 0444, non-cacheable SeqFile. It is an

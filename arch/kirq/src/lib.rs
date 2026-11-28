@@ -101,7 +101,7 @@ pub use model::{
         IrqPolarity, IrqSource, IrqSpec, IrqTrigger, MSI_DOMAIN, PLIC_ROOT_DOMAIN, Virq,
         gic_edge_irq_desc, gic_irq_desc, gic_level_irq_desc, io_apic_irq_desc, plic_irq_desc,
     },
-    stats::{IrqStatsClass, IrqStatsError, IrqStatsSnapshot},
+    stats::{IrqSpuriousSnapshot, IrqStatsClass, IrqStatsError, IrqStatsSnapshot},
 };
 #[cfg(unittest)]
 pub(crate) use runtime::dispatch;

@@ -5,7 +5,7 @@
 //! KIRQ affinity failures mapped to stable VFS errors.
 
 use kerrno::LinuxError;
-use kirq::{IrqAffinityError, IrqDescError, IrqLineHandle};
+use kirq::{IrqAffinityError, IrqDescError, IrqLineHandle, IrqStatsError};
 use kvfs::{VfsError, VfsResult};
 
 pub(crate) fn map_affinity_read(error: IrqAffinityError) -> VfsError {
@@ -40,6 +40,16 @@ pub(crate) fn map_affinity_write(error: IrqAffinityError) -> VfsError {
         IrqAffinityError::HardwareFailure | IrqAffinityError::RecoveryRequiresDisable => {
             VfsError::from(LinuxError::EIO)
         }
+    }
+}
+
+pub(crate) fn map_stats(error: IrqStatsError) -> VfsError {
+    match error {
+        IrqStatsError::UnknownIrq => VfsError::NotFound,
+        IrqStatsError::NoMemory => VfsError::NoMemory,
+        IrqStatsError::CapacityChanged => VfsError::WouldBlock,
+        IrqStatsError::Overflow => VfsError::from(LinuxError::EOVERFLOW),
+        IrqStatsError::InvalidContext => VfsError::Io,
     }
 }
 

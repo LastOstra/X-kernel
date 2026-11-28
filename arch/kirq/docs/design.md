@@ -146,6 +146,12 @@ action is withdrawn and dies with its Line; a successor starts unset.
 `has_action_history` records successful publication and survives action
 removal. It does not imply that an action is currently installed.
 
+`spurious_snapshot` copies the lifetime receive count, lifetime unhandled
+total, and current consecutive-unhandled streak under one Line short lock. NMI
+context is rejected before either lock is taken; retired/replaced identity
+returns `UnknownIrq`. It does not add state, alter `UnhandledIrqState` sampling,
+or introduce a time-based reset.
+
 `is_user_affinity_source_supported` is a static source/descriptor
 classification, checked under `IRQ_STATE -> Line`: ordinary immediate/deferred
 Any sources are user-routable; fixed, PerCpu/NMI/MSI, no-flow and controllerless

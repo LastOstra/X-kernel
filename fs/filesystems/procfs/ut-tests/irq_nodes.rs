@@ -384,6 +384,51 @@ fn affinity_hint_is_read_only_and_empty_when_unset() {
 }
 
 #[def_test(serial)]
+fn spurious_file_reports_count_unhandled_and_streak() {
+    let virq = 0x710f;
+    let line = SyntheticLine::new(IrqDesc::from_virq(virq));
+    line.set_stats_count_for_tests(0, 5);
+    line.seed_spurious_for_tests(4, 1);
+    let dir = open_at(&irq_root().1, &format!("{virq}"), OpenFlags::empty());
+    let file = open_at(&dir, "spurious", OpenFlags::empty());
+    assert_eq!(
+        file.path().getattr().unwrap().mode.permission().bits(),
+        0o444
+    );
+    let mut buf = [0u8; 128];
+    let mut pos = 0;
+    let len = file.read_from(&mut buf, &mut pos).unwrap();
+    assert_eq!(
+        &buf[..len],
+        b"count 5\nunhandled 4\nstreak 1\n"
+    );
+    assert!(file.write(b"1\n").is_err());
+    drop(line);
+}
+
+#[def_test(serial)]
+fn spurious_file_accepts_maximum_u64_record() {
+    let virq = 0x7110;
+    let line = SyntheticLine::new(IrqDesc::from_virq(virq));
+    line.set_stats_count_for_tests(0, u64::MAX);
+    line.seed_spurious_for_tests(u64::MAX, u64::MAX);
+    let dir = open_at(&irq_root().1, &format!("{virq}"), OpenFlags::empty());
+    let file = open_at(&dir, "spurious", OpenFlags::empty());
+    let mut buf = [0u8; 128];
+    let mut pos = 0;
+    let len = file.read_from(&mut buf, &mut pos).unwrap();
+    let expected = format!(
+        "count {}\nunhandled {}\nstreak {}\n",
+        u64::MAX,
+        u64::MAX,
+        u64::MAX
+    );
+    assert_eq!(len, expected.len());
+    assert_eq!(&buf[..len], expected.as_bytes());
+    drop(line);
+}
+
+#[def_test(serial)]
 fn maximum_virq_is_enumerated() {
     let line = SyntheticLine::new(IrqDesc::from_virq(usize::MAX));
     let name = format!("{}", line.virq());

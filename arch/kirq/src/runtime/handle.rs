@@ -27,8 +27,8 @@ use super::{
     state::{IRQ_STATE, IrqLine},
 };
 use crate::{
-    IrqAffinityError, IrqAffinitySnapshot, IrqDescError, IrqStatsClass, IrqStatsError,
-    IrqStatsSnapshot, Virq,
+    IrqAffinityError, IrqAffinitySnapshot, IrqDescError, IrqSpuriousSnapshot, IrqStatsClass,
+    IrqStatsError, IrqStatsSnapshot, Virq,
 };
 
 /// A retained IRQ Line identity with a stable virq label.
@@ -279,6 +279,45 @@ impl IrqLineHandle {
     /// names and counts together. Counts themselves are Relaxed per-CPU samples.
     pub fn stats_snapshot(&self) -> Result<IrqStatsSnapshot, IrqStatsError> {
         self.stats_snapshot_inner(|| {})
+    }
+
+    /// Returns an owned spurious-diagnostic snapshot for this current Line.
+    ///
+    /// `count` is the lifetime ordinary receive count (saturating sum of the
+    /// per-CPU hardware-claim counters), `unhandled` is the lifetime fully
+    /// unclaimed total, and `streak` is the current consecutive-unclaimed
+    /// streak. The values are copied under the Line short lock; no mapping or
+    /// action lease is created. `streak` has no time-based decay: it resets
+    /// only after a handled dispatch. Retired/replaced identities return
+    /// `UnknownIrq`; NMI is rejected before locking.
+    pub fn spurious_snapshot(&self) -> Result<IrqSpuriousSnapshot, IrqStatsError> {
+        if crate::context::is_in_nmi() {
+            return Err(IrqStatsError::InvalidContext);
+        }
+        let state = IRQ_STATE.lock();
+        if !state
+            .descs
+            .get(&self.virq)
+            .is_some_and(|current| Arc::ptr_eq(&current, &self.line))
+        {
+            return Err(IrqStatsError::UnknownIrq);
+        }
+        let entry = self.line.lock();
+        if entry.is_retired() {
+            return Err(IrqStatsError::UnknownIrq);
+        }
+        let (unhandled, streak) = entry.unhandled_counts();
+        let count = self
+            .line
+            .stats()
+            .copy_counts()
+            .iter()
+            .fold(0u64, |total, count| total.saturating_add(*count));
+        Ok(IrqSpuriousSnapshot {
+            count,
+            unhandled,
+            streak,
+        })
     }
 
     /// Test-only variant that runs `after_probe` between capacity probe and

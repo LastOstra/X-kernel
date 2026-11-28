@@ -117,6 +117,11 @@ impl SyntheticLine {
         self.line.stats().set_count_for_tests(cpu, value);
     }
 
+    /// Seeds lifetime unhandled total and the current streak for file tests.
+    pub fn seed_spurious_for_tests(&self, unhandled: u64, streak: u64) {
+        self.line.lock().seed_spurious_for_tests(unhandled, streak);
+    }
+
     pub fn virq(&self) -> usize {
         self.virq
     }

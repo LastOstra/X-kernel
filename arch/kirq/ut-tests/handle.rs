@@ -430,6 +430,33 @@ fn affinity_hint_does_not_bypass_user_affinity_restriction() {
 }
 
 #[def_test(serial)]
+fn spurious_snapshot_sums_receive_counts_and_copies_diagnostics() {
+    let virq = 0x7e000075;
+    let line = TestLine::new(virq);
+    line.line.stats().set_count_for_tests(0, 2);
+    if kbuild_config::NR_CPUS > 1 {
+        line.line.stats().set_count_for_tests(1, 3);
+    }
+    {
+        let mut entry = line.line.lock();
+        entry.seed_unhandled_for_tests(3, 0);
+        entry.reset_unhandled_dispatch();
+        let _ = entry.record_unhandled_dispatch();
+    }
+    let handle = line.handle();
+    let snapshot = handle.spurious_snapshot().unwrap();
+    let expected_count = if kbuild_config::NR_CPUS > 1 { 5 } else { 2 };
+    assert_eq!(snapshot.count, expected_count);
+    assert_eq!(snapshot.unhandled, 4);
+    assert_eq!(snapshot.streak, 1);
+    line.mark_retired();
+    assert_eq!(
+        handle.spurious_snapshot(),
+        Err(crate::IrqStatsError::UnknownIrq)
+    );
+}
+
+#[def_test(serial)]
 fn affinity_hint_is_cleared_with_the_last_action() {
     let virq = 0x7e000073;
     let _line = TestLine::new(virq);

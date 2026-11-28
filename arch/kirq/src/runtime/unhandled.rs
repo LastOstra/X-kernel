@@ -73,6 +73,14 @@ impl UnhandledIrqState {
         self.consecutive = 0;
     }
 
+    /// Copies the lifetime unhandled total and current consecutive streak.
+    ///
+    /// This is only the diagnostic subset, not a full state snapshot; keeping
+    /// the narrow name avoids implying ownership of `UnhandledIrqState`.
+    pub(super) const fn diagnostic_counts(&self) -> (u64, u64) {
+        (self.count, self.consecutive)
+    }
+
     #[cfg(unittest)]
     pub(super) const fn counts_for_tests(&self) -> (u64, u64, u64) {
         (self.count, self.consecutive, self.suppressed)
@@ -83,6 +91,13 @@ impl UnhandledIrqState {
         self.count = count;
         self.consecutive = count;
         self.suppressed = suppressed;
+    }
+
+    #[cfg(unittest)]
+    pub(super) fn seed_spurious_for_tests(&mut self, unhandled: u64, streak: u64) {
+        self.count = unhandled;
+        self.consecutive = streak;
+        self.suppressed = 0;
     }
 }
 

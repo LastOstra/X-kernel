@@ -860,6 +860,10 @@ impl IrqStateDesc {
             && self.can_run_actions()
     }
 
+    pub(super) fn unhandled_counts(&self) -> (u64, u64) {
+        self.runtime.unhandled.diagnostic_counts()
+    }
+
     pub(super) fn record_unhandled_dispatch(&mut self) -> Option<UnhandledIrqReport> {
         self.runtime.unhandled.record()
     }
@@ -877,6 +881,13 @@ impl IrqStateDesc {
     #[cfg(unittest)]
     pub(super) fn seed_unhandled_for_tests(&mut self, count: u64, suppressed: u64) {
         self.runtime.unhandled.seed_for_tests(count, suppressed);
+    }
+
+    #[cfg(unittest)]
+    pub(super) fn seed_spurious_for_tests(&mut self, unhandled: u64, streak: u64) {
+        self.runtime
+            .unhandled
+            .seed_spurious_for_tests(unhandled, streak);
     }
 
     pub(super) fn execution_idle_completion(&self) -> Arc<Completion> {

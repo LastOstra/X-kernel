@@ -41,6 +41,19 @@ pub enum IrqStatsError {
     InvalidContext,
 }
 
+/// Owned spurious-diagnostic counters for one current IRQ Line.
+///
+/// `count` is the lifetime ordinary receive count (sum of per-CPU counters),
+/// `unhandled` is the lifetime fully-unclaimed total, and `streak` is the
+/// current consecutive-unclaimed streak. There is no time-based decay: only a
+/// handled dispatch resets `streak`.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct IrqSpuriousSnapshot {
+    pub count: u64,
+    pub unhandled: u64,
+    pub streak: u64,
+}
+
 /// An owned, identity-checked snapshot of one current IRQ Line.
 #[derive(Debug)]
 pub struct IrqStatsSnapshot {

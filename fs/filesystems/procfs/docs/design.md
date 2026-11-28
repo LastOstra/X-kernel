@@ -116,7 +116,7 @@ prefix is sampled once by the chained sparse cursor; two sparse sides are
 rejected as `InvalidData`.
 
 `IrqNamespace` is owned by the root source and holds strong `LineRecord`s for
-stable metadata. Each record owns the stable Line directory, five stable file
+stable metadata. Each record owns the stable Line directory, six stable file
 inodes, a strong `IrqLineHandle`, and a weak retirement observer/subscription.
 Inodes never hold a strong record reference, so record -> inode -> record cycles
 are absent. The first lookup while KIRQ still exposes the same current Line
@@ -130,7 +130,7 @@ times. A stale lookup never replaces or deletes a successor record. `is_same_lin
 compares underlying Line identity, not wrapper allocation. Unadopted records and
 subscriptions are destroyed only after the namespace guard is released.
 
-The Line directory is a non-cacheable `SimpleDir` over a five-entry
+The Line directory is a non-cacheable `SimpleDir` over a six-entry
 `DirMapping`; file inodes are created once and installed as persistent mapping
 entries. Names and modes are:
 
@@ -141,20 +141,40 @@ entries. Names and modes are:
 | `effective_affinity` | 0444 | effective bitmap |
 | `effective_affinity_list` | 0444 | effective CPU list |
 | `affinity_hint` | 0444 | advisory hint bitmap |
+| `spurious` | 0444 | count/unhandled/streak diagnostics |
 
 Initial requested mode is selected once from KIRQ's static source capability:
 ordinary immediate/deferred `Any` sources may start 0644; fixed, PerCpu/NMI/MSI,
 no-flow and controllerless sources start 0444. Action restrictions, action
 removal and later writes do not rewrite mode/uid/gid.
 
+`spurious` is a 0444 diagnostic file with exactly three lines:
+
+```text
+count <u64>
+unhandled <u64>
+streak <u64>
+```
+
+`count` is the saturating sum of the line's lifetime per-CPU receive counters,
+`unhandled` is the lifetime fully-unclaimed total, and `streak` is the current
+consecutive-unclaimed count. This deliberately differs from Linux:
+
+- Linux `irq_count` increments only while unhandled is nonzero; we expose the
+  honest lifetime receive count under the same `count` field name;
+- Linux `irqs_unhandled` has a 100 ms reset window; our `streak` resets only
+  after a handled dispatch, and is a separate line;
+- Linux's `last_unhandled` line is a `jiffies`-derived uptime oddity; it is not
+  implemented and adds no clock state.
+
 There is no `affinity_status` file.
 
-All five files use `SeqFileInode` with one scalar record and lazy open. Open
+All six files use `SeqFileInode` with one scalar record and lazy open. Open
 checks the retained identity but does not read affinity. A missing requested or
 effective observation fails the first read with `ENODATA`; `affinity_hint`
 instead renders an unset/empty hint as the canonical zero bitmap line. No
 status text is fabricated. The runtime `CpuTextDomain` is captured once at
-`LineRecord` creation and is shared by all five stable files; parser and
+`LineRecord` creation and is shared by all six stable files; parser and
 formatter live in
 `kcpu_id_map::text`, not procfs. The current domain is present-only:
 `possible == present` and no hotplug/possible expansion is claimed. A requested
