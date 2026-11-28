@@ -1469,6 +1469,23 @@ only and must not be called from IRQ, NMI or bottom-half handlers. `New`
 requires an initialized allocator and uses a non-sleeping `NOWAIT` allocation
 (reported as `NoMemory` on failure); `Existing` allocates nothing.
 
+Domains may form an immutable one-way parent chain. `IrqDomainTarget::NewChild
+{ kind, parent, space }` creates a child with an explicit `HwirqSpace`; the
+parent must already exist, must not create a cycle, and its space must not
+overlap any ancestor's space. The internal role is derived once from kind and
+parent (`Root`, `MsiChild`, `OtherChild`); callers cannot set it independently.
+GIC root owns `0..1020` (SGI/PPI plus SPI; the GIC driver still applies its
+standard SPI admission), PLIC owns `0..1024`, IO-APIC/MSI/test/dynamic roots
+remain `Unbounded` for compatibility.
+
+Mapping validation now checks the domain's own space before publication:
+a hwirq outside the domain returns `HwirqOutsideDomain`, and a hwirq that falls
+inside an ancestor's bounded space returns `CrossLayerHwirqConflict`. Parent
+validation reports `ParentUnknown`, `ParentAlreadySet`, `ParentCycle` and
+`CrossLayerSpaceConflict` independently. Valid static-root ranges keep their
+existing behavior; invalid GIC hwirqs are rejected at domain admission instead
+of later at the provider flow gate.
+
 Because each additional instance receives its own domain, two same-family
 controllers keep independent hardware-number namespaces. Numeric identity
 fallback (`IrqDomain::is_identity`) belongs to an existing compatible root

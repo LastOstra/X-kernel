@@ -58,6 +58,13 @@ pub(super) use registry::{
     IRQ_STATE, IrqState, resolve_prepared_locked, validate_resolution_domain,
 };
 
+#[cfg(unittest)]
+pub(crate) fn validate_resolution_domain_for_tests(
+    spec: crate::IrqSpec,
+) -> Result<(), IrqDescError> {
+    registry::validate_resolution_domain(spec)
+}
+
 pub(super) use super::action_set::IrqActionSnapshot;
 
 /// Hardware operations and the disable depth to publish after they complete.

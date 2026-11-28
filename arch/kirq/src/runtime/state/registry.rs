@@ -628,14 +628,41 @@ pub(in crate::runtime) fn resolve_prepared_locked(
 }
 
 pub(in crate::runtime) fn validate_resolution_domain(spec: IrqSpec) -> Result<(), IrqDescError> {
-    let domain_id = match spec {
-        IrqSpec::PlainVirq(_) => None,
-        IrqSpec::Desc(desc) => desc.domain,
+    let (domain_id, hwirq) = match spec {
+        IrqSpec::PlainVirq(_) => return Ok(()),
+        IrqSpec::Desc(desc) => (desc.domain, desc.hwirq),
     };
-    if let Some(domain_id) = domain_id
-        && crate::domain::domain(domain_id).is_none()
-    {
-        return Err(IrqDescError::UnknownDomain { domain: domain_id });
+    let Some(domain_id) = domain_id else {
+        return Ok(());
+    };
+    let domain = crate::domain::domain(domain_id)
+        .ok_or(IrqDescError::UnknownDomain { domain: domain_id })?;
+    if !domain.space().contains(hwirq) {
+        return Err(IrqDescError::HwirqOutsideDomain {
+            domain: domain_id,
+            hwirq,
+        });
+    }
+    let mut parent = domain.parent();
+    let mut steps = 0usize;
+    while let Some(parent_id) = parent {
+        let parent_domain = crate::domain::domain(parent_id)
+            .ok_or(IrqDescError::UnknownDomain { domain: parent_id })?;
+        if !parent_domain.space().is_unbounded() && parent_domain.space().contains(hwirq) {
+            return Err(IrqDescError::CrossLayerHwirqConflict {
+                domain: domain_id,
+                parent: parent_id,
+                hwirq,
+            });
+        }
+        parent = parent_domain.parent();
+        steps += 1;
+        if steps > crate::domain::DOMAIN_COUNT {
+            return Err(IrqDescError::ParentCycle {
+                domain: domain_id,
+                parent: parent_id,
+            });
+        }
     }
     Ok(())
 }

@@ -25,6 +25,77 @@ use crate::{
     runtime::state::IrqLine,
 };
 
+/// Hardware-number window owned by one IRQ domain.
+///
+/// `Unbounded` is the legacy compatibility space for roots whose controller
+/// does not publish a finite namespace. New child domains must use an explicit
+/// half-open range so a parent and child cannot silently claim the same
+/// hardware number.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct HwirqSpace {
+    kind: HwirqSpaceKind,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum HwirqSpaceKind {
+    Unbounded,
+    Range { base: Hwirq, end: Hwirq },
+}
+
+impl HwirqSpace {
+    /// Creates the half-open range `[base, end)`.
+    ///
+    /// A range whose end is not greater than its base contains no hardware
+    /// number; it is still valid syntax and all mappings are rejected.
+    pub const fn new(base: Hwirq, end: Hwirq) -> Self {
+        Self {
+            kind: HwirqSpaceKind::Range { base, end },
+        }
+    }
+
+    /// Creates the legacy unbounded space.
+    pub const fn unbounded() -> Self {
+        Self {
+            kind: HwirqSpaceKind::Unbounded,
+        }
+    }
+
+    /// Returns whether `hwirq` is inside this space.
+    pub const fn contains(self, hwirq: Hwirq) -> bool {
+        match self.kind {
+            HwirqSpaceKind::Unbounded => true,
+            HwirqSpaceKind::Range { base, end } => hwirq >= base && hwirq < end,
+        }
+    }
+
+    /// Returns whether this space overlaps `other`.
+    ///
+    /// `Unbounded` overlaps every space; callers that need legacy compatibility
+    /// must skip the check explicitly instead of treating it as empty.
+    pub const fn overlaps(self, other: Self) -> bool {
+        match (self.kind, other.kind) {
+            (HwirqSpaceKind::Unbounded, _) | (_, HwirqSpaceKind::Unbounded) => true,
+            (
+                HwirqSpaceKind::Range { base: a, end: b },
+                HwirqSpaceKind::Range { base: c, end: d },
+            ) => a < d && c < b,
+        }
+    }
+
+    /// Returns whether this space is the legacy unbounded one.
+    pub const fn is_unbounded(self) -> bool {
+        matches!(self.kind, HwirqSpaceKind::Unbounded)
+    }
+}
+
+/// Role of a domain in the parent chain.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum IrqDomainRole {
+    Root,
+    MsiChild,
+    OtherChild,
+}
+
 /// Controller-local hardware-number namespace retaining its own Lines.
 /// Numeric identity fallback is a lookup policy, not implicit flow binding.
 ///
@@ -37,6 +108,16 @@ pub(crate) struct IrqDomain {
     pub(crate) lines: XArray<Arc<IrqLine>>,
     is_identity: bool,
     kind: IrqController,
+    #[cfg_attr(
+        not(unittest),
+        expect(
+            dead_code,
+            reason = "B2a stores the derived role for the B2b MSI/ITS consumer;                       tests read it now"
+        )
+    )]
+    role: IrqDomainRole,
+    parent: Option<IrqDomainId>,
+    space: HwirqSpace,
     /// Set once during boot by `fw::register_irq_domain`, or left empty for a
     /// controller instance that has no firmware namespace node.
     pub(crate) firmware: SpinNoIrq<Option<fw::DomainEntry>>,
@@ -46,12 +127,26 @@ pub(crate) struct IrqDomain {
 }
 
 impl IrqDomain {
-    const fn new(id: IrqDomainId, is_identity: bool, kind: IrqController) -> Self {
+    const fn new(
+        id: IrqDomainId,
+        is_identity: bool,
+        kind: IrqController,
+        parent: Option<IrqDomainId>,
+        space: HwirqSpace,
+    ) -> Self {
+        let role = match (parent, kind) {
+            (None, _) => IrqDomainRole::Root,
+            (Some(_), IrqController::Msi) => IrqDomainRole::MsiChild,
+            (Some(_), _) => IrqDomainRole::OtherChild,
+        };
         Self {
             id,
             lines: XArray::new(),
             is_identity,
             kind,
+            role,
+            parent,
+            space,
             firmware: SpinNoIrq::new(None),
             next: AtomicPtr::new(core::ptr::null_mut()),
         }
@@ -65,13 +160,29 @@ impl IrqDomain {
         self.kind
     }
 
+    /// Returns the immutable parent, if this is a child domain.
+    pub(crate) const fn parent(&self) -> Option<IrqDomainId> {
+        self.parent
+    }
+
+    /// Returns the role derived at creation from kind and parent.
+    #[cfg(unittest)]
+    pub(crate) const fn role(&self) -> IrqDomainRole {
+        self.role
+    }
+
+    /// Returns the hardware-number space owned by this domain.
+    pub(crate) const fn space(&self) -> HwirqSpace {
+        self.space
+    }
+
     #[cfg(unittest)]
     pub(crate) const fn is_identity(&self) -> bool {
         self.is_identity
     }
 
     pub(crate) fn resolve_unmapped(&self, hwirq: Hwirq) -> Option<Virq> {
-        self.is_identity.then_some(hwirq)
+        (self.is_identity && self.space.contains(hwirq)).then_some(hwirq)
     }
 
     fn resolve(&self, hwirq: Hwirq) -> Option<Virq> {
@@ -94,26 +205,56 @@ impl IrqDomain {
 // explicitly associate a primary controller with one of these roots; additional
 // instances receive dynamically allocated domains. Domains without a firmware
 // registration path (IO-APIC, MSI) and test fixtures stay static.
-pub(crate) static GIC_IRQ_DOMAIN: IrqDomain =
-    IrqDomain::new(crate::desc::GIC_ROOT_DOMAIN, true, IrqController::Gic);
-pub(crate) static PLIC_IRQ_DOMAIN: IrqDomain =
-    IrqDomain::new(crate::desc::PLIC_ROOT_DOMAIN, false, IrqController::Plic);
-pub(crate) static IO_APIC_IRQ_DOMAIN: IrqDomain =
-    IrqDomain::new(crate::desc::IO_APIC_DOMAIN, false, IrqController::IoApic);
-pub(crate) static MSI_IRQ_DOMAIN: IrqDomain =
-    IrqDomain::new(crate::desc::MSI_DOMAIN, false, IrqController::Msi);
+pub(crate) static GIC_IRQ_DOMAIN: IrqDomain = IrqDomain::new(
+    crate::desc::GIC_ROOT_DOMAIN,
+    true,
+    IrqController::Gic,
+    None,
+    HwirqSpace::new(0, 1020),
+);
+pub(crate) static PLIC_IRQ_DOMAIN: IrqDomain = IrqDomain::new(
+    crate::desc::PLIC_ROOT_DOMAIN,
+    false,
+    IrqController::Plic,
+    None,
+    HwirqSpace::new(0, 1024),
+);
+pub(crate) static IO_APIC_IRQ_DOMAIN: IrqDomain = IrqDomain::new(
+    crate::desc::IO_APIC_DOMAIN,
+    false,
+    IrqController::IoApic,
+    None,
+    HwirqSpace::unbounded(),
+);
+pub(crate) static MSI_IRQ_DOMAIN: IrqDomain = IrqDomain::new(
+    crate::desc::MSI_DOMAIN,
+    false,
+    IrqController::Msi,
+    None,
+    HwirqSpace::unbounded(),
+);
 #[cfg(unittest)]
 pub(crate) const TEST_DOMAIN: IrqDomainId = IrqDomainId::new(u32::MAX);
 #[cfg(unittest)]
-pub(crate) static TEST_IRQ_DOMAIN: IrqDomain =
-    IrqDomain::new(TEST_DOMAIN, false, IrqController::Gic);
+pub(crate) static TEST_IRQ_DOMAIN: IrqDomain = IrqDomain::new(
+    TEST_DOMAIN,
+    false,
+    IrqController::Gic,
+    None,
+    HwirqSpace::unbounded(),
+);
 // Namespace-isolation fixtures must not borrow a real controller's domain:
 // its provider validates hardware bounds and may reject synthetic sources.
 #[cfg(unittest)]
 pub(crate) const SECOND_TEST_DOMAIN: IrqDomainId = IrqDomainId::new(u32::MAX - 1);
 #[cfg(unittest)]
-pub(crate) static SECOND_TEST_IRQ_DOMAIN: IrqDomain =
-    IrqDomain::new(SECOND_TEST_DOMAIN, false, IrqController::Plic);
+pub(crate) static SECOND_TEST_IRQ_DOMAIN: IrqDomain = IrqDomain::new(
+    SECOND_TEST_DOMAIN,
+    false,
+    IrqController::Plic,
+    None,
+    HwirqSpace::unbounded(),
+);
 
 /// First identifier used for domains allocated after the well-known set.
 const DYNAMIC_DOMAIN_ID_BASE: u32 = 5;
@@ -164,10 +305,16 @@ static NEXT_DOMAIN_ID: AtomicU32 = AtomicU32::new(DYNAMIC_DOMAIN_ID_BASE);
 /// resolve to an unrelated global logical number.
 pub(super) fn create_domain(
     kind: IrqController,
+    parent: Option<IrqDomainId>,
+    space: HwirqSpace,
     entry: Option<fw::DomainEntry>,
 ) -> Option<&'static IrqDomain> {
     let id = IrqDomainId::new(NEXT_DOMAIN_ID.fetch_add(1, Ordering::Relaxed));
-    let domain = KBox::new_with_flags(IrqDomain::new(id, false, kind), AllocFlags::NOWAIT).ok()?;
+    let domain = KBox::new_with_flags(
+        IrqDomain::new(id, false, kind, parent, space),
+        AllocFlags::NOWAIT,
+    )
+    .ok()?;
     *domain.firmware.lock() = entry;
     let pointer = KBox::into_raw(domain);
     // SAFETY: `into_raw` transfers the sole owner of a live domain. The domain
@@ -206,6 +353,19 @@ pub(crate) fn for_each_domain(mut visit: impl FnMut(&'static IrqDomain) -> bool)
         }
         pointer = domain.next.load(Ordering::Acquire);
     }
+}
+
+#[cfg(unittest)]
+#[expect(
+    clippy::expect_used,
+    reason = "CG-021-no-panic-on-reachable-failure: test-only domain allocation helper"
+)]
+pub(crate) fn create_test_domain(
+    kind: IrqController,
+    parent: Option<IrqDomainId>,
+    space: HwirqSpace,
+) -> &'static IrqDomain {
+    create_domain(kind, parent, space, None).expect("test domain allocation")
 }
 
 #[cfg(unittest)]

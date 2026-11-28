@@ -69,7 +69,10 @@ fn domain_dispatch_borrows_the_domain_owner_directly() {
 
 #[def_test]
 fn dispatch_lookup_preserves_strict_and_identity_misses() {
-    let virq = 0x5fb3;
+    // GIC root is now space-bound to 0..1020; use an identity-range number so
+    // this fixture still exercises the root fallback rather than the new
+    // outside-space rejection.
+    let virq = 0x3b3;
     let desc = IrqDesc::from_virq(virq);
     let line = Arc::new(IrqLine::new(IrqStateDesc::test_new(desc)));
     let mut state = IrqState::new();

@@ -29,6 +29,7 @@
 use fwnode::{FwNode, FwNodeId};
 use kspin::{SpinNoIrq, static_lock};
 
+use super::HwirqSpace;
 use crate::{Hwirq, IrqController, IrqDomainId, IrqTrigger};
 
 /// Hardware identity produced by one controller's binding translation.
@@ -83,6 +84,23 @@ pub enum IrqDomainRegisterError {
     },
     /// Storage for a new per-instance domain could not be reserved.
     NoMemory,
+    /// The requested parent domain does not exist.
+    ParentUnknown { parent: IrqDomainId },
+    /// The domain already has a parent and cannot be assigned another.
+    ParentAlreadySet {
+        domain: IrqDomainId,
+        parent: IrqDomainId,
+    },
+    /// The proposed parent chain contains a cycle.
+    ParentCycle {
+        domain: IrqDomainId,
+        parent: IrqDomainId,
+    },
+    /// A child space overlaps an ancestor space.
+    CrossLayerSpaceConflict {
+        domain: IrqDomainId,
+        parent: IrqDomainId,
+    },
 }
 
 /// Association stored inside the IRQ domain it belongs to.
@@ -118,7 +136,7 @@ pub enum IrqDomainTarget {
     /// The domain keeps its own controller metadata and identity policy. It
     /// must exist and must not already have a firmware association.
     Existing(IrqDomainId),
-    /// Allocate a new domain for this controller instance.
+    /// Allocate a new root domain for this controller instance.
     ///
     /// The supplied controller family becomes the new domain's metadata. A new
     /// domain always requires explicit mappings and never inherits numeric
@@ -126,6 +144,14 @@ pub enum IrqDomainTarget {
     /// performs a non-sleeping `NOWAIT` allocation, which may fail with
     /// [`IrqDomainRegisterError::NoMemory`].
     New(IrqController),
+    /// Allocate a child domain with an immutable parent and hardware-number
+    /// space. The role is derived from kind and parent; callers cannot set it
+    /// independently.
+    NewChild {
+        kind: IrqController,
+        parent: IrqDomainId,
+        space: HwirqSpace,
+    },
 }
 
 /// Associates a firmware controller node with the selected IRQ domain.
@@ -196,9 +222,21 @@ pub fn register_irq_domain(
             *firmware = Some(entry);
             Ok(id)
         }
-        IrqDomainTarget::New(kind) => super::create_domain(kind, Some(entry))
-            .map(super::IrqDomain::id)
-            .ok_or(IrqDomainRegisterError::NoMemory),
+        IrqDomainTarget::New(kind) => {
+            super::create_domain(kind, None, HwirqSpace::unbounded(), Some(entry))
+                .map(super::IrqDomain::id)
+                .ok_or(IrqDomainRegisterError::NoMemory)
+        }
+        IrqDomainTarget::NewChild {
+            kind,
+            parent: parent_id,
+            space,
+        } => {
+            validate_parent_assignment(None, None, parent_id, space)?;
+            super::create_domain(kind, Some(parent_id), space, Some(entry))
+                .map(super::IrqDomain::id)
+                .ok_or(IrqDomainRegisterError::NoMemory)
+        }
     }
 }
 
@@ -226,7 +264,56 @@ pub fn register_irq_domain(
 /// reserved. A failed attempt may consume an identifier.
 pub fn alloc_irq_domain(kind: IrqController) -> Option<IrqDomainId> {
     let _registration = FW_REGISTRATION.lock();
-    super::create_domain(kind, None).map(super::IrqDomain::id)
+    super::create_domain(kind, None, HwirqSpace::unbounded(), None).map(super::IrqDomain::id)
+}
+
+/// Validates a proposed parent assignment before a domain is published.
+///
+/// The public registration path only supplies `current_parent = None`; the
+/// parameter exists so the duplicate-parent contract is testable without
+/// introducing a runtime parent setter.
+fn validate_parent_assignment(
+    domain: Option<IrqDomainId>,
+    current_parent: Option<IrqDomainId>,
+    parent: IrqDomainId,
+    space: HwirqSpace,
+) -> Result<(), IrqDomainRegisterError> {
+    if let Some(existing) = current_parent {
+        return Err(IrqDomainRegisterError::ParentAlreadySet {
+            domain: domain.unwrap_or(parent),
+            parent: existing,
+        });
+    }
+    let parent_domain =
+        super::domain(parent).ok_or(IrqDomainRegisterError::ParentUnknown { parent })?;
+    if domain == Some(parent) {
+        return Err(IrqDomainRegisterError::ParentCycle {
+            domain: parent,
+            parent,
+        });
+    }
+    let mut ancestor = Some(parent_domain);
+    let mut steps = 0usize;
+    while let Some(ancestor_domain) = ancestor {
+        if steps > super::DOMAIN_COUNT {
+            return Err(IrqDomainRegisterError::ParentCycle {
+                domain: parent,
+                parent,
+            });
+        }
+        if !space.is_unbounded()
+            && !ancestor_domain.space().is_unbounded()
+            && space.overlaps(ancestor_domain.space())
+        {
+            return Err(IrqDomainRegisterError::CrossLayerSpaceConflict {
+                domain: domain.unwrap_or(parent),
+                parent: ancestor_domain.id(),
+            });
+        }
+        steps += 1;
+        ancestor = ancestor_domain.parent().and_then(super::domain);
+    }
+    Ok(())
 }
 
 /// Returns the binding registered for this exact controller node.

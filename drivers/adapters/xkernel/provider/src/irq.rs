@@ -290,6 +290,9 @@ fn map_irq_desc_error(err: kirq::IrqDescError) -> ResError {
         | kirq::IrqDescError::MappingConflict { .. }
         | kirq::IrqDescError::VirqMappingConflict { .. } => ResError::AlreadyExists,
         kirq::IrqDescError::InvalidHwirq { .. }
+        | kirq::IrqDescError::HwirqOutsideDomain { .. }
+        | kirq::IrqDescError::CrossLayerHwirqConflict { .. }
+        | kirq::IrqDescError::ParentCycle { .. }
         | kirq::IrqDescError::UnsupportedFlow { .. }
         | kirq::IrqDescError::ConfigurationFailed { .. }
         | kirq::IrqDescError::UnknownDomain { .. }

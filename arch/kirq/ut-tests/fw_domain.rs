@@ -69,7 +69,11 @@ impl FwNodeOps<'static> for TestBackend {
         Ok(None)
     }
 
-    fn irq_spec(&'static self, _: FwNodeId, _: usize) -> Result<Option<FwIrqSpec<'static>>, FwError> {
+    fn irq_spec(
+        &'static self,
+        _: FwNodeId,
+        _: usize,
+    ) -> Result<Option<FwIrqSpec<'static>>, FwError> {
         Ok(None)
     }
 
@@ -196,9 +200,11 @@ fn existing_domain_association_is_explicit_and_exclusive() {
         IrqController::Plic,
         "an existing domain keeps its own family metadata"
     );
-    assert!(!crate::domain::domain(domain)
-        .expect("existing domain remains registered")
-        .is_identity());
+    assert!(
+        !crate::domain::domain(domain)
+            .expect("existing domain remains registered")
+            .is_identity()
+    );
 
     assert_eq!(
         crate::register_irq_domain(
@@ -231,7 +237,10 @@ fn firmware_domain_registration_and_translation_use_exact_node_identity() {
             trigger: IrqTrigger::LevelHigh,
         })
     );
-    assert_eq!(binding.xlate.translate(&[42]), Err(IrqXlateError::Malformed));
+    assert_eq!(
+        binding.xlate.translate(&[42]),
+        Err(IrqXlateError::Malformed)
+    );
     assert_eq!(
         binding.xlate.translate(&[42, 2]),
         Err(IrqXlateError::Unsupported)
@@ -259,15 +268,19 @@ fn firmware_domain_registration_and_translation_use_exact_node_identity() {
     )
     .expect("second instance of the same family registers");
     assert_ne!(second, domain);
-    let second_binding =
-        crate::domain::fw::lookup(SECOND_INSTANCE_CONTROLLER).expect("second controller associated");
+    let second_binding = crate::domain::fw::lookup(SECOND_INSTANCE_CONTROLLER)
+        .expect("second controller associated");
     assert_eq!(second_binding.domain, second);
     assert_eq!(second_binding.kind, IrqController::Gic);
 
     // Numeric identity fallback belongs to the reserved root. A newly allocated
     // instance must require an explicit mapping instead of resolving a bare
     // hardware number to an unrelated global logical number.
-    assert!(!crate::domain::domain(second).expect("second domain").is_identity());
+    assert!(
+        !crate::domain::domain(second)
+            .expect("second domain")
+            .is_identity()
+    );
     assert_eq!(crate::domain::resolve(second, 42), None);
 
     // Numeric identity alone must not associate a node from another backend.
@@ -408,4 +421,131 @@ fn controller_domain_allocation_without_firmware_is_non_identity() {
     // An allocated instance never inherits numeric identity fallback.
     assert_eq!(crate::domain::resolve(first, 4), None);
     assert_eq!(crate::domain::resolve(second, 4), None);
+}
+
+#[def_test]
+fn b2a_parent_role_and_space_are_derived_immutable_metadata() {
+    let child = crate::domain::create_test_domain(
+        IrqController::Msi,
+        Some(crate::GIC_ROOT_DOMAIN),
+        crate::HwirqSpace::new(8192, 1 << 16),
+    );
+    assert_eq!(child.parent(), Some(crate::GIC_ROOT_DOMAIN));
+    assert_eq!(child.role(), crate::domain::IrqDomainRole::MsiChild);
+    assert_eq!(child.space(), crate::HwirqSpace::new(8192, 1 << 16));
+    assert_eq!(
+        crate::domain::domain(crate::GIC_ROOT_DOMAIN)
+            .expect("root")
+            .space(),
+        crate::HwirqSpace::new(0, 1020)
+    );
+}
+
+#[def_test]
+fn b2a_parent_assignment_errors_are_distinct() {
+    assert_eq!(
+        super::validate_parent_assignment(
+            None,
+            None,
+            crate::IrqDomainId::new(0x7fff_ffff),
+            crate::HwirqSpace::unbounded(),
+        ),
+        Err(IrqDomainRegisterError::ParentUnknown {
+            parent: crate::IrqDomainId::new(0x7fff_ffff),
+        })
+    );
+    assert_eq!(
+        super::validate_parent_assignment(
+            Some(crate::domain::TEST_DOMAIN),
+            Some(crate::GIC_ROOT_DOMAIN),
+            crate::GIC_ROOT_DOMAIN,
+            crate::HwirqSpace::unbounded(),
+        ),
+        Err(IrqDomainRegisterError::ParentAlreadySet {
+            domain: crate::domain::TEST_DOMAIN,
+            parent: crate::GIC_ROOT_DOMAIN,
+        })
+    );
+    assert_eq!(
+        super::validate_parent_assignment(
+            Some(crate::domain::TEST_DOMAIN),
+            None,
+            crate::domain::TEST_DOMAIN,
+            crate::HwirqSpace::unbounded(),
+        ),
+        Err(IrqDomainRegisterError::ParentCycle {
+            domain: crate::domain::TEST_DOMAIN,
+            parent: crate::domain::TEST_DOMAIN,
+        })
+    );
+    assert_eq!(
+        super::validate_parent_assignment(
+            None,
+            None,
+            crate::GIC_ROOT_DOMAIN,
+            crate::HwirqSpace::new(1000, 1100),
+        ),
+        Err(IrqDomainRegisterError::CrossLayerSpaceConflict {
+            domain: crate::GIC_ROOT_DOMAIN,
+            parent: crate::GIC_ROOT_DOMAIN,
+        })
+    );
+}
+
+#[def_test]
+fn b2a_domain_space_is_checked_before_mapping() {
+    let gic = crate::GIC_ROOT_DOMAIN;
+    let lpi_domain = crate::domain::create_test_domain(
+        IrqController::Msi,
+        Some(gic),
+        crate::HwirqSpace::new(8192, 1 << 16),
+    );
+    let lpi = lpi_domain.id();
+
+    let check = |domain, hwirq| {
+        crate::runtime::state::validate_resolution_domain_for_tests(crate::IrqSpec::Desc(
+            IrqDesc::new(hwirq, IrqTrigger::EdgeRising).with_domain(domain),
+        ))
+    };
+
+    assert_eq!(check(gic, 32), Ok(()));
+    assert_eq!(check(gic, 1019), Ok(()));
+    assert_eq!(
+        check(gic, 1020),
+        Err(IrqDescError::HwirqOutsideDomain {
+            domain: gic,
+            hwirq: 1020,
+        })
+    );
+    assert_eq!(
+        check(gic, 8192),
+        Err(IrqDescError::HwirqOutsideDomain {
+            domain: gic,
+            hwirq: 8192,
+        })
+    );
+    assert_eq!(check(lpi, 8192), Ok(()));
+    assert_eq!(
+        check(lpi, 8191),
+        Err(IrqDescError::HwirqOutsideDomain {
+            domain: lpi,
+            hwirq: 8191,
+        })
+    );
+
+    let overlap_domain = crate::domain::create_test_domain(
+        IrqController::Msi,
+        Some(gic),
+        crate::HwirqSpace::new(1000, 1100),
+    );
+    let overlap = overlap_domain.id();
+    assert_eq!(
+        check(overlap, 1000),
+        Err(IrqDescError::CrossLayerHwirqConflict {
+            domain: overlap,
+            parent: gic,
+            hwirq: 1000,
+        })
+    );
+    assert_eq!(check(crate::domain::TEST_DOMAIN, 0x2f25), Ok(()));
 }

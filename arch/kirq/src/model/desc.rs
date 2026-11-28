@@ -173,6 +173,19 @@ pub enum IrqDescError {
     InvalidCpu { cpu: usize },
     /// The hardware number is outside the domain's supported reverse-map range.
     InvalidHwirq { hwirq: Hwirq },
+    /// The hardware number is outside the domain's declared HwirqSpace.
+    HwirqOutsideDomain { domain: IrqDomainId, hwirq: Hwirq },
+    /// The hardware number belongs to an ancestor domain's HwirqSpace.
+    CrossLayerHwirqConflict {
+        domain: IrqDomainId,
+        parent: IrqDomainId,
+        hwirq: Hwirq,
+    },
+    /// The domain parent chain contains a cycle.
+    ParentCycle {
+        domain: IrqDomainId,
+        parent: IrqDomainId,
+    },
     /// Controller configuration did not complete or its readback did not match.
     /// Hardware may have changed; this error does not imply rollback or drain.
     /// Also reports an unrecovered routing fault from enable; trigger-only

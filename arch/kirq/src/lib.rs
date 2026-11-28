@@ -86,7 +86,7 @@ pub use bottom_half::{
     softirq,
 };
 pub use domain::{
-    IrqRef,
+    HwirqSpace, IrqRef,
     fw::{
         IrqDomainRegisterError, IrqDomainTarget, IrqDomainXlate, IrqHwSpec, IrqXlateError,
         alloc_irq_domain, register_irq_domain,

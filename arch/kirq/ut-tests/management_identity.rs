@@ -57,16 +57,19 @@ fn general_management_results_release_only_membership_admission() {
     let virq = crate::DYNAMIC_VIRQ_BASE + 0x5fa0;
     let cleanup = ScopedTestLine::for_vacant_slot(virq);
     assert!(cleanup.is_some());
-    let line = Arc::new(IrqLine::new(IrqStateDesc::test_new(IrqDesc::from_virq(virq))));
+    let line = Arc::new(IrqLine::new(IrqStateDesc::test_new(IrqDesc::from_virq(
+        virq,
+    ))));
     IRQ_STATE.lock().descs.insert(virq, line.clone());
 
-    let value = super::with_existing_line(virq.into(), super::ManagementMode::Task, |id, selected| {
-        core::assert_eq!(id, virq);
-        core::assert!(Arc::ptr_eq(selected, &line));
-        core::assert!(!selected.lock().is_unused());
-        Ok(Some(42))
-    })
-    .unwrap();
+    let value =
+        super::with_existing_line(virq.into(), super::ManagementMode::Task, |id, selected| {
+            core::assert_eq!(id, virq);
+            core::assert!(Arc::ptr_eq(selected, &line));
+            core::assert!(!selected.lock().is_unused());
+            Ok(Some(42))
+        })
+        .unwrap();
     assert_eq!(value, Some(Some(42)));
     assert!(line.lock().is_unused());
 
@@ -80,14 +83,15 @@ fn general_management_results_release_only_membership_admission() {
     assert!(line.lock().is_unused());
     assert!(line.management.try_lock().is_some());
     let has_dropped = AtomicBool::new(false);
-    let owner = super::with_existing_line(virq.into(), super::ManagementMode::Task, |_, selected| {
-        Ok(ReturnedOwner {
-            line: selected.clone(),
-            has_dropped: &has_dropped,
+    let owner =
+        super::with_existing_line(virq.into(), super::ManagementMode::Task, |_, selected| {
+            Ok(ReturnedOwner {
+                line: selected.clone(),
+                has_dropped: &has_dropped,
+            })
         })
-    })
-    .unwrap()
-    .unwrap();
+        .unwrap()
+        .unwrap();
     assert!(!has_dropped.load(Ordering::Relaxed));
     drop(owner);
     assert!(has_dropped.load(Ordering::Relaxed));
@@ -105,7 +109,9 @@ fn general_management_preserves_teardown_and_pending_service() {
     assert!(cleanup.is_some());
     let mut entry = IrqStateDesc::test_new(IrqDesc::from_virq(virq));
     entry.set_flow_for_tests(crate::IrqFlow::Edge(&CHIP));
-    entry.install_shared_action(Arc::new(|_| IrqEvent::HANDLED)).unwrap();
+    entry
+        .install_shared_action(Arc::new(|_| IrqEvent::HANDLED))
+        .unwrap();
     let plan = entry.prepare_auto_enable();
     entry.commit_platform_plan(plan);
     entry.begin_teardown();
@@ -144,11 +150,15 @@ fn invalid_gic_source_is_rejected_before_mapping_or_action_publication() {
     let handler: Handler = Arc::new(|_| IrqEvent::HANDLED);
     for hwirq in [1020, 1023, 1024, 8192, u32::MAX as usize + 1, usize::MAX] {
         let desc = crate::gic_level_irq_desc(hwirq).with_virq(virq);
-        let expected = IrqDescError::UnsupportedFlow { hwirq };
-        // If the provider gate regresses, fail before registration could reach
-        // hardware with a reserved or truncated INTID.
-        assert_eq!(crate::IntrManagerIf::select_flow(desc), Err(expected));
-        assert_eq!(super::try_map(desc), Err(expected));
+        let expected_flow = IrqDescError::UnsupportedFlow { hwirq };
+        // Domain-space admission now rejects the same invalid source before
+        // the provider flow gate; both must still fail closed.
+        let expected_map = IrqDescError::HwirqOutsideDomain {
+            domain: crate::GIC_ROOT_DOMAIN,
+            hwirq,
+        };
+        assert_eq!(crate::IntrManagerIf::select_flow(desc), Err(expected_flow));
+        assert_eq!(super::try_map(desc), Err(expected_map));
         assert_eq!(
             super::try_register_disabled(desc, handler.clone()),
             Err(IrqDescError::UnknownIrq)
