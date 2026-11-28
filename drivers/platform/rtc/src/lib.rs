@@ -234,16 +234,22 @@ fn pl031_config_from_device_tree() -> Option<RtcConfig> {
     }
 
     const PL031_PRIMECELL_PERIPHID: u32 = 0x41030;
-    let node = of::fdt()?.all_nodes().find(|node| {
-        node.compatibles()
+    let root = khal::firmware::fwnode_root()?;
+    let node = root.descendants().find(|node| {
+        node.firmware_ids()
             .any(|compatible| compatible == "arm,primecell")
-            && of::property_u32(*node, "arm,primecell-periphid") == Some(PL031_PRIMECELL_PERIPHID)
+            && node
+                .property("arm,primecell-periphid")
+                .ok()
+                .flatten()
+                .and_then(|property| property.as_u32().ok())
+                == Some(PL031_PRIMECELL_PERIPHID)
     })?;
-    let reg = node.reg()?.next()?;
+    let reg = node.mmio_resource(0).ok().flatten()?;
     Some(RtcConfig::mmio(
         RtcKind::Pl031,
-        PhysAddr::from_usize(reg.starting_address as usize),
-        reg.size,
+        PhysAddr::from_usize(reg.base as usize),
+        reg.size as usize,
         RtcSource::DeviceTree,
     ))
 }
@@ -334,12 +340,19 @@ fn mmio_config_from_device_tree(
     kind: RtcKind,
     source: RtcSource,
 ) -> Option<RtcConfig> {
-    let node = of::find_compatible(compatible)?;
-    let reg = node.reg()?.next()?;
+    let root = khal::firmware::fwnode_root()?;
+    let mut found = None;
+    root.descendants_with_firmware_id(compatible, &mut |node| {
+        if found.is_none() {
+            found = Some(node);
+        }
+    })?;
+    let node = found?;
+    let reg = node.mmio_resource(0).ok().flatten()?;
     Some(RtcConfig::mmio(
         kind,
-        PhysAddr::from_usize(reg.starting_address as usize),
-        reg.size,
+        PhysAddr::from_usize(reg.base as usize),
+        reg.size as usize,
         source,
     ))
 }

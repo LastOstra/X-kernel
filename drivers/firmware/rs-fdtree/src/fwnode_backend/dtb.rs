@@ -126,6 +126,24 @@ impl<'s, 'a: 's> FwNodeOps<'s> for DtBackend<'a> {
         self.node(id)?.compatibles().nth(index)
     }
 
+    fn descendants_with_firmware_id(
+        &self,
+        root: FwNodeId,
+        firmware_id: &str,
+        visitor: &mut dyn FnMut(FwNodeId),
+    ) -> Option<()> {
+        let root = FwNode::new(self, root);
+        for node in root.descendants() {
+            if node
+                .firmware_ids()
+                .any(|candidate| candidate == firmware_id)
+            {
+                visitor(node.id());
+            }
+        }
+        Some(())
+    }
+
     fn property(&self, id: FwNodeId, name: &str) -> Result<Option<FwProperty<'s>>, FwError> {
         let node = self.node(id).ok_or(FwError::InvalidNode)?;
         Ok(node.property(name).map(|property| FwProperty {

@@ -14,6 +14,7 @@ use aarch64_cpu::registers::{
 };
 #[cfg(not(feature = "vmm"))]
 use aarch64_cpu::registers::{CNTP_CTL_EL0, CNTP_TVAL_EL0};
+use fwnode::{FwNode, FwPropertyValue};
 use int_ratio::Ratio;
 use klazy::Once;
 #[cfg(feature = "arm-timer-resume-fixup")]
@@ -482,8 +483,9 @@ fn write_physical_timer_tval(value: u64) {
 /// node's frequency and interrupt); returns `None` when absent.
 pub fn config_from_device_tree() -> Option<TimerConfig> {
     let timer_mode = TimerMode::from_kconfig();
-    let node = of::find_compatible("arm,armv8-timer")
-        .or_else(|| of::find_compatible("arm,armv7-timer"))?;
+    let root = khal::firmware::fwnode_root()?;
+    let node = find_first_firmware_node(root, "arm,armv8-timer")
+        .or_else(|| find_first_firmware_node(root, "arm,armv7-timer"))?;
     Some(TimerConfig {
         irq: timer_irq_from_device_tree(node, timer_mode)?,
         frequency: timer_frequency_from_device_tree(node),
@@ -492,12 +494,9 @@ pub fn config_from_device_tree() -> Option<TimerConfig> {
     })
 }
 
-fn timer_irq_from_device_tree(
-    node: of::FdtNode<'static, 'static>,
-    mode: TimerMode,
-) -> Option<usize> {
-    let interrupts = node.property("interrupts")?.value;
-    let names = node.property("interrupt-names").map(|prop| prop.value);
+fn timer_irq_from_device_tree(node: FwNode<'_>, mode: TimerMode) -> Option<usize> {
+    let interrupts = property_bytes(node, "interrupts")?;
+    let names = property_bytes(node, "interrupt-names");
 
     preferred_timer_interrupt_index(names, mode)
         .and_then(|index| interrupt_spec_at(interrupts, index))
@@ -540,8 +539,8 @@ fn interrupt_spec_at(specs: &[u8], index: usize) -> Option<usize> {
     Some(intid as usize)
 }
 
-fn timer_frequency_from_device_tree(node: of::FdtNode<'static, 'static>) -> Option<Frequency> {
-    let value = node.property("clock-frequency")?.value;
+fn timer_frequency_from_device_tree(node: FwNode<'_>) -> Option<Frequency> {
+    let value = property_bytes(node, "clock-frequency")?;
     match value.len() {
         4 => Some(Frequency::from_hz(u64::from(u32::from_be_bytes(
             value.try_into().ok()?,
@@ -549,6 +548,23 @@ fn timer_frequency_from_device_tree(node: of::FdtNode<'static, 'static>) -> Opti
         8 => Some(Frequency::from_hz(u64::from_be_bytes(
             value.try_into().ok()?,
         ))),
+        _ => None,
+    }
+}
+
+fn find_first_firmware_node<'a>(root: FwNode<'a>, compatible: &str) -> Option<FwNode<'a>> {
+    let mut found = None;
+    root.descendants_with_firmware_id(compatible, &mut |node| {
+        if found.is_none() {
+            found = Some(node);
+        }
+    })?;
+    found
+}
+
+fn property_bytes<'a>(node: FwNode<'a>, name: &str) -> Option<&'a [u8]> {
+    match node.property(name).ok().flatten()?.value {
+        FwPropertyValue::Bytes(bytes) => Some(bytes),
         _ => None,
     }
 }

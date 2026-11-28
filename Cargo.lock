@@ -698,7 +698,6 @@ dependencies = [
  "lazyinit",
  "log",
  "memspace",
- "of",
  "ringbuf",
  "uart_16550",
  "unittest",
@@ -5251,7 +5250,6 @@ dependencies = [
  "ktime_types",
  "log",
  "memspace",
- "of",
  "riscv_goldfish",
  "unittest",
  "x86_rtc",
@@ -5978,6 +5976,7 @@ name = "timer-driver"
 version = "0.3.0-dev"
 dependencies = [
  "aarch64-cpu 10.0.0",
+ "fwnode",
  "int_ratio",
  "kbuild_config",
  "kcpu_id_map",
@@ -5990,7 +5989,6 @@ dependencies = [
  "kspin",
  "ktime_types",
  "log",
- "of",
  "raw-cpuid 11.6.0",
  "riscv",
  "sbi-rt",

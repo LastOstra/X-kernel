@@ -16,7 +16,8 @@ independent of timer queues and system timekeeping policy.
   owns realtime correlation; the driver never mutates system time.
 - No timer or scheduling policy: the driver is a one-shot sampler, not
   a clock-event source.
-- No device-tree parsing: discovery consumes `of` accessors.
+- No device-tree parsing: discovery consumes `fwnode` firmware identities via
+  `khal::firmware::fwnode_root`; the crate has no direct `of` dependency.
 - No NVMEM/RTC alarm support: only time sampling is implemented.
 
 ## Components

@@ -15,7 +15,7 @@ Layout changes neither widen production APIs nor change hardware
 access, state transitions, or existing lint exceptions.
 
 Platform boot code owns privilege level, CPU-local storage readiness, and
-initialization order. `of` supplies the parsed device tree. `x86_apic` owns APIC
+initialization order. `fwnode` via `khal::firmware` supplies the parsed device tree. `x86_apic` owns APIC
 mapping, per-CPU handles, and guarded register access; `irq-driver` and `kirq`
 own interrupt-controller setup and delivery. SBI firmware owns the RISC-V timer
 service. These external implementations are outside this crate's analysis;

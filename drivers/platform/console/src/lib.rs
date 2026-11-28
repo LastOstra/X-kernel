@@ -37,6 +37,8 @@ pub mod serial;
 use alloc::sync::Arc;
 
 #[cfg(any(feature = "pl011", feature = "ns16550-mmio"))]
+use fwnode::FwNode;
+#[cfg(any(feature = "pl011", feature = "ns16550-mmio"))]
 use khal::mem::PhysAddr;
 #[cfg(any(all(feature = "ns16550-ioport", target_arch = "x86_64"), unittest))]
 use kirq::IrqDesc;
@@ -158,30 +160,21 @@ pub fn getchar() -> Option<u8> {
 
 /// Resolve the backend-neutral firmware node for a `chosen` stdout path.
 ///
-/// The path is resolved through `/aliases` first (the `of` and `fwnode` views
-/// do not share handles), then walked by node name from the firmware root.
+/// The path is resolved through `/aliases` first under the firmware root,
+/// then walked by node name from that same root.
 #[cfg(any(feature = "pl011", feature = "ns16550-mmio"))]
-fn stdout_fwnode(stdout_path: &str) -> Option<fwnode::FwNode<'static>> {
+fn stdout_fwnode(stdout_path: &str) -> Option<FwNode<'static>> {
+    let root = khal::firmware::fwnode_root()?;
     let key = stdout_path.split(':').next()?;
     let path = if key.starts_with('/') {
         key
     } else {
-        of::fdt()?
-            .find_node("/aliases")?
-            .property_str(key)?
-            .split(':')
-            .next()?
+        let aliases = find_child(root, "aliases")?;
+        property_str(aliases, key)?.split(':').next()?
     };
-    let mut node = khal::firmware::fwnode_root()?;
+    let mut node = root;
     for component in path.split('/').filter(|component| !component.is_empty()) {
-        let mut child = node.first_child()?;
-        loop {
-            if child.name() == Some(component) {
-                node = child;
-                break;
-            }
-            child = child.next_sibling()?;
-        }
+        node = find_child(node, component)?;
     }
     Some(node)
 }
@@ -203,15 +196,16 @@ fn stdout_firmware_irq(
 /// Resolve the device-tree stdout node into a port description.
 #[cfg(any(feature = "pl011", feature = "ns16550-mmio"))]
 fn stdout_desc_from_device_tree() -> Option<StdoutDesc> {
-    let stdout_path = of::chosen_stdout_path()?;
-    let node = of::resolve_node(stdout_path)?;
-    let reg = node.reg()?.next()?;
-    let paddr = PhysAddr::from_usize(reg.starting_address as usize);
+    let root = khal::firmware::fwnode_root()?;
+    let stdout_path = chosen_stdout_path(root)?;
+    let node = stdout_fwnode(stdout_path)?;
+    let reg = node.mmio_resource(0).ok().flatten()?;
+    let paddr = PhysAddr::from_usize(reg.base as usize);
     let irq = match stdout_firmware_irq(stdout_path) {
         Ok(Some(spec)) => Some(serial::EarlyIrq::Firmware(spec)),
         Ok(None) => None,
         Err(error) => {
-            // Keep polling output, but do not re-decode through the legacy OF
+            // Keep polling output, but do not re-decode through a legacy
             // path: a declaration that exists but is invalid is not absence.
             log::warn!("console: invalid stdout IRQ declaration; input stays polled: {error:?}");
             None
@@ -220,21 +214,23 @@ fn stdout_desc_from_device_tree() -> Option<StdoutDesc> {
     // Register stride: each UART register is `1 << reg-shift` bytes apart
     // (RK3588's DesignWare UART uses reg-shift = 2 -> 4-byte stride). PL011
     // does not use this property; it is recorded but ignored by that backend.
-    let reg_shift = node.property_u32("reg-shift").unwrap_or(0);
+    let reg_shift = property_u32(node, "reg-shift").unwrap_or(0);
     #[cfg(feature = "ns16550-mmio")]
     let reg_width = serial_reg_width_from_node(node)?;
     #[cfg(feature = "ns16550-mmio")]
-    let designware = node.is_compatible("snps,dw-apb-uart");
+    let designware = node
+        .firmware_ids()
+        .any(|compatible| compatible == "snps,dw-apb-uart");
 
     #[cfg(feature = "pl011")]
     if node
-        .compatibles()
+        .firmware_ids()
         .any(|compatible| compatible == "arm,pl011")
     {
         return Some(StdoutDesc {
             kind: StdoutKind::Pl011,
             paddr,
-            size: reg.size,
+            size: reg.size as usize,
             reg_shift,
             #[cfg(feature = "ns16550-mmio")]
             reg_width,
@@ -245,7 +241,7 @@ fn stdout_desc_from_device_tree() -> Option<StdoutDesc> {
     }
 
     #[cfg(feature = "ns16550-mmio")]
-    if node.compatibles().any(|compatible| {
+    if node.firmware_ids().any(|compatible| {
         matches!(
             compatible,
             "ns16550a" | "ns16550" | "snps,dw-apb-uart" | "mrvl,mmp-uart"
@@ -254,7 +250,7 @@ fn stdout_desc_from_device_tree() -> Option<StdoutDesc> {
         return Some(StdoutDesc {
             kind: StdoutKind::Ns16550Mmio,
             paddr,
-            size: reg.size,
+            size: reg.size as usize,
             reg_shift,
             #[cfg(feature = "ns16550-mmio")]
             reg_width,
@@ -267,9 +263,30 @@ fn stdout_desc_from_device_tree() -> Option<StdoutDesc> {
     None
 }
 
+#[cfg(any(feature = "pl011", feature = "ns16550-mmio"))]
+fn find_child<'a>(node: FwNode<'a>, name: &str) -> Option<FwNode<'a>> {
+    node.children().find(|child| child.name() == Some(name))
+}
+
+#[cfg(any(feature = "pl011", feature = "ns16550-mmio"))]
+fn property_str<'a>(node: FwNode<'a>, name: &str) -> Option<&'a str> {
+    node.property(name).ok().flatten()?.as_str().ok()
+}
+
+#[cfg(any(feature = "pl011", feature = "ns16550-mmio"))]
+fn property_u32(node: FwNode<'_>, name: &str) -> Option<u32> {
+    node.property(name).ok().flatten()?.as_u32().ok()
+}
+
+#[cfg(any(feature = "pl011", feature = "ns16550-mmio"))]
+fn chosen_stdout_path(root: FwNode<'_>) -> Option<&str> {
+    let chosen = find_child(root, "chosen")?;
+    property_str(chosen, "stdout-path").or_else(|| property_str(chosen, "linux,stdout-path"))
+}
+
 #[cfg(feature = "ns16550-mmio")]
-fn serial_reg_width_from_node(node: of::FdtNode<'static, 'static>) -> Option<SerialRegWidth> {
-    SerialRegWidth::from_bytes(node.property_u32("reg-io-width").unwrap_or(1))
+fn serial_reg_width_from_node(node: FwNode<'_>) -> Option<SerialRegWidth> {
+    SerialRegWidth::from_bytes(property_u32(node, "reg-io-width").unwrap_or(1))
 }
 
 /// Read the NS16550 MMIO DT layout for the node whose MMIO base matches
@@ -281,31 +298,41 @@ fn serial_reg_width_from_node(node: of::FdtNode<'static, 'static>) -> Option<Ser
 /// early-boot DT parse.
 #[cfg(feature = "ns16550-mmio")]
 pub fn ns16550_mmio_layout_for_paddr(paddr: usize) -> Option<SerialMmioLayout> {
-    let Some(fdt) = of::fdt() else {
+    let Some(root) = khal::firmware::fwnode_root() else {
         return Some(SerialMmioLayout {
             reg_shift: 0,
             reg_width: SerialRegWidth::U8,
             designware: false,
         });
     };
-    for node in fdt.all_nodes() {
-        if !(node.is_compatible("snps,dw-apb-uart")
-            || node.is_compatible("ns16550a")
-            || node.is_compatible("ns16550")
-            || node.is_compatible("mrvl,mmp-uart"))
+    for node in root.descendants() {
+        if !(node
+            .firmware_ids()
+            .any(|compatible| compatible == "snps,dw-apb-uart")
+            || node
+                .firmware_ids()
+                .any(|compatible| compatible == "ns16550a")
+            || node
+                .firmware_ids()
+                .any(|compatible| compatible == "ns16550")
+            || node
+                .firmware_ids()
+                .any(|compatible| compatible == "mrvl,mmp-uart"))
         {
             continue;
         }
-        if let Some(reg) = node.reg() {
-            for entry in reg {
-                if entry.starting_address as usize == paddr {
-                    return Some(SerialMmioLayout {
-                        reg_shift: node.property_u32("reg-shift").unwrap_or(0),
-                        reg_width: serial_reg_width_from_node(node)?,
-                        designware: node.is_compatible("snps,dw-apb-uart"),
-                    });
-                }
+        let mut index = 0;
+        while let Ok(Some(entry)) = node.mmio_resource(index) {
+            if entry.base as usize == paddr {
+                return Some(SerialMmioLayout {
+                    reg_shift: property_u32(node, "reg-shift").unwrap_or(0),
+                    reg_width: serial_reg_width_from_node(node)?,
+                    designware: node
+                        .firmware_ids()
+                        .any(|compatible| compatible == "snps,dw-apb-uart"),
+                });
             }
+            index += 1;
         }
     }
     Some(SerialMmioLayout {

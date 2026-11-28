@@ -73,3 +73,13 @@ fn backends_without_dma_facts_do_not_invent_them() {
     assert_eq!(node.dma_range(0), Err(FwError::Unsupported));
     assert_eq!(node.dma_coherency(), Err(FwError::Unsupported));
 }
+
+#[test]
+fn backends_without_identity_traversal_report_capability_absent() {
+    let backend = NoFirmware;
+    let node = FwNode::new(&backend, FwNodeId::new(7));
+    assert_eq!(
+        node.descendants_with_firmware_id("test,anything", &mut |_| {}),
+        None
+    );
+}

@@ -89,7 +89,7 @@ Early stdout publication resolves the UART node in the backend-neutral firmware
 tree and retains its first `FwIrqSpec`: the exact controller node plus the
 complete binding cells. It performs no decoding, mapping or registration; early
 console output stays polling. A malformed declaration is reported and leaves
-input polled; it never falls back to the legacy `of` decoder, so a broken
+input polled; it never falls back to a legacy device-tree decoder, so a broken
 declaration cannot masquerade as an absent one. The x86 I/O-port console
 explicitly retains a pre-decoded `Legacy` descriptor because it has no firmware
 node; that is a board fact, not a parse-failure fallback.

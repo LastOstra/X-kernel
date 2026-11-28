@@ -90,6 +90,13 @@ drivers/firmware/fwnode/
   consumer's decision.
 - `FwIrqSpec` and `FwReference` pair a target `FwNode` with raw argument
   cells.
+- `FwNode::descendants_with_firmware_id(id, visitor)` is an optional neutral
+  identity-traversal capability. The backend emits matching nodes in
+  depth-first firmware order, including the root when it matches. `None` means
+  the backend has no such capability; `Some(())` means the walk completed,
+  including an empty result. It does not evaluate availability or bind a
+  driver. The DT backend implements it from the same node walk used by
+  `descendants`/`firmware_ids`; non-DT test backends keep the default `None`.
 - `FwNode::referencers(target, property, visitor)` is an optional neutral
   reverse-reference capability. `None` means the backend does not provide it;
   `Some(())` means traversal completed. The visitor receives

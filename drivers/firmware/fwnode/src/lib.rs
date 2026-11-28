@@ -143,6 +143,27 @@ pub trait FwNodeOps<'a>: Sync + 'a {
     /// their closest stable equivalent (for example `_HID`/`_CID`).
     fn firmware_id(&self, id: FwNodeId, index: usize) -> Option<&'a str>;
 
+    /// Visits descendants whose firmware identity equals `firmware_id`, in
+    /// depth-first firmware order.
+    ///
+    /// `None` means this backend does not expose the identity-traversal
+    /// capability. `Some(())` means the traversal completed, including the
+    /// empty result. The visitor is called with the root itself when it
+    /// matches, because this is a descendant walk rooted at the caller's
+    /// handle.
+    ///
+    /// This is a neutral identity query: it does not interpret availability,
+    /// bind a driver, or treat one identity as a policy decision.
+    fn descendants_with_firmware_id(
+        &self,
+        root: FwNodeId,
+        firmware_id: &str,
+        visitor: &mut dyn FnMut(FwNodeId),
+    ) -> Option<()> {
+        let _ = (root, firmware_id, visitor);
+        None
+    }
+
     /// Returns a named property.
     ///
     /// A missing property is `Ok(None)`. Values stay in firmware
@@ -471,6 +492,22 @@ impl<'a> FwNode<'a> {
             index += 1;
             Some(id)
         })
+    }
+
+    /// Visits descendants whose firmware identity equals `firmware_id`.
+    ///
+    /// `None` means the backend does not expose this optional capability;
+    /// `Some(())` means the traversal completed, possibly with no match.
+    pub fn descendants_with_firmware_id(
+        self,
+        firmware_id: &str,
+        visitor: &mut dyn FnMut(Self),
+    ) -> Option<()> {
+        let ops = self.ops;
+        self.ops
+            .descendants_with_firmware_id(self.id, firmware_id, &mut |id| {
+                visitor(FwNode::new(ops, id));
+            })
     }
 
     /// Returns a named property.

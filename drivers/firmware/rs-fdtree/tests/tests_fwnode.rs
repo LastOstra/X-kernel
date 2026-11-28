@@ -527,3 +527,66 @@ fn resolved_dma_facts_cross_the_neutral_contract() {
         "the nearest declaration wins over the platform default"
     );
 }
+
+#[test]
+fn descendants_with_firmware_id_are_preorder_and_optional() {
+    let bytes = fixture();
+    let tree = LinuxFdt::new(&bytes).unwrap();
+    let backend = DtBackend::new(tree);
+    let root = backend.root().unwrap();
+
+    let mut names = Vec::new();
+    assert_eq!(
+        root.descendants_with_firmware_id("arm,gic-v3", &mut |node| {
+            names.push(node.name().unwrap());
+        }),
+        Some(())
+    );
+    assert_eq!(names, ["gic"]);
+
+    let mut root_hits = Vec::new();
+    assert_eq!(
+        root.descendants_with_firmware_id("test,root", &mut |node| {
+            root_hits.push(node.name().unwrap());
+        }),
+        Some(())
+    );
+    assert_eq!(root_hits, ["/"]);
+
+    // A single match cannot distinguish depth-first from breadth-first or
+    // reverse order. This fixture has three matching nodes across siblings and
+    // a nested child; BFS would yield ["a", "b", "a-child"].
+    let mut blob = Dtb::new();
+    blob.begin("");
+    blob.begin("a");
+    blob.property("compatible", b"test,multi\0");
+    blob.begin("a-child");
+    blob.property("compatible", b"test,multi\0");
+    blob.end();
+    blob.end();
+    blob.begin("b");
+    blob.property("compatible", b"test,multi\0");
+    blob.end();
+    blob.end();
+    let bytes = blob.finish();
+    let tree = LinuxFdt::new(&bytes).unwrap();
+    let backend = DtBackend::new(tree);
+    let root = backend.root().unwrap();
+    let mut ordered = Vec::new();
+    assert_eq!(
+        root.descendants_with_firmware_id("test,multi", &mut |node| {
+            ordered.push(node.name().unwrap());
+        }),
+        Some(())
+    );
+    assert_eq!(ordered, ["a", "a-child", "b"]);
+
+    let mut none = Vec::new();
+    assert_eq!(
+        root.descendants_with_firmware_id("does,not-exist", &mut |_| {
+            none.push(());
+        }),
+        Some(())
+    );
+    assert!(none.is_empty());
+}

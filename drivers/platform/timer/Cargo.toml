@@ -17,6 +17,7 @@ vmm = []
 [dependencies]
 kiface-time-api.workspace = true
 khal = { workspace = true }
+fwnode = { workspace = true }
 ktime_types = { workspace = true }
 kirq = { workspace = true }
 kbuild_config = { workspace = true }
@@ -29,7 +30,6 @@ unittest.workspace = true
 
 [target.'cfg(target_arch = "aarch64")'.dependencies]
 aarch64-cpu.workspace = true
-of = { workspace = true }
 kspin.workspace = true
 
 [target.'cfg(target_arch = "x86_64")'.dependencies]
