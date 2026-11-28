@@ -409,22 +409,8 @@ pub(crate) fn finish_supplier_exit(supplier: DeviceId) {
 }
 
 #[cfg(unittest)]
-#[expect(
-    clippy::panic,
-    reason = "CG-021-no-panic-on-reachable-failure: test-only lock-order assertion"
-)]
-/// Detect registry lookup attempted while the ledger spinlock is held.
-pub(crate) fn assert_registry_lookup_allowed() {
-    if let Some(guard) = LEDGER.try_lock() {
-        drop(guard);
-    } else {
-        panic!("registry lookup attempted under dependency ledger lock");
-    }
-}
-
-#[cfg(unittest)]
 pub fn forget_consumer_for_tests(consumer: DeviceId) {
-    forget_consumer(consumer);
+    remove_edges(|edge| edge.consumer == consumer);
 }
 
 #[cfg(unittest)]

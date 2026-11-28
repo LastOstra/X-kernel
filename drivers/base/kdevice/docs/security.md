@@ -528,6 +528,9 @@ remove-error handling are unchanged.
 - The ledger lock does no allocation and no `Arc`/`DeviceObject` drop. Edges are
   removed in place into a local fixed array and dropped after the lock is
   released; `remember_waiter` reports `NoMemory` on slot exhaustion.
-- A cfg(unittest) assertion rejects registry lookup while the ledger lock is
-  held. The test-only drop-window hook parks after unlinking, before dropping,
-  to prove unrelated edges remain visible.
+- The ledger lock is never held across registry/descriptor lookups; this is a
+  code invariant, not a `try_lock()` assertion. `try_lock()` observes a global
+  SMP flag and cannot distinguish "current task holds G" from "another CPU is
+  momentarily holding G", so it must not be used as an owner check. The
+  test-only drop-window hook parks after unlinking, before dropping, to prove
+  unrelated edges remain visible.
