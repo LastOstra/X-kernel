@@ -116,7 +116,10 @@ unsafe extern "C" {
 
 #[unittest::def_test(serial)]
 fn two_gicv2_guests_keep_timer_ownership_across_migration() {
-    if kirq::IntrManagerIf::guest_interface().is_none() {
+    if !matches!(
+        kirq::IntrManagerIf::guest_interface(),
+        Some(kirq::GuestIrqInterface::GicV2 { .. })
+    ) {
         return unittest::TestResult::Ignored;
     }
     assert!(super::CurrentArch::percpu_hw_init());

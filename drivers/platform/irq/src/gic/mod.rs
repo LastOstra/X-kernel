@@ -249,9 +249,13 @@ fn map_mmio_region(region: GicMmioRegion, name: &'static str) -> VirtAddr {
 }
 
 fn guest_interface(config: GicConfig) -> Option<kirq::GuestIrqInterface> {
-    if config.version != GicVersion::V2 {
-        return None;
+    match config.version {
+        GicVersion::V2 => guest_interface_v2(config),
+        GicVersion::V3 => guest_interface_v3(config),
     }
+}
+
+fn guest_interface_v2(config: GicConfig) -> Option<kirq::GuestIrqInterface> {
     let control = config.gich?;
     let cpu = config.gicv?;
     let regions = [config.gicd, config.gicc?, control, cpu];
@@ -275,6 +279,56 @@ fn guest_interface(config: GicConfig) -> Option<kirq::GuestIrqInterface> {
     Some(kirq::GuestIrqInterface::GicV2 {
         control_paddr: control.paddr.as_usize(),
         cpu_paddr: cpu.paddr.as_usize(),
+    })
+}
+
+/// Architecturally defined GICv3 redistributor stride: two 64 KiB frames.
+const GICV3_REDISTRIBUTOR_STRIDE: usize = 0x2_0000;
+
+fn guest_interface_v3(config: GicConfig) -> Option<kirq::GuestIrqInterface> {
+    let gicr = config.gicr?;
+    let stride = if gicr.stride == 0 {
+        GICV3_REDISTRIBUTOR_STRIDE
+    } else {
+        gicr.stride
+    };
+    if stride < GICV3_REDISTRIBUTOR_STRIDE || !stride.is_power_of_two() {
+        return None;
+    }
+
+    let distributor = config.gicd;
+    let distributor_start = distributor.paddr.as_usize();
+    let distributor_end = distributor_start.checked_add(distributor.size)?;
+    if !distributor_start.is_multiple_of(4096)
+        || distributor.size == 0
+        || distributor.size < 0x1_0000
+    {
+        return None;
+    }
+
+    let mut count = 0usize;
+    let mut first = None;
+    for region in gicr.regions() {
+        let start = region.paddr.as_usize();
+        let end = start.checked_add(region.size)?;
+        if !start.is_multiple_of(4096) || region.size == 0 || !region.size.is_multiple_of(stride) {
+            return None;
+        }
+        if start < distributor_end && distributor_start < end {
+            return None;
+        }
+        first.get_or_insert(start);
+        count = count.checked_add(region.size / stride)?;
+    }
+    let redistributor_paddr = first?;
+    if count == 0 {
+        return None;
+    }
+    Some(kirq::GuestIrqInterface::GicV3 {
+        distributor_paddr: distributor_start,
+        redistributor_paddr,
+        redistributor_stride: stride,
+        redistributor_count: count,
     })
 }
 
@@ -788,9 +842,10 @@ impl kirq::IntrManagerIf {
     }
 
     fn guest_interface() -> Option<kirq::GuestIrqInterface> {
-        if ACTIVE_GIC.get() != Some(&GicVersion::V2) {
-            return None;
-        }
+        // Both supported controller generations can expose a guest
+        // virtualization interface; the per-version helper validates the
+        // firmware-described layout.
+        ACTIVE_GIC.get()?;
         guest_interface(*GIC_INFO.get()?)
     }
 

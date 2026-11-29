@@ -6,6 +6,9 @@
 
 pub mod irq_route;
 pub mod vgic;
+pub mod vgic3;
+unittest::path_mod_test!(vgic3_tests, "../../../ut-tests/vgic3.rs");
 pub mod vgicd;
+pub mod vgicd3;
 pub mod vpsci;
 pub mod vtimer;

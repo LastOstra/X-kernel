@@ -41,7 +41,10 @@ fn deliver_late_ppi() {
 fn late_ppi_does_not_resurrect_stopped_owner_after_cpu_reuse() {
     use kcpu_id_map::{KCpuMaskExt, LogicalCpuId};
 
-    if kirq::IntrManagerIf::guest_interface().is_none() {
+    if !matches!(
+        kirq::IntrManagerIf::guest_interface(),
+        Some(kirq::GuestIrqInterface::GicV2 { .. })
+    ) {
         return unittest::TestResult::Ignored;
     }
     assert!(VtimerHookFactory::prepare_route());

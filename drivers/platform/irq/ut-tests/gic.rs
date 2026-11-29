@@ -387,6 +387,37 @@ fn repeated_local_initialization_is_rejected_before_hardware_setup() {
 }
 
 #[def_test]
+fn gicv3_guest_interface_reports_redistributor_layout() {
+    use super::{GicConfig, GicMmioRegion, GicRedistributorConfig, GicVersion};
+    let region = |address, size| GicMmioRegion {
+        paddr: memaddr::PhysAddr::from_usize(address),
+        size,
+    };
+    let gicr = GicRedistributorConfig {
+        regions: [Some(region(0x080a_0000, 0x2_0000 * 4)), None, None, None, None, None, None, None],
+        count: 1,
+        stride: 0,
+    };
+    let config = GicConfig {
+        version: GicVersion::V3,
+        gicd: region(0x0800_0000, 0x1_0000),
+        gicc: None,
+        gicr: Some(gicr),
+        gich: None,
+        gicv: None,
+    };
+    assert_eq!(
+        super::guest_interface(config),
+        Some(kirq::GuestIrqInterface::GicV3 {
+            distributor_paddr: 0x0800_0000,
+            redistributor_paddr: 0x080a_0000,
+            redistributor_stride: 0x2_0000,
+            redistributor_count: 4,
+        })
+    );
+}
+
+#[def_test]
 fn non_gic_firmware_node_is_not_admitted_by_the_gic_selector() {
     let foreign = fwnode::FwNode::new(&FOREIGN_BACKEND, fwnode::FwNodeId::new(1));
     assert!(!super::is_gic_compatible(foreign));

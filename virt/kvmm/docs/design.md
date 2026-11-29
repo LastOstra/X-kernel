@@ -376,6 +376,22 @@ simplest possible guest:
   back in `on_exit`, then the physical GICH LR/VMCR/APR state is cleared so
   another VM that later runs on the same pCPU cannot observe stale virtual
   interrupt state.
+- **GICv3 path (`aarch64::vgic3` / `aarch64::vgicd3`)**: when the host
+  advertises a GICv3 guest interface, the VMM emulates the distributor at
+  `0x0800_0000` and the redistributor array at `0x080A_0000` (0x20000 stride)
+  and injects virtual interrupts through the GICv3 virtualization registers
+  (`ICH_VMCR_EL2`, `ICH_AP*R*_EL2`, `ICH_LR<n>_EL2`, `ICH_HCR_EL2.En`). The
+  guest's CPU interface is hardware-virtualized, so ack/EOI stay
+  hardware-assisted while distributor/redistributor MMIO traps to the VMM.
+  The model tracks 1024 INTIDs, routes SPIs to vCPU 0, resamples the virtual
+  timer PPI on entry, and saves/restores ICH state across pCPU migration.
+  The number of ICH_AP*R registers is taken from `ICH_VTR_EL2.PREBITS`;
+  unimplemented APR slots are never touched. Bring-up limits: guest
+  `ICC_SGI1R_EL1` emulation, maintenance interrupts, LPI/ITS support, per-SPI
+  affinity routing and host vTimer forwarding (GICv3 does not yet expose the
+  per-CPU forwarding chip used by the GICv2 route) are not implemented yet.
+  The host probe in `ut-tests/vgic3.rs` is the feasibility gate for the ICH
+  path.
 - **Virtual timer residency:** [vcpu-residency.md](vcpu-residency.md) describes
   the task-owned register snapshot and explicit CPU-local forwarding. The
   observer is installed before task publication and owns no pointer into Vcpu.

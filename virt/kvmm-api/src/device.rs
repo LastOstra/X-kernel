@@ -694,11 +694,25 @@ fn unmap_aarch64_mmio(vm: &Vm<CurrentArch>) -> VfsResult<()> {
     Ok(())
 }
 
-/// Wire up the AArch64 GIC for a VM: emulate the distributor (GICD), pass the
-/// CPU interface (GICC) through to the hardware virtual interface (GICV), and
-/// create the vGIC (GICH list-register injector).
+/// Wire up the AArch64 GIC for a VM, selecting the emulated controller from
+/// the host's advertised virtualization interface.
 #[cfg(target_arch = "aarch64")]
 fn setup_gic(vm: &Vm<CurrentArch>) -> VfsResult<()> {
+    match kirq::IntrManagerIf::guest_interface() {
+        Some(kirq::GuestIrqInterface::GicV2 {
+            control_paddr,
+            cpu_paddr,
+        }) => setup_gic_v2(vm, control_paddr, cpu_paddr),
+        Some(kirq::GuestIrqInterface::GicV3 { .. }) => setup_gic_v3(vm),
+        None => Err(VfsError::NoSuchDevice),
+    }
+}
+
+/// Wire up the GICv2 path: emulate the distributor (GICD), pass the CPU
+/// interface (GICC) through to the hardware virtual interface (GICV), and
+/// create the vGIC (GICH list-register injector).
+#[cfg(target_arch = "aarch64")]
+fn setup_gic_v2(vm: &Vm<CurrentArch>, control_paddr: usize, cpu_paddr: usize) -> VfsResult<()> {
     use kalloc_types::{AllocFlags, KBox};
     use kvmm::{
         mm::GuestPerm,
@@ -712,13 +726,6 @@ fn setup_gic(vm: &Vm<CurrentArch>) -> VfsResult<()> {
     let register_storage = KBox::new_nowait([0u8; vgicd::REG_SIZE])?;
 
     const GICC_BASE: u64 = 0x0801_0000;
-    let Some(kirq::GuestIrqInterface::GicV2 {
-        control_paddr,
-        cpu_paddr,
-    }) = kirq::IntrManagerIf::guest_interface()
-    else {
-        return Err(VfsError::NoSuchDevice);
-    };
 
     if !vtimer::VtimerHookFactory::prepare_route() {
         return Err(VfsError::NoSuchDevice);
@@ -781,6 +788,73 @@ fn setup_gic(vm: &Vm<CurrentArch>) -> VfsResult<()> {
     Ok(())
 }
 
+/// Wire up the GICv3 path: emulate the distributor and redistributors and
+/// inject virtual interrupts through the ICH list registers. The guest sees
+/// the QEMU-virt GICv3 layout (GICD @ 0x0800_0000, GICR @ 0x080A_0000).
+#[cfg(target_arch = "aarch64")]
+fn setup_gic_v3(vm: &Vm<CurrentArch>) -> VfsResult<()> {
+    use kalloc_types::KBox;
+    use kvmm::vdev::{
+        IrqController, IrqSender, VcpuWaker,
+        aarch64::{vgic3, vgicd3, vtimer},
+    };
+
+    // The GICv3 host path does not yet expose the per-CPU forwarding chip the
+    // GICv2 timer route uses. Continue without host timer forwarding for the
+    // bring-up GICv3 model; the vGIC still resamples the virtual timer on
+    // entry, and a guest that relies on the host timer IRQ to wake needs the
+    // forwarding work in `irq_route` before it can rely on that path.
+    let timer_route_ready = vtimer::VtimerHookFactory::prepare_route();
+    if !timer_route_ready {
+        log::warn!("[kvmm-api] GICv3: host timer forwarding unavailable; continuing without it");
+    }
+
+    let waker = Arc::downgrade(&(vm.shared().clone() as Arc<dyn VcpuWaker>));
+    let vgic = vgic3::Vgic3::new(vm.shared().nr_vcpus(), waker);
+    if !vgic.is_supported() {
+        log::error!("[kvmm-api] GICv3 virtualization is not available on this host");
+        return Err(VfsError::NoSuchDevice);
+    }
+
+    let distributor_storage = KBox::new_nowait([0u8; vgicd3::GICD_SIZE as usize])?;
+    let distributor =
+        vgicd3::Vgicd3::new(vgic.clone(), vm.shared().nr_vcpus(), distributor_storage);
+    vm.shared()
+        .devices()
+        .register_mmio(KBox::new_nowait(distributor)?);
+    let redistributor = vgicd3::Vgicr3::new(vgic.clone(), vm.shared().nr_vcpus());
+    vm.shared()
+        .devices()
+        .register_mmio(KBox::new_nowait(redistributor)?);
+
+    vm.shared()
+        .devices()
+        .set_irq_controller(vgic.clone() as Arc<dyn IrqController>);
+    vm.shared()
+        .devices()
+        .set_irq_sender(vgic.clone() as Arc<dyn IrqSender>);
+    vm.shared()
+        .devices()
+        .set_console_irq(vdev_vpl011::PL011_IRQ);
+    if timer_route_ready {
+        vm.shared()
+            .devices()
+            .add_hook_factory(Arc::new(vtimer::VtimerHookFactory));
+    }
+    vm.shared()
+        .devices()
+        .add_hook_factory(Arc::new(vgic3::Vgic3HookFactory::new(vgic)));
+    log::info!(
+        "[kvmm-api] GICv3 wired: GICD@{:#x} + GICR@{:#x}, ICH list-register injector",
+        vgicd3::GICD_BASE,
+        vgicd3::GICR_BASE
+    );
+    Ok(())
+}
+
 #[cfg(target_arch = "aarch64")]
 #[cfg(feature = "kernel-tests")]
 unittest::path_mod_test!(timer_guest_tests, "../ut-tests/timer_guest.rs");
+#[cfg(target_arch = "aarch64")]
+#[cfg(feature = "kernel-tests")]
+unittest::path_mod_test!(gicv3_setup_tests, "../ut-tests/gicv3_setup.rs");

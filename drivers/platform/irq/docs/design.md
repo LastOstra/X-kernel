@@ -198,6 +198,12 @@ contiguous redistributor frame array with the architectural 0x20000 stride, so
 support; discovery still describes them faithfully. Malformed selected nodes
 fail instead of falling through to a later controller.
 
+`guest_interface` exposes the virtualization layout to the VMM: GICv2 returns
+the validated GICH/GICV pages, while GICv3 returns the distributor and
+redistributor-array geometry (aligned, non-overlapping, architectural stride)
+used to size the emulated guest windows. GICv3 guests rely on the ICH
+system-register interface, so no host GIC MMIO is mapped into the guest.
+
 The DT backend supplies structural views and status/address interpretation,
 and irq-driver owns register meaning and hardware initialization, matching Linux
 OF resource interpretation and irqchip bindings. `GicConfig::from_fwnode`

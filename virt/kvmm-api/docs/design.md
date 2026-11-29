@@ -7,9 +7,15 @@ remains deferred with the production VCPU lifecycle migration.
 ## Purpose
 
 AArch64 `setup_gic` obtains the active backend's guest-interface capability
-before mapping hardware. It rejects absent GICH/GICV regions, prepares the
-disabled timer route in sleepable context and checks that GICH exposes at least
-four LRs. Only the two validated GICV pages are mapped at the guest GICC address.
+before mapping hardware. For GICv2 it rejects absent GICH/GICV regions, prepares
+the disabled timer route in sleepable context and checks that GICH exposes at
+least four LRs; only the two validated GICV pages are mapped at the guest GICC
+address. For GICv3 it validates the advertised distributor/redistributor
+layout, creates the emulated GICD/GICR devices and the ICH list-register vGIC,
+and does not map host GIC MMIO: the guest sees only the emulated windows while
+the CPU interface is hardware-virtualized. The GICv3 path currently tolerates a
+missing host vTimer forwarding route and logs a warning; guests that depend on
+the host timer IRQ to wake need that route before timer delivery is complete.
 The control-plane kernel fixture in `ut-tests/timer_guest.rs` exercises this
 same setup with a finite EL1 program, real timer IRQ acknowledge/EOI and MMIO
 migration checkpoints. It is not a mocked register test or a performance test.

@@ -11,7 +11,10 @@ fn fold_reconciles_physical_active_without_a_task_switch() {
     use super::irq_route;
     use crate::vdev::aarch64::vtimer::VtimerHookFactory;
 
-    if kirq::IntrManagerIf::guest_interface().is_none() {
+    if !matches!(
+        kirq::IntrManagerIf::guest_interface(),
+        Some(kirq::GuestIrqInterface::GicV2 { .. })
+    ) {
         return unittest::TestResult::Ignored;
     }
     assert!(Aarch64Vhe::percpu_hw_init());

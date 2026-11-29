@@ -108,6 +108,20 @@ pub enum GuestIrqInterface {
         /// Physical base of the two-page GICV CPU interface.
         cpu_paddr: usize,
     },
+    /// GICv3 distributor/redistributor layout used to build an emulated guest
+    /// GIC. The hypervisor owns the GICv3 virtualization registers (ICH_*);
+    /// these ranges only describe the host controller so the VMM can size and
+    /// validate its emulated distributor/redistributor windows.
+    GicV3 {
+        /// Physical base of the host distributor.
+        distributor_paddr: usize,
+        /// Physical base of the first host redistributor frame.
+        redistributor_paddr: usize,
+        /// Stride between redistributor frames.
+        redistributor_stride: usize,
+        /// Number of redistributor frames described by firmware.
+        redistributor_count: usize,
+    },
 }
 
 /// Pending-service policy for an ordinary fasteoi source.
