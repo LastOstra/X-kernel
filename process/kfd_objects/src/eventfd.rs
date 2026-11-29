@@ -86,6 +86,40 @@ impl EventFd {
         previous
     }
 
+    /// Waits for a nonzero counter and consumes it as a kernel producer would.
+    ///
+    /// This is the blocking kernel-side consumer used by KVM IRQFD: it
+    /// ignores the file's nonblocking flag and parks until `signal()` (or a
+    /// userspace write) publishes a value. Semaphore objects return one and
+    /// decrement by one; ordinary objects return and clear the whole counter.
+    ///
+    /// # Errors
+    ///
+    /// Returns `KError::IoWaitInterrupted` if the waiting task is interrupted.
+    pub async fn read_blocking(&self) -> KResult<u64> {
+        poll_file_io(self, IoEvents::IN, false, || {
+            let result = self
+                .count
+                .fetch_update(Ordering::Release, Ordering::Acquire, |count| {
+                    if count > 0 {
+                        let dec = if self.semaphore { 1 } else { count };
+                        Some(count - dec)
+                    } else {
+                        None
+                    }
+                });
+            match result {
+                Ok(count) => {
+                    let value = if self.semaphore { 1 } else { count };
+                    self.poll_tx.wake();
+                    Ok(value)
+                }
+                Err(_) => Err(KError::WouldBlock),
+            }
+        })
+        .await
+    }
+
     /// Returns the eventfd object attached to an eventfd file.
     ///
     /// # Errors
