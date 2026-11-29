@@ -828,9 +828,14 @@ fn initial_aux_vector(
         // the architecture HAL exposes a separate bitmap.
         AuxEntry::new(AuxType::HWCAP2, 0),
     ];
-    if let Some(interpreter_bias) = layout.interpreter_bias() {
-        auxv.push(AuxEntry::new(AuxType::BASE, interpreter_bias));
-    }
+    // Linux `create_elf_tables()` always publishes AT_BASE, using zero when
+    // there is no interpreter. Self-relocating loaders (for example the
+    // relinterp embedded in the prebuilt aarch64 crosvm) reject an aux vector
+    // without the entry instead of treating it as absent.
+    auxv.push(AuxEntry::new(
+        AuxType::BASE,
+        layout.interpreter_bias().unwrap_or(0),
+    ));
     auxv.extend(identity_aux_entries(cred, exec_ids, secure_exec));
     Ok(auxv)
 }
