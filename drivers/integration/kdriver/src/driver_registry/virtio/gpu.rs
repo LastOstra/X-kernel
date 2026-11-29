@@ -80,7 +80,7 @@ pub(super) fn activate<T: Transport + Send + 'static>(
         }),
     )?;
     if let Some((config, bdf)) = pci {
-        super::arm_pci_intx(ctx, config, bdf)?;
+        super::activate_pci::arm_pci_intx(ctx, config, bdf)?;
     }
     let closing = gpu.clone();
     ctx.add_cleanup(move || closing.close())?;

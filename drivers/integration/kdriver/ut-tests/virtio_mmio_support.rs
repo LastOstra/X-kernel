@@ -30,7 +30,7 @@ use virtio::{
     BufferDirection, DeviceStatus, OwnedMmioTransport, PhysAddr, mock_virtio::MockTransport,
 };
 
-use super::MmioAccess;
+use super::mmio_access::MmioAccess;
 
 /// Calls observed through [`CountingVirtIoHal`].
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
@@ -524,11 +524,11 @@ impl MmioAccess for Fixture {
     // Tuple fields drop in order: release the real claim before notifying.
     type Transport = OwnedMmioTransport<(MmioClaim, ReleaseNotification), MockTransport>;
 
-    fn identify(&mut self, size: usize) -> Result<virtio::MmioIdentification, DriverError> {
+    fn identify(&mut self, reg_size: usize) -> Result<virtio::MmioIdentification, DriverError> {
         if self.claim.is_none() {
             return Err(DriverError::BadState);
         }
-        if size > HEADER_SIZE {
+        if reg_size > HEADER_SIZE {
             return Err(DriverError::InvalidInput);
         }
         // Keep the lock across the read so the synthetic registers cannot be
@@ -539,18 +539,18 @@ impl MmioAccess for Fixture {
             let Some(ptr) = NonNull::new(header.words.as_mut_ptr().cast::<u8>()) else {
                 return Err(DriverError::BadState);
             };
-            // SAFETY: the inline header is 4-byte aligned, `size <= HEADER_SIZE`,
+            // SAFETY: the inline header is 4-byte aligned, `reg_size <= HEADER_SIZE`,
             // and the header mutex excludes every other fixture access for the
             // duration of the call.
-            let result = unsafe { virtio::identify_mmio_device(ptr, size) };
+            let result = unsafe { virtio::identify_mmio_device(ptr, reg_size) };
             (result, header.words[STATUS_WORD])
         };
         self.status_after_identify.lock().push(status);
         self.events.lock().push(Event::Identify);
-        result.map_err(super::mmio_error)
+        result.map_err(super::mmio_access::mmio_error)
     }
 
-    fn open(self, _size: usize) -> DriverResult<Self::Transport> {
+    fn open(self, _reg_size: usize) -> DriverResult<Self::Transport> {
         // A transport resets the device on drop, so it may only exist while the
         // claim that made the range exclusive is held. Moving the claim into
         // the owned transport keeps it alive until after that reset.

@@ -9,8 +9,6 @@
 //! descriptors, function drivers only claim children of a transport. The
 //! concrete device type is decided from the transport capability during probe.
 
-use alloc::vec::Vec;
-
 use driver_base::DeviceKind;
 use kdevice::{
     BusTypeId, DeviceDesc, DeviceDescSpec, DeviceIdentity, DeviceLocation, DiscoveryOrigin,
@@ -160,12 +158,12 @@ pub(super) fn run_wrong_candidate_scenario() -> unittest::TestResult {
     /// removed in reverse order so a function consumer is torn down before
     /// its transport supplier.
     struct Cleanup {
-        devices: Vec<kdevice::DeviceId>,
+        devices: alloc::vec::Vec<kdevice::DeviceId>,
     }
 
     impl Cleanup {
         fn new() -> Self {
-            Self { devices: Vec::new() }
+            Self { devices: alloc::vec::Vec::new() }
         }
 
         fn track(&mut self, id: kdevice::DeviceId) {
@@ -681,7 +679,7 @@ fn transport_capability_carries_firmware_dma_view() -> unittest::TestResult {
     );
     let supplier = kdevice::lookup_supplier_ref(transport.device_id())
         .expect("bound transport yields a supplier handle");
-    let capability = super::capability_for_supplier(&supplier)
+    let capability = super::capability::capability_for_supplier(&supplier)
         .expect("bound transport publishes its capability");
     assert_eq!(
         capability.dma_view(),
@@ -709,14 +707,14 @@ fn rng_dma_view_selects_by_location_and_view() {
     let mmio = DeviceLocation::FirmwareNode { id: 1 };
     // MMIO function with the transport capability's view: use it.
     assert_eq!(
-        super::rng_dma_view(&mmio, Some(dma)).unwrap(),
+        super::activate_mmio::rng_dma_view(&mmio, Some(dma)).unwrap(),
         Some(dma),
         "the capability DMA view must reach the RNG constructor"
     );
     // MMIO function without a view: refuse instead of silently degrading —
     // this is the exact arm the round-2 regression fell into.
     assert!(matches!(
-        super::rng_dma_view(&mmio, None),
+        super::activate_mmio::rng_dma_view(&mmio, None),
         Err(DriverError::Unsupported)
     ));
     // PCI endpoint keeps its own descriptor view and the plain constructor.
@@ -726,6 +724,6 @@ fn rng_dma_view_selects_by_location_and_view() {
         device: 1,
         function: 0,
     };
-    assert_eq!(super::rng_dma_view(&pci, None).unwrap(), None);
-    assert_eq!(super::rng_dma_view(&pci, Some(dma)).unwrap(), None);
+    assert_eq!(super::activate_mmio::rng_dma_view(&pci, None).unwrap(), None);
+    assert_eq!(super::activate_mmio::rng_dma_view(&pci, Some(dma)).unwrap(), None);
 }

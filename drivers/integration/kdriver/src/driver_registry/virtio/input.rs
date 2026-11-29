@@ -11,7 +11,7 @@ use driver_os_api::IrqResource;
 use kdevice::ProbeContext;
 use virtio::Transport;
 
-use super::{arm_pci_intx, glue::VirtIoHalImpl};
+use super::{activate_pci::arm_pci_intx, glue::VirtIoHalImpl};
 use crate::resource::DeviceResourceExt;
 
 pub(super) fn activate_pci<T: Transport + 'static>(
