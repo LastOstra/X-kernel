@@ -64,8 +64,11 @@ fn real_pmu_global_shutdown_retries_and_republishes_after_local_revocation() -> 
         for (cpu, calls) in CALLBACKS.iter().enumerate().take(cpus) {
             calls.store(0, Ordering::Relaxed);
             assert!(on_cpu(cpu, || {
-                let desc =
-                    kirq::gic_level_irq_desc(of::pmu_irq_or(kbuild_config::PMU_IRQ));
+                let Some(irq) = crate::peripherals::pmu::firmware::PmuIrqPlan::configured_irq()
+                else {
+                    return false;
+                };
+                let desc = kirq::gic_level_irq_desc(irq);
                 matches!(
                     kirq::try_enable(desc, true),
                     Err(kirq::IrqDescError::ConfigurationFailed { .. })
@@ -129,7 +132,10 @@ fn close_visits_unprepared_cpus_before_republication(cpus: usize) -> unittest::T
     }
     let target = cpus - 1;
     assert!(on_cpu(target, || {
-        super::super::prepare_nmi_delivery(of::pmu_irq_or(kbuild_config::PMU_IRQ))
+        let Some(irq) = crate::peripherals::pmu::firmware::PmuIrqPlan::configured_irq() else {
+            return false;
+        };
+        super::super::prepare_nmi_delivery(irq)
     }));
     if cpus > 1 {
         let mut attempted_unprepared = false;

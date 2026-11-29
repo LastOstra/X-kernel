@@ -6,11 +6,88 @@ use core::sync::atomic::{AtomicUsize, Ordering};
 
 use kbuild_config::NR_CPUS;
 use klazy::Once;
+#[cfg(any(
+    target_arch = "aarch64",
+    target_arch = "riscv64",
+    target_arch = "loongarch64"
+))]
+use rs_fdtree::{CpuNode, FdtNode, LinuxFdt};
 
 const INVALID_RAW_CPU_ID: usize = usize::MAX;
 
 /// Number of machine words needed to hold one bit per configured CPU.
 const ONLINE_MASK_WORDS: usize = NR_CPUS.div_ceil(usize::BITS as usize);
+
+#[cfg(all(unittest, not(target_arch = "x86_64")))]
+static EARLY_BOOT_ACTIVE: core::sync::atomic::AtomicBool =
+    core::sync::atomic::AtomicBool::new(false);
+#[cfg(all(unittest, not(target_arch = "x86_64")))]
+static EARLY_BOOT_QUERIED: core::sync::atomic::AtomicBool =
+    core::sync::atomic::AtomicBool::new(false);
+
+#[cfg(all(unittest, not(target_arch = "x86_64")))]
+pub(crate) struct EarlyBootGuard;
+
+#[cfg(all(unittest, not(target_arch = "x86_64")))]
+impl EarlyBootGuard {
+    pub(crate) fn enter() -> Self {
+        EARLY_BOOT_QUERIED.store(false, Ordering::Release);
+        EARLY_BOOT_ACTIVE.store(true, Ordering::Release);
+        Self
+    }
+}
+
+#[cfg(all(unittest, not(target_arch = "x86_64")))]
+impl Drop for EarlyBootGuard {
+    fn drop(&mut self) {
+        EARLY_BOOT_ACTIVE.store(false, Ordering::Release);
+    }
+}
+
+#[cfg(all(unittest, not(target_arch = "x86_64")))]
+pub(crate) fn early_boot_queried() -> bool {
+    EARLY_BOOT_QUERIED.load(Ordering::Acquire)
+}
+
+/// Returns the published runtime tree.
+///
+/// Early CPU-ID bootstrap must not call this: it runs before `rs_fdtree::boot`
+/// publishes the global handle and uses `LinuxFdt::from_ptr` instead.
+#[cfg(any(
+    target_arch = "aarch64",
+    target_arch = "riscv64",
+    target_arch = "loongarch64"
+))]
+pub(crate) fn runtime_fdt() -> Option<&'static LinuxFdt<'static>> {
+    #[cfg(unittest)]
+    if EARLY_BOOT_ACTIVE.load(Ordering::Acquire) {
+        EARLY_BOOT_QUERIED.store(true, Ordering::Release);
+        return None;
+    }
+    rs_fdtree::boot::fdt()
+}
+
+#[cfg(any(
+    target_arch = "aarch64",
+    target_arch = "riscv64",
+    target_arch = "loongarch64"
+))]
+pub(crate) fn enabled_cpu_nodes<'b, 'a: 'b>(
+    fdt: &'b LinuxFdt<'a>,
+) -> impl Iterator<Item = FdtNode<'b, 'a>> + 'b {
+    fdt.all_nodes().filter(|node| {
+        CpuNode::from_node(*node).is_some() && node.property_str("status") != Some("disabled")
+    })
+}
+
+#[cfg(any(
+    target_arch = "aarch64",
+    target_arch = "riscv64",
+    target_arch = "loongarch64"
+))]
+pub(crate) fn cpu_node_reg(node: FdtNode<'_, '_>) -> Option<u64> {
+    CpuNode::from_node(node)?.hardware_id().ok().flatten()
+}
 
 #[cfg_attr(target_arch = "aarch64", unsafe(link_section = ".data"))]
 static CPU_ID_MAP: Once<CpuIdMap> = Once::new();
@@ -27,7 +104,7 @@ pub(crate) fn cpu_map_initialized() -> bool {
     target_arch = "loongarch64"
 ))]
 pub(crate) fn load_cpu_id_map_from_fdt(
-    fdt: &of::LinuxFdt<'_>,
+    fdt: &LinuxFdt<'_>,
     normalize_raw_id: fn(RawCpuId) -> RawCpuId,
 ) -> bool {
     load_cpu_id_map(|map| map.load_from_fdt(fdt, normalize_raw_id))
@@ -240,11 +317,11 @@ impl CpuIdMap {
     ))]
     pub(crate) fn load_from_fdt(
         &mut self,
-        fdt: &of::LinuxFdt<'_>,
+        fdt: &LinuxFdt<'_>,
         normalize_raw_id: fn(RawCpuId) -> RawCpuId,
     ) -> bool {
-        let raw_cpu_ids = of::enabled_cpu_nodes(fdt)
-            .filter_map(of::cpu_node_reg)
+        let raw_cpu_ids = enabled_cpu_nodes(fdt)
+            .filter_map(cpu_node_reg)
             .map(|raw_cpu_id| normalize_raw_id(RawCpuId::new(raw_cpu_id as usize)));
         self.load_from_raw_cpu_ids(raw_cpu_ids)
     }

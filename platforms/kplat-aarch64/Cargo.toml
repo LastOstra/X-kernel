@@ -35,7 +35,7 @@ log = "0.4"
 console_driver = { workspace = true }
 irq_driver = { workspace = true }
 kirq = { workspace = true, optional = true }
-of = { workspace = true }
+rs_fdtree = { workspace = true, features = ["boot"] }
 khal = { workspace = true }
 ktime = { workspace = true }
 kcpu = { workspace = true }

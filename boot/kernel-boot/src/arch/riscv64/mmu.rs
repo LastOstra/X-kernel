@@ -8,6 +8,27 @@ use kaddr_layout::{KIMAGE_VADDR, PAGE_OFFSET};
 use kbuild_config::{BOOT_CONSOLE_ADDR, BOOT_CONSOLE_TYPE};
 use memaddr::{PAGE_SIZE_2M, PAGE_SIZE_4K, PhysAddr};
 
+fn read_boot_memory_regions<const N: usize>(
+    ptr: *const u8,
+) -> Result<([rs_fdtree::MemoryRegion; N], usize), rs_fdtree::FdtError> {
+    // SAFETY: the caller passes a readable, immutable DTB pointer from boot
+    // firmware; `LinuxFdt` borrows only for this call.
+    let fdt = unsafe { rs_fdtree::LinuxFdt::from_ptr(ptr) }?;
+    let mut regions = [rs_fdtree::MemoryRegion {
+        starting_address: core::ptr::null(),
+        size: 0,
+    }; N];
+    let mut count = 0;
+    for region in fdt.memory_regions() {
+        if count == N {
+            break;
+        }
+        regions[count] = region;
+        count += 1;
+    }
+    Ok((regions, count))
+}
+
 const PT_ENTRIES: usize = 512;
 const MAX_BOOT_RAM_REGIONS: usize = 16;
 const MAX_BOOT_L1_TABLES: usize = 32;
@@ -303,9 +324,9 @@ unsafe fn map_boot_linear_ram_from_dtb(dtb_paddr: usize) {
     )]
     // SAFETY: `dtb_paddr` is the boot firmware DTB pointer supplied to early
     // boot, and this helper only reads the fixed memory-region description from it.
-    let Ok((regions, count)) = (unsafe {
-        of::read_memory_regions_from_ptr::<MAX_BOOT_RAM_REGIONS>(dtb_paddr as *const u8)
-    }) else {
+    let Ok((regions, count)) =
+        read_boot_memory_regions::<MAX_BOOT_RAM_REGIONS>(dtb_paddr as *const u8)
+    else {
         panic!("invalid device tree pointer: {dtb_paddr:#x}");
     };
 

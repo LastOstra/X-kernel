@@ -97,6 +97,20 @@ drivers/firmware/fwnode/
   including an empty result. It does not evaluate availability or bind a
   driver. The DT backend implements it from the same node walk used by
   `descendants`/`firmware_ids`; non-DT test backends keep the default `None`.
+- `FwNode::calibration_regions(visitor)` is an optional neutral capability for
+  firmware-described calibration regions. It emits `FwCalibrationRegion {
+  base, size }` in firmware order; `None` means the backend has no such
+  capability, `Some(())` means the query completed (possibly empty), and an
+  error is a backend read failure, not absence. The DT backend delegates to the
+  existing `LinuxFdt::dice()` selection and `Dice::regions()` enumeration; it
+  does not duplicate the DICE node/region rules.
+- `FwNode::map_entries(property, before_cells, after_cells, visitor)` is the
+  optional forward-map capability. It emits `FwMapEntry { before, target,
+  after }` with the caller-declared widths and resolved target; `None` means
+  no backend capability, `Some(())` means the query completed (including an
+  empty map), and `Err` is a read/encoding error. `FwParams` caps each side at
+  `FW_IRQ_SPEC_MAX_PARAMS`; overflow is `BufferTooSmall`. The contract does
+  not read masks, compute IDs or know a binding.
 - `FwNode::referencers(target, property, visitor)` is an optional neutral
   reverse-reference capability. `None` means the backend does not provide it;
   `Some(())` means traversal completed. The visitor receives

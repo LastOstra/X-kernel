@@ -42,7 +42,7 @@ impl PlatformBootIf {
         )]
         console_driver::init_stdout_from_device_tree()
             .expect("failed to parse console from device tree");
-        if let Some(fdt) = of::fdt() {
+        if let Some(fdt) = rs_fdtree::boot::fdt() {
             kcpu::init_hwprobe_from_fdt(fdt);
         }
         #[cfg(feature = "rtc")]
@@ -103,7 +103,8 @@ fn timer_config() -> TimerConfig {
 /// A value above `u32::MAX` Hz is returned as is; `riscv_sbi::init` rejects
 /// it with a boot panic rather than running with a substituted rate.
 fn timebase_from_device_tree() -> Option<Frequency> {
-    let value = of::find_node("/cpus")?
+    let value = rs_fdtree::boot::fdt()?
+        .find_node("/cpus")?
         .property("timebase-frequency")?
         .value;
     let hz = match value.len() {

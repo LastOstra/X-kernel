@@ -9,7 +9,6 @@ a firmware node.
 | `fwnode` | Backend-neutral node identity, properties, references and resource declarations. It does not own controller families, OS policy or hardware operations. |
 | `rs_fdtree` | DT structure and property decoding, availability, address translation and reference semantics. Its optional `fwnode` backend remains an internal module. |
 | `acpi` | ACPI table access and firmware semantics. Future namespace evaluation and PCI routing interpretation belong here, not in concrete device drivers. |
-| `of` | Transitional boot DT ownership and compatibility entry points. Moving this crate does not complete its migration; do not introduce new dependencies on its legacy controller decoding. |
 
 ## Dependency Direction
 
@@ -21,8 +20,8 @@ Controller-specific binding interpretation stays in controller drivers.
 Firmware contracts and parsing must not acquire dependencies on `driver-os-api`,
 `pci`, `irq-driver`, an ACPI OSL implementation, or concrete device drivers.
 They do not register devices, allocate virqs, map device resources or run probes.
-Existing boot integration in `of` and `acpi` is retained by this directory-only
-migration, not recast as a new portable abstraction.
+Boot DT publication is owned by `rs_fdtree`'s opt-in `boot` module; ACPI
+remains a firmware backend. Neither is recast as a new portable abstraction.
 
 ## Host Services and Integration
 

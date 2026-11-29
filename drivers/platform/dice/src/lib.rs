@@ -10,9 +10,9 @@ extern crate alloc;
 
 use alloc::{vec, vec::Vec};
 
+use fwnode::{FwCalibrationRegion, FwError};
 use kerrno::{KError, KResult};
 use memaddr::{VirtAddr, pa};
-use of::dice_region;
 use xdice::{dice_main_flow_chain_codehash, dice_parse_handover};
 
 const MAX_DICE_DATA_SIZE: usize = 0x1000;
@@ -27,9 +27,10 @@ pub struct DiceDevice {
 
 impl DiceDevice {
     pub fn new() -> KResult<Self> {
-        let region = dice_region()
-            .map(|reg| (khal::mem::p2v(pa!(reg.starting_address as usize)), reg.size))
+        let root = khal::firmware::fwnode_root().ok_or(KError::NotFound)?;
+        let region = first_calibration_region(|visitor| root.calibration_regions(visitor))?
             .ok_or(KError::NotFound)?;
+        let region = (khal::mem::p2v(pa!(region.0 as usize)), region.1 as usize);
         Ok(Self { region })
     }
 
@@ -69,6 +70,26 @@ impl DiceDevice {
     }
 }
 
+/// Selects the first calibration region from a capability query.
+///
+/// This preserves the old single-region consumer semantics while keeping the
+/// enumeration and ordering in the fdtree DICE view.
+fn first_calibration_region(
+    query: impl FnOnce(&mut dyn FnMut(FwCalibrationRegion)) -> Result<Option<()>, FwError>,
+) -> KResult<Option<(u64, u64)>> {
+    let mut first = None;
+    let capability = query(&mut |region| {
+        if first.is_none() {
+            first = Some(region);
+        }
+    })
+    .map_err(|_| KError::InvalidInput)?;
+    if capability.is_none() {
+        return Err(KError::NotFound);
+    }
+    Ok(first.map(|region| (region.base, region.size)))
+}
+
 pub fn read_raw_handover_data() -> KResult<Vec<u8>> {
     DiceDevice::new()?.read_raw_handover_data()
 }
@@ -76,3 +97,5 @@ pub fn read_raw_handover_data() -> KResult<Vec<u8>> {
 pub fn derive_handover_data(code_hash: &[u8]) -> KResult<Vec<u8>> {
     DiceDevice::new()?.derive_handover_data(code_hash)
 }
+
+unittest::path_mod_test!(tests, "../ut-tests/lib.rs");

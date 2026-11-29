@@ -29,7 +29,7 @@ kerrno = { workspace = true }
 kiface = { workspace = true }
 kplat = { workspace = true }
 ktime_types = { workspace = true }
-of = { workspace = true }
+rs_fdtree = { workspace = true, features = ["boot"] }
 rtc_driver = { workspace = true }
 timer_driver = { workspace = true }
 

@@ -17,6 +17,7 @@ keywords = [
 default = []
 alloc = []
 fwnode = ["alloc", "dep:fwnode", "dep:lazyinit"]
+boot = ["dep:lazyinit"]
 
 [[test]]
 name = "tests_address"
@@ -25,6 +26,10 @@ required-features = ["alloc"]
 [[test]]
 name = "tests_fwnode"
 required-features = ["fwnode"]
+
+[[test]]
+name = "tests_boot"
+required-features = ["boot"]
 
 [[test]]
 name = "tests_index"

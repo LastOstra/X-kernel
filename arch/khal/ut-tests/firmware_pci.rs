@@ -279,178 +279,6 @@ fn test_fdt() -> &'static LinuxFdt<'static> {
     Box::leak(Box::new(fdt))
 }
 
-fn decoded_irq(node: FdtNode<'static, 'static>) -> Option<InterruptInfo> {
-    node.irq_spec(0)
-        .ok()
-        .flatten()
-        .and_then(|spec| decode_fdt_irq_spec(spec.controller, spec.params))
-}
-
-fn test_generic_pci_host(fdt: &'static LinuxFdt<'static>) -> Option<FdtNode<'static, 'static>> {
-    fdt.find_compatible("pci-host-ecam-generic")
-        .or_else(move || fdt.find_compatible("pci-host-cam-generic"))
-}
-
-fn test_generic_pci_host_info(fdt: &'static LinuxFdt<'static>) -> Option<PciHostInfo> {
-    let node = test_generic_pci_host(fdt)?;
-    let cam = if node.is_compatible("pci-host-cam-generic") {
-        PciHostCam::Cam
-    } else {
-        PciHostCam::Ecam
-    };
-    let reg = node.reg()?.next()?;
-    let [bus_start, bus_end] = property_u32_cells::<2>(node, "bus-range").unwrap_or([0, 0xff]);
-    Some(PciHostInfo {
-        cam,
-        ecam_base: reg.starting_address as usize as u64,
-        ecam_size: reg.size as u64,
-        bus_start: bus_start as u8,
-        bus_end: bus_end as u8,
-    })
-}
-
-fn test_generic_pci_non_prefetchable_mem_range(
-    fdt: &'static LinuxFdt<'static>,
-) -> Option<PciRangeInfo> {
-    const PCI_ADDR_SPACE_MASK: u32 = 0x0300_0000;
-    const PCI_ADDR_SPACE_MEM32: u32 = 0x0200_0000;
-    const PCI_ADDR_SPACE_MEM64: u32 = 0x0300_0000;
-    const PCI_ADDR_PREFETCH: u32 = 0x4000_0000;
-
-    let node = test_generic_pci_host(fdt)?;
-    let child = node.cell_sizes();
-    let parent_address_cells = node.parent_property_u32("#address-cells").unwrap_or(2) as usize;
-    let total_cells = child.address_cells + parent_address_cells + child.size_cells;
-    let value = node.property("ranges")?.value;
-    if total_cells == 0 || value.len() < total_cells * 4 {
-        return None;
-    }
-
-    let mut preferred = None;
-    let mut fallback = None;
-    for chunk in value.chunks_exact(total_cells * 4) {
-        let mut cells = [0u32; 7];
-        if total_cells > cells.len() {
-            return None;
-        }
-        for (idx, word) in chunk.chunks_exact(4).enumerate() {
-            cells[idx] = u32::from_be_bytes(word.try_into().ok()?);
-        }
-        let flags = cells[0];
-        let space = flags & PCI_ADDR_SPACE_MASK;
-        if space != PCI_ADDR_SPACE_MEM32 && space != PCI_ADDR_SPACE_MEM64 {
-            continue;
-        }
-        let parent_start = child.address_cells;
-        let parent_end = parent_start + parent_address_cells;
-        let size_end = parent_end + child.size_cells;
-        let cpu_base = parse_cells_u64(&cells[parent_start..parent_end])?;
-        let size = parse_cells_u64(&cells[parent_end..size_end])?;
-        let range = PciRangeInfo {
-            cpu_base,
-            size,
-            prefetchable: (flags & PCI_ADDR_PREFETCH) != 0,
-        };
-        if !range.prefetchable {
-            preferred = Some(range);
-            break;
-        }
-        fallback = Some(range);
-    }
-
-    preferred.or(fallback)
-}
-
-fn test_read_named_reserved_memory_regions<const N: usize>(
-    fdt: &'static LinuxFdt<'static>,
-) -> ([NamedMemoryRegion; N], usize) {
-    let memreserve = fdt.mem_reservations().map(|region| NamedMemoryRegion {
-        region,
-        name: "dtb memreserve",
-    });
-    let reserved_nodes = fdt.reserved_memory_nodes().flat_map(|node| {
-        let name = node.compatible().unwrap_or(node.name);
-        node.reg()
-            .into_iter()
-            .flatten()
-            .map(move |region| NamedMemoryRegion { region, name })
-    });
-    collect_named_regions(memreserve.chain(reserved_nodes))
-}
-
-#[def_test]
-fn cpu_helpers_skip_disabled_nodes_and_parse_two_cell_reg() {
-    let fdt = test_fdt();
-    let cpus = enabled_cpu_nodes(fdt).collect::<Vec<_>>();
-    assert_eq!(cpus.len(), 1);
-    assert_eq!(cpus[0].name, "cpu@0");
-    assert_eq!(cpu_node_reg(cpus[0]), Some(0));
-
-    let memory = fdt.find_node("/memory@80000000").unwrap();
-    assert_eq!(cpu_node_reg(memory), None);
-}
-
-#[def_test]
-fn irq_spec_decodes_inherited_interrupt_parent_gic_irq() {
-    let fdt = test_fdt();
-    let uart = fdt.find_node("/uart@1000").unwrap();
-    assert_eq!(
-        decoded_irq(uart),
-        Some(InterruptInfo {
-            irq: 37,
-            trigger: InterruptTrigger::LevelHigh,
-            controller: InterruptControllerKind::Gic,
-        })
-    );
-}
-
-#[def_test]
-fn irq_spec_decodes_interrupts_extended_plic_irq() {
-    let fdt = test_fdt();
-    let virtio = fdt.find_node("/virtio@2000").unwrap();
-    assert_eq!(
-        decoded_irq(virtio),
-        Some(InterruptInfo {
-            irq: 9,
-            trigger: InterruptTrigger::Unknown(0),
-            controller: InterruptControllerKind::Plic,
-        })
-    );
-}
-
-#[def_test]
-fn pci_host_helpers_cover_ecam_ranges_and_legacy_irq_map() {
-    let fdt = test_fdt();
-    assert_eq!(
-        test_generic_pci_host_info(fdt),
-        Some(PciHostInfo {
-            cam: PciHostCam::Ecam,
-            ecam_base: 0x3000_0000,
-            ecam_size: 0x0100_0000,
-            bus_start: 0,
-            bus_end: 0xff,
-        })
-    );
-
-    assert_eq!(
-        test_generic_pci_non_prefetchable_mem_range(fdt),
-        Some(PciRangeInfo {
-            cpu_base: 0x9000_0000,
-            size: 0x0800_0000,
-            prefetchable: false,
-        })
-    );
-
-    assert_eq!(
-        pci_legacy_interrupt_from_fdt(fdt, 0, 1, 0, 1),
-        Some(InterruptInfo {
-            irq: 41,
-            trigger: InterruptTrigger::LevelHigh,
-            controller: InterruptControllerKind::Gic,
-        })
-    );
-}
-
 #[expect(
     clippy::allow_attributes,
     reason = "CG-024-lint-exceptions: Dylint lint is unknown to ordinary Clippy"
@@ -498,6 +326,41 @@ fn pci_interrupt_test_fdt(
 }
 
 #[def_test]
+fn pci_host_helpers_cover_ecam_ranges_and_legacy_irq_map() {
+    let fdt = test_fdt();
+    let host = host_info(fdt).expect("host info");
+    assert_eq!(host.cam, PciHostCam::Ecam);
+    assert_eq!(host.ecam_base, 0x3000_0000);
+    assert_eq!(host.ecam_size, 0x0100_0000);
+    assert_eq!(host.bus_start, 0);
+    assert_eq!(host.bus_end, 0xff);
+    let expected_host = FwNodeId::new(
+        fdt.find_compatible("pci-host-ecam-generic")
+            .expect("pci host node")
+            .offset(),
+    );
+    assert_eq!(host.host_id, Some(expected_host));
+
+    assert_eq!(
+        non_prefetchable_mem_range(fdt),
+        Some(PciRangeInfo {
+            cpu_base: 0x9000_0000,
+            size: 0x0800_0000,
+            prefetchable: false,
+        })
+    );
+
+    assert_eq!(
+        legacy_interrupt(fdt, 0, 1, 0, 1),
+        Some(InterruptInfo {
+            irq: 41,
+            trigger: InterruptTrigger::LevelHigh,
+            controller: InterruptControllerKind::Gic,
+        })
+    );
+}
+
+#[def_test]
 fn pci_interrupt_map_accepts_gic_parent_address_cells_and_skips_other_routes() {
     let fdt = pci_interrupt_test_fdt(
         2,
@@ -507,22 +370,21 @@ fn pci_interrupt_map_accepts_gic_parent_address_cells_and_skips_other_routes() {
         ],
     );
     assert_eq!(
-        pci_legacy_interrupt_from_fdt(fdt, 0, 1, 0, 2),
+        legacy_interrupt(fdt, 0, 1, 0, 2),
         Some(InterruptInfo {
             irq: 37,
             trigger: InterruptTrigger::LevelHigh,
             controller: InterruptControllerKind::Gic,
         })
     );
-    assert_eq!(pci_legacy_interrupt_from_fdt(fdt, 0, 1, 0, 1), None);
+    assert_eq!(legacy_interrupt(fdt, 0, 1, 0, 1), None);
 }
 
 #[def_test]
 fn pci_interrupt_map_rejects_unsupported_child_interrupt_cells() {
     for child_interrupt_cells in [0, 2, 14] {
-        // A complete mask exercises child shape validation before indexing.
         let fdt = pci_interrupt_test_fdt(0, child_interrupt_cells, &[]);
-        assert_eq!(pci_legacy_interrupt_from_fdt(fdt, 0, 0, 0, 1), None);
+        assert_eq!(legacy_interrupt(fdt, 0, 0, 0, 1), None);
     }
 }
 
@@ -532,92 +394,11 @@ fn pci_interrupt_map_checks_parent_capacity_boundary() {
     map.extend_from_slice(&[0; 13]);
     map.extend_from_slice(&[0, 3, 4]);
     let fdt = pci_interrupt_test_fdt(13, 1, &map);
-    assert_eq!(
-        pci_legacy_interrupt_from_fdt(fdt, 0, 0, 0, 1).unwrap().irq,
-        35
-    );
+    assert_eq!(legacy_interrupt(fdt, 0, 0, 0, 1).unwrap().irq, 35);
 
-    // Complete 17-cell parent: rejection is due to capacity, not truncation.
     let mut oversized = vec![0, 0, 0, 1, 1];
     oversized.extend_from_slice(&[0; 14]);
     oversized.extend_from_slice(&[0, 3, 4]);
     let fdt = pci_interrupt_test_fdt(14, 1, &oversized);
-    assert_eq!(pci_legacy_interrupt_from_fdt(fdt, 0, 0, 0, 1), None);
-}
-
-#[def_test]
-fn reserved_memory_helpers_merge_overlaps_and_keep_names() {
-    let fdt = test_fdt();
-    let (regions, count) =
-        // SAFETY: `test_dtb_bytes()` returns a valid, fully-initialized DTB
-        // byte buffer; its pointer is aligned, non-null, and valid for the
-        // buffer length, and the callee reads only within those bounds.
-        unsafe { read_reserved_memory_regions_from_ptr::<4>(test_dtb_bytes().as_ptr()) }.unwrap();
-    assert_eq!(count, 2);
-    assert_eq!(regions[0].starting_address as usize, 0x8100_0000);
-    assert_eq!(regions[0].size, 0x4000);
-    assert_eq!(regions[1].starting_address as usize, 0x8200_0000);
-    assert_eq!(regions[1].size, 0x1000);
-
-    let (named, named_count) = test_read_named_reserved_memory_regions::<4>(fdt);
-    assert_eq!(named_count, 3);
-    assert_eq!(named[0].name, "dtb memreserve");
-    assert_eq!(named[0].region.starting_address as usize, 0x8100_0000);
-    assert_eq!(named[1].name, "shared-dma-pool");
-    assert_eq!(named[1].region.starting_address as usize, 0x8100_1000);
-    assert_eq!(named[2].name, "shared-dma-pool");
-    assert_eq!(named[2].region.starting_address as usize, 0x8200_0000);
-}
-
-#[def_test]
-fn parse_gic_interrupt_accepts_raw_irq_fallback() {
-    assert_eq!(
-        parse_gic_interrupt(&[7]),
-        Some(InterruptInfo {
-            irq: 7,
-            trigger: InterruptTrigger::Unknown(0),
-            controller: InterruptControllerKind::Gic,
-        })
-    );
-}
-
-#[def_test]
-fn collect_reserved_regions_merges_sorted_overlaps() {
-    let source = vec![
-        crate::MemoryRegion {
-            starting_address: 0x3000 as *const u8,
-            size: 0x100,
-        },
-        crate::MemoryRegion {
-            starting_address: 0x1000 as *const u8,
-            size: 0x200,
-        },
-        crate::MemoryRegion {
-            starting_address: 0x1100 as *const u8,
-            size: 0x200,
-        },
-        crate::MemoryRegion {
-            starting_address: 0x5000 as *const u8,
-            size: 0,
-        },
-    ];
-    let (regions, count) = collect_reserved_regions::<4>(source.into_iter());
-
-    assert_eq!(count, 2);
-    assert_eq!(regions[0].starting_address as usize, 0x1000);
-    assert_eq!(regions[0].size, 0x300);
-    assert_eq!(regions[1].starting_address as usize, 0x3000);
-    assert_eq!(regions[1].size, 0x100);
-}
-
-#[def_test]
-fn read_memory_regions_from_ptr_reports_memory_node_ranges() {
-    let (regions, count) =
-        // SAFETY: `test_dtb_bytes()` returns a valid, fully-initialized DTB
-        // byte buffer; its pointer is aligned, non-null, and valid for the
-        // buffer length, and the callee reads only within those bounds.
-        unsafe { read_memory_regions_from_ptr::<2>(test_dtb_bytes().as_ptr()) }.unwrap();
-    assert_eq!(count, 1);
-    assert_eq!(regions[0].starting_address as usize, 0x8000_0000);
-    assert_eq!(regions[0].size, 0x4000_0000);
+    assert_eq!(legacy_interrupt(fdt, 0, 0, 0, 1), None);
 }

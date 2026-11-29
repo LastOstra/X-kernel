@@ -13,6 +13,7 @@ mod fw_node;
 #[cfg(target_os = "none")]
 mod init;
 mod memory_source;
+mod pci;
 mod state;
 
 const CMDLINE_BUF_SIZE: usize = 2048;
@@ -47,7 +48,7 @@ fn dtb_reserved_region(dtb_paddr: usize) -> Option<ReservedRegion> {
     if dtb_paddr == 0 {
         return None;
     }
-    let dtb_size = of::dtb_total_size()?;
+    let dtb_size = rs_fdtree::boot::fdt()?.total_size();
     let start = dtb_paddr.align_down_4k();
     let end = dtb_paddr.checked_add(dtb_size)?.align_up_4k();
     Some(firmware_reserved_region(start, end - start))

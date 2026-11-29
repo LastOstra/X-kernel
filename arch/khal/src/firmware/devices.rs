@@ -11,7 +11,7 @@
 //!
 //! Layering rationale
 //! ------------------
-//! The `of` and `acpi` crates are *raw firmware-table readers*. Higher layers
+//! The device-tree and `acpi` parsers are *raw firmware-table readers*. Higher layers
 //! should not couple to a particular firmware flavor. Instead they call the
 //! flavor-neutral entries here, which try Device Tree first and fall back to
 //! ACPI where applicable. New firmware sources (UEFI device-paths, SMBIOS,
@@ -20,14 +20,15 @@
 //!
 //! Re-exports
 //! ----------
-//! Common interrupt / PCI host description types live in `of` today and are
+//! Common interrupt / PCI host description types are owned by this layer and
 //! re-exported here so callers depend only on `khal::firmware::devices::*`.
 
 pub use fwnode::{
     FwDmaError, FwDmaRange, FwDmaRanges, FwDmaWindow, FwError, FwIrqSpec, FwMmioResource, FwNode,
     FwNodeId, FwNodeOps, FwProperty, FwPropertyValue, FwReference, FwSource,
 };
-pub use of::{
+
+pub use super::pci::{
     InterruptControllerKind, InterruptInfo, InterruptTrigger, PciHostCam, PciHostInfo, PciRangeInfo,
 };
 
@@ -94,7 +95,7 @@ pub struct MmioResource {
 /// hard-coded peripherals (which would otherwise duplicate firmware-described
 /// nodes).
 pub fn has_device_description() -> bool {
-    if of::fdt().is_some() {
+    if rs_fdtree::boot::fdt().is_some() {
         return true;
     }
     #[cfg(target_arch = "x86_64")]
@@ -110,7 +111,9 @@ pub fn has_device_description() -> bool {
 /// segment 0 is considered. Callers that need caching should cache the result
 /// themselves.
 pub fn pci_host() -> Option<PciHostInfo> {
-    if let Some(host) = of::generic_pci_host_info() {
+    if let Some(fdt) = rs_fdtree::boot::fdt()
+        && let Some(host) = super::pci::host_info(fdt)
+    {
         return Some(host);
     }
 
@@ -125,6 +128,7 @@ pub fn pci_host() -> Option<PciHostInfo> {
                 ecam_size: ((mcfg.end_bus as u64).saturating_sub(mcfg.start_bus as u64) + 1) << 20,
                 bus_start: mcfg.start_bus,
                 bus_end: mcfg.end_bus,
+                host_id: None,
             });
         }
     }
@@ -139,7 +143,10 @@ pub fn pci_host() -> Option<PciHostInfo> {
 /// then ACPI MCFG. Useful for callers that need to record provenance (e.g.
 /// the device-database `DiscoveryOrigin`) without re-doing the table walk.
 pub fn pci_host_source() -> Option<FirmwareSource> {
-    if of::generic_pci_host_info().is_some() {
+    if rs_fdtree::boot::fdt()
+        .and_then(super::pci::host_info)
+        .is_some()
+    {
         return Some(FirmwareSource::DeviceTree);
     }
 
@@ -162,7 +169,7 @@ pub fn pci_host_source() -> Option<FirmwareSource> {
 /// [`acpi::find_pci_host_mem_window_from_init`]). Callers that need caching
 /// should cache the result themselves.
 pub fn pci_bar_range() -> Option<PciRangeInfo> {
-    if let Some(range) = of::generic_pci_non_prefetchable_mem_range() {
+    if let Some(range) = rs_fdtree::boot::fdt().and_then(super::pci::non_prefetchable_mem_range) {
         return Some(range);
     }
 
@@ -184,7 +191,7 @@ pub fn pci_bar_range() -> Option<PciRangeInfo> {
 ///
 /// DT-only. ACPI legacy routing comes from `_PRT`; not yet parsed.
 pub fn pci_legacy_irq(bus: u8, device: u8, function: u8, pin: u8) -> Option<InterruptInfo> {
-    of::generic_pci_legacy_interrupt(bus, device, function, pin)
+    super::pci::legacy_interrupt(rs_fdtree::boot::fdt()?, bus, device, function, pin)
 }
 
 /// Iterate firmware-described devices, mapping each node to a driver-visible

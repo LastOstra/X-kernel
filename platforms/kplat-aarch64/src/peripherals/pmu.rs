@@ -96,7 +96,9 @@ pub(crate) fn arm_periodic_source(period_ns: u64, handler: PerfCb) -> bool {
     if !shutdown_periodic_source() {
         return false;
     }
-    let irq = of::pmu_irq_or(kbuild_config::PMU_IRQ);
+    let Some(irq) = firmware::PmuIrqPlan::configured_irq() else {
+        return false;
+    };
     // Initial teardown may have no preparation record. Preparation independently
     // verifies completed hardware disable and no active claim, even on first use.
     if !prepare_nmi_delivery(irq) {
@@ -233,7 +235,10 @@ pub fn shutdown_periodic_source() -> bool {
     }
     let counter = pmu.and_then(|pmu| pmu.counters[CYCLE_COUNTER_IDX as usize].as_ref());
     let has_counter = counter.is_some();
-    let desc = kirq::gic_level_irq_desc(of::pmu_irq_or(kbuild_config::PMU_IRQ));
+    let Some(irq) = firmware::PmuIrqPlan::configured_irq() else {
+        return false;
+    };
+    let desc = kirq::gic_level_irq_desc(irq);
     let stopped = shutdown_local_with(
         || {
             if let Some(counter) = counter {
@@ -335,13 +340,10 @@ macro_rules! pmu_if_impl {
                     $crate::peripherals::pmu::firmware::PmuIrqPlan::Ppi { .. }
                     | $crate::peripherals::pmu::firmware::PmuIrqPlan::Absent => {}
                 }
-                let irq = of::pmu_irq_or(kbuild_config::PMU_IRQ);
-                if matches!(plan, $crate::peripherals::pmu::firmware::PmuIrqPlan::Absent)
-                    && irq >= 32
-                {
-                    log::warn!("PMU SPI fallback has no owner association: irq={irq}");
+                let Some(irq) = plan.irq() else {
+                    log::warn!("PMU has no approved action IRQ for this firmware shape");
                     return false;
-                }
+                };
                 let desc = kirq::gic_level_irq_desc(irq);
                 // The platform owns this mapping independently of the normal
                 // or NMI action. Preparing it does not enable PMU delivery.
@@ -379,6 +381,10 @@ macro_rules! pmu_if_impl {
                 }
             }
 
+            fn irq() -> Option<usize> {
+                $crate::peripherals::pmu::firmware::parse_pmu_firmware().irq()
+            }
+
             fn enable_irq() {
                 // Firmware parsing and SPI routing use sleepable Task APIs.
                 // Keep the IRQ-off guard confined to the local PPI/NMI path.
@@ -399,7 +405,10 @@ macro_rules! pmu_if_impl {
                 if !$crate::peripherals::pmu::lifecycle::can_start() {
                     return;
                 }
-                let irq = of::pmu_irq_or(kbuild_config::PMU_IRQ);
+                let Some(irq) = $crate::peripherals::pmu::firmware::PmuIrqPlan::configured_irq()
+                else {
+                    return;
+                };
                 #[cfg(feature = "nmi-pmu")]
                 if kplat::nm_irq::NmiMechanismIf::mode() != kplat::nm_irq::NmiMode::None
                     && !$crate::peripherals::pmu::prepare_nmi_delivery(irq)

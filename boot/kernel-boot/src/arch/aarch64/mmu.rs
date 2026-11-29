@@ -7,6 +7,27 @@
 use aarch64_cpu::{asm::barrier, registers::*};
 use kaddr_layout::KIMAGE_VADDR;
 use memaddr::PhysAddr;
+fn read_boot_memory_regions<const N: usize>(
+    ptr: *const u8,
+) -> Result<([rs_fdtree::MemoryRegion; N], usize), rs_fdtree::FdtError> {
+    // SAFETY: the caller passes a readable, immutable DTB pointer from boot
+    // firmware; `LinuxFdt` borrows only for this call.
+    let fdt = unsafe { rs_fdtree::LinuxFdt::from_ptr(ptr) }?;
+    let mut regions = [rs_fdtree::MemoryRegion {
+        starting_address: core::ptr::null(),
+        size: 0,
+    }; N];
+    let mut count = 0;
+    for region in fdt.memory_regions() {
+        if count == N {
+            break;
+        }
+        regions[count] = region;
+        count += 1;
+    }
+    Ok((regions, count))
+}
+
 use page_table::{
     PageTableEntry, PagingFlags,
     aarch64::{A64PageEntry, Arm64MemAttr},
@@ -310,9 +331,9 @@ pub(super) fn extend_boot_linear_ram_from_dtb(dtb_paddr: usize) {
     )]
     // SAFETY: `dtb_paddr` comes from boot firmware and points to the immutable
     // device-tree blob used for early RAM discovery.
-    let Ok((regions, count)) = (unsafe {
-        of::read_memory_regions_from_ptr::<MAX_BOOT_RAM_REGIONS>(dtb_paddr as *const u8)
-    }) else {
+    let Ok((regions, count)) =
+        read_boot_memory_regions::<MAX_BOOT_RAM_REGIONS>(dtb_paddr as *const u8)
+    else {
         panic!("invalid device tree pointer: {dtb_paddr:#x}");
     };
 

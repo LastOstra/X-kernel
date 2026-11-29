@@ -27,7 +27,7 @@ aarch64-cpu.workspace = true
 karch = { workspace = true }
 page_table = { workspace = true }
 memaddr = { workspace = true }
-of = { workspace = true }
+rs_fdtree = { workspace = true, features = ["boot"] }
 
 [target.'cfg(target_arch = "x86_64")'.dependencies]
 raw-cpuid.workspace = true
@@ -40,14 +40,14 @@ memaddr = { workspace = true }
 riscv = "0.14"
 karch = { workspace = true }
 memaddr = { workspace = true }
-of = { workspace = true }
+rs_fdtree = { workspace = true, features = ["boot"] }
 
 [target.'cfg(target_arch = "loongarch64")'.dependencies]
 firmware_handoff = { workspace = true }
 loongArch64 = "0.2.4"
 karch = { workspace = true }
 memaddr = { workspace = true }
-of = { workspace = true }
+rs_fdtree = { workspace = true, features = ["boot"] }
 page_table = { workspace = true }
 
 [lints]

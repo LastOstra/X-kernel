@@ -43,4 +43,9 @@ pub trait PmuInterruptIf {
     fn restore_overflow_irq() -> kerrno::KResult<()>;
     /// Enable the PMU interrupt line on the current CPU.
     fn enable_irq();
+    /// Returns the platform's configured PMU IRQ, if firmware supplies one.
+    ///
+    /// `None` means the platform has no PMU interrupt plan; callers must not
+    /// substitute a hard-coded Kconfig IRQ.
+    fn irq() -> Option<usize>;
 }

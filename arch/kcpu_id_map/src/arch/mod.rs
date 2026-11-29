@@ -24,3 +24,6 @@ cfg_select! {
         pub(crate) use self::x86_64 as imp;
     }
 }
+
+#[cfg(all(unittest, not(target_arch = "x86_64")))]
+pub(crate) use self::imp::bootstrap_from_ptr_for_test;

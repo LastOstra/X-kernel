@@ -157,7 +157,7 @@ pub mod nmi {
 #[cfg(feature = "pmu")]
 pub mod pmu {
     pub use kplat::perf::{
-        enable_irq, register_overflow_irq as register_overflow_dispatch, restore_overflow_irq,
+        enable_irq, irq, register_overflow_irq as register_overflow_dispatch, restore_overflow_irq,
         shutdown_overflow_irq,
     };
 }

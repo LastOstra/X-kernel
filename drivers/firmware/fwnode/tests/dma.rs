@@ -83,3 +83,17 @@ fn backends_without_identity_traversal_report_capability_absent() {
         None
     );
 }
+
+#[test]
+fn backends_without_map_entries_report_capability_absent() {
+    let backend = NoFirmware;
+    let node = FwNode::new(&backend, FwNodeId::new(7));
+    assert_eq!(node.map_entries("map", 1, 2, &mut |_| {}), Ok(None));
+}
+
+#[test]
+fn backends_without_calibration_regions_report_capability_absent() {
+    let backend = NoFirmware;
+    let node = FwNode::new(&backend, FwNodeId::new(7));
+    assert_eq!(node.calibration_regions(&mut |_| {}), Ok(None));
+}

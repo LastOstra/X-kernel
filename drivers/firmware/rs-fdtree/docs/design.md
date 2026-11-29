@@ -52,10 +52,9 @@ malformed property is an error. One- and two-cell identities fit the neutral
 result; other widths, truncated payloads and extra cells are `InvalidValue`.
 Zero is a valid hardware identity, and nodes without a processor declaration or
 `reg` are `Ok(None)`. The `fwnode` adapter exposes this view as the neutral
-`hardware_cpu_id` fact. The transitional `of` crate's `is_cpu_node` and
-`cpu_node_reg` helpers delegate to this same view instead of keeping a second
-CPU `reg` decoder. Neither layer performs a logical-CPU lookup, `RawCpuId`
-conversion, MMIO translation or controller admission.
+`hardware_cpu_id` fact. `kcpu` and `kcpu_id_map` use this same view instead
+of keeping a second CPU `reg` decoder. Neither layer performs a logical-CPU
+lookup, `RawCpuId` conversion, MMIO translation or controller admission.
 
 ## DT address interpretation
 
@@ -113,14 +112,21 @@ still supplies binding-specific argument width; the index does not invent
 `#*-cells` policy. The index is available through `NodeIndex::phandle_index`
 and the fwnode backend's `phandle_index` method.
 
+`kernel_nodes::idmap` provides the forward map mechanism: a `MapTuple` walks a
+property with caller-declared leading and trailing cell widths around each
+phandle. It validates that the complete payload is an exact multiple of the
+stride before iteration; a trailing residual cell, a short entry, or an
+unresolved phandle is an explicit `MapTupleError`. It does not read
+`msi-map-mask`, calculate IDs, or interpret any binding vocabulary.
+
 ## Purpose
 
 `rs_fdtree` is a minimal, dependency-free, `no_std` parser for the Linux
 flattened devicetree (FDT/DTB) format. It turns a DTB blob in memory into
 borrowed, `Copy`-able views: the tree of nodes, their properties, memory
 regions, and a few well-known kernel nodes (`/chosen`, Open DICE, the
-interrupt controller). It is the DT backend. The transitional `of` crate owns boot integration and
-legacy queries, not new DT interpretation.
+interrupt controller). It is the DT backend. Boot integration and the single global boot handle are owned by the
+feature-gated `boot` module in this crate; `of` has been retired.
 
 ## Responsibilities
 
@@ -138,8 +144,13 @@ legacy queries, not new DT interpretation.
 - Resolve phandle-based firmware references: `node_by_phandle`, `phandle`,
   inherited `interrupt_parent`, `reference` with binding-supplied argument
   cells, and `irq_spec` returning the controller plus raw interrupt cells.
+- Parse forward map tuples with caller-declared before/after widths; expose
+  `MapTuple`/`MapTupleEntry` and reject non-integral/trailing payloads.
 - Build an allocation-backed `NodeIndex` for repeated offset/phandle lookups
   after allocator setup; the allocation-free accessors remain equivalent.
+- Provide the feature-gated `boot` module: one global `LinuxFdt` owner,
+  `init_from_ptr` / `fdt()`, and the same validated `from_ptr` path for early
+  callers that run before publication. The module owns no device policy.
 - Decode `reg` entries into `MemoryRegion`s through `RegIter`, honoring the
   parent node's cell sizes.
 - Enumerate memory layout sources: `memory_regions` (`/memory`),
@@ -150,10 +161,10 @@ legacy queries, not new DT interpretation.
   `/reserved-memory/dice` or `google,open-dice` / `kylin,open-dice`
   compatibles), and `InterruptController` (first node carrying an
   `interrupt-controller` property). `x_kernel_log_level` reads the vendor
-  property `x-kernel,log-level` and returns it unchanged; the `of` crate
-  forwards it (`of::chosen_log_level`) to platform and logging callers, which
-  own the level vocabulary. A vendor property rather than `bootargs` keeps
-  verbosity out of the boot loader's command line.
+  property `x-kernel,log-level` and returns it unchanged. `Chosen` is consumed
+  by `khal::firmware`; the former legacy `chosen_log_level` transport is gone.
+  A vendor property rather than `bootargs` keeps verbosity out of the boot
+  loader's command line.
 - Report failures as `FdtError` (`BadMagic`, `BadPtr`, `BufferTooSmall`, `ParseError`).
 
 ## Non-Responsibilities
@@ -161,8 +172,9 @@ legacy queries, not new DT interpretation.
 - No controller-specific bindings, IRQ mapping or device registration.
   Legacy OF interpreters not migrated here are follow-up debt, not the intended
   final ownership of DT semantics.
-- No global state: the crate has no statics; a tree is whatever
-  `LinuxFdt` borrows, for as long as the caller keeps the blob alive.
+- No global state in the default feature set: a tree is whatever `LinuxFdt`
+  borrows, for as long as the caller keeps the blob alive. The opt-in `boot`
+  feature adds exactly one global boot-handle slot; it contains no policy.
 - No mutation, patching, or DTB generation: read-only views over
   firmware-provided bytes.
 - Borrowed tree/property views do not allocate by default. The optional alloc
@@ -255,6 +267,24 @@ checks owned by callers.
   `from_ptr` is the unsafe boot-loader-pointer entry (null check, header
   read, then the header-declared total size).
 
+## Boot Handle And Migrated Queries
+
+The `boot` feature is the sole surviving global DTB mechanism after OF-RETIRE.
+`init_from_ptr` validates the blob once and publishes it; `fdt()` returns the
+shared immutable view; early callers that cannot yet see the global use
+`LinuxFdt::from_ptr` with the same validation. The module intentionally carries
+no compatible matching, IRQ/PCI interpretation or platform power policy.
+
+Mechanisms that used to live in `of` now belong to their consumers:
+
+- memory and reserved-memory enumeration stays in `LinuxFdt`;
+- CPU node classification and identity stay in `CpuNode` / `FdtNode`, with
+  status policy at the consuming enumeration site;
+- PCI host/range/INTx facts live in `khal::firmware::pci` as the DT filler;
+  the `pci` subsystem consumes them;
+- `syscon-poweroff` is a kplat-loongarch64 platform policy;
+- PMU IRQ selection is the platform PMU plan, surfaced through `khal::pmu`.
+
 ## Concurrency Model
 
 - No shared state; every value is `Copy` or a shared borrow, so concurrent
@@ -290,12 +320,17 @@ property's value obeys its device binding.
 
 ## Unsafe Code
 
-One unsafe entry point: `LinuxFdt::from_ptr(ptr)`. It forms two
-`slice::from_raw_parts` views — header-sized, then `totalsize`-sized after
-re-reading the header from the first view. The `# Safety` contract: `ptr`
-must point to a readable DTB whose header and total-size range remain
-accessible and immutable for the returned lifetime. All other code is safe and bounds-
-checked.
+Two feature-gated entry points are unsafe:
+
+- `LinuxFdt::from_ptr(ptr)` forms two `slice::from_raw_parts` views —
+  header-sized, then `totalsize`-sized after re-reading the header from the
+  first view. Its `# Safety` contract requires `ptr` to point to a readable DTB
+  whose header and total-size range remain accessible and immutable for the
+  returned lifetime.
+- `boot::init_from_ptr(ptr)` calls `from_ptr` under the same pointer contract
+  and additionally stores the tree in the feature-gated global `LazyInit`, so
+  the blob must remain readable and immutable for the entire program lifetime.
+  All other code is safe and bounds-checked.
 
 ## Design Decisions
 

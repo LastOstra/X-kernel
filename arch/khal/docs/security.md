@@ -48,10 +48,11 @@ It trusts that:
    `khal::firmware` re-exports the boot-loader handoff data: `cmdline`, the
    validated device-tree blob (`dtb_bytes`) and `dt_log_level`. The last one
    receives external firmware data directly — the value of
-   `/chosen/x-kernel,log-level`, read through `of::chosen_log_level()` — and
+   `/chosen/x-kernel,log-level`, read through `Chosen::x_kernel_log_level()` — and
    returns it unchanged:
 
-   - data direction: bootloader/board device tree -> `of` -> `khal::firmware` ->
+   - data direction: bootloader/board device tree -> `rs_fdtree::boot` ->
+     `khal::firmware` ->
      `kruntime::resolve_boot_log_filter`;
    - trust assumption: the device tree is supplied by the boot chain, so it is
      semi-trusted; a wrong value must not be able to disable logging;

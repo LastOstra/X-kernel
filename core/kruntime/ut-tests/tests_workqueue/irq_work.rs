@@ -10,8 +10,8 @@ use core::{
     ptr::{self, NonNull},
     sync::atomic::{AtomicBool, AtomicUsize, Ordering},
 };
-use kalloc_types::KBox;
 
+use kalloc_types::KBox;
 use kcpu_id_map::KCpuMaskExt;
 use kirq::irq_work::IrqWork;
 use ktime_types::TimeSpan;
@@ -255,6 +255,10 @@ mod hardware_nmi {
             unittest::ktest_println!("irq_work real NMI: skipped (NMI mechanism unavailable)");
             return;
         }
+        let Some(pmu_irq) = khal::pmu::irq() else {
+            unittest::ktest_println!("SKIP: no PMU plan (NMI PMU IRQ unavailable)");
+            return;
+        };
         assert!(kirq::irq_work::is_ready());
         let cpu = khal::percpu::this_cpu_id().as_usize();
         let retired = DeferredArc::new(SleepablePayload(cpu)).unwrap();
@@ -278,7 +282,7 @@ mod hardware_nmi {
         let before = WORKER_RUNS.load(Ordering::Acquire);
         let count = kirq::irq_work::CALLBACK_BUDGET * 2 + 1;
         let head = prepare_chain(count, &counters, worker.as_ref().get_ref());
-        irq_driver::gic::enable(of::pmu_irq_or(kbuild_config::PMU_IRQ), false);
+        irq_driver::gic::enable(pmu_irq, false);
         assert!(khal::nmi::enable_periodic_nmi(100_000, nmi_callback));
         khal::pmu::enable_irq();
         let deadline = khal::time::monotonic_time() + TimeSpan::from_secs(5);
@@ -300,7 +304,7 @@ mod hardware_nmi {
                 allocated_before
             );
         }));
-        irq_driver::gic::enable(of::pmu_irq_or(kbuild_config::PMU_IRQ), false);
+        irq_driver::gic::enable(pmu_irq, false);
         khal::quiesce_nmi();
         RETIREMENT[cpu].store(ptr::null_mut(), Ordering::Release);
         // SAFETY: SUBMITTED was acquired and the source is quiesced; the NMI

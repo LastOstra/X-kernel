@@ -143,6 +143,41 @@ pub trait FwNodeOps<'a>: Sync + 'a {
     /// their closest stable equivalent (for example `_HID`/`_CID`).
     fn firmware_id(&self, id: FwNodeId, index: usize) -> Option<&'a str>;
 
+    /// Visits forward map entries for `property`.
+    ///
+    /// `None` means the backend has no forward-map capability. `Some(())`
+    /// means the query completed, including an absent or empty property.
+    /// `Err` is a backend read/encoding error and is never treated as no map.
+    /// `before_cells` and `after_cells` are caller-declared widths; this
+    /// contract does not interpret masks, IDs or binding policy.
+    fn map_entries(
+        &'a self,
+        id: FwNodeId,
+        property: &str,
+        before_cells: usize,
+        after_cells: usize,
+        visitor: &mut dyn FnMut(FwMapEntry<'a>),
+    ) -> Result<Option<()>, FwError> {
+        let _ = (id, property, before_cells, after_cells, visitor);
+        Ok(None)
+    }
+
+    /// Visits calibration regions for `id`, if this backend exposes the
+    /// optional capability.
+    ///
+    /// `None` means the backend has no calibration-region capability;
+    /// `Some(())` means the query completed, including an empty result. The
+    /// visitor receives regions in firmware order. `Err` is a backend read
+    /// failure and must not be collapsed into "no region".
+    fn calibration_regions(
+        &self,
+        id: FwNodeId,
+        visitor: &mut dyn FnMut(FwCalibrationRegion),
+    ) -> Result<Option<()>, FwError> {
+        let _ = (id, visitor);
+        Ok(None)
+    }
+
     /// Visits descendants whose firmware identity equals `firmware_id`, in
     /// depth-first firmware order.
     ///
@@ -494,6 +529,34 @@ impl<'a> FwNode<'a> {
         })
     }
 
+    /// Visits forward map entries for `property`.
+    ///
+    /// `None` means the backend has no forward-map capability; `Some(())`
+    /// means the query completed, possibly with no entry.
+    pub fn map_entries(
+        self,
+        property: &str,
+        before_cells: usize,
+        after_cells: usize,
+        visitor: &mut dyn FnMut(FwMapEntry<'a>),
+    ) -> Result<Option<()>, FwError> {
+        self.ops
+            .map_entries(self.id, property, before_cells, after_cells, visitor)
+    }
+
+    /// Visits calibration regions when the backend exposes this optional
+    /// capability.
+    ///
+    /// `None` means the backend has no such capability; `Some(())` means the
+    /// query completed, possibly with no region. `Err` is a backend read
+    /// failure and is not treated as absence.
+    pub fn calibration_regions(
+        self,
+        visitor: &mut dyn FnMut(FwCalibrationRegion),
+    ) -> Result<Option<()>, FwError> {
+        self.ops.calibration_regions(self.id, visitor)
+    }
+
     /// Visits descendants whose firmware identity equals `firmware_id`.
     ///
     /// `None` means the backend does not expose this optional capability;
@@ -644,6 +707,19 @@ pub enum FwPropertyValue<'a> {
     Bool(bool),
     /// A string supplied by a non-device-tree backend.
     Str(&'a str),
+}
+
+/// One firmware calibration region: physical base and byte length.
+///
+/// The base is a firmware fact, not a mapped virtual address or an access
+/// permission. `calibration_regions` returns these values without applying
+/// device policy.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct FwCalibrationRegion {
+    /// Firmware physical base.
+    pub base: u64,
+    /// Region length in bytes.
+    pub size: u64,
 }
 
 /// A named firmware property.
@@ -808,6 +884,15 @@ pub enum FwDmaError {
     InvalidWindow,
 }
 
+/// Maximum cells on one side of a forward map entry.
+///
+/// `FwParams` is fixed-capacity, so `map_entries` rejects a declared
+/// `before_cells` or `after_cells` larger than this with
+/// [`FwError::BufferTooSmall`]. The current msi-map shape (before=1,
+/// after=1+#msi-cells) stays below this bound; a future binding that exceeds it
+/// must surface the capacity error, not truncate.
+pub const FW_MAP_SIDE_MAX_CELLS: usize = FW_IRQ_SPEC_MAX_PARAMS;
+
 /// Fixed-capacity firmware parameter cells.
 #[derive(Clone, Copy, Eq, PartialEq)]
 pub struct FwParams {
@@ -883,6 +968,17 @@ pub struct FwReferencer {
     pub referrer: FwNodeId,
     /// Raw cells following the phandle occurrence, up to the next reference.
     pub args: FwParams,
+}
+
+/// One forward map entry: leading cells, resolved target, following cells.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct FwMapEntry<'a> {
+    /// Cells before the phandle, in firmware order.
+    pub before: FwParams,
+    /// Resolved target node.
+    pub target: FwNode<'a>,
+    /// Cells after the phandle, in firmware order.
+    pub after: FwParams,
 }
 
 /// One resolved firmware reference.

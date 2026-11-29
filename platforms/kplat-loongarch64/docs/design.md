@@ -33,9 +33,11 @@ LoongArch machines (QEMU virt-class platforms).
 
 ## Non-Responsibilities
 
-- No device-tree parsing policy: firmware descriptions are consumed
-  through `of` / `rtc_driver` / `console_driver`; this crate owns no
-  parser.
+- No general device-tree parsing policy: firmware descriptions are consumed
+  through `fwnode` (with `rs-fdtree` structural validation) and platform
+  drivers such as `rtc_driver` / `console_driver`. This crate owns only the
+  local `syscon-poweroff` firmware-description parser needed for platform
+  power-off.
 - No interrupt policy: which IRQ a device uses and how it is shared is
   `kirq`'s decision; this crate only gates and dispatches lines.
 - No wall-clock ownership: the RTC sample is taken here, but realtime
@@ -101,7 +103,7 @@ kirq::IntrManagerIf (kiface)
   dispatch: Io -> EIOINTC claim; Timer -> TICLR clear; Ex -> complete
 
 CpuStartIf / PlatformPowerIf (kiface)
-  power_off -> of::syscon_poweroff -> GED S5 byte write
+  power_off -> kplat-loongarch64::power::fdt_poweroff -> GED S5 byte write
   boot_ap   -> mp::start_secondary_cpu (CSR mail + IPI)
 ```
 
@@ -258,8 +260,9 @@ admission; no second online/prepared mask is added.
 
 ## Design Decisions
 
-- Power-off values come from the firmware declaration
-  (`of::syscon_poweroff`), not from machine constants: direct kernel
+- Power-off values come from the platform-local firmware declaration parser
+  (`kplat-loongarch64::power::fdt_poweroff`), not from machine constants:
+  direct kernel
   boot carries no ACPI tables, and the DTB's `syscon-poweroff` node
   names both the GED register and the S5 byte.
 - External IRQs are range-gated at the platform routing layer before

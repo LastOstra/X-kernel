@@ -82,30 +82,30 @@ board's requested log level (`dt_log_level`).
 Role split, and why the level vocabulary does not leak into this layer:
 
 - `khal::firmware` **provides** the raw property value and nothing else: it knows
-  the firmware transport (`of::chosen_log_level`) but not what a level is;
+  the firmware transport (`Chosen::x_kernel_log_level`) but not what a level is;
 - `klogger` **owns** the level vocabulary and validates the string;
 - `kruntime` consumes both: `resolve_boot_log_filter` asks
   `dt_log_level()` first and hands the value to `klogger::set_filter_spec`, so an
   invalid property is reported and the resolver falls through to the command line
   and the Kconfig default instead of silently muting the boot log.
 
-Data flow: `/chosen/x-kernel,log-level` → `of::chosen_log_level` →
+Data flow: `/chosen/x-kernel,log-level` → `Chosen::x_kernel_log_level` →
 `khal::firmware::dt_log_level` → `kruntime::resolve_boot_log_filter` → `klogger`.
 Validating in `khal` would duplicate the vocabulary and split the single source
 of truth, which is why the accessor returns the unvalidated `&'static str`.
 
 ## Firmware-node publication (`khal::firmware::fwnode`)
 
-`khal::firmware` also publishes the backend-neutral firmware root after `of`
-has validated and installed the DTB. `fwnode_root()` returns
+`khal::firmware` also publishes the backend-neutral firmware root after
+`rs_fdtree::boot` has validated and installed the DTB. `fwnode_root()` returns
 `Option<FwNode<'static>>`; today it wraps `rs_fdtree::DtBackend`, and ACPI or
 static backends can publish the same contract later. Publishing the root is
 allocation-free: the backend is a borrowed tree plus an uninitialized lazy
 index, and only the first indexed node access (after allocator setup) builds
 the index.
 
-Consumers above this module use the root instead of reaching into `of` for
-firmware walks. `khal::firmware::devices::for_each_compatible` iterates
+Consumers above this module use the root instead of reaching into a raw
+firmware parser for walks. `khal::firmware::devices::for_each_compatible` iterates
 `FwNode::descendants`, matches `firmware_ids()`, and requests the primary MMIO
 resource and the first IRQ declaration. The IRQ declaration is returned as
 `FwIrqSpec` (controller node plus complete binding cells); this layer does not
@@ -118,7 +118,7 @@ expression of the same firmware truth. Mask, ancestor translation,
 coherency-default and IOMMU policy remain outside `khal`.
 Controller drivers own cell meaning through their registered domain
 translators. Platform bring-up passes the same root to GIC discovery. The PCI
-`interrupt-map` walk remains in `of` until PCI legacy INTx migrates.
+`interrupt-map` walk lives in `khal::firmware::pci`.
 
 The lazy index means device enumeration must not run before the allocator
 exists. Early console and PMU discovery use allocation-free

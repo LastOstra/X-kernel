@@ -11,8 +11,9 @@ or implies host support for multiple windows/IOMMU routing.
 
 ## Hardware CPU identity boundary
 
-The `CpuNode` view (used by the `fwnode` adapter and the transitional `of`
-helpers) decodes a CPU hardware identity only from a node declaring
+The `CpuNode` view (used by the `fwnode` adapter and the `kcpu` /
+`kcpu_id_map` consumers) decodes a CPU hardware identity only from a node
+declaring
 `device_type = "cpu"`, using the parent-declared address-cell width. It checks
 the property length and cell alignment before reading, supports only one- and
 two-cell identities, requires exactly the declared address cells, and reports
@@ -69,11 +70,11 @@ This analysis covers the entire crate: `src/lib.rs` (`LinuxFdt`,
 `MemReserveIter`), `src/header.rs`, `src/parsing.rs`, `src/node.rs`,
 `src/cpu.rs`, `src/property.rs`, `src/reference.rs`, `src/index.rs`,
 `src/address.rs`, `src/dma.rs`,
-`src/fwnode_backend/`, `src/error.rs`, and `src/kernel_nodes/`. No modules
-are excluded; everything is reachable from `LinuxFdt::new` /
-`LinuxFdt::from_ptr` and the iterators they produce. `DtBackend` is an
-optional `fwnode`-feature adapter over the same validated tree; it performs
-no additional parsing.
+`src/fwnode_backend/`, `src/error.rs`, `src/kernel_nodes/`, and the
+feature-gated `src/boot.rs`. No modules are excluded; everything is reachable
+from `LinuxFdt::new` / `LinuxFdt::from_ptr` and the iterators they produce.
+`DtBackend` is an optional `fwnode`-feature adapter over the same validated
+tree; it performs no additional parsing.
 
 
 ### `Chosen::x_kernel_log_level`
@@ -91,8 +92,8 @@ The DTB blob is external, untrusted input until validated. This crate is
 the structural validation gate for the whole device-tree stack: once
 `LinuxFdt::new` accepts a blob, its container ranges, reservation terminator,
 node tokens, property headers, name offsets, UTF-8 names, and payload ranges
-have been checked. Callers (`of`, boot code) must keep the blob alive and
-immutable as long as borrowed views exist.
+have been checked. Callers (`khal`, `kcpu`, boot code) must keep the blob
+alive and immutable as long as borrowed views exist.
 
 ## External Boundaries
 
@@ -102,14 +103,18 @@ immutable as long as borrowed views exist.
 - `LinuxFdt::from_ptr(*const u8)` — unsafe boot entry: reads a header-
   sized view, then the header-declared total size. The precondition (see
   Unsafe Code) covers pointer validity and lifetime.
+- `boot::init_from_ptr(*const u8)` — feature-gated unsafe boot entry:
+  delegates to `from_ptr` for validation, then stores the tree in the global
+  `LazyInit`; the blob must remain readable and immutable for the entire
+  program lifetime.
 - All property/node bytes handed upward are slices into the validated
   blob. Generic phandle/interrupt-specifier interpretation is bounded here;
-  controller-specific meaning remains with the consumers (`of` today, the
-  controller drivers with `irq_domain` later).
+  controller-specific meaning remains with the controller drivers under
+  `irq_domain`.
 
 ## Unsafe Code
 
-One unsafe function: `LinuxFdt::from_ptr`, containing two
+Two unsafe functions. `LinuxFdt::from_ptr` contains two
 `slice::from_raw_parts` calls with `# Safety` documentation:
 
 1. header-sized view (`size_of::<FdtHeader>()` bytes) — used to read
@@ -123,6 +128,13 @@ for the returned lifetime. The safe slice constructor rejects a blob shorter tha
 The memory-safety burden for those bytes stays with its caller because the
 slice is formed before validation.
 
+`boot::init_from_ptr` is the second unsafe entry, compiled only with the
+`boot` feature. It calls `LinuxFdt::from_ptr` under the same pointer
+preconditions and additionally requires the blob to remain readable and
+immutable for the entire program lifetime, because the validated handle is
+stored in the module's global `LazyInit`. Publication is one-shot; a later
+call validates but does not replace the first tree.
+
 ## Invariants
 
 - No read ever leaves the clamped blob slice: header offsets select
@@ -135,7 +147,9 @@ slice is formed before validation.
   traversal assertions do not accept unchecked firmware data.
 - Nesting is at most 63 nodes, including the root, keeping traversal within its
   fixed parent array and bounding recursive lookup stack use.
-- The crate keeps no global state; safety never depends on call ordering.
+- The default feature set keeps no global state; safety never depends on call
+  ordering. The opt-in `boot` feature adds one `LazyInit` boot-handle slot whose
+  safety depends on the caller's program-lifetime pointer guarantee.
 
 ## Threat Analysis
 

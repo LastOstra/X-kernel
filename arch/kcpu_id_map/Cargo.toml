@@ -25,7 +25,7 @@ cpumask = { version = "0.1" }
 acpi = { path = "../../drivers/firmware/acpi", default-features = false }
 
 [target.'cfg(any(target_arch = "aarch64", target_arch = "riscv64", target_arch = "loongarch64"))'.dependencies]
-of = { workspace = true }
+rs_fdtree = { workspace = true, features = ["boot"] }
 
 [lints]
 workspace = true

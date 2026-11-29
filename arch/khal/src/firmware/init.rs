@@ -12,19 +12,20 @@ pub(super) fn init(boot_info: &BootInfo) {
         bootln!("firmware: DTB at {:#x}", boot_info.dtb_addr);
         // SAFETY: `ptr` comes from validated boot info and points to the
         // immutable device-tree blob selected for early firmware parsing.
-        if let Err(err) = unsafe { of::init_device_tree_ptr(ptr) } {
+        if let Err(err) = unsafe { rs_fdtree::boot::init_from_ptr(ptr) } {
             bootln!("firmware: failed to initialize DTB: {err:?}");
-        } else if let Some(tree) = of::fdt()
+        } else if let Some(tree) = rs_fdtree::boot::fdt()
             && let Err(err) = super::fw_node::init(tree)
         {
             bootln!("firmware: failed to publish firmware root node: {err}");
         }
-        if let Some(stdout_path) = of::chosen_stdout_path() {
+        if let Some(stdout_path) = rs_fdtree::boot::fdt().and_then(|tree| tree.chosen_stdout_path())
+        {
             bootln!("firmware: chosen stdout-path={}", stdout_path);
         } else {
             bootln!("firmware: chosen stdout-path=<none>");
         }
-        if let Some(bootargs) = of::chosen_bootargs() {
+        if let Some(bootargs) = rs_fdtree::boot::fdt().and_then(|tree| tree.chosen_bootargs()) {
             bootln!("firmware: chosen bootargs={}", bootargs);
         } else {
             bootln!("firmware: chosen bootargs=<none>");
@@ -55,7 +56,7 @@ pub(super) fn init(boot_info: &BootInfo) {
         let len = bytes.len().min(CMDLINE_BUF_SIZE);
         cmdline_buf[..len].copy_from_slice(&bytes[..len]);
         len
-    } else if let Some(cmdline) = of::chosen_bootargs() {
+    } else if let Some(cmdline) = rs_fdtree::boot::fdt().and_then(|tree| tree.chosen_bootargs()) {
         bootln!("firmware: using chosen bootargs as cmdline={}", cmdline);
         let bytes = cmdline.as_bytes();
         let len = bytes.len().min(CMDLINE_BUF_SIZE);

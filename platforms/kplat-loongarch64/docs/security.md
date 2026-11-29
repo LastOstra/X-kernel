@@ -14,8 +14,9 @@ default platform contracts), `src/init.rs` (boot handoff), `src/time.rs`
 `src/irq/pch_pic.rs` (interrupt hierarchy), `src/mp.rs` (SMP boot), and
 `src/power.rs` (power control), plus guest tests in `ut-tests/irq.rs`,
 `ut-tests/irq_eiointc.rs`, and `ut-tests/irq_pch_pic.rs`. No modules are excluded. Firmware
-descriptions are consumed through `of` and validated there; the raw
-IOCSR/MMIO accesses audited below are this crate's own boundary.
+descriptions are consumed through `fwnode` with `rs-fdtree` structural
+validation; the raw IOCSR/MMIO accesses audited below are this crate's own
+boundary.
 
 The controller tests use local recording backends without live IOCSR/MMIO
 access. The non-SMP-only boot test reads ECFG without changing interrupt
@@ -61,7 +62,7 @@ activation installs its HTVEC entry before unmasking. Pending state is retained;
 these operations do not prove a device has stopped producing interrupts.
 
 The device tree and the architectural registers are the two external
-inputs. The DTB is structurally validated by `rs_fdtree`/`of`; the
+inputs. The DTB is structurally validated by `rs-fdtree`; the
 values read from it (power-off register and byte, console node) are
 trusted boot policy. Controller registers (EIOINTC IOCSR, PCH PIC MMIO)
 are hardware state this crate owns exclusively after mapping. There is
@@ -72,7 +73,8 @@ no user-space input.
 - **Device tree `syscon-poweroff` node**: yields the physical S5
   register address and the request byte. Checked properties: the node
   must carry a `regmap` phandle, `offset`, and `value`
-  (`of::syscon_poweroff` returns `None` otherwise). Failure result: the
+  (`kplat-loongarch64::power::fdt_poweroff` returns `None` otherwise).
+  Failure result: the
   terminal logs and halts instead of writing any register.
 - **RTC MMIO aperture**: mapped from the build-time `RTC_PADDR` for
   `LS7A_RTC_SIZE` bytes; failure panics with the mapping error. The
@@ -118,7 +120,7 @@ no user-space input.
 
 | ID | Threat | Impact | Trigger | Existing control |
 |----|--------|--------|---------|------------------|
-| T-01 | Malformed `syscon-poweroff` node | Medium — power-off writes a wrong register | Corrupt or hostile DTB | `of::syscon_poweroff` requires a resolvable regmap phandle and offset/value properties; absence degrades to halt. Residual risk: a valid-but-lying declaration is indistinguishable from firmware truth. |
+| T-01 | Malformed `syscon-poweroff` node | Medium — power-off writes a wrong register | Corrupt or hostile DTB | `kplat-loongarch64`'s local `fdt_poweroff` requires a resolvable `regmap` phandle plus valid `offset`/`value` properties; absence degrades to halt. The `regmap` target is resolved to its first MMIO base and the offset is checked for arithmetic overflow. Residual risk: a valid-but-lying declaration is indistinguishable from firmware truth. |
 | T-02 | Out-of-range external hwirq | Medium — writes into an unrelated controller vector | Bad IRQ number from above | Range gate in `IntrManagerIf::enable` against `PCH_PIC_IRQ_COUNT` plus backend-level re-checks (`eiointc`/`pch_pic` reject before access). |
 | T-03 | Invalid RTC sample (torn year) | Low — wall clock not initialized | LS7A TOY counters straddling new-year | `rtc_driver` LS7A backend re-samples until the year halves agree and rejects persistent instability; `early_driver_init` propagates the failure as a panic. |
 | T-04 | Spurious external IRQ line | Low — wasted IRQ cycle | Noise on a PCH PIC input | EIOINTC claim returns `None`; the dispatcher logs `"Spurious external IRQ"` and returns without dispatching. |

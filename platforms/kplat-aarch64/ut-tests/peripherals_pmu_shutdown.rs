@@ -105,7 +105,10 @@ impl EventOwnerScope<'_> {
             counter.disable();
             let _ = counter.check_and_clear_overflow();
         });
-        let desc = kirq::gic_level_irq_desc(of::pmu_irq_or(kbuild_config::PMU_IRQ));
+        let Some(irq) = crate::peripherals::pmu::firmware::PmuIrqPlan::configured_irq() else {
+            return false;
+        };
+        let desc = kirq::gic_level_irq_desc(irq);
         if !shutdown_local_with(
             || {},
             || kirq::try_disable_irq_nosync(desc).is_ok(),
@@ -254,7 +257,9 @@ fn event_counter_owner_rejects_periodic_arm_and_shutdown_unchanged() -> unittest
     counter.disable();
     let _ = counter.check_and_clear_overflow();
     assert!(super::shutdown_periodic_source());
-    let irq = of::pmu_irq_or(kbuild_config::PMU_IRQ);
+    let Some(irq) = crate::peripherals::pmu::firmware::PmuIrqPlan::configured_irq() else {
+        return unittest::TestResult::Ignored;
+    };
     assert!(super::prepare_nmi_delivery(irq));
     let mut owner = EventOwnerScope {
         pin: &pin,

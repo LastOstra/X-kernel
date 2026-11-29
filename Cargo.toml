@@ -286,7 +286,6 @@ rs_fdtree = { path = "drivers/firmware/rs-fdtree" }
 fdtree_parser = { path = "drivers/firmware/rs-fdtree", package = "rs_fdtree" }
 acpi = { path = "drivers/firmware/acpi" }
 acpi-rs = { package = "acpi", version = "=6.1.1", default-features = false }
-of = { path = "drivers/firmware/of" }
 dice_driver = { path = "drivers/platform/dice", package = "dice-driver" }
 irq_driver = { path = "drivers/platform/irq", package = "irq-driver" }
 rtc_driver = { path = "drivers/platform/rtc", package = "rtc-driver" }

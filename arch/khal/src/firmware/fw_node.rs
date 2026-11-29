@@ -8,9 +8,9 @@
 //! Today the only backend is the device tree. ACPI will publish the same
 //! contract from its namespace once it grows device/IRQ translation, and the
 //! static-configuration backend publishes it from its board table. Consumers
-//! above this module must not reach back into `of` or `acpi` to walk firmware
-//! tables; the only transitional exception is `of`'s shared interrupt-cell
-//! decoder, which moves to the controller drivers with `irq_domain`.
+//! above this module must not reach back into the device-tree parser or `acpi`
+//! to walk firmware tables. Interrupt-cell decoding stays with controller
+//! drivers under `irq_domain`.
 
 use core::fmt;
 
@@ -38,8 +38,7 @@ impl fmt::Display for FwNodeInitError {
 
 /// Publishes `tree` as the firmware root node.
 ///
-/// Called once, after the device tree itself has been validated and
-/// published by `of`.
+/// Called once, after `rs_fdtree::boot` has validated and published the tree.
 pub(super) fn init(tree: &'static LinuxFdt<'static>) -> Result<(), FwNodeInitError> {
     let backend = DT_BACKEND.init_once(DtBackend::new(*tree));
     let root = backend.root().ok_or(FwNodeInitError::MissingDtRoot)?;

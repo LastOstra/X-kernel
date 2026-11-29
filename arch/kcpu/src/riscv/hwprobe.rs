@@ -6,6 +6,7 @@
 
 use kcpu_id_map::{KCpuMask, KCpuMaskExt, LogicalCpuId, RawCpuId};
 use klazy::Once;
+use rs_fdtree::{CpuNode, FdtNode, LinuxFdt};
 
 const IMA_EXT_FD: u64 = 1 << 0;
 const IMA_EXT_C: u64 = 1 << 1;
@@ -113,7 +114,7 @@ static RISCV_HWPROBE: RiscvHwprobe = RiscvHwprobe::new();
 /// and AP startup. No process or locks are needed; do not call from IRQ context
 /// or race another initialization source. Firmware nodes can identify unstarted
 /// CPUs; missing nodes leave their cpuinfo slots absent.
-pub fn init_hwprobe_from_fdt(fdt: &of::LinuxFdt<'_>) {
+pub fn init_hwprobe_from_fdt(fdt: &rs_fdtree::LinuxFdt<'_>) {
     RISCV_HWPROBE.init_from_fdt(fdt);
 }
 
@@ -162,15 +163,15 @@ impl RiscvHwprobe {
         Self { cpus: Once::new() }
     }
 
-    fn init_from_fdt(&self, fdt: &of::LinuxFdt<'_>) {
+    fn init_from_fdt(&self, fdt: &rs_fdtree::LinuxFdt<'_>) {
         if self.cpus.get().is_some() {
             return;
         }
 
         let mut cpus = [RiscvCpuHwprobe::conservative_default(); kbuild_config::NR_CPUS];
 
-        for node in of::enabled_cpu_nodes(fdt) {
-            let Some(raw_cpu_id) = of::cpu_node_reg(node) else {
+        for node in enabled_cpu_nodes(fdt) {
+            let Some(raw_cpu_id) = cpu_node_reg(node) else {
                 continue;
             };
             let Some(logical_cpu_id) =
@@ -349,7 +350,19 @@ const fn highest_user_address() -> usize {
     kaddr_layout::USER_SPACE_BASE + kaddr_layout::USER_SPACE_SIZE - 1
 }
 
-fn parse_cpu_node(node: of::FdtNode<'_, '_>) -> RiscvCpuHwprobe {
+fn enabled_cpu_nodes<'b, 'a: 'b>(
+    fdt: &'b LinuxFdt<'a>,
+) -> impl Iterator<Item = FdtNode<'b, 'a>> + 'b {
+    fdt.all_nodes().filter(|node| {
+        CpuNode::from_node(*node).is_some() && node.property_str("status") != Some("disabled")
+    })
+}
+
+fn cpu_node_reg(node: FdtNode<'_, '_>) -> Option<u64> {
+    CpuNode::from_node(node)?.hardware_id().ok().flatten()
+}
+
+fn parse_cpu_node(node: FdtNode<'_, '_>) -> RiscvCpuHwprobe {
     let mut cpu = RiscvCpuHwprobe::conservative_default();
 
     cpu.mvendorid = property_u64(node, "riscv,mvendorid").unwrap_or(0);
@@ -372,12 +385,12 @@ fn parse_cpu_node(node: of::FdtNode<'_, '_>) -> RiscvCpuHwprobe {
     cpu
 }
 
-fn property_u64(node: of::FdtNode<'_, '_>, name: &str) -> Option<u64> {
+fn property_u64(node: rs_fdtree::FdtNode<'_, '_>, name: &str) -> Option<u64> {
     let value = node.property(name)?.value;
     parse_u64_cells(value)
 }
 
-fn parent_property_u64(node: of::FdtNode<'_, '_>, name: &str) -> Option<u64> {
+fn parent_property_u64(node: rs_fdtree::FdtNode<'_, '_>, name: &str) -> Option<u64> {
     let value = node.parent_property(name)?.value;
     parse_u64_cells(value)
 }

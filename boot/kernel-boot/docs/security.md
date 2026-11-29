@@ -9,7 +9,7 @@ trigger an early fatal lookup failure. The mapper never invents a missing
 boot CPU: invalid firmware still reaches the existing fatal-boot boundary.
 The bounded map remains capped at `NR_CPUS`; extra firmware CPUs are not
 started. Validation includes over-cap QEMU boots, but does not claim coverage
-of malformed DTBs, duplicate IDs or physical firmware implementations.
+malformed DTBs, duplicate IDs or physical firmware implementations.
 
 ## Ordinary IRQ Entry Boundary
 

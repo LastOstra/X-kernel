@@ -62,7 +62,7 @@ and MSI-X capability setup (`msix` module).
   drivers.
 - No ECAM region discovery logic: sources are override, firmware
   description, or kbuild constants; this crate never parses ACPI MCFG or
-  device-tree `ranges` itself (that is `acpi` / `of` feeding `khal`).
+  device-tree `ranges` itself (ACPI fills `acpi`, DT facts fill `khal`).
 - No x86 I/O-port (CAM) access: only MMIO configuration spaces are
   supported.
 - No DMA or IOMMU management.

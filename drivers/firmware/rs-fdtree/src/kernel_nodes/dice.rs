@@ -13,6 +13,11 @@ pub struct Dice<'b, 'a> {
 }
 
 impl<'b, 'a: 'b> Dice<'b, 'a> {
+    /// Returns the structure offset of the DICE node.
+    pub(crate) fn node_offset(&self) -> u32 {
+        self.node.offset()
+    }
+
     /// Returns an iterator over all of the available memory regions
     pub fn regions(&self) -> Option<RegIter<'a>> {
         self.node.reg()

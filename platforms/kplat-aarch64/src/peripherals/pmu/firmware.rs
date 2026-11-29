@@ -61,6 +61,26 @@ pub(crate) enum PmuIrqPlan {
     Unsupported(&'static str),
 }
 
+impl PmuIrqPlan {
+    /// Resolves the action IRQ for this plan.
+    ///
+    /// `Absent` keeps the approved !1487 PPI-shaped Kconfig fallback: only a
+    /// PPI-range `PMU_IRQ` is accepted. An SPI-shaped absence is deliberately
+    /// rejected instead of being guessed.
+    pub(crate) fn irq(self) -> Option<usize> {
+        match self {
+            Self::Ppi { irq } => Some(irq as usize),
+            Self::Absent if kbuild_config::PMU_IRQ < 32 => Some(kbuild_config::PMU_IRQ),
+            Self::Absent | Self::Spi(_) | Self::Malformed(_) | Self::Unsupported(_) => None,
+        }
+    }
+
+    /// Parses the authoritative PMU firmware and resolves its action IRQ.
+    pub(crate) fn configured_irq() -> Option<usize> {
+        parse_pmu_firmware().irq()
+    }
+}
+
 #[derive(Clone, Copy)]
 struct IrqCell {
     kind: u32,

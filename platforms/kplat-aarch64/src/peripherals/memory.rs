@@ -12,7 +12,6 @@ use khal::mem::{
 };
 use klazy::Once;
 use memaddr::MemoryAddr;
-use of::{dtb_total_size_from_ptr, read_memory_regions, read_reserved_memory_regions};
 
 const FIRMWARE_RESERVED_NAME: &str = "firmware reserved";
 
@@ -85,8 +84,20 @@ impl<const RAM: usize, const FW: usize> Default for Aarch64MemState<RAM, FW> {
 }
 
 pub fn read_sorted_ram_regions<const N: usize>() -> ([MemRange; N], usize) {
-    let (regions, ram_count) = read_memory_regions::<N>();
-    let mut ram_ranges = regions.map(|region| (region.starting_address as usize, region.size));
+    let mut ram_ranges = [(0usize, 0usize); N];
+    let mut ram_count = 0;
+    if let Some(fdt) = rs_fdtree::boot::fdt() {
+        for region in fdt.memory_regions() {
+            if region.size == 0 {
+                continue;
+            }
+            if ram_count == N {
+                break;
+            }
+            ram_ranges[ram_count] = (region.starting_address as usize, region.size);
+            ram_count += 1;
+        }
+    }
     if ram_count != 0 {
         ram_ranges[..ram_count].sort_unstable_by_key(|&(start, _)| start);
     }
@@ -99,9 +110,12 @@ pub fn dtb_reserved_range(dtb_paddr: usize, p2v: fn(PhysAddr) -> VirtAddr) -> Op
     }
 
     let dtb_va = p2v(PhysAddr::from_usize(dtb_paddr));
-    // SAFETY: `dtb_va` is the kernel virtual mapping of the bootloader-provided
-    // DTB blob, so reading its total-size header is valid here.
-    let dtb_size = unsafe { dtb_total_size_from_ptr(dtb_va.as_usize() as *const u8) }.ok()?;
+    // SAFETY: `dtb_va` maps the bootloader-provided DTB blob, and the whole
+    // header-declared DTB range is readable and immutable for this call.
+    // `from_ptr` validates that range before borrowing it for total_size().
+    let dtb_size = unsafe { rs_fdtree::LinuxFdt::from_ptr(dtb_va.as_usize() as *const u8) }
+        .ok()?
+        .total_size();
     let dtb_base = dtb_paddr.align_down_4k();
     let dtb_end = dtb_paddr.checked_add(dtb_size)?.align_up_4k();
     Some((dtb_base, dtb_end - dtb_base))
@@ -136,12 +150,14 @@ pub fn collect_firmware_reserved_regions<const N: usize>(
         push_reserved_non_overlapping(&mut reserved, region);
     }
 
-    let (dtb_regions, count) = read_reserved_memory_regions::<N>();
-    for &region in &dtb_regions[..count] {
-        push_reserved_non_overlapping(
-            &mut reserved,
-            firmware_reserved_region(region.starting_address as usize, region.size),
-        );
+    if let Some(fdt) = rs_fdtree::boot::fdt() {
+        let regions = fdt.mem_reservations().chain(fdt.reserved_memory_regions());
+        for region in regions {
+            push_reserved_non_overlapping(
+                &mut reserved,
+                firmware_reserved_region(region.starting_address as usize, region.size),
+            );
+        }
     }
 
     if let Some(region) = dtb_reserved_region(dtb_paddr, p2v) {

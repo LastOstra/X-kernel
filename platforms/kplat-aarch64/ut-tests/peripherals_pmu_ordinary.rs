@@ -27,7 +27,9 @@ fn ordinary_pmu_uses_an_enabled_local_action() -> unittest::TestResult {
     if kplat::nm_irq::mode() != kplat::nm_irq::NmiMode::None {
         return unittest::TestResult::Ignored;
     }
-    let irq = of::pmu_irq_or(kbuild_config::PMU_IRQ);
+    let Some(irq) = crate::peripherals::pmu::firmware::PmuIrqPlan::configured_irq() else {
+        return unittest::TestResult::Ignored;
+    };
     {
         let _pin = kspin::NoPreemptIrqSave::new();
         if irq_driver::gic::local_ppi_state_for_test(irq).is_none() {

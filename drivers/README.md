@@ -80,9 +80,9 @@ only to implement or consume driver subsystem contracts.
 
 ## Firmware Descriptions
 
-`firmware/` groups `fwnode`, `rs_fdtree`, `acpi`, and the transitional `of`
-compatibility layer. These are not collectively host adapters: contracts,
-description interpretation, and host access have distinct responsibilities.
+`firmware/` groups `fwnode`, `rs_fdtree`, and `acpi`. These are not
+collectively host adapters: contracts, description interpretation, and host
+access have distinct responsibilities.
 See [Firmware Description Layers](firmware/README.md) for their dependency
 direction and the placement of ACPI host services.
 

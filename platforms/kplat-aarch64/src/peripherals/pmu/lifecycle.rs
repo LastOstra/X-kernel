@@ -64,7 +64,11 @@ fn shutdown_with(mut stop: impl FnMut(usize) -> KResult<()>) -> KResult<()> {
     }
     if matches!(*state, State::Registered) {
         IS_CLOSED.store(true, Ordering::Release);
-        let desc = kirq::gic_level_irq_desc(of::pmu_irq_or(kbuild_config::PMU_IRQ));
+        let Some(irq) = super::firmware::PmuIrqPlan::configured_irq() else {
+            IS_CLOSED.store(false, Ordering::Release);
+            return Err(KError::Unsupported);
+        };
+        let desc = kirq::gic_level_irq_desc(irq);
         let claim = match kirq::begin_nmi_shutdown(desc) {
             Ok(claim) => claim,
             Err(_) => {
@@ -124,7 +128,10 @@ pub(crate) fn restore() -> KResult<()> {
     if !matches!(*state, State::Stopped) {
         return Err(KError::BadState);
     }
-    let desc = kirq::gic_level_irq_desc(of::pmu_irq_or(kbuild_config::PMU_IRQ));
+    let Some(irq) = super::firmware::PmuIrqPlan::configured_irq() else {
+        return Err(KError::Unsupported);
+    };
+    let desc = kirq::gic_level_irq_desc(irq);
     let handler = Arc::new(|_| {
         super::handle_overflows();
         kirq::IrqEvent::HANDLED

@@ -1235,10 +1235,11 @@ dependencies = [
 name = "dice-driver"
 version = "0.3.0-dev"
 dependencies = [
+ "fwnode",
  "kerrno",
  "khal",
  "memaddr",
- "of",
+ "unittest",
  "xdice",
 ]
 
@@ -2364,10 +2365,10 @@ dependencies = [
  "log",
  "loongArch64",
  "memaddr",
- "of",
  "page_table",
  "raw-cpuid 11.6.0",
  "riscv",
+ "rs_fdtree",
  "static_assertions",
  "tock-registers 0.9.0",
  "unittest",
@@ -2385,7 +2386,7 @@ dependencies = [
  "kbuild_config",
  "klazy",
  "log",
- "of",
+ "rs_fdtree",
  "unittest",
 ]
 
@@ -2530,10 +2531,10 @@ dependencies = [
  "kiface",
  "loongArch64",
  "memaddr",
- "of",
  "page_table",
  "raw-cpuid 11.6.0",
  "riscv",
+ "rs_fdtree",
  "x86",
  "x86_64",
 ]
@@ -2774,7 +2775,6 @@ dependencies = [
  "log",
  "memaddr",
  "multiboot2",
- "of",
  "page_table",
  "rs_fdtree",
  "unittest",
@@ -3109,7 +3109,7 @@ dependencies = [
  "lazyinit",
  "log",
  "memaddr",
- "of",
+ "rs_fdtree",
  "rtc-driver",
  "timer-driver",
  "unittest",
@@ -3120,6 +3120,7 @@ name = "kplat-loongarch64"
 version = "0.3.0-dev"
 dependencies = [
  "console-driver",
+ "fwnode",
  "kaddr_layout",
  "karch",
  "kbuild_config",
@@ -3139,7 +3140,6 @@ dependencies = [
  "log",
  "loongArch64",
  "memspace",
- "of",
  "rtc-driver",
  "timer-driver",
  "unittest",
@@ -3171,7 +3171,7 @@ dependencies = [
  "ktime",
  "ktime_types",
  "log",
- "of",
+ "rs_fdtree",
  "rtc-driver",
  "sbi-rt",
  "timer-driver",
@@ -3432,7 +3432,6 @@ dependencies = [
  "kworkng",
  "memaddr",
  "memspace",
- "of",
  "page-meta",
  "timer-driver",
  "unittest",
@@ -4264,17 +4263,6 @@ dependencies = [
  "proc-macro2",
  "quote",
  "syn 2.0.119",
-]
-
-[[package]]
-name = "of"
-version = "0.3.0-dev"
-dependencies = [
- "lazyinit",
- "log",
- "memaddr",
- "rs_fdtree",
- "unittest",
 ]
 
 [[package]]

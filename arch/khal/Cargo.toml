@@ -56,8 +56,7 @@ page_table = { workspace = true }
 kiface.workspace = true
 acpi = { workspace = true }
 fwnode = { workspace = true }
-of = { workspace = true }
-rs_fdtree = { workspace = true, features = ["fwnode"] }
+rs_fdtree = { workspace = true, features = ["fwnode", "boot"] }
 unittest.workspace = true
 bitflags = { workspace = true }
 

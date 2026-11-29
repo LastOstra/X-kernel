@@ -12,6 +12,8 @@ extern crate alloc;
 mod address;
 #[cfg(feature = "alloc")]
 pub use address::{AddressError, AddressErrorReason, MmioResource};
+#[cfg(feature = "boot")]
+pub mod boot;
 mod dma;
 pub use dma::{
     DeviceDmaError, DeviceDmaWindow, DmaRange, DmaRangeError, DmaRangeIter, DmaRanges,
@@ -19,6 +21,7 @@ pub use dma::{
 };
 #[cfg(feature = "alloc")]
 pub use kernel_nodes::NodeIndex;
+pub use kernel_nodes::{MapTuple, MapTupleEntry, MapTupleError, MapTupleLayout, map_tuples};
 #[cfg(feature = "fwnode")]
 pub use kernel_nodes::{PhandleIndex, PhandleReferencer};
 

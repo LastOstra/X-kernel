@@ -16,7 +16,8 @@ impl PlatformBootIf {
     fn firmware_init(_boot_info: &BootInfo) {
         // PSCI conduit method ("smc"/"hvc") from the /psci FDT node, falling
         // back to the Kconfig default when the node is absent.
-        let method = of::find_node("/psci")
+        let method = rs_fdtree::boot::fdt()
+            .and_then(|fdt| fdt.find_node("/psci"))
             .and_then(|node| node.property_str("method"))
             .unwrap_or(PSCI_METHOD);
         crate::peripherals::psci::init(method);

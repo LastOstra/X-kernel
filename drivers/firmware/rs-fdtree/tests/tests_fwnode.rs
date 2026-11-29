@@ -590,3 +590,161 @@ fn descendants_with_firmware_id_are_preorder_and_optional() {
     );
     assert!(none.is_empty());
 }
+
+fn map_fixture() -> Vec<u8> {
+    let mut blob = Dtb::new();
+    blob.begin("");
+    blob.property(
+        "map",
+        &cells(&[
+            0x10, 1, 0x100, 2, // before=1, target, after=2
+            0x20, 2, 0x200, 3,
+        ]),
+    );
+    blob.property("bad_len", &cells(&[1, 2, 3, 4, 5, 6, 7]));
+    blob.property("trailing", &cells(&[0x10, 1, 0x100, 2, 0x99]));
+    blob.property("empty", &[]);
+    blob.property("dangling", &cells(&[0, 99, 0]));
+    let mut full16 = vec![0u32; fwnode::FW_MAP_SIDE_MAX_CELLS + 1];
+    full16[16] = 1;
+    blob.property("full16", &cells(&full16));
+    blob.begin("target-a");
+    blob.property("phandle", &cells(&[1]));
+    blob.end();
+    blob.begin("target-b");
+    blob.property("phandle", &cells(&[2]));
+    blob.end();
+    blob.end();
+    blob.finish()
+}
+
+#[test]
+fn map_entries_preserve_before_target_after_and_error_cases() {
+    let bytes = map_fixture();
+    let tree = LinuxFdt::new(&bytes).unwrap();
+    let backend = DtBackend::new(tree);
+    let root = backend.root().unwrap();
+
+    // A before/after swap makes the collected tuple values and target names
+    // differ from the fixture, so the exact assertions below turn red.
+    let mut entries = Vec::new();
+    assert_eq!(
+        root.map_entries("map", 1, 2, &mut |entry| {
+            entries.push((
+                entry.before.as_slice().to_vec(),
+                entry.target.name().unwrap_or(""),
+                entry.after.as_slice().to_vec(),
+            ));
+        }),
+        Ok(Some(()))
+    );
+    assert_eq!(
+        entries,
+        [
+            (vec![0x10], "target-a", vec![0x100, 2]),
+            (vec![0x20], "target-b", vec![0x200, 3]),
+        ]
+    );
+
+    // Empty is a valid zero-entry map, not InvalidEncoding.
+    let mut empty_seen = 0;
+    assert_eq!(
+        root.map_entries("empty", 1, 2, &mut |_| empty_seen += 1),
+        Ok(Some(()))
+    );
+    assert_eq!(empty_seen, 0);
+
+    // Non-integral stride: if chunks_exact silently drops the residual, this
+    // would return Ok and the assertion fails.
+    assert_eq!(
+        root.map_entries("bad_len", 1, 2, &mut |_| {}),
+        Err(FwError::InvalidValue)
+    );
+    // One trailing cell after a valid entry: a permissive parser would return
+    // Ok and visit the prefix; the explicit error assertion catches it.
+    assert_eq!(
+        root.map_entries("trailing", 1, 2, &mut |_| {}),
+        Err(FwError::InvalidValue)
+    );
+    assert_eq!(
+        root.map_entries("dangling", 1, 1, &mut |_| {}),
+        Err(FwError::InvalidValue)
+    );
+    assert_eq!(
+        root.map_entries("map", fwnode::FW_MAP_SIDE_MAX_CELLS + 1, 0, &mut |_| {}),
+        Err(FwError::BufferTooSmall)
+    );
+
+    let mut full_seen = Vec::new();
+    assert_eq!(
+        root.map_entries("full16", fwnode::FW_MAP_SIDE_MAX_CELLS, 0, &mut |entry| {
+            full_seen.extend_from_slice(entry.before.as_slice());
+        }),
+        Ok(Some(()))
+    );
+    assert_eq!(full_seen, vec![0; fwnode::FW_MAP_SIDE_MAX_CELLS]);
+}
+fn dice_fixture() -> Vec<u8> {
+    let mut blob = Dtb::new();
+    blob.begin("");
+    blob.property("#address-cells", &cells(&[2]));
+    blob.property("#size-cells", &cells(&[2]));
+    blob.begin("reserved-memory");
+    blob.property("#address-cells", &cells(&[2]));
+    blob.property("#size-cells", &cells(&[2]));
+    blob.begin("dice");
+    blob.property("compatible", b"google,open-dice\0");
+    blob.property(
+        "reg",
+        &cells(&[
+            0,
+            0x1234_5000,
+            0,
+            0x1000, // first region
+            0,
+            0x1234_6000,
+            0,
+            0x2000, // second region
+        ]),
+    );
+    blob.end();
+    blob.end();
+    blob.end();
+    blob.finish()
+}
+
+#[test]
+fn calibration_regions_are_ordered_and_capability_is_distinct() {
+    let bytes = dice_fixture();
+    let tree = LinuxFdt::new(&bytes).unwrap();
+    let backend = DtBackend::new(tree);
+    let root = backend.root().unwrap();
+    assert!(tree.dice().is_some(), "fixture must expose a DICE view");
+    assert!(
+        tree.dice().unwrap().regions().is_some(),
+        "DICE reg must parse"
+    );
+
+    let mut regions = Vec::new();
+    assert_eq!(
+        root.calibration_regions(&mut |region| {
+            regions.push((region.base, region.size));
+        }),
+        Ok(Some(()))
+    );
+    assert_eq!(regions, [(0x1234_5000, 0x1000), (0x1234_6000, 0x2000)]);
+
+    let reserved = node(root, "reserved-memory");
+    let mut empty = Vec::new();
+    assert_eq!(
+        reserved.calibration_regions(&mut |region| empty.push(region)),
+        Ok(Some(()))
+    );
+    assert!(empty.is_empty());
+
+    let invalid = FwNode::new(&backend, fwnode::FwNodeId::new(u32::MAX));
+    assert_eq!(
+        invalid.calibration_regions(&mut |_| {}),
+        Err(FwError::InvalidNode)
+    );
+}

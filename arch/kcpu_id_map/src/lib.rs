@@ -145,3 +145,5 @@ pub fn nr_cpu_ids() -> usize {
 
 #[cfg(unittest)]
 unittest::path_mod_test!(tests, "../ut-tests/text.rs");
+#[cfg(unittest)]
+unittest::path_mod_test!(boot_order_tests, "../ut-tests/boot_order.rs");

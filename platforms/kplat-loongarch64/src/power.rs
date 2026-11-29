@@ -2,6 +2,7 @@
 // Copyright 2025 KylinSoft Co., Ltd. <https://www.kylinos.cn/>
 // See LICENSES for license details.
 
+use fwnode::{FwNode, FwPropertyValue};
 #[cfg(feature = "smp")]
 use kcpu_id_map::{LogicalCpuId, raw_cpu_id};
 use kerrno::{KError, KResult};
@@ -49,13 +50,37 @@ impl SleepControlRegister {
 
 /// The device-tree `syscon-poweroff` declaration, read at terminal time.
 ///
-/// Walking the tree takes no locks and allocates nothing — it is a
-/// read-only pass over the static DTB bytes — so the bare terminal consults
-/// the firmware declaration directly. QEMU's direct-kernel-boot handover
+/// The lookup walks the published neutral fwnode root; it allocates nothing
+/// and takes no platform lock, so the bare terminal can consult the firmware
+/// declaration directly. QEMU's direct-kernel-boot handover
 /// carries no ACPI tables, but its DTB names the GED sleep-control register
 /// and the S5 byte, so the firmware (not this crate) owns both values.
 fn fdt_poweroff() -> Option<(PhysAddr, u8)> {
-    of::syscon_poweroff().map(|control| (control.paddr, control.value as u8))
+    let root = khal::firmware::fwnode_root()?;
+    let node = root
+        .descendants()
+        .find(|node| node.firmware_ids().any(|id| id == "syscon-poweroff"))?;
+    let regmap_phandle = property_u32(node, "regmap")?;
+    let regmap = root.descendants().find(|candidate| {
+        property_u32(*candidate, "phandle").or_else(|| property_u32(*candidate, "linux,phandle"))
+            == Some(regmap_phandle)
+    })?;
+    let base = regmap.mmio_resource(0).ok()??.base;
+    let offset = u64::from(property_u32(node, "offset")?);
+    let value = property_u32(node, "value")?;
+    Some((
+        PhysAddr::from_usize(base.checked_add(offset)? as usize),
+        value as u8,
+    ))
+}
+
+fn property_u32(node: FwNode<'_>, name: &str) -> Option<u32> {
+    match node.property(name).ok()??.value {
+        FwPropertyValue::Bytes(bytes) if bytes.len() == 4 => {
+            Some(u32::from_be_bytes(bytes.try_into().ok()?))
+        }
+        _ => None,
+    }
 }
 
 #[kiface::provide]

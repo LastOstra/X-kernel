@@ -198,8 +198,9 @@ No feature-specific Jenkins stage or standalone host CI entry is added.
 The notification range is justified by the current AArch64 CPU-map loader,
 not by assuming hardware IDs are dense. `arch/kcpu_id_map/src/arch/aarch64.rs`
 loads through `CpuIdMap::load_from_fdt` in `arch/kcpu_id_map/src/cpu_id.rs`:
-`of::enabled_cpu_nodes` filters disabled nodes, `filter_map(of::cpu_node_reg)`
-removes nodes without valid register IDs, and only then
+the kcpu_id_map loader filters CPU nodes by `CpuNode::from_node` + enabled
+status, maps `CpuNode::hardware_id`, removes nodes without valid register IDs,
+and only then
 `load_from_raw_cpu_ids` uses `enumerate()` to insert logical indices starting
 at zero, truncating at `NR_CPUS`. The only `CpuIdMap::insert` caller is this
 loader. Normalized MPIDRs are masked by `MPIDR_AFFINITY_MASK` and cannot equal

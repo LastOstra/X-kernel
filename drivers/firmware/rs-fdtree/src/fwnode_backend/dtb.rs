@@ -12,15 +12,16 @@
 //! remains with the controller driver.
 
 use ::fwnode::{
-    FW_IRQ_SPEC_MAX_PARAMS, FwDmaError, FwDmaRange, FwDmaRanges, FwDmaWindow, FwError, FwIrqSpec,
-    FwMmioResource, FwNode, FwNodeId, FwNodeOps, FwParams, FwProperty, FwPropertyValue,
-    FwReference, FwReferencer, FwSource,
+    FW_IRQ_SPEC_MAX_PARAMS, FW_MAP_SIDE_MAX_CELLS, FwDmaError, FwDmaRange, FwDmaRanges,
+    FwDmaWindow, FwError, FwIrqSpec, FwMapEntry, FwMmioResource, FwNode, FwNodeId, FwNodeOps,
+    FwParams, FwProperty, FwPropertyValue, FwReference, FwReferencer, FwSource,
 };
 use lazyinit::LazyInit;
 
 use crate::{
     AddressError, AddressErrorReason, Cells, DeviceDmaError, DmaRangeError, DmaRanges, FdtNode,
-    LinuxFdt, NodeIndex, PhandleIndex, PropertyError, ReferenceError, cpu::CpuNode,
+    LinuxFdt, MapTupleError, MapTupleLayout, NodeIndex, PhandleIndex, PropertyError,
+    ReferenceError, cpu::CpuNode, map_tuples,
 };
 
 /// A borrowed device tree implementing [`FwNodeOps`].
@@ -124,6 +125,77 @@ impl<'s, 'a: 's> FwNodeOps<'s> for DtBackend<'a> {
 
     fn firmware_id(&self, id: FwNodeId, index: usize) -> Option<&'s str> {
         self.node(id)?.compatibles().nth(index)
+    }
+
+    fn map_entries(
+        &'s self,
+        id: FwNodeId,
+        property: &str,
+        before_cells: usize,
+        after_cells: usize,
+        visitor: &mut dyn FnMut(FwMapEntry<'s>),
+    ) -> Result<Option<()>, FwError> {
+        if before_cells > FW_MAP_SIDE_MAX_CELLS || after_cells > FW_MAP_SIDE_MAX_CELLS {
+            return Err(FwError::BufferTooSmall);
+        }
+        let node = self.node(id).ok_or(FwError::InvalidNode)?;
+        let Some(property) = node.property(property) else {
+            return Ok(Some(()));
+        };
+        let cells = property.cells().map_err(|_| FwError::InvalidValue)?;
+        let layout = MapTupleLayout {
+            before_cells,
+            after_cells,
+        };
+        let tuples = map_tuples(cells, layout, |phandle| {
+            self.index().node_by_phandle(phandle)
+        })
+        .map_err(|error| match error {
+            MapTupleError::InvalidEncoding | MapTupleError::UnresolvedPhandle(_) => {
+                FwError::InvalidValue
+            }
+        })?;
+        for entry in tuples {
+            let entry = entry.map_err(|error| match error {
+                MapTupleError::InvalidEncoding | MapTupleError::UnresolvedPhandle(_) => {
+                    FwError::InvalidValue
+                }
+            })?;
+            let before = params(entry.before)?;
+            let after = params(entry.after)?;
+            visitor(FwMapEntry {
+                before,
+                target: self.fwnode(entry.target),
+                after,
+            });
+        }
+        Ok(Some(()))
+    }
+
+    fn calibration_regions(
+        &self,
+        id: FwNodeId,
+        visitor: &mut dyn FnMut(::fwnode::FwCalibrationRegion),
+    ) -> Result<Option<()>, FwError> {
+        // Validate the handle before deciding whether it is the DICE node.
+        self.node(id).ok_or(FwError::InvalidNode)?;
+        let Some(dice) = self.tree.dice() else {
+            return Ok(Some(()));
+        };
+        let root_offset = self.tree.find_node("/").map(|node| node.offset());
+        if dice.node_offset() != id.raw() && Some(id.raw()) != root_offset {
+            return Ok(Some(()));
+        }
+        let Some(regions) = dice.regions() else {
+            return Ok(Some(()));
+        };
+        for region in regions {
+            visitor(::fwnode::FwCalibrationRegion {
+                base: region.starting_address as u64,
+                size: region.size as u64,
+            });
+        }
+        Ok(Some(()))
     }
 
     fn descendants_with_firmware_id(

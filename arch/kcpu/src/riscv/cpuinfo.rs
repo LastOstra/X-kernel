@@ -41,7 +41,7 @@ pub struct CpuInfo {
     capabilities: u16,
 }
 
-pub(super) fn init_cpu_info(cpu_id: LogicalCpuId, node: of::FdtNode<'_, '_>) {
+pub(super) fn init_cpu_info(cpu_id: LogicalCpuId, node: rs_fdtree::FdtNode<'_, '_>) {
     crate::cpuinfo::publish_cpu_info(cpu_id, || {
         let mut info = CpuInfo {
             architecture_ids: [None; 3],
