@@ -252,11 +252,16 @@ pub struct Vgicr3 {
 }
 
 impl Vgicr3 {
-    /// Create a redistributor array for `nr_vcpus` vCPUs.
+    /// Create a redistributor array for `nr_vcpus` vCPUs at the default base.
     pub fn new(vgic: Arc<Vgic3>, nr_vcpus: usize) -> Self {
+        Self::new_at(GICR_BASE, GICR_STRIDE, vgic, nr_vcpus)
+    }
+
+    /// Create a redistributor array for `nr_vcpus` vCPUs at an explicit base.
+    pub fn new_at(base: u64, stride: u64, vgic: Arc<Vgic3>, nr_vcpus: usize) -> Self {
         Self {
-            base: GICR_BASE,
-            stride: GICR_STRIDE,
+            base,
+            stride,
             nr_vcpus,
             vgic,
             ctlr: core::array::from_fn(|_| AtomicU32::new(0)),

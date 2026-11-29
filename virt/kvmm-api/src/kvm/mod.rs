@@ -25,6 +25,7 @@ use alloc::{string::String, sync::Arc, vec::Vec};
 use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use anon_inodefs::AnonInodeFs;
+use kalloc_types::KBox;
 use kvfs::{
     DeviceFileOps, FMode, FileOperations, MmapMapper, NodeFlags, OpenFlags, VfsError, VfsFile,
     VfsFileBuilder, VfsInode, VfsResult,
@@ -36,7 +37,7 @@ use kvmm::{
     vcpu_state::VcpuRunState,
 };
 use memaddr::{MemoryAddr, PhysAddrRange, VirtAddr};
-use posix_types::{UserConstPtr, UserPtr, UserRead};
+use posix_types::{UserConstPtr, UserPtr, UserRead, UserWrite};
 #[cfg(target_arch = "riscv64")]
 use riscv64 as arch;
 
@@ -58,6 +59,17 @@ const KVM_CREATE_DEVICE: u32 = 0xc00c_aee0;
 const KVM_SET_DEVICE_ATTR: u32 = 0x4020_aee1;
 const KVM_GET_DEVICE_ATTR: u32 = 0x4020_aee2;
 const KVM_HAS_DEVICE_ATTR: u32 = 0x4020_aee3;
+const KVM_CREATE_DEVICE_TEST: u32 = 1;
+
+const KVM_DEV_TYPE_ARM_VGIC_V3: u32 = 7;
+
+const KVM_DEV_ARM_VGIC_GRP_ADDR: u32 = 0;
+const KVM_DEV_ARM_VGIC_GRP_NR_IRQS: u32 = 3;
+const KVM_DEV_ARM_VGIC_GRP_CTRL: u32 = 4;
+const KVM_VGIC_V3_ADDR_TYPE_DIST: u64 = 2;
+const KVM_VGIC_V3_ADDR_TYPE_REDIST: u64 = 3;
+const KVM_DEV_ARM_VGIC_CTRL_INIT: u64 = 0;
+const KVM_DEV_ARM_VGIC_SAVE_PENDING_TABLES: u64 = 3;
 
 const KVM_CAP_USER_MEMORY: usize = 3;
 const KVM_CAP_NR_VCPUS: usize = 9;
@@ -65,12 +77,15 @@ const KVM_CAP_NR_MEMSLOTS: usize = 10;
 const KVM_CAP_IOEVENTFD: usize = 36;
 const KVM_CAP_MAX_VCPUS: usize = 66;
 const KVM_CAP_ONE_REG: usize = 70;
+const KVM_CAP_DEVICE_CTRL: usize = 89;
 
-/// Guest physical RAM base both architectures' lkvm builds load at (kvmtool's
-/// `ARM64_RAM_BASE` and `RISCV_RAM` are the same value).
-const KVMTOOL_RAM_BASE: u64 = 0x8000_0000;
-const KVMTOOL_RAM_SIZE: u64 = 0x8000_0000;
-const DEFAULT_VCPUS: usize = 1;
+/// Upper bound of the guest physical address window accepted by
+/// `KVM_SET_USER_MEMORY_REGION`. Crosvm places RAM at 0x4000_0000 while
+/// kvmtool's aarch64/riscv64 builds use 0x8000_0000, so the window starts at
+/// zero and covers both.
+const KVM_GUEST_WINDOW_SIZE: u64 = 0x1_0000_0000;
+/// Maximum number of vCPUs advertised through KVM capabilities.
+const KVM_MAX_VCPUS: usize = kvmm::vcpu::MAX_VCPUS;
 const KVM_RUN_MMAP_SIZE: usize = 4096;
 const KVM_RUN_MAX_INTERNAL_EXITS: usize = 256;
 const KVM_RUN_EXIT_REASON_OFF: usize = 8;
@@ -169,6 +184,207 @@ unsafe impl UserRead for KvmUserspaceMemoryRegion {}
 // SAFETY: mirrors Linux `struct kvm_one_reg`, two initialized `u64` fields.
 unsafe impl UserRead for KvmOneReg {}
 
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct KvmCreateDevice {
+    kind: u32,
+    fd: u32,
+    flags: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct KvmDeviceAttr {
+    flags: u32,
+    group: u32,
+    attr: u64,
+    addr: u64,
+}
+
+// SAFETY: mirrors Linux `struct kvm_create_device`; all fields are explicit
+// integer ABI carriers and every byte is initialized.
+unsafe impl UserRead for KvmCreateDevice {}
+// SAFETY: the ioctl writes the returned fd back through the same layout.
+unsafe impl UserWrite for KvmCreateDevice {}
+// SAFETY: mirrors Linux `struct kvm_device_attr`; all fields are explicit
+// integer ABI carriers and every byte is initialized.
+unsafe impl UserRead for KvmDeviceAttr {}
+
+struct KvmVgicDevice {
+    vm_file: Arc<KvmVmFile>,
+    state: ksync::Mutex<VgicDeviceState>,
+}
+
+struct VgicDeviceState {
+    dist: Option<u64>,
+    redist: Option<u64>,
+    initialized: bool,
+    #[cfg(target_arch = "aarch64")]
+    vgic: Option<Arc<kvmm::vdev::aarch64::vgic3::Vgic3>>,
+}
+
+impl KvmVgicDevice {
+    fn new(vm_file: Arc<KvmVmFile>) -> Self {
+        Self {
+            vm_file,
+            state: ksync::Mutex::new(VgicDeviceState {
+                dist: None,
+                redist: None,
+                initialized: false,
+                #[cfg(target_arch = "aarch64")]
+                vgic: None,
+            }),
+        }
+    }
+
+    fn from_file(file: &VfsFile) -> VfsResult<Arc<Self>> {
+        file.private_data_get::<Self>()
+            .ok_or(VfsError::BadFileDescriptor)
+    }
+
+    #[cfg(target_arch = "aarch64")]
+    fn init_vgic(&self) -> VfsResult<()> {
+        use kvmm::vdev::{
+            IrqController, IrqSender, VcpuWaker,
+            aarch64::{vgic3, vgicd3},
+        };
+
+        let mut state = self.state.lock();
+        if state.initialized {
+            return Ok(());
+        }
+        let dist = state.dist.ok_or(VfsError::InvalidInput)?;
+        let redist = state.redist.ok_or(VfsError::InvalidInput)?;
+        if !dist.is_multiple_of(0x1_0000) || !redist.is_multiple_of(0x1_0000) {
+            return Err(VfsError::InvalidInput);
+        }
+
+        let vm = self.vm_file.vm.lock();
+        // Crosvm creates its vCPUs before sending VGIC_CTRL_INIT, so this is
+        // the guest's real vCPU count; the VM container may allow more.
+        let nr_vcpus = self.vm_file.next_vcpu_id.load(Ordering::Acquire).max(1);
+        if nr_vcpus > KVM_MAX_VCPUS {
+            return Err(VfsError::InvalidInput);
+        }
+        // Crosvm places the redistributor array immediately below the
+        // distributor, sized by its own vCPU count. Derive the frame count from
+        // that gap so the emulated GICR window never overlaps GICD.
+        let frames = if dist > redist {
+            ((dist - redist) / vgicd3::GICR_STRIDE) as usize
+        } else {
+            nr_vcpus
+        }
+        .clamp(1, nr_vcpus);
+
+        let waker = Arc::downgrade(&(vm.shared().clone() as Arc<dyn VcpuWaker>));
+        let vgic = vgic3::Vgic3::new(nr_vcpus, waker);
+        if !vgic.is_supported() {
+            return Err(VfsError::NoSuchDevice);
+        }
+
+        let storage = KBox::new_nowait([0u8; vgicd3::GICD_SIZE as usize])?;
+        let distributor = vgicd3::Vgicd3::new_at(dist, vgic.clone(), frames, storage);
+        vm.shared()
+            .devices()
+            .register_mmio(KBox::new_nowait(distributor)?);
+        let redistributor =
+            vgicd3::Vgicr3::new_at(redist, vgicd3::GICR_STRIDE, vgic.clone(), frames);
+        vm.shared()
+            .devices()
+            .register_mmio(KBox::new_nowait(redistributor)?);
+
+        vm.shared()
+            .devices()
+            .set_irq_controller(vgic.clone() as Arc<dyn IrqController>);
+        vm.shared()
+            .devices()
+            .set_irq_sender(vgic.clone() as Arc<dyn IrqSender>);
+        vm.shared()
+            .devices()
+            .add_hook_factory(Arc::new(vgic3::Vgic3HookFactory::new(vgic.clone())));
+
+        state.vgic = Some(vgic);
+        state.initialized = true;
+        log::info!(
+            "[kvm] vGICv3 initialized: GICD@{:#x} GICR@{:#x} frames={}",
+            dist,
+            redist,
+            frames
+        );
+        Ok(())
+    }
+
+    #[cfg(not(target_arch = "aarch64"))]
+    fn init_vgic(&self) -> VfsResult<()> {
+        Err(VfsError::NoSuchDevice)
+    }
+
+    fn set_attr(&self, arg: usize) -> VfsResult<usize> {
+        let attr = UserConstPtr::<KvmDeviceAttr>::from(arg).read_vm()?;
+        match attr.group {
+            KVM_DEV_ARM_VGIC_GRP_ADDR => {
+                let value = UserConstPtr::<u64>::from(attr.addr as usize).read_vm()?;
+                let mut state = self.state.lock();
+                match attr.attr {
+                    KVM_VGIC_V3_ADDR_TYPE_DIST => state.dist = Some(value),
+                    KVM_VGIC_V3_ADDR_TYPE_REDIST => state.redist = Some(value),
+                    _ => return Err(VfsError::InvalidInput),
+                }
+                Ok(0)
+            }
+            KVM_DEV_ARM_VGIC_GRP_NR_IRQS => {
+                let nr_irqs = UserConstPtr::<u32>::from(attr.addr as usize).read_vm()?;
+                if !(32..=1024).contains(&nr_irqs) || !nr_irqs.is_multiple_of(32) {
+                    return Err(VfsError::InvalidInput);
+                }
+                Ok(0)
+            }
+            KVM_DEV_ARM_VGIC_GRP_CTRL => match attr.attr {
+                KVM_DEV_ARM_VGIC_CTRL_INIT => self.init_vgic().map(|()| 0),
+                // Snapshot-only; accept without implementing the pending table.
+                KVM_DEV_ARM_VGIC_SAVE_PENDING_TABLES => Ok(0),
+                _ => Err(VfsError::InvalidInput),
+            },
+            _ => Err(VfsError::InvalidInput),
+        }
+    }
+
+    fn has_attr(&self, arg: usize) -> VfsResult<usize> {
+        let attr = UserConstPtr::<KvmDeviceAttr>::from(arg).read_vm()?;
+        let supported = match attr.group {
+            KVM_DEV_ARM_VGIC_GRP_ADDR => matches!(
+                attr.attr,
+                KVM_VGIC_V3_ADDR_TYPE_DIST | KVM_VGIC_V3_ADDR_TYPE_REDIST
+            ),
+            KVM_DEV_ARM_VGIC_GRP_NR_IRQS => attr.attr == 0,
+            KVM_DEV_ARM_VGIC_GRP_CTRL => matches!(
+                attr.attr,
+                KVM_DEV_ARM_VGIC_CTRL_INIT | KVM_DEV_ARM_VGIC_SAVE_PENDING_TABLES
+            ),
+            _ => false,
+        };
+        if supported {
+            Ok(0)
+        } else {
+            Err(VfsError::InvalidInput)
+        }
+    }
+}
+
+struct KvmVgicFops;
+
+impl FileOperations for KvmVgicFops {
+    fn ioctl(&self, file: &VfsFile, _cred: &kcred::Cred, cmd: u32, arg: usize) -> VfsResult<usize> {
+        let device = KvmVgicDevice::from_file(file)?;
+        match cmd {
+            KVM_SET_DEVICE_ATTR => device.set_attr(arg),
+            KVM_HAS_DEVICE_ATTR => device.has_attr(arg),
+            KVM_GET_DEVICE_ATTR => Err(VfsError::Unsupported),
+            _ => Err(VfsError::NotATty),
+        }
+    }
+}
+
 struct KvmVmFops;
 struct KvmVcpuFops;
 
@@ -183,7 +399,7 @@ impl KvmDevice {
             return Err(VfsError::InvalidInput);
         }
 
-        let cfg = VmConfig::new(KVMTOOL_RAM_BASE, KVMTOOL_RAM_SIZE, DEFAULT_VCPUS);
+        let cfg = VmConfig::new(0, KVM_GUEST_WINDOW_SIZE, KVM_MAX_VCPUS);
         let vm = Vm::<CurrentArch>::new_unreserved(cfg).ok_or(VfsError::NoMemory)?;
         let vm_file = AnonInodeFs::global().get_file(
             "[kvmm-kvm-vm]",
@@ -209,10 +425,11 @@ impl KvmDevice {
     fn check_extension(cap: usize) -> usize {
         match cap {
             KVM_CAP_USER_MEMORY => 1,
-            KVM_CAP_NR_VCPUS | KVM_CAP_MAX_VCPUS => DEFAULT_VCPUS,
+            KVM_CAP_NR_VCPUS | KVM_CAP_MAX_VCPUS => KVM_MAX_VCPUS,
             KVM_CAP_NR_MEMSLOTS => 32,
             KVM_CAP_IOEVENTFD => 1,
             KVM_CAP_ONE_REG => 1,
+            KVM_CAP_DEVICE_CTRL => 1,
             // Everything else is architecture-specific, including
             // `KVM_CAP_COALESCED_MMIO`, which must stay 0: lkvm reads it as a
             // page offset and would place its coalesced ring one page past the
@@ -297,6 +514,33 @@ impl KvmVmFile {
             file.cred().clone(),
         )?;
         Ok(kprocess::current_files().add_file(vcpu_file, false)? as usize)
+    }
+
+    fn create_device(self: &Arc<Self>, file: &VfsFile, arg: usize) -> VfsResult<usize> {
+        let mut request = UserPtr::<KvmCreateDevice>::from(arg).read_vm()?;
+        if request.flags & KVM_CREATE_DEVICE_TEST != 0 {
+            request.fd = 0;
+            UserPtr::<KvmCreateDevice>::from(arg).write_vm(request)?;
+            return Ok(0);
+        }
+        match request.kind {
+            KVM_DEV_TYPE_ARM_VGIC_V3 => {
+                let device = KvmVgicDevice::new(Arc::clone(self));
+                let device_file = AnonInodeFs::global().get_file(
+                    "[kvm-vgic-v3]",
+                    Arc::new(KvmVgicFops),
+                    Arc::new(device),
+                    FMode::READ | FMode::WRITE | FMode::STREAM,
+                    file.flags() & OpenFlags::NONBLOCK,
+                    file.cred().clone(),
+                )?;
+                request.fd = kprocess::current_files().add_file(device_file, false)? as u32;
+                UserPtr::<KvmCreateDevice>::from(arg).write_vm(request)?;
+                Ok(0)
+            }
+            // No ITS yet: crosvm treats ENODEV as "continue without ITS".
+            _ => Err(VfsError::NoSuchDevice),
+        }
     }
 
     fn set_user_memory_region(&self, arg: usize) -> VfsResult<usize> {
@@ -904,9 +1148,7 @@ impl FileOperations for KvmVmFops {
             // setting up virtio, and our guest's queue-notify accesses still
             // reach lkvm through the ordinary MMIO exit path.
             KVM_IOEVENTFD => Ok(0),
-            // Must keep failing so that lkvm's RISC-V build falls back from an
-            // in-kernel AIA to its userspace-emulated PLIC.
-            KVM_CREATE_DEVICE => Err(VfsError::Unsupported),
+            KVM_CREATE_DEVICE => vm.create_device(file, arg),
             KVM_SET_DEVICE_ATTR | KVM_GET_DEVICE_ATTR | KVM_HAS_DEVICE_ATTR => {
                 Err(VfsError::InvalidInput)
             }
@@ -938,3 +1180,7 @@ impl FileOperations for KvmVcpuFops {
         mapper.map_physical_owned(range, keep_alive)
     }
 }
+
+#[cfg(target_arch = "aarch64")]
+#[cfg(feature = "kernel-tests")]
+unittest::path_mod_test!(vgic3_kvm_tests, "../../ut-tests/kvm_vgic3.rs");

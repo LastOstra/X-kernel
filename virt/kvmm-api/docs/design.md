@@ -130,7 +130,8 @@ this in practice for Linux guests.
 | fd type    | Created by       | Supported operations |
 |------------|------------------|----------------------|
 | system fd  | `open("/dev/kvm")` | `KVM_GET_API_VERSION`, `KVM_CHECK_EXTENSION`, `KVM_GET_VCPU_MMAP_SIZE`, `KVM_CREATE_VM` |
-| VM fd      | `KVM_CREATE_VM`  | `KVM_SET_USER_MEMORY_REGION`, `KVM_CREATE_IRQCHIP`, `KVM_ARM_SET_DEVICE_ADDR`, `KVM_ARM_PREFERRED_TARGET`, `KVM_CREATE_VCPU` |
+| VM fd      | `KVM_CREATE_VM`  | `KVM_SET_USER_MEMORY_REGION`, `KVM_CREATE_IRQCHIP`, `KVM_ARM_SET_DEVICE_ADDR`, `KVM_ARM_PREFERRED_TARGET`, `KVM_CREATE_DEVICE`, `KVM_CREATE_VCPU` |
+| device fd  | `KVM_CREATE_DEVICE` | `KVM_SET_DEVICE_ATTR`, `KVM_HAS_DEVICE_ATTR` for `KVM_DEV_TYPE_ARM_VGIC_V3` |
 | vCPU fd    | `KVM_CREATE_VCPU` | `KVM_ARM_VCPU_INIT`, `KVM_GET_ONE_REG`, `KVM_SET_ONE_REG`, `KVM_RUN`, `mmap(kvm_run)` |
 
 The compatibility path deliberately does not reuse `/dev/kvmm-vm`'s image
@@ -151,10 +152,17 @@ The first supported target is aarch64 lkvm. `KVM_RUN` drives the vCPU on the
 caller thread and reports userspace MMIO exits through the mapped `struct
 kvm_run` page. PSCI shutdown is translated to `KVM_EXIT_SYSTEM_EVENT`, while
 guest MMIO not claimed by kernel-side virtual devices is returned as
-`KVM_EXIT_MMIO` for lkvm to emulate. The current IRQ-chip support wires the
-legacy GICv2 control path after lkvm supplies GICD/GICC addresses; unsupported
-device-control ioctls return `Unsupported`/`InvalidInput` rather than pretending
-to succeed.
+`KVM_EXIT_MMIO` for lkvm to emulate. The IRQ-chip support wires the legacy GICv2
+control path after lkvm supplies GICD/GICC addresses, and the device-control path
+creates an emulated GICv3 vGIC from crosvm's `KVM_DEV_TYPE_ARM_VGIC_V3` device
+fd: crosvm supplies distributor/redistributor addresses, the guest vCPU count is
+taken from the vCPUs created before `VGIC_CTRL_INIT`, and the GICR window is
+sized from the distributor/redistributor gap so it never overlaps GICD. The
+guest physical window is 0..4 GiB so crosvm's 0x4000_0000 RAM base and kvmtool's
+0x8000_0000 base both fit, and up to 16 vCPUs are advertised. ITS creation
+returns `ENODEV` so crosvm continues without ITS; `KVM_IRQFD`,
+`KVM_SET_GSI_ROUTING`, the remaining vGIC register groups and the ITS backend
+remain follow-ups.
 
 ## Future direction
 
