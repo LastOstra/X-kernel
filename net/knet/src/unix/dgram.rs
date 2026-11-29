@@ -18,6 +18,7 @@ use crate::{
     unix::{UnixAddr, UnixTransport, UnixTransportOps, lookup_bind_entry},
 };
 
+#[derive(Clone)]
 pub(crate) struct Datagram {
     pub(crate) data: Vec<u8>,
     pub(crate) ancillary: Vec<AncillaryData>,

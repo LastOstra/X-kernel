@@ -11,7 +11,7 @@
 //! setup a listener needs: `bind` creates the rendezvous, `listen` enables it,
 //! `connect` queues a connection, and `accept` takes one out.
 
-use alloc::{sync::Arc, vec::Vec};
+use alloc::{boxed::Box, sync::Arc, vec::Vec};
 use core::sync::atomic::{AtomicUsize, Ordering};
 
 use async_channel::TryRecvError;
@@ -42,6 +42,10 @@ struct RxChannel {
     poll: Arc<PollSet>,
     /// Bytes queued in `rx` and not read yet; the peer's `SIOCOUTQ`.
     queued: Arc<AtomicUsize>,
+    /// Message removed from `rx` by a `MSG_PEEK` receive. Linux keeps peeked
+    /// data in the receive queue, so the next non-peek receive must consume
+    /// this record instead of waiting for a new one.
+    peeked: Option<Box<Datagram>>,
 }
 
 impl Drop for RxChannel {
@@ -60,6 +64,10 @@ impl Drop for RxChannel {
         // order the two run in, the count ends at the bytes still queued --
         // none.
         while let Ok(datagram) = self.rx.try_recv() {
+            self.queued
+                .fetch_sub(datagram.data.len(), Ordering::Relaxed);
+        }
+        if let Some(datagram) = self.peeked.take() {
             self.queued
                 .fetch_sub(datagram.data.len(), Ordering::Relaxed);
         }
@@ -271,6 +279,7 @@ impl SeqpacketTransport {
             rx: rx1,
             poll: poll1.clone(),
             queued: bytes21.clone(),
+            peeked: None,
         });
         *transport1.peer.write() = Some(PeerChannel {
             tx: Some(tx2),
@@ -282,6 +291,7 @@ impl SeqpacketTransport {
             rx: rx2,
             poll: poll2.clone(),
             queued: bytes12.clone(),
+            peeked: None,
         });
         *transport2.peer.write() = Some(PeerChannel {
             tx: Some(tx1),
@@ -485,6 +495,7 @@ impl UnixTransportOps for SeqpacketTransport {
                 // reads, so the two share it.
                 poll: server_poll.clone(),
                 queued: to_server_bytes.clone(),
+                peeked: None,
             },
             from_server,
             from_server_bytes: from_server_bytes.clone(),
@@ -513,6 +524,7 @@ impl UnixTransportOps for SeqpacketTransport {
             rx: client_rx,
             poll: client_poll,
             queued: from_server_bytes,
+            peeked: None,
         });
         *peer = Some(PeerChannel {
             tx: (!shutdown.write).then_some(to_server),
@@ -579,38 +591,44 @@ impl UnixTransportOps for SeqpacketTransport {
                     return Err(KError::NotConnected);
                 };
 
-                let Datagram {
-                    data,
-                    ancillary,
-                    sender,
-                    sender_credentials,
-                } = match rx.rx.try_recv() {
-                    Ok(packet) => packet,
-                    Err(TryRecvError::Empty) if is_read_shutdown => return Ok(0),
-                    Err(TryRecvError::Empty) => return Err(KError::WouldBlock),
-                    Err(TryRecvError::Closed) => return Ok(0),
+                let is_peek = options.flags.contains(RecvFlags::PEEK);
+                let packet = match rx.peeked.take() {
+                    Some(packet) => *packet,
+                    None => match rx.rx.try_recv() {
+                        Ok(packet) => packet,
+                        Err(TryRecvError::Empty) if is_read_shutdown => return Ok(0),
+                        Err(TryRecvError::Empty) => return Err(KError::WouldBlock),
+                        Err(TryRecvError::Closed) => return Ok(0),
+                    },
                 };
-                rx.queued.fetch_sub(data.len(), Ordering::Relaxed);
-                let count = dst.write(&data)?;
+                // Keep the peeked record queued for the next receive. The
+                // queue byte count stays charged until a non-peek receive
+                // consumes it.
+                if is_peek {
+                    rx.peeked = Some(Box::new(packet.clone()));
+                } else {
+                    rx.queued.fetch_sub(packet.data.len(), Ordering::Relaxed);
+                }
+                let count = dst.write(&packet.data)?;
 
                 if let Some(from) = options.from.as_mut() {
-                    **from = SocketAddrEx::Unix(sender);
+                    **from = SocketAddrEx::Unix(packet.sender.clone());
                 }
                 match options.ancillary.as_mut() {
                     Some(dst) => {
                         if self.options.pass_credentials()
-                            && let Some(credentials) = sender_credentials
+                            && let Some(credentials) = packet.sender_credentials.clone()
                         {
                             dst.push(Arc::new(crate::KernelAncillaryData::Credentials(
                                 credentials,
                             )));
                         }
-                        dst.extend(ancillary);
+                        dst.extend(packet.ancillary.iter().cloned());
                     }
                     None => {
                         let exposes_credentials =
-                            self.options.pass_credentials() && sender_credentials.is_some();
-                        if (!ancillary.is_empty() || exposes_credentials)
+                            self.options.pass_credentials() && packet.sender_credentials.is_some();
+                        if (!packet.ancillary.is_empty() || exposes_credentials)
                             && let Some(discarded) = options.ancillary_discarded.as_deref_mut()
                         {
                             *discarded = true;
@@ -621,7 +639,7 @@ impl UnixTransportOps for SeqpacketTransport {
                 // A seqpacket receiver always consumes the whole message; a
                 // short buffer truncates it and the remainder is discarded.
                 Ok(if options.flags.contains(RecvFlags::TRUNCATE) {
-                    data.len()
+                    packet.data.len()
                 } else {
                     count
                 })
@@ -678,7 +696,10 @@ impl Pollable for SeqpacketTransport {
         if let Some(rx) = self.rx.lock().as_ref() {
             let is_read_shutdown = state.read || rx.rx.is_closed();
             let is_write_shutdown = state.write || is_peer_rx_closed;
-            events.set(IoEvents::IN, !rx.rx.is_empty() || is_read_shutdown);
+            events.set(
+                IoEvents::IN,
+                !rx.rx.is_empty() || rx.peeked.is_some() || is_read_shutdown,
+            );
             events.set(IoEvents::RDHUP, is_read_shutdown);
             // A half-close only ends one direction. `HUP` is reserved for a
             // socket whose read and write directions are both gone, matching

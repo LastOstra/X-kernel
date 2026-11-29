@@ -608,3 +608,59 @@ fn queue_lengths_report_queued_bytes_per_direction() {
     let lengths = receiver.queue_lengths().unwrap();
     assert_eq!(lengths.inq, 6);
 }
+
+/// `MSG_PEEK` returns the head message without consuming it: the next
+/// receive must return the same bytes instead of blocking for a new packet.
+///
+/// This is what `recvfrom(NULL, 0, MSG_PEEK | MSG_TRUNC)` packet-size probes
+/// rely on; crosvm's `/dev/kvm` control tubes use that probe before every
+/// receive.
+#[def_test]
+fn peek_preserves_message_for_the_next_receive() {
+    let (sender, receiver) = SeqpacketTransport::new_pair(test_peer_credentials());
+    assert_eq!(sender.send(&b"hello"[..], SendOptions::default()), Ok(5));
+
+    let mut buf = [0u8; 16];
+    let peek = RecvOptions {
+        flags: RecvFlags::PEEK,
+        ..RecvOptions::default()
+    };
+    assert_eq!(receiver.recv(&mut buf[..], peek), Ok(5));
+    assert_eq!(&buf[..5], b"hello");
+
+    // The peeked record still counts as readable even though the transport
+    // queue itself is now empty.
+    assert!(receiver.poll().contains(IoEvents::IN));
+
+    let mut buf = [0u8; 16];
+    assert_eq!(receiver.recv(&mut buf[..], RecvOptions::default()), Ok(5));
+    assert_eq!(&buf[..5], b"hello");
+
+    let nonblocking = RecvOptions {
+        flags: RecvFlags::DONT_WAIT,
+        ..RecvOptions::default()
+    };
+    assert_eq!(
+        receiver.recv(&mut buf[..], nonblocking),
+        Err(KError::WouldBlock)
+    );
+}
+
+/// A zero-length `MSG_PEEK | MSG_TRUNC` receive reports the whole packet
+/// length without copying or consuming it, matching Linux's packet-size probe.
+#[def_test]
+fn peek_with_truncate_reports_length_without_consuming() {
+    let (sender, receiver) = SeqpacketTransport::new_pair(test_peer_credentials());
+    assert_eq!(sender.send(&b"abcdef"[..], SendOptions::default()), Ok(6));
+
+    let mut empty = [0u8; 0];
+    let probe = RecvOptions {
+        flags: RecvFlags::PEEK | RecvFlags::TRUNCATE,
+        ..RecvOptions::default()
+    };
+    assert_eq!(receiver.recv(&mut empty[..], probe), Ok(6));
+
+    let mut buf = [0u8; 8];
+    assert_eq!(receiver.recv(&mut buf[..], RecvOptions::default()), Ok(6));
+    assert_eq!(&buf[..6], b"abcdef");
+}
