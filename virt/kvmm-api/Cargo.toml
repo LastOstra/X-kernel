@@ -29,6 +29,7 @@ kaddr_layout.workspace = true
 kcred.workspace = true
 khal.workspace = true
 kprocess.workspace = true
+kfd_objects.workspace = true
 ksync.workspace = true
 ktask.workspace = true
 ktime_types.workspace = true

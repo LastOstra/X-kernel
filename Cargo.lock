@@ -3848,6 +3848,7 @@ dependencies = [
  "karch",
  "kcpu_id_map",
  "kcred",
+ "kfd_objects",
  "khal",
  "kirq",
  "kpoll",

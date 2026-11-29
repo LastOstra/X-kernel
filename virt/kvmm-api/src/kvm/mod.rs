@@ -21,11 +21,16 @@ mod aarch64;
 use aarch64 as arch;
 #[cfg(target_arch = "riscv64")]
 mod riscv64;
-use alloc::{string::String, sync::Arc, vec::Vec};
+use alloc::{
+    string::String,
+    sync::{Arc, Weak},
+    vec::Vec,
+};
 use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use anon_inodefs::AnonInodeFs;
 use kalloc_types::KBox;
+use kfd_objects::eventfd::EventFd;
 use kvfs::{
     DeviceFileOps, FMode, FileOperations, MmapMapper, NodeFlags, OpenFlags, VfsError, VfsFile,
     VfsFileBuilder, VfsInode, VfsResult,
@@ -50,15 +55,24 @@ const KVM_CREATE_VCPU: u32 = 0xae41;
 const KVM_SET_USER_MEMORY_REGION: u32 = 0x4020_ae46;
 const KVM_RUN: u32 = 0xae80;
 const KVM_IOEVENTFD: u32 = 0x4040_ae79;
+const KVM_SET_GSI_ROUTING: u32 = 0x4008_ae6a;
+const KVM_IRQFD: u32 = 0x4020_ae76;
+const KVM_IRQ_ROUTING_IRQCHIP: u32 = 1;
+const KVM_IRQFD_FLAG_DEASSIGN: u32 = 1;
+const KVM_IRQFD_FLAG_RESAMPLE: u32 = 2;
+/// Wire size of `struct kvm_irq_routing_entry` (16-byte header + 32-byte union).
+const KVM_IRQ_ROUTING_ENTRY_SIZE: usize = 48;
+/// Default GIC SPI base used when no GSI route has been installed yet.
+const KVM_GIC_SPI_BASE: u32 = 32;
 const KVM_EXIT_MMIO: u32 = 6;
 const KVM_EXIT_SYSTEM_EVENT: u32 = 24;
 const KVM_SYSTEM_EVENT_SHUTDOWN: u32 = 1;
 const KVM_GET_ONE_REG: u32 = 0x4010_aeab;
 const KVM_SET_ONE_REG: u32 = 0x4010_aeac;
 const KVM_CREATE_DEVICE: u32 = 0xc00c_aee0;
-const KVM_SET_DEVICE_ATTR: u32 = 0x4020_aee1;
-const KVM_GET_DEVICE_ATTR: u32 = 0x4020_aee2;
-const KVM_HAS_DEVICE_ATTR: u32 = 0x4020_aee3;
+const KVM_SET_DEVICE_ATTR: u32 = 0x4018_aee1;
+const KVM_GET_DEVICE_ATTR: u32 = 0x4018_aee2;
+const KVM_HAS_DEVICE_ATTR: u32 = 0x4018_aee3;
 const KVM_CREATE_DEVICE_TEST: u32 = 1;
 
 const KVM_DEV_TYPE_ARM_VGIC_V3: u32 = 7;
@@ -78,12 +92,21 @@ const KVM_CAP_IOEVENTFD: usize = 36;
 const KVM_CAP_MAX_VCPUS: usize = 66;
 const KVM_CAP_ONE_REG: usize = 70;
 const KVM_CAP_DEVICE_CTRL: usize = 89;
+const KVM_CAP_IMMEDIATE_EXIT: usize = 136;
 
-/// Upper bound of the guest physical address window accepted by
-/// `KVM_SET_USER_MEMORY_REGION`. Crosvm places RAM at 0x4000_0000 while
-/// kvmtool's aarch64/riscv64 builds use 0x8000_0000, so the window starts at
-/// zero and covers both.
-const KVM_GUEST_WINDOW_SIZE: u64 = 0x1_0000_0000;
+/// Guest RAM base used by crosvm's aarch64 memory layout and by kvmtool's
+/// aarch64/riscv64 builds. Device MMIO (GIC, UART, PCIe) lives below this
+/// base, so keeping the RAM window here preserves Stage-2 traps for device
+/// accesses. Other architectures keep the low identity window kvmtool expects.
+#[cfg(target_arch = "aarch64")]
+const KVM_GUEST_RAM_BASE: u64 = 0x8000_0000;
+#[cfg(not(target_arch = "aarch64"))]
+const KVM_GUEST_RAM_BASE: u64 = 0;
+/// Guest RAM window; crosvm's 512 MiB-2 GiB guests fit inside it.
+#[cfg(target_arch = "aarch64")]
+const KVM_GUEST_RAM_SIZE: u64 = 0x8000_0000;
+#[cfg(not(target_arch = "aarch64"))]
+const KVM_GUEST_RAM_SIZE: u64 = 0x1_0000_0000;
 /// Maximum number of vCPUs advertised through KVM capabilities.
 const KVM_MAX_VCPUS: usize = kvmm::vcpu::MAX_VCPUS;
 const KVM_RUN_MMAP_SIZE: usize = 4096;
@@ -114,6 +137,12 @@ struct KvmVmFile {
     legacy_gic_addrs: ksync::Mutex<LegacyGicAddrs>,
     #[cfg(target_arch = "aarch64")]
     gic_created: AtomicBool,
+    /// GSI -> GIC pin map installed by `KVM_SET_GSI_ROUTING`.
+    irq_routes: ksync::Mutex<Vec<(u32, u32)>>,
+    irqfds: ksync::Mutex<Vec<KvmIrqFd>>,
+    vcpu_files: ksync::Mutex<Vec<Option<Weak<KvmVcpuFile>>>>,
+    #[cfg(target_arch = "aarch64")]
+    vgic: ksync::Mutex<Option<Arc<kvmm::vdev::aarch64::vgic3::Vgic3>>>,
 }
 
 #[cfg(target_arch = "aarch64")]
@@ -125,7 +154,12 @@ struct LegacyGicAddrs {
 
 struct KvmVcpuFile {
     vm_file: Arc<KvmVmFile>,
+    vcpu_id: u32,
     vcpu: ksync::Mutex<Option<Vcpu<CurrentArch>>>,
+    /// Secondary vCPUs stay parked until a PSCI CPU_ON supplies their entry.
+    started: AtomicBool,
+    start_pc: core::sync::atomic::AtomicU64,
+    start_context: core::sync::atomic::AtomicU64,
     run_page: kalloc::PageRef,
     pending_mmio_read: ksync::Mutex<Option<PendingMmioRead>>,
     run_calls: AtomicUsize,
@@ -209,6 +243,49 @@ unsafe impl UserWrite for KvmCreateDevice {}
 // SAFETY: mirrors Linux `struct kvm_device_attr`; all fields are explicit
 // integer ABI carriers and every byte is initialized.
 unsafe impl UserRead for KvmDeviceAttr {}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct KvmIrqRouting {
+    nr: u32,
+    flags: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct KvmIrqRoutingEntry {
+    gsi: u32,
+    kind: u32,
+    flags: u32,
+    pad: u32,
+    payload: [u8; 32],
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct KvmIrqfd {
+    fd: u32,
+    gsi: u32,
+    flags: u32,
+    resamplefd: u32,
+    pad: [u8; 16],
+}
+
+// SAFETY: mirrors Linux `struct kvm_irq_routing`; two initialized `u32` fields.
+unsafe impl UserRead for KvmIrqRouting {}
+// SAFETY: mirrors Linux `struct kvm_irq_routing_entry`; explicit integer fields
+// and an initialized opaque union.
+unsafe impl UserRead for KvmIrqRoutingEntry {}
+// SAFETY: mirrors Linux `struct kvm_irqfd`; explicit integer fields and padding.
+unsafe impl UserRead for KvmIrqfd {}
+
+/// One registered KVM IRQFD.
+struct KvmIrqFd {
+    gsi: u32,
+    fd: u32,
+    stop: Arc<AtomicBool>,
+    event: Arc<EventFd>,
+}
 
 struct KvmVgicDevice {
     vm_file: Arc<KvmVmFile>,
@@ -303,6 +380,25 @@ impl KvmVgicDevice {
             .devices()
             .add_hook_factory(Arc::new(vgic3::Vgic3HookFactory::new(vgic.clone())));
 
+        // Crosvm creates its vCPUs before VGIC_CTRL_INIT, so a hook factory
+        // registered now would only cover vCPUs created later. Attach the hook
+        // to every vCPU that already exists; without it no list register is
+        // ever written and injected IRQs never reach the guest.
+        let factory = vgic3::Vgic3HookFactory::new(vgic.clone());
+        for slot in self.vm_file.vcpu_files.lock().iter() {
+            let Some(vcpu_file) = slot.as_ref().and_then(Weak::upgrade) else {
+                continue;
+            };
+            let mut vcpu = vcpu_file.vcpu.lock();
+            if let Some(vcpu) = vcpu.as_mut() {
+                use kvmm::vdev::VcpuHookFactory;
+                if let Some(hook) = factory.make_vcpu_hook(vcpu.vcpu_id) {
+                    vcpu.hooks.push(hook);
+                }
+            }
+        }
+
+        *self.vm_file.vgic.lock() = Some(vgic.clone());
         state.vgic = Some(vgic);
         state.initialized = true;
         log::info!(
@@ -399,7 +495,7 @@ impl KvmDevice {
             return Err(VfsError::InvalidInput);
         }
 
-        let cfg = VmConfig::new(0, KVM_GUEST_WINDOW_SIZE, KVM_MAX_VCPUS);
+        let cfg = VmConfig::new(KVM_GUEST_RAM_BASE, KVM_GUEST_RAM_SIZE, KVM_MAX_VCPUS);
         let vm = Vm::<CurrentArch>::new_unreserved(cfg).ok_or(VfsError::NoMemory)?;
         let vm_file = AnonInodeFs::global().get_file(
             "[kvmm-kvm-vm]",
@@ -414,6 +510,11 @@ impl KvmDevice {
                 legacy_gic_addrs: ksync::Mutex::new(LegacyGicAddrs::default()),
                 #[cfg(target_arch = "aarch64")]
                 gic_created: AtomicBool::new(false),
+                irq_routes: ksync::Mutex::new(Vec::new()),
+                irqfds: ksync::Mutex::new(Vec::new()),
+                vcpu_files: ksync::Mutex::new(Vec::new()),
+                #[cfg(target_arch = "aarch64")]
+                vgic: ksync::Mutex::new(None),
             }),
             FMode::READ | FMode::WRITE | FMode::STREAM,
             file.flags() & OpenFlags::NONBLOCK,
@@ -430,6 +531,7 @@ impl KvmDevice {
             KVM_CAP_IOEVENTFD => 1,
             KVM_CAP_ONE_REG => 1,
             KVM_CAP_DEVICE_CTRL => 1,
+            KVM_CAP_IMMEDIATE_EXIT => 1,
             // Everything else is architecture-specific, including
             // `KVM_CAP_COALESCED_MMIO`, which must stay 0: lkvm reads it as a
             // page offset and would place its coalesced ring one page past the
@@ -494,21 +596,29 @@ impl KvmVmFile {
 
         let run_page = kalloc::alloc_zeroed_page_ref(kalloc::UsageKind::Global)
             .map_err(|_| VfsError::NoMemory)?;
+        let vcpu_state = Arc::new(KvmVcpuFile {
+            vm_file: Arc::clone(self),
+            vcpu_id: vcpu_id as u32,
+            vcpu: ksync::Mutex::new(Some(vcpu)),
+            started: AtomicBool::new(vcpu_id == 0),
+            start_pc: core::sync::atomic::AtomicU64::new(0),
+            start_context: core::sync::atomic::AtomicU64::new(0),
+            run_page,
+            pending_mmio_read: ksync::Mutex::new(None),
+            run_calls: AtomicUsize::new(0),
+            kernel_mmio_logs: AtomicUsize::new(0),
+            userspace_mmio_logs: AtomicUsize::new(0),
+            dtb_patched: AtomicBool::new(false),
+            #[cfg(target_arch = "riscv64")]
+            external_irq_pending: AtomicBool::new(false),
+        });
+        self.vcpu_files
+            .lock()
+            .push(Some(Arc::downgrade(&vcpu_state)));
         let vcpu_file = AnonInodeFs::global().get_file(
             "[kvmm-kvm-vcpu]",
             Arc::new(KvmVcpuFops),
-            Arc::new(KvmVcpuFile {
-                vm_file: Arc::clone(self),
-                vcpu: ksync::Mutex::new(Some(vcpu)),
-                run_page,
-                pending_mmio_read: ksync::Mutex::new(None),
-                run_calls: AtomicUsize::new(0),
-                kernel_mmio_logs: AtomicUsize::new(0),
-                userspace_mmio_logs: AtomicUsize::new(0),
-                dtb_patched: AtomicBool::new(false),
-                #[cfg(target_arch = "riscv64")]
-                external_irq_pending: AtomicBool::new(false),
-            }),
+            vcpu_state,
             FMode::READ | FMode::WRITE | FMode::STREAM,
             file.flags() & OpenFlags::NONBLOCK,
             file.cred().clone(),
@@ -542,6 +652,108 @@ impl KvmVmFile {
             _ => Err(VfsError::NoSuchDevice),
         }
     }
+
+    /// Resolve a KVM GSI to the GIC pin installed by `KVM_SET_GSI_ROUTING`.
+    fn route_pin(&self, gsi: u32) -> u32 {
+        self.irq_routes
+            .lock()
+            .iter()
+            .find_map(|&(route_gsi, pin)| (route_gsi == gsi).then_some(pin))
+            .unwrap_or(KVM_GIC_SPI_BASE + gsi)
+    }
+
+    fn set_gsi_routing(&self, arg: usize) -> VfsResult<usize> {
+        let header = UserConstPtr::<KvmIrqRouting>::from(arg).read_vm()?;
+        if header.nr > 1024 {
+            return Err(VfsError::InvalidInput);
+        }
+        let mut routes = Vec::with_capacity(header.nr as usize);
+        for index in 0..header.nr as usize {
+            let entry_addr = arg
+                .checked_add(8)
+                .and_then(|base| base.checked_add(index * KVM_IRQ_ROUTING_ENTRY_SIZE))
+                .ok_or(VfsError::InvalidInput)?;
+            let entry = UserConstPtr::<KvmIrqRoutingEntry>::from(entry_addr).read_vm()?;
+            if entry.kind != KVM_IRQ_ROUTING_IRQCHIP {
+                log::warn!(
+                    "[kvm] ignoring non-irqchip gsi route: gsi={} type={}",
+                    entry.gsi,
+                    entry.kind
+                );
+                continue;
+            }
+            let pin = u32::from_ne_bytes(
+                entry.payload[4..8]
+                    .try_into()
+                    .map_err(|_| VfsError::InvalidInput)?,
+            );
+            routes.push((entry.gsi, pin));
+        }
+        *self.irq_routes.lock() = routes;
+        Ok(0)
+    }
+
+    fn irqfd(self: &Arc<Self>, arg: usize) -> VfsResult<usize> {
+        let request = UserConstPtr::<KvmIrqfd>::from(arg).read_vm()?;
+        let deassign = request.flags & KVM_IRQFD_FLAG_DEASSIGN != 0;
+        if deassign {
+            let mut irqfds = self.irqfds.lock();
+            let Some(index) = irqfds
+                .iter()
+                .position(|entry| entry.gsi == request.gsi && entry.fd == request.fd)
+            else {
+                return Err(VfsError::InvalidInput);
+            };
+            let entry = irqfds.remove(index);
+            entry.stop.store(true, Ordering::Release);
+            entry.event.signal(1);
+            return Ok(0);
+        }
+        if request.flags & !KVM_IRQFD_FLAG_RESAMPLE != 0 {
+            return Err(VfsError::InvalidInput);
+        }
+        let file = kprocess::current_files().get_file(request.fd as i32)?;
+        let event = EventFd::from_file(&file).map_err(|_| VfsError::InvalidInput)?;
+        let stop = Arc::new(AtomicBool::new(false));
+        self.irqfds.lock().push(KvmIrqFd {
+            gsi: request.gsi,
+            fd: request.fd,
+            stop: Arc::clone(&stop),
+            event: Arc::clone(&event),
+        });
+        self.spawn_irqfd(request.gsi, event, stop);
+        Ok(0)
+    }
+
+    /// Starts the kernel-side eventfd consumer for one registered IRQFD.
+    #[cfg(target_arch = "aarch64")]
+    fn spawn_irqfd(self: &Arc<Self>, gsi: u32, event: Arc<EventFd>, stop: Arc<AtomicBool>) {
+        let vm = Arc::downgrade(self);
+        ktask::spawn_with_name(
+            move || {
+                while !stop.load(Ordering::Acquire) {
+                    if let Err(error) = ktask::future::block_on(event.read_blocking()) {
+                        log::warn!("[kvm] irqfd gsi={gsi} read failed: {error:?}");
+                        break;
+                    }
+                    let Some(vm) = vm.upgrade() else {
+                        break;
+                    };
+                    let vgic = vm.vgic.lock().clone();
+                    let Some(vgic) = vgic else {
+                        log::warn!("[kvm] irqfd gsi={gsi} event with no vgic");
+                        break;
+                    };
+                    let pin = vm.route_pin(gsi);
+                    vgic.set_pending(0, pin);
+                }
+            },
+            "kvm-irqfd".into(),
+        );
+    }
+
+    #[cfg(not(target_arch = "aarch64"))]
+    fn spawn_irqfd(self: &Arc<Self>, _gsi: u32, _event: Arc<EventFd>, _stop: Arc<AtomicBool>) {}
 
     fn set_user_memory_region(&self, arg: usize) -> VfsResult<usize> {
         let region = UserConstPtr::<KvmUserspaceMemoryRegion>::from(arg).read_vm()?;
@@ -694,6 +906,10 @@ impl KvmVmFile {
 
 impl Drop for KvmVmFile {
     fn drop(&mut self) {
+        for entry in self.irqfds.lock().iter() {
+            entry.stop.store(true, Ordering::Release);
+            entry.event.signal(1);
+        }
         self.vm.lock().shutdown();
     }
 }
@@ -705,10 +921,37 @@ impl KvmVcpuFile {
     }
 
     fn run(&self) -> VfsResult<usize> {
-        let mut guard = self.vcpu.lock();
-        let Some(vcpu) = guard.as_mut() else {
-            return Err(VfsError::ResourceBusy);
+        // Secondary vCPUs are created with PC=0 and parked until PSCI CPU_ON.
+        // Wait outside the vCPU lock so the sleep is legal in syscall context.
+        if self.vcpu_id != 0 {
+            while !self.started.load(Ordering::Acquire) {
+                let deadline = khal::time::monotonic_time() + ktime_types::TimeSpan::from_millis(1);
+                ktask::interruptible_sleep_until(deadline);
+            }
+        }
+        // Take the vCPU out of the shared slot for the whole run: WFx handling
+        // may sleep, and a spin-lock guard would make that a non-sleepable
+        // context. Concurrent register ioctls see ResourceBusy, as before.
+        let mut vcpu = {
+            let mut guard = self.vcpu.lock();
+            guard.take().ok_or(VfsError::ResourceBusy)?
         };
+        let result = self.run_with(&mut vcpu);
+        *self.vcpu.lock() = Some(vcpu);
+        result
+    }
+
+    fn run_with(&self, vcpu: &mut Vcpu<CurrentArch>) -> VfsResult<usize> {
+        if self.vcpu_id != 0 {
+            let entry = self.start_pc.swap(0, Ordering::AcqRel);
+            if entry != 0 {
+                vcpu.arch.elr = entry;
+                vcpu.arch.gprs[0] = self.start_context.load(Ordering::Acquire);
+                if vcpu.arch.spsr == 0 {
+                    vcpu.arch.spsr = 0x3c5;
+                }
+            }
+        }
         let run_call = self.run_calls.fetch_add(1, Ordering::Relaxed);
         if run_call == 0 {
             self.patch_guest_dtb_bootargs(vcpu);
@@ -724,10 +967,18 @@ impl KvmVcpuFile {
             }
         }
         // Every internal exit re-enters the guest, so a guest that traps
-        // continuously must not monopolize its pCPU.
+        // continuously must not monopolize its pCPU. Report a valid
+        // userspace-visible exit (IRQ window open) instead of exit reason 0,
+        // which crosvm treats as an unknown KVM exit.
         ktask::yield_now();
-        self.write_run_u32(KVM_RUN_EXIT_REASON_OFF, 0);
+        self.write_run_u32(KVM_RUN_EXIT_REASON_OFF, 7);
         Ok(0)
+    }
+
+    fn start(&self, entry: u64, context: u64) {
+        self.start_context.store(context, Ordering::Release);
+        self.start_pc.store(entry, Ordering::Release);
+        self.started.store(true, Ordering::Release);
     }
 
     /// Enter the guest once and classify the resulting exit.
@@ -903,7 +1154,10 @@ impl KvmVcpuFile {
             return;
         }
         let Some(dtb_user_addr) = arch::guest_dtb_user_addr(&self.vm_file, vcpu) else {
-            log::info!("[kvm] DTB patch skipped: boot DTB pointer is not mapped RAM");
+            log::warn!(
+                "[kvm] DTB patch skipped: x0={:#x} is not mapped RAM",
+                vcpu.arch.gprs[0]
+            );
             return;
         };
         patch_guest_dtb(dtb_user_addr);
@@ -1142,12 +1396,15 @@ impl FileOperations for KvmVmFops {
     fn ioctl(&self, file: &VfsFile, _cred: &kcred::Cred, cmd: u32, arg: usize) -> VfsResult<usize> {
         let vm = KvmVmFile::from_file(file)?;
         match cmd {
+            KVM_CHECK_EXTENSION => Ok(KvmDevice::check_extension(arg)),
             KVM_CREATE_VCPU => vm.create_vcpu_fd(file, arg),
             KVM_SET_USER_MEMORY_REGION => vm.set_user_memory_region(arg),
             // Accepted and ignored: lkvm treats a failure here as fatal when
             // setting up virtio, and our guest's queue-notify accesses still
             // reach lkvm through the ordinary MMIO exit path.
             KVM_IOEVENTFD => Ok(0),
+            KVM_SET_GSI_ROUTING => vm.set_gsi_routing(arg),
+            KVM_IRQFD => vm.irqfd(arg),
             KVM_CREATE_DEVICE => vm.create_device(file, arg),
             KVM_SET_DEVICE_ATTR | KVM_GET_DEVICE_ATTR | KVM_HAS_DEVICE_ATTR => {
                 Err(VfsError::InvalidInput)

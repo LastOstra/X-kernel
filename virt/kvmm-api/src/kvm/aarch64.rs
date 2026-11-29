@@ -17,7 +17,7 @@ use alloc::sync::Arc;
 use core::sync::atomic::Ordering;
 
 use kvfs::{VfsError, VfsResult};
-use kvmm::{Vcpu, Vm, arch::CurrentArch, mm::GuestPerm, vcpu_state::VcpuRunState};
+use kvmm::{Vcpu, Vm, arch::CurrentArch, mm::GuestPerm};
 use posix_types::{UserConstPtr, UserPtr, UserRead, UserWrite};
 
 use super::{DtbPatch, KVM_RUN_EXIT_REASON_OFF, KvmVcpuFile, KvmVmFile, MmioExit};
@@ -365,7 +365,17 @@ pub(super) fn complete_run_exit(
         EC_HVC64 | EC_SMC64 => complete_psci_exit(file, vcpu),
         EC_DATA_ABORT_LOWER => complete_mmio_exit(file, vcpu, esr),
         ec => {
-            log::warn!("[kvm] unsupported guest exit EC={:#x} ESR={:#x}", ec, esr);
+            let ipa = (vcpu.arch.hpfar << 8) | (vcpu.arch.far & 0xfff);
+            log::warn!(
+                "[kvm] unsupported guest exit EC={:#x} ESR={:#x} ELR={:#x} FAR={:#x} HPFAR={:#x} \
+                 IPA={:#x}",
+                ec,
+                esr,
+                vcpu.arch.elr,
+                vcpu.arch.far,
+                vcpu.arch.hpfar,
+                ipa,
+            );
             Err(VfsError::Io)
         }
     }
@@ -378,14 +388,11 @@ fn complete_wfx_exit(
 ) -> VfsResult<bool> {
     let step = if (esr >> 25) & 1 == 1 { 4 } else { 2 };
     vcpu.arch.elr += step;
-    file.write_run_u32(KVM_RUN_EXIT_REASON_OFF, 0);
-    let deadline = khal::time::monotonic_time() + ktime_types::TimeSpan::from_millis(1);
-    vcpu.vm
-        .set_vcpu_run_state(vcpu.vcpu_id, VcpuRunState::WfiSleeping);
-    ktask::interruptible_sleep_until(deadline);
-    vcpu.vm
-        .set_vcpu_run_state(vcpu.vcpu_id, VcpuRunState::HostHandlingExit);
-    Ok(false)
+    // The /dev/kvm path runs KVM_RUN from a userspace syscall. Sleeping here
+    // would violate the syscall-side park contract, so report a
+    // userspace-visible "IRQ window open" exit and let crosvm re-enter.
+    file.write_run_u32(KVM_RUN_EXIT_REASON_OFF, 7);
+    Ok(true)
 }
 
 fn complete_mmio_exit(
@@ -472,9 +479,30 @@ fn complete_psci_exit(file: &KvmVcpuFile, vcpu: &mut Vcpu<CurrentArch>) -> VfsRe
             file.report_shutdown();
             Ok(true)
         }
-        Some(PsciAction::CpuOn { .. }) => {
-            // Multi-vCPU bring-up is not supported on this path.
-            vcpu.arch.gprs[0] = vpsci::PSCI_RET_INVALID_PARAMS;
+        Some(PsciAction::CpuOn {
+            target_cpu,
+            entry_addr,
+            context_id,
+        }) => {
+            let target = usize::try_from(target_cpu).ok();
+            let target_file = target.and_then(|index| {
+                file.vm_file
+                    .vcpu_files
+                    .lock()
+                    .get(index)
+                    .and_then(|slot| slot.as_ref())
+                    .and_then(alloc::sync::Weak::upgrade)
+            });
+            vcpu.arch.gprs[0] = match target_file {
+                Some(target_file) if target_file.started.load(Ordering::Acquire) => {
+                    vpsci::PSCI_RET_ALREADY_ON
+                }
+                Some(target_file) => {
+                    target_file.start(entry_addr, context_id);
+                    vpsci::PSCI_RET_SUCCESS
+                }
+                None => vpsci::PSCI_RET_INVALID_PARAMS,
+            };
             vcpu.arch.elr += 4;
             file.write_run_u32(KVM_RUN_EXIT_REASON_OFF, 0);
             Ok(false)
