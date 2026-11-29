@@ -34,6 +34,7 @@ pub const GICR_STRIDE: u64 = 0x2_0000;
 const GICD_CTLR: u64 = 0x0000;
 const GICD_TYPER: u64 = 0x0004;
 const GICD_IIDR: u64 = 0x0008;
+const GICD_PIDR2: u64 = 0xFFE8;
 const GICD_IGROUPR: u64 = 0x0080;
 const GICD_ISENABLER: u64 = 0x0100;
 const GICD_ICENABLER: u64 = 0x0180;
@@ -155,6 +156,8 @@ impl MmioDevice for Vgicd3 {
             }
             GICD_TYPER => u64::from((MAX_IRQS / 32 - 1) | ((self.nr_vcpus as u32 - 1) << 5)),
             GICD_IIDR => 0,
+            // GICv3 architecture revision (Linux checks PIDR2[7:4] == 0x3).
+            GICD_PIDR2 => 0x30,
             o if word_offset(o, GICD_ISENABLER, WORDS32).is_some() => {
                 let word = word_offset(o, GICD_ISENABLER, WORDS32).unwrap_or(0);
                 u64::from(self.vgic.enabled_word(vcpu_id, word))
@@ -318,6 +321,9 @@ impl MmioDevice for Vgicr3 {
         match local {
             GICR_CTLR => u64::from(self.ctlr[index].load(Ordering::Acquire)),
             GICR_IIDR => 0,
+            // The redistributor ID space uses the same offsets as GICD for
+            // PIDR2; report the GICv3 architecture revision.
+            0xFFE8 | 0x1FFE8 => 0x30,
             GICR_TYPER => self.typer(index),
             GICR_WAKER => u64::from(self.waker[index].load(Ordering::Acquire)),
             GICR_ISENABLER0 | GICR_ICENABLER0 => u64::from(self.vgic.enabled_word(index as u32, 0)),

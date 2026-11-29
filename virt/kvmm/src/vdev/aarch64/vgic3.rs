@@ -473,8 +473,10 @@ impl Vgic3 {
             .any(|&lr| lr & LR_VINTID_MASK == irq as u64 && lr & LR_STATE_MASK != 0)
     }
 
-    fn free_lr(hw: &Hw) -> Option<usize> {
-        hw.lr.iter().position(|&lr| lr & LR_STATE_MASK == 0)
+    fn free_lr(&self, hw: &Hw) -> Option<usize> {
+        hw.lr[..self.nr_lrs]
+            .iter()
+            .position(|&lr| lr & LR_STATE_MASK == 0)
     }
 }
 
@@ -534,7 +536,10 @@ impl VcpuHook<Aarch64Vhe> for Vgic3Hook {
             return false;
         };
         let hw = core.hw.lock();
-        if hw.lr.iter().any(|&lr| lr & LR_STATE_PENDING != 0) {
+        if hw.lr[..self.vgic.nr_lrs]
+            .iter()
+            .any(|&lr| lr & LR_STATE_PENDING != 0)
+        {
             return true;
         }
         for word in 0..WORDS {
@@ -562,7 +567,7 @@ impl VcpuHook<Aarch64Vhe> for Vgic3Hook {
         // timer entry keeps it; a deasserted timer drops a pending-only entry.
         let timer_asserted = super::vtimer::is_timer_asserted(vcpu);
         if !timer_asserted {
-            for lr in hw.lr.iter_mut() {
+            for lr in hw.lr[..vgic.nr_lrs].iter_mut() {
                 if *lr & LR_VINTID_MASK == GUEST_VTIMER_IRQ as u64 && *lr & LR_STATE_ACTIVE == 0 {
                     *lr = 0;
                 }
@@ -587,7 +592,7 @@ impl VcpuHook<Aarch64Vhe> for Vgic3Hook {
                 if irq >= MAX_IRQS || vgic.lr_has(hw, irq) {
                     continue;
                 }
-                let Some(slot) = Vgic3::free_lr(hw) else {
+                let Some(slot) = vgic.free_lr(hw) else {
                     break;
                 };
                 core.pending[word].fetch_and(!(1u64 << bit), Ordering::AcqRel);
@@ -603,7 +608,7 @@ impl VcpuHook<Aarch64Vhe> for Vgic3Hook {
             write_ap0r(index, hw.ap0r[index]);
             write_ap1r(index, hw.ap1r[index]);
         }
-        for (index, &lr) in hw.lr.iter().enumerate() {
+        for (index, &lr) in hw.lr[..vgic.nr_lrs].iter().enumerate() {
             write_lr(index, lr);
         }
         write_ich_hcr(HCR_EN);
@@ -624,7 +629,7 @@ impl VcpuHook<Aarch64Vhe> for Vgic3Hook {
             hw.ap0r[index] = read_ap0r(index);
             hw.ap1r[index] = read_ap1r(index);
         }
-        for index in 0..MAX_LRS {
+        for index in 0..self.vgic.nr_lrs {
             hw.lr[index] = read_lr(index);
             write_lr(index, 0);
         }
@@ -636,7 +641,7 @@ impl VcpuHook<Aarch64Vhe> for Vgic3Hook {
         write_ich_hcr(0);
 
         super::irq_route::set_guest_active(
-            hw.lr.iter().any(|lr| {
+            hw.lr[..self.vgic.nr_lrs].iter().any(|lr| {
                 lr & LR_VINTID_MASK == GUEST_VTIMER_IRQ as u64 && lr & LR_STATE_ACTIVE != 0
             }),
         );
@@ -649,7 +654,7 @@ impl VcpuHook<Aarch64Vhe> for Vgic3Hook {
         // The saved LRs still own the pending work consumed during preparation.
         // No guest ran: preserve that software image, only detach hardware.
         write_ich_hcr(0);
-        for index in 0..MAX_LRS {
+        for index in 0..self.vgic.nr_lrs {
             write_lr(index, 0);
         }
         write_ich_vmcr(0);
