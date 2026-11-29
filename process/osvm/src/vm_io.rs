@@ -114,6 +114,12 @@ impl VmBytesMut {
 impl Write for VmBytesMut {
     fn write(&mut self, buf: &[u8]) -> kio::Result<usize> {
         let len = self.len.min(buf.len());
+        // A zero-length copy transfers nothing, so it must not validate the
+        // base pointer: Linux permits `recvfrom(fd, NULL, 0, MSG_TRUNC, ...)`
+        // packet-size probes, which crosvm uses on SOCK_SEQPACKET tubes.
+        if len == 0 {
+            return Ok(0);
+        }
         write_vm_mem(self.ptr, &buf[..len])?;
         self.ptr = self.ptr.wrapping_add(len);
         self.len -= len;
@@ -142,6 +148,9 @@ impl iov_iter::IovSink for VmBytesMut {
 
     fn copy_to_iter_nofault(&mut self, src: &[u8]) -> kio::Result<usize> {
         let len = self.len.min(src.len());
+        if len == 0 {
+            return Ok(0);
+        }
         let copied = MemImpl::new().write_mem_nofault(self.ptr.addr(), &src[..len])?;
         self.ptr = self.ptr.wrapping_add(copied);
         self.len -= copied;
