@@ -20,17 +20,19 @@
 //!
 //! Re-exports
 //! ----------
-//! Common interrupt / PCI host description types are owned by this layer and
-//! re-exported here so callers depend only on `khal::firmware::devices::*`.
+//! Firmware-neutral PCI host/window types come from `pci-base`; the remaining
+//! interrupt description types are provided by the firmware seam until the
+//! INTx production switch removes them.
 
 pub use fwnode::{
     FwDmaError, FwDmaRange, FwDmaRanges, FwDmaWindow, FwError, FwIrqSpec, FwMmioResource, FwNode,
     FwNodeId, FwNodeOps, FwProperty, FwPropertyValue, FwReference, FwSource,
 };
-
-pub use super::pci::{
-    InterruptControllerKind, InterruptInfo, InterruptTrigger, PciHostCam, PciHostInfo, PciRangeInfo,
+pub use pci_base::{
+    PciBusRange, PciConfigWindow, PciHostBridge, PciHostCam, PciHostSource, PciWindow, PciWindows,
 };
+
+pub use super::pci::PciIntxSpec;
 
 /// Which firmware table the device description was read from.
 ///
@@ -110,7 +112,7 @@ pub fn has_device_description() -> bool {
 /// Tries Device Tree (`pci-host-(e)cam-generic`) first, then ACPI MCFG. Only
 /// segment 0 is considered. Callers that need caching should cache the result
 /// themselves.
-pub fn pci_host() -> Option<PciHostInfo> {
+pub fn pci_host() -> Option<PciHostBridge> {
     if let Some(fdt) = rs_fdtree::boot::fdt()
         && let Some(host) = super::pci::host_info(fdt)
     {
@@ -122,13 +124,20 @@ pub fn pci_host() -> Option<PciHostInfo> {
         if let Some(mcfg) = acpi::find_mcfg_from_init()
             && mcfg.pci_segment == 0
         {
-            return Some(PciHostInfo {
-                cam: PciHostCam::Ecam,
-                ecam_base: mcfg.base_address,
-                ecam_size: ((mcfg.end_bus as u64).saturating_sub(mcfg.start_bus as u64) + 1) << 20,
-                bus_start: mcfg.start_bus,
-                bus_end: mcfg.end_bus,
+            return Some(PciHostBridge {
                 host_id: None,
+                source: PciHostSource::Acpi,
+                cam: PciHostCam::Ecam,
+                config: PciConfigWindow {
+                    base: mcfg.base_address,
+                    size: ((mcfg.end_bus as u64).saturating_sub(mcfg.start_bus as u64) + 1) << 20,
+                },
+                bus: PciBusRange {
+                    start: mcfg.start_bus,
+                    end: mcfg.end_bus,
+                },
+                windows: PciWindows::new(),
+                swizzle_irq: None,
             });
         }
     }
@@ -168,7 +177,7 @@ pub fn pci_host_source() -> Option<FirmwareSource> {
 /// the ACPI DSDT `_CRS` resource template (see
 /// [`acpi::find_pci_host_mem_window_from_init`]). Callers that need caching
 /// should cache the result themselves.
-pub fn pci_bar_range() -> Option<PciRangeInfo> {
+pub fn pci_bar_range() -> Option<PciWindow> {
     if let Some(range) = rs_fdtree::boot::fdt().and_then(super::pci::non_prefetchable_mem_range) {
         return Some(range);
     }
@@ -176,21 +185,18 @@ pub fn pci_bar_range() -> Option<PciRangeInfo> {
     #[cfg(target_arch = "x86_64")]
     {
         if let Some(window) = acpi::find_pci_host_mem_window_from_init() {
-            return Some(PciRangeInfo {
-                cpu_base: window.base,
-                size: window.size,
-                prefetchable: window.prefetchable,
-            });
+            return Some(window);
         }
     }
 
     None
 }
 
-/// Resolve a legacy INTx route for a PCI BDF/pin via firmware.
+/// Return the raw legacy INTx binding for a PCI BDF/pin from DT.
 ///
-/// DT-only. ACPI legacy routing comes from `_PRT`; not yet parsed.
-pub fn pci_legacy_irq(bus: u8, device: u8, function: u8, pin: u8) -> Option<InterruptInfo> {
+/// The caller must interpret the controller cells through the owning
+/// controller driver. DT-only; ACPI legacy routing comes from `_PRT`.
+pub fn pci_legacy_spec(bus: u8, device: u8, function: u8, pin: u8) -> Option<PciIntxSpec> {
     super::pci::legacy_interrupt(rs_fdtree::boot::fdt()?, bus, device, function, pin)
 }
 

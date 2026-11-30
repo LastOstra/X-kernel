@@ -10,6 +10,7 @@ mod firmware;
 pub use firmware::{GicConfigError, GicSelection};
 mod xlate;
 use xlate::GIC_XLATE;
+pub use xlate::{GicCellError, GicXlate, is_gic_compatible};
 
 mod gicv2;
 mod gicv3;

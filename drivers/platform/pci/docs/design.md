@@ -31,13 +31,14 @@ and MSI-X capability setup (`msix` module).
   register at config space offset `0x3D` through `try_read`, returning the PCI
   encoding (`1`..=`4`, `0`, `0xff`) without interpreting it. It never reads
   Interrupt Line (`0x3C`).
-- Resolve legacy interrupts (non-x86): `legacy_interrupt_route` uses
-  `interrupt_pin` and asks the firmware description (`fw::pci_legacy_irq`) for
-  the route, yielding `LegacyInterruptRoute`. The type keeps route kinds
-  explicit: `Gsi` is an ACPI platform-wide number resolved by the x86 IRQ
-  integration, while `Hwirq` is a DT compatibility route carrying a
-  controller-local number and controller family. DT production wraps
-  `fw::pci_legacy_irq` as `Hwirq`. The ACPI `Gsi` producer is assembled in
+- Resolve legacy interrupts (non-x86): `legacy_interrupt_route(config, bdf,
+  host)` reads the Interrupt Pin and asks the caller-supplied
+  `PciHostBridge.swizzle_irq` hook for a `PciIntxRoute`. The bridge and the
+  hook are provided by the firmware/integration layer; this crate only reads
+  the pin and forwards the key. A missing hook returns `None`; it never
+  substitutes a hard-coded range. `PciIntxRouteKind::Gsi` remains an ACPI
+  platform-wide number resolved by the x86 IRQ integration, while `Hwirq` is
+  a controller-local DT route. The ACPI `Gsi` producer is assembled in
   `kdriver`: `bus::acpi_owner` publishes the `_PRT` lookup, and `bus::intx`
   consumes this crate's `interrupt_pin` plus that lookup before mapping the
   route through the provider. `pci` does not create an ACPI context.
@@ -48,10 +49,11 @@ and MSI-X capability setup (`msix` module).
   `disable_msix`, `disable_msix_with_config`), and the `MsixCapability`
   / `MsixTableEntry` wire types.
 - Re-export the `virtio-drivers` bus vocabulary (`PciRoot`, `Cam`,
-  `BarInfo`, `DeviceFunction`, `Command`, `Status`, ...) and the
-  firmware interrupt enums (`InterruptControllerKind`, `InterruptTrigger`
-  from `khal::firmware::devices`) so downstream crates such as virtio
-  drivers need no direct `khal` dependency.
+  `BarInfo`, `DeviceFunction`, `Command`, `Status`, ...) plus the neutral
+  `pci_base` host/INTx vocabulary (`PciHostBridge`, `PciIntxKey`,
+  `PciIntxRoute`, `PciIntxRouteKind`, `IrqController`, `IrqTrigger`), so
+  downstream crates such as virtio can consume the same contract without
+  defining another route shape.
 
 ## Non-Responsibilities
 
@@ -83,6 +85,7 @@ drivers/platform/pci/
 ```text
 kbuild_config ─┐
 khal firmware ─┼-> pci_config_space() -> (base, bus_end, source)
+pci_base ──────┘  (host facts / INTx route vocabulary)
 runtime override ┘            |
                     memspace::iomap_device("pci-ecam")
                               |
@@ -96,6 +99,11 @@ PciRoot<MmioCam> (virtio-drivers)          PciConfigAccess (own MMIO CAM)
 `PciConfigAccess` exists because `virtio-drivers` keeps configuration
 accesses `pub(crate)`; both types point at the same mapped window and the
 cam offset math is duplicated deliberately, documented on the type.
+
+`pci_base` is the provider of the neutral host-bridge and INTx route types.
+This crate re-exports those types and never defines a second host/window
+shape. The swizzle hook is a caller-owned callback: `PciHostBridge` comes
+from the firmware/integration layer, and the hook is installed there.
 
 ## Execution Context
 

@@ -401,6 +401,8 @@ impl BusBackend for PciBackend {
         }
 
         // Pass 3: configure BARs and gather resources for each endpoint.
+        #[cfg(not(target_arch = "x86_64"))]
+        let intx_host = super::firmware_host();
         for (bdf, dev_info) in endpoints {
             let mut resources: ResourceSet = SmallVec::new();
 
@@ -489,7 +491,10 @@ impl BusBackend for PciBackend {
 
             #[cfg(not(target_arch = "x86_64"))]
             let intx = {
-                if let Some(route) = pci::legacy_interrupt_route(config, bdf) {
+                if let Some(route) = intx_host
+                    .as_ref()
+                    .and_then(|host| pci::legacy_interrupt_route(config, bdf, host))
+                {
                     let provider = crate::resource::resource_provider();
                     match super::map_pci_legacy_irq(
                         route,

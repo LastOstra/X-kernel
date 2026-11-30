@@ -14,6 +14,7 @@ members = [
     "util/kiface/crates/power-api",
     "util/kiface/crates/task-wait-api",
     "core/kpm",
+    "drivers/base/pci",
     "drivers/firmware/fwnode",
     # kernel entry
     "entry",
@@ -266,6 +267,7 @@ driver_os_api = { path = "drivers/base/os-api", package = "driver-os-api" }
 irq_types = { path = "arch/irq-types", package = "irq-types" }
 kclass = { path = "drivers/base/kclass" }
 kdevice = { path = "drivers/base/kdevice" }
+pci_base = { path = "drivers/base/pci", package = "pci-base" }
 input = { path = "drivers/contracts/input" }
 net = { path = "drivers/contracts/net" }
 vsock = { path = "drivers/contracts/vsock" }

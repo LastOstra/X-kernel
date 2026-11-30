@@ -25,9 +25,9 @@ fn route_lookup_preserves_gsi_and_trigger() {
     .expect("route accepted");
     assert_eq!(
         route,
-        Some(LegacyInterruptRoute::Gsi {
-            gsi: 28,
-            trigger: pci::InterruptTrigger::LevelLow,
+        Some(PciIntxRoute {
+            kind: PciIntxRouteKind::Gsi { gsi: 28 },
+            trigger: IrqTrigger::LevelLow,
         })
     );
 
@@ -40,13 +40,13 @@ fn route_lookup_preserves_gsi_and_trigger() {
 
 #[def_test]
 fn every_prt_trigger_maps_to_the_firmware_trigger() {
-    for (prt, firmware) in [
-        (PrtTrigger::EdgeRising, pci::InterruptTrigger::EdgeRising),
-        (PrtTrigger::EdgeFalling, pci::InterruptTrigger::EdgeFalling),
-        (PrtTrigger::LevelHigh, pci::InterruptTrigger::LevelHigh),
-        (PrtTrigger::LevelLow, pci::InterruptTrigger::LevelLow),
+    for (prt, trigger) in [
+        (PrtTrigger::EdgeRising, IrqTrigger::EdgeRising),
+        (PrtTrigger::EdgeFalling, IrqTrigger::EdgeFalling),
+        (PrtTrigger::LevelHigh, IrqTrigger::LevelHigh),
+        (PrtTrigger::LevelLow, IrqTrigger::LevelLow),
     ] {
-        assert_eq!(prt_trigger_to_firmware(prt), firmware);
+        assert_eq!(prt_trigger_to_irq(prt), trigger);
     }
 }
 

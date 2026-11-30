@@ -794,3 +794,8 @@ impl kirq::IntrManagerIf {
         );
     }
 }
+
+/// Returns whether `node` declares one of the PLIC compatible strings.
+pub fn is_plic_compatible(node: fwnode::FwNode<'_>) -> bool {
+    node.firmware_ids().any(firmware::is_plic_compatible)
+}

@@ -330,10 +330,11 @@ fn pci_host_helpers_cover_ecam_ranges_and_legacy_irq_map() {
     let fdt = test_fdt();
     let host = host_info(fdt).expect("host info");
     assert_eq!(host.cam, PciHostCam::Ecam);
-    assert_eq!(host.ecam_base, 0x3000_0000);
-    assert_eq!(host.ecam_size, 0x0100_0000);
-    assert_eq!(host.bus_start, 0);
-    assert_eq!(host.bus_end, 0xff);
+    assert_eq!(host.source, PciHostSource::DeviceTree);
+    assert_eq!(host.config.base, 0x3000_0000);
+    assert_eq!(host.config.size, 0x0100_0000);
+    assert_eq!(host.bus.start, 0);
+    assert_eq!(host.bus.end, 0xff);
     let expected_host = FwNodeId::new(
         fdt.find_compatible("pci-host-ecam-generic")
             .expect("pci host node")
@@ -343,20 +344,18 @@ fn pci_host_helpers_cover_ecam_ranges_and_legacy_irq_map() {
 
     assert_eq!(
         non_prefetchable_mem_range(fdt),
-        Some(PciRangeInfo {
+        Some(PciWindow {
             cpu_base: 0x9000_0000,
             size: 0x0800_0000,
             prefetchable: false,
         })
     );
 
+    let spec = legacy_interrupt(fdt, 0, 1, 0, 1).expect("legacy INTx binding");
+    assert_eq!(spec.cells(), &[0, 9, 4]);
     assert_eq!(
-        legacy_interrupt(fdt, 0, 1, 0, 1),
-        Some(InterruptInfo {
-            irq: 41,
-            trigger: InterruptTrigger::LevelHigh,
-            controller: InterruptControllerKind::Gic,
-        })
+        spec.controller,
+        FwNodeId::new(fdt.find_compatible("arm,gic-400").unwrap().offset())
     );
 }
 
@@ -369,13 +368,11 @@ fn pci_interrupt_map_accepts_gic_parent_address_cells_and_skips_other_routes() {
             0, 0, 0, 1, 1, 0, 0, 0, 3, 4, 0x800, 0, 0, 2, 1, 0, 0, 0, 5, 4,
         ],
     );
+    let spec = legacy_interrupt(fdt, 0, 1, 0, 2).expect("legacy INTx binding");
+    assert_eq!(spec.cells(), &[0, 5, 4]);
     assert_eq!(
-        legacy_interrupt(fdt, 0, 1, 0, 2),
-        Some(InterruptInfo {
-            irq: 37,
-            trigger: InterruptTrigger::LevelHigh,
-            controller: InterruptControllerKind::Gic,
-        })
+        spec.controller,
+        FwNodeId::new(fdt.find_compatible("arm,gic-v3").unwrap().offset())
     );
     assert_eq!(legacy_interrupt(fdt, 0, 1, 0, 1), None);
 }
@@ -394,7 +391,8 @@ fn pci_interrupt_map_checks_parent_capacity_boundary() {
     map.extend_from_slice(&[0; 13]);
     map.extend_from_slice(&[0, 3, 4]);
     let fdt = pci_interrupt_test_fdt(13, 1, &map);
-    assert_eq!(legacy_interrupt(fdt, 0, 0, 0, 1).unwrap().irq, 35);
+    let spec = legacy_interrupt(fdt, 0, 0, 0, 1).expect("capacity-bound route");
+    assert_eq!(spec.cells(), &[0, 3, 4]);
 
     let mut oversized = vec![0, 0, 0, 1, 1];
     oversized.extend_from_slice(&[0; 14]);

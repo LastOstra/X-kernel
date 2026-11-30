@@ -2,92 +2,42 @@
 // Copyright 2025 KylinSoft Co., Ltd. <https://www.kylinos.cn/>
 // See LICENSES for license details.
 
-//! Device-tree PCI host facts and legacy INTx routing.
+//! Device-tree PCI host filler and legacy INTx routing.
 //!
-//! The types and policy previously lived in `of`; they now live with the
-//! firmware device seam. `host_id` preserves the host node identity so MSI mapping does not
-//! have to search for the host a second time.
+//! Neutral bus types live in `pci-base`; this module parses DT properties into
+//! those types. `host_id` preserves the host node identity so MSI mapping does
+//! not have to search for the host a second time.
 
 use fwnode::FwNodeId;
+use pci_base::{
+    PciBusRange, PciConfigWindow, PciHostBridge, PciHostCam, PciHostSource, PciWindow, PciWindows,
+};
 use rs_fdtree::{FdtNode, LinuxFdt};
 
-/// Interrupt trigger mode decoded from firmware cells.
+/// Raw legacy INTx binding produced by the DT filler.
+///
+/// The filler deliberately does not decode controller cells; controller
+/// drivers interpret them through their own domain translator.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum InterruptTrigger {
-    /// Interrupt asserted on the rising edge.
-    EdgeRising,
-    /// Interrupt asserted on the falling edge.
-    EdgeFalling,
-    /// Interrupt active while the line is high.
-    LevelHigh,
-    /// Interrupt active while the line is low.
-    LevelLow,
-    /// Undecoded trigger flags; carries the raw flag bits.
-    Unknown(u32),
+pub struct PciIntxSpec {
+    /// Controller node referenced by `interrupt-map`.
+    pub controller: FwNodeId,
+    cells: [u32; Self::CAPACITY],
+    cell_count: usize,
 }
 
-/// Interrupt controller family owning a decoded interrupt.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum InterruptControllerKind {
-    /// ARM GIC (v2/v3/v4) family.
-    Gic,
-    /// RISC-V PLIC.
-    Plic,
-    /// Controller whose compatible string this layer does not know.
-    Unknown,
-}
+impl PciIntxSpec {
+    /// Maximum raw cells carried by one parent interrupt specifier.
+    pub const CAPACITY: usize = 16;
 
-/// Configuration access mechanism of a generic PCI host bridge.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum PciHostCam {
-    /// Legacy memory-mapped config access (256 bytes per device function).
-    Cam,
-    /// PCI Express enhanced configuration access mechanism (4 KiB per device).
-    Ecam,
-}
-
-/// Facts about a generic PCI host bridge: config window, mechanism, and bus
-/// range.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub struct PciHostInfo {
-    /// Config access mechanism (`Cam` or `Ecam`).
-    pub cam: PciHostCam,
-    /// Physical base of the config space window.
-    pub ecam_base: u64,
-    /// Size of the config space window in bytes.
-    pub ecam_size: u64,
-    /// First bus number in the bridge's `bus-range`.
-    pub bus_start: u8,
-    /// Last bus number in the bridge's `bus-range`.
-    pub bus_end: u8,
-    /// Host bridge firmware-node identity; `None` for ACPI MCFG.
-    pub host_id: Option<FwNodeId>,
-}
-
-/// One CPU-visible memory window from a PCI host bridge's `ranges`.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub struct PciRangeInfo {
-    /// CPU physical base address of the window.
-    pub cpu_base: u64,
-    /// Window size in bytes.
-    pub size: u64,
-    /// Whether the range is marked prefetchable.
-    pub prefetchable: bool,
-}
-
-/// A fully decoded interrupt: number, trigger mode, and owning controller.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub struct InterruptInfo {
-    /// Global IRQ number (GIC SPI/PPI numbering applied).
-    pub irq: usize,
-    /// Decoded trigger mode.
-    pub trigger: InterruptTrigger,
-    /// Controller family the interrupt belongs to.
-    pub controller: InterruptControllerKind,
+    /// Returns the controller's interrupt cells after its address cells.
+    pub fn cells(&self) -> &[u32] {
+        &self.cells[..self.cell_count]
+    }
 }
 
 /// Returns the first generic PCI host bridge in `fdt`.
-pub(super) fn host_info(fdt: &LinuxFdt<'_>) -> Option<PciHostInfo> {
+pub(super) fn host_info(fdt: &LinuxFdt<'_>) -> Option<PciHostBridge> {
     let node = generic_pci_host_in(fdt)?;
     let cam = if node.is_compatible("pci-host-cam-generic") {
         PciHostCam::Cam
@@ -96,18 +46,25 @@ pub(super) fn host_info(fdt: &LinuxFdt<'_>) -> Option<PciHostInfo> {
     };
     let reg = node.reg()?.next()?;
     let [bus_start, bus_end] = property_u32_cells::<2>(node, "bus-range").unwrap_or([0, 0xff]);
-    Some(PciHostInfo {
-        cam,
-        ecam_base: reg.starting_address as usize as u64,
-        ecam_size: reg.size as u64,
-        bus_start: bus_start as u8,
-        bus_end: bus_end as u8,
+    Some(PciHostBridge {
         host_id: Some(FwNodeId::new(node.offset())),
+        source: PciHostSource::DeviceTree,
+        cam,
+        config: PciConfigWindow {
+            base: reg.starting_address as usize as u64,
+            size: reg.size as u64,
+        },
+        bus: PciBusRange {
+            start: bus_start as u8,
+            end: bus_end as u8,
+        },
+        windows: PciWindows::new(),
+        swizzle_irq: None,
     })
 }
 
 /// Returns the host bridge's preferred memory window from `ranges`.
-pub(super) fn non_prefetchable_mem_range(fdt: &LinuxFdt<'_>) -> Option<PciRangeInfo> {
+pub(super) fn non_prefetchable_mem_range(fdt: &LinuxFdt<'_>) -> Option<PciWindow> {
     const PCI_ADDR_SPACE_MASK: u32 = 0x0300_0000;
     const PCI_ADDR_SPACE_MEM32: u32 = 0x0200_0000;
     const PCI_ADDR_SPACE_MEM64: u32 = 0x0300_0000;
@@ -142,7 +99,7 @@ pub(super) fn non_prefetchable_mem_range(fdt: &LinuxFdt<'_>) -> Option<PciRangeI
         let size_end = parent_end + child.size_cells;
         let cpu_base = parse_cells_u64(&cells[parent_start..parent_end])?;
         let size = parse_cells_u64(&cells[parent_end..size_end])?;
-        let range = PciRangeInfo {
+        let range = PciWindow {
             cpu_base,
             size,
             prefetchable: (flags & PCI_ADDR_PREFETCH) != 0,
@@ -164,7 +121,7 @@ pub(super) fn legacy_interrupt(
     device: u8,
     function: u8,
     pin: u8,
-) -> Option<InterruptInfo> {
+) -> Option<PciIntxSpec> {
     let node = generic_pci_host_in(fdt)?;
     let child_address_cells = node.cell_sizes().address_cells;
     let child_interrupt_cells = property_u32(node, "#interrupt-cells").unwrap_or(1) as usize;
@@ -229,11 +186,14 @@ pub(super) fn legacy_interrupt(
             continue;
         }
 
-        let controller = controller_kind(controller_node);
-        return parse_interrupt_by_controller(
-            controller,
-            &parent[parent_address_cells..parent_total_cells],
-        );
+        let interrupt_cells = &parent[parent_address_cells..parent_total_cells];
+        let mut cells = [0u32; PciIntxSpec::CAPACITY];
+        cells[..interrupt_cells.len()].copy_from_slice(interrupt_cells);
+        return Some(PciIntxSpec {
+            controller: FwNodeId::new(controller_node.offset()),
+            cells,
+            cell_count: interrupt_cells.len(),
+        });
     }
 
     None
@@ -262,78 +222,6 @@ fn parse_cells_u64(cells: &[u32]) -> Option<u64> {
     match cells {
         [value] => Some(*value as u64),
         [hi, lo] => Some(((*hi as u64) << 32) | (*lo as u64)),
-        _ => None,
-    }
-}
-
-fn parse_gic_trigger(flags: u32) -> InterruptTrigger {
-    match flags & 0xf {
-        1 => InterruptTrigger::EdgeRising,
-        2 => InterruptTrigger::EdgeFalling,
-        4 => InterruptTrigger::LevelHigh,
-        8 => InterruptTrigger::LevelLow,
-        other => InterruptTrigger::Unknown(other),
-    }
-}
-
-fn parse_gic_interrupt(cells: &[u32]) -> Option<InterruptInfo> {
-    match *cells {
-        [0, irq, flags, ..] => Some(InterruptInfo {
-            irq: 32 + irq as usize,
-            trigger: parse_gic_trigger(flags),
-            controller: InterruptControllerKind::Gic,
-        }),
-        [1, irq, flags, ..] => Some(InterruptInfo {
-            irq: 16 + irq as usize,
-            trigger: parse_gic_trigger(flags),
-            controller: InterruptControllerKind::Gic,
-        }),
-        [irq, ..] => Some(InterruptInfo {
-            irq: irq as usize,
-            trigger: InterruptTrigger::Unknown(0),
-            controller: InterruptControllerKind::Gic,
-        }),
-        _ => None,
-    }
-}
-
-fn parse_plic_interrupt(cells: &[u32]) -> Option<InterruptInfo> {
-    match *cells {
-        [irq, ..] => Some(InterruptInfo {
-            irq: irq as usize,
-            trigger: InterruptTrigger::Unknown(0),
-            controller: InterruptControllerKind::Plic,
-        }),
-        _ => None,
-    }
-}
-
-fn controller_kind_from<'a>(
-    compatibles: impl IntoIterator<Item = &'a str>,
-) -> InterruptControllerKind {
-    let mut kind = InterruptControllerKind::Unknown;
-    for compatible in compatibles {
-        match compatible {
-            "arm,gic-400" | "arm,cortex-a15-gic" | "arm,cortex-a7-gic" | "arm,gic-v2"
-            | "arm,gic-v3" | "arm,gic-v4" => return InterruptControllerKind::Gic,
-            "sifive,plic-1.0.0" | "riscv,plic0" => kind = InterruptControllerKind::Plic,
-            _ => {}
-        }
-    }
-    kind
-}
-
-fn controller_kind(node: FdtNode<'_, '_>) -> InterruptControllerKind {
-    controller_kind_from(node.compatibles())
-}
-
-fn parse_interrupt_by_controller(
-    controller: InterruptControllerKind,
-    cells: &[u32],
-) -> Option<InterruptInfo> {
-    match controller {
-        InterruptControllerKind::Gic => parse_gic_interrupt(cells),
-        InterruptControllerKind::Plic => parse_plic_interrupt(cells),
         _ => None,
     }
 }

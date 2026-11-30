@@ -19,6 +19,7 @@ interpreter = ["acpi-rs/aml", "dep:log", "dep:unittest"]
 acpi-rs.workspace = true
 kaddr_layout = { workspace = true }
 lazyinit.workspace = true
+pci_base.workspace = true
 log = { workspace = true, optional = true }
 unittest = { workspace = true, optional = true }
 

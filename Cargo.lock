@@ -36,6 +36,7 @@ dependencies = [
  "kaddr_layout",
  "lazyinit",
  "log",
+ "pci-base",
  "unittest",
 ]
 
@@ -2476,6 +2477,7 @@ dependencies = [
  "hwrng",
  "input",
  "intrusive-collections",
+ "irq-driver",
  "kalloc",
  "kalloc-types",
  "karch",
@@ -2499,6 +2501,7 @@ dependencies = [
  "memspace",
  "net",
  "pci",
+ "pci-base",
  "rs_fdtree",
  "smallvec",
  "unittest",
@@ -2776,6 +2779,7 @@ dependencies = [
  "memaddr",
  "multiboot2",
  "page_table",
+ "pci-base",
  "rs_fdtree",
  "unittest",
 ]
@@ -4473,8 +4477,17 @@ dependencies = [
  "kvirtiodrivers",
  "log",
  "memspace",
+ "pci-base",
  "tock-registers 0.10.1",
  "unittest",
+]
+
+[[package]]
+name = "pci-base"
+version = "0.3.0-dev"
+dependencies = [
+ "fwnode",
+ "irq-types",
 ]
 
 [[package]]

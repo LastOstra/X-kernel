@@ -28,7 +28,8 @@ use acpi::{
 };
 use driver_os_api_xkernel::acpi_osl::AcpiOs;
 use lazyinit::LazyInit;
-use pci::{DeviceFunction, LegacyInterruptRoute, PciConfigAccess};
+use pci::{DeviceFunction, PciConfigAccess};
+use pci_base::{IrqTrigger, PciIntxRoute, PciIntxRouteKind};
 
 /// Compact reason why the ACPI INTx owner could not be initialized.
 ///
@@ -101,10 +102,7 @@ pub(crate) fn s3_sleep_types() -> Option<[u8; 2]> {
 /// `Ok(Some(route))` for the published route, and a typed failure when the
 /// owner is not ready or the table rejected the key. No AML is evaluated and
 /// no context lock is taken here.
-pub(crate) fn route(
-    bdf: DeviceFunction,
-    pin: u8,
-) -> Result<Option<LegacyInterruptRoute>, RouteFailure> {
+pub(crate) fn route(bdf: DeviceFunction, pin: u8) -> Result<Option<PciIntxRoute>, RouteFailure> {
     route_from_owner(OWNER.get(), bdf, pin)
 }
 
@@ -117,7 +115,7 @@ fn route_from_owner(
     state: Option<&OwnerState>,
     bdf: DeviceFunction,
     pin: u8,
-) -> Result<Option<LegacyInterruptRoute>, RouteFailure> {
+) -> Result<Option<PciIntxRoute>, RouteFailure> {
     let table = match state {
         Some(OwnerState::Ready(ready)) => &ready.table,
         Some(OwnerState::Failed(failure)) => return Err(RouteFailure::Init(*failure)),
@@ -129,23 +127,23 @@ fn route_from_owner(
 /// Converts one `_PRT` lookup result into the neutral PCI route type.
 fn route_from_lookup(
     lookup: Result<Option<PrtRoute>, PrtLookupError>,
-) -> Result<Option<LegacyInterruptRoute>, RouteFailure> {
+) -> Result<Option<PciIntxRoute>, RouteFailure> {
     match lookup {
-        Ok(Some(route)) => Ok(Some(LegacyInterruptRoute::Gsi {
-            gsi: route.gsi,
-            trigger: prt_trigger_to_firmware(route.trigger),
+        Ok(Some(route)) => Ok(Some(PciIntxRoute {
+            kind: PciIntxRouteKind::Gsi { gsi: route.gsi },
+            trigger: prt_trigger_to_irq(route.trigger),
         })),
         Ok(None) => Ok(None),
         Err(error) => Err(RouteFailure::Lookup(error)),
     }
 }
 
-fn prt_trigger_to_firmware(trigger: PrtTrigger) -> pci::InterruptTrigger {
+fn prt_trigger_to_irq(trigger: PrtTrigger) -> IrqTrigger {
     match trigger {
-        PrtTrigger::EdgeRising => pci::InterruptTrigger::EdgeRising,
-        PrtTrigger::EdgeFalling => pci::InterruptTrigger::EdgeFalling,
-        PrtTrigger::LevelHigh => pci::InterruptTrigger::LevelHigh,
-        PrtTrigger::LevelLow => pci::InterruptTrigger::LevelLow,
+        PrtTrigger::EdgeRising => IrqTrigger::EdgeRising,
+        PrtTrigger::EdgeFalling => IrqTrigger::EdgeFalling,
+        PrtTrigger::LevelHigh => IrqTrigger::LevelHigh,
+        PrtTrigger::LevelLow => IrqTrigger::LevelLow,
     }
 }
 

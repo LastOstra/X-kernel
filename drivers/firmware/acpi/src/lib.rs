@@ -58,6 +58,8 @@ pub mod prt;
 mod raw;
 mod table;
 
+pub use pci_base::PciWindow;
+
 pub use self::{
     desc::{AcpiDesc, AcpiInitError, desc, init, rsdp_addr},
     fadt::{Pm1aControlBlock, find_facs_address_from_init, find_pm1a_control_block_from_init},
@@ -67,6 +69,6 @@ pub use self::{
         MadtParseError, MadtParseErrorKind, find_madt_from_init, find_madt_from_rsdp,
     },
     mcfg::{McfgAllocation, find_mcfg, find_mcfg_from_init},
-    pci_window::{PciHostMemWindow, find_pci_host_mem_window_from_init},
+    pci_window::find_pci_host_mem_window_from_init,
     table::{AcpiTableHeader, find_table, find_table_from_rsdp},
 };

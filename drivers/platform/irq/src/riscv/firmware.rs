@@ -257,7 +257,7 @@ pub(super) fn parse_contexts(
     Err(PlicConfigError::TooManyContexts { node: id })
 }
 
-fn is_plic_compatible(compatible: &str) -> bool {
+pub(super) fn is_plic_compatible(compatible: &str) -> bool {
     matches!(compatible, "sifive,plic-1.0.0" | "riscv,plic0")
 }
 

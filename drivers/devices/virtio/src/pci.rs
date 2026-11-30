@@ -10,9 +10,7 @@ use driver_os_api::{IrqController, IrqRouteDesc, IrqTrigger};
 use driver_os_api::{IrqOp, IrqResource};
 use pci::PciConfigAccess;
 #[cfg(not(target_arch = "x86_64"))]
-use pci::{
-    InterruptControllerKind, InterruptTrigger, LegacyInterruptRoute, legacy_interrupt_route,
-};
+use pci::{PciHostBridge, PciIntxRouteKind, legacy_interrupt_route};
 #[cfg(target_arch = "x86_64")]
 mod x86_64;
 use virtio_drivers::{
@@ -321,6 +319,7 @@ pub fn probe_pci_device<H: VirtIoHal, C: ConfigurationAccess>(
     dev_info: &DeviceFunctionInfo,
     config: &mut PciConfigAccess,
     intx: Option<IrqResource>,
+    #[cfg(not(target_arch = "x86_64"))] intx_host: Option<&PciHostBridge>,
     irq_provider: &'static dyn IrqOp,
 ) -> Result<(DeviceKind, PciTransport, IrqResource), PciProbeError> {
     let dev_kind = virtio_device_type(dev_info)
@@ -344,7 +343,7 @@ pub fn probe_pci_device<H: VirtIoHal, C: ConfigurationAccess>(
 
     #[cfg(not(target_arch = "x86_64"))]
     let irq = intx
-        .or_else(|| legacy_irq_for_bdf(config, bdf, irq_provider))
+        .or_else(|| legacy_irq_for_bdf(config, bdf, intx_host, irq_provider))
         .ok_or(PciProbeError::NoInterrupt)?;
 
     #[cfg(not(target_arch = "x86_64"))]
@@ -373,56 +372,35 @@ pub fn probe_pci_device<H: VirtIoHal, C: ConfigurationAccess>(
 }
 
 #[cfg(not(target_arch = "x86_64"))]
-fn fw_trigger_to_kind(t: InterruptTrigger) -> IrqTrigger {
-    match t {
-        InterruptTrigger::EdgeRising => IrqTrigger::EdgeRising,
-        InterruptTrigger::EdgeFalling => IrqTrigger::EdgeFalling,
-        InterruptTrigger::LevelHigh => IrqTrigger::LevelHigh,
-        InterruptTrigger::LevelLow => IrqTrigger::LevelLow,
-        InterruptTrigger::Unknown(f) => IrqTrigger::Unknown(f),
-    }
-}
-
-#[cfg(not(target_arch = "x86_64"))]
-fn fw_controller_to_kind(c: InterruptControllerKind) -> IrqController {
-    match c {
-        InterruptControllerKind::Gic => IrqController::Gic,
-        InterruptControllerKind::Plic => IrqController::Plic,
-        InterruptControllerKind::Unknown => IrqController::Unknown,
-    }
-}
-
-#[cfg(not(target_arch = "x86_64"))]
 fn legacy_irq_for_bdf(
     config: &PciConfigAccess,
     bdf: DeviceFunction,
+    host: Option<&PciHostBridge>,
     irq_provider: &'static dyn IrqOp,
 ) -> Option<IrqResource> {
     // Prefer firmware-described routing (device-tree / ACPI). This DT path
     // only carries controller-local hardware IRQs; the provider's `map_irq`
     // translates the (hwirq, trigger, controller) route into an OS-visible
     // virtual IRQ. ACPI GSI routes are resolved on the x86 path.
-    if let Some(route) = legacy_interrupt_route(config, bdf)
-        && let LegacyInterruptRoute::Hwirq {
-            hwirq,
-            trigger,
-            controller,
-        } = route
-    {
-        let desc = IrqRouteDesc {
-            hwirq,
-            trigger: fw_trigger_to_kind(trigger),
-            controller: fw_controller_to_kind(controller),
-            domain: None,
+    if let Some(host) = host {
+        let route = legacy_interrupt_route(config, bdf, host)?;
+        let PciIntxRouteKind::Hwirq { hwirq, controller } = route.kind else {
+            return None;
         };
-        if let Ok(irq) = irq_provider.map_irq(desc) {
-            return Some(irq);
-        }
+        return irq_provider
+            .map_irq(IrqRouteDesc {
+                hwirq,
+                trigger: route.trigger,
+                controller,
+                domain: None,
+            })
+            .ok();
     }
 
-    // Static fallback (no firmware routing): legacy PCI INTx ranges used by
-    // each QEMU virt-style port. LoongArch PCH PIC starts at 0x10, RISC-V PLIC
-    // PCI IRQs at 0x20, aarch64 test DT interrupt-map covers 0x20..0x23.
+    // Static fallback only when firmware exposed no PCI host at all. A host
+    // with a firmware route but no usable route is a failure, not permission
+    // to substitute a stale QEMU range. Legacy QEMU virt-style ranges:
+    // LoongArch PCH PIC 0x10, RISC-V PLIC 0x20, aarch64 test DT 0x20..0x23.
     cfg_select! {
         target_arch = "loongarch64" => {
             loongarch_legacy_irq(bdf.device, |desc| irq_provider.map_irq(desc))

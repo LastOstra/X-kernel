@@ -18,10 +18,9 @@ use core::{
 };
 
 use khal::firmware::devices as fw;
-// Re-export the OS-neutral firmware interrupt descriptor types so downstream
-// crates (e.g. virtio) can consume them without taking a direct `khal`
-// dependency.
-pub use khal::firmware::devices::{InterruptControllerKind, InterruptTrigger};
+pub use pci_base::{
+    IrqController, IrqTrigger, PciHostBridge, PciIntxKey, PciIntxRoute, PciIntxRouteKind,
+};
 pub use virtio_drivers::transport::pci::bus::{
     BarInfo, Cam, CapabilityInfo, Command, ConfigurationAccess, DeviceFunction, DeviceFunctionInfo,
     HeaderType, MemoryBarType, MmioCam, PciError, PciRoot, Status,
@@ -46,27 +45,6 @@ pub enum PciInitError {
     MappingFailed,
     /// The device exposes an invalid PCI BAR encoding.
     InvalidBar,
-}
-
-/// Firmware routing for one legacy PCI INTx line.
-///
-/// The variant records what kind of number firmware produced. ACPI names a
-/// platform-wide GSI that only the x86 IRQ integration can resolve; device
-/// tree compatibility routes name a controller-local hardware IRQ.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum LegacyInterruptRoute {
-    /// ACPI GSI. The x86 platform IRQ integration resolves it.
-    Gsi {
-        gsi: u32,
-        trigger: fw::InterruptTrigger,
-    },
-    /// DT compatibility route: a controller-local hardware number.
-    /// This variant is not a neutral contract and will shrink with OF.
-    Hwirq {
-        hwirq: usize,
-        trigger: fw::InterruptTrigger,
-        controller: fw::InterruptControllerKind,
-    },
 }
 
 impl PciInitError {
@@ -97,17 +75,17 @@ pub fn pci_config_space() -> (u64, u8, PciConfigSource) {
     }
 
     if let Some(host) = fw::pci_host()
-        && host.bus_start == 0
+        && host.bus.start == 0
     {
         log::info!(
             "PCI host from firmware: cam={:?} ecam={:#x} size={:#x} bus_range={:#x}..={:#x}",
             host.cam,
-            host.ecam_base,
-            host.ecam_size,
-            host.bus_start,
-            host.bus_end
+            host.config.base,
+            host.config.size,
+            host.bus.start,
+            host.bus.end
         );
-        return (host.ecam_base, host.bus_end, PciConfigSource::Firmware);
+        return (host.config.base, host.bus.end, PciConfigSource::Firmware);
     }
 
     if kbuild_config::PCI_ECAM_BASE == 0 {
@@ -289,7 +267,8 @@ pub fn interrupt_pin(config: &PciConfigAccess, bdf: DeviceFunction) -> Result<u8
 pub fn legacy_interrupt_route(
     config: &PciConfigAccess,
     bdf: DeviceFunction,
-) -> Option<LegacyInterruptRoute> {
+    host: &PciHostBridge,
+) -> Option<PciIntxRoute> {
     let pin = interrupt_pin(config, bdf).ok()?;
     if pin == 0 || pin == 0xff {
         log::info!(
@@ -299,20 +278,16 @@ pub fn legacy_interrupt_route(
         );
         return None;
     }
-    let irq = fw::pci_legacy_irq(bdf.bus, bdf.device, bdf.function, pin)?;
-    log::info!(
-        "PCI legacy IRQ from firmware: bdf={:?} pin=INT{} hwirq={} trigger={:?} controller={:?}",
-        bdf,
-        pin,
-        irq.irq,
-        irq.trigger,
-        irq.controller
-    );
-    Some(LegacyInterruptRoute::Hwirq {
-        hwirq: irq.irq,
-        trigger: irq.trigger,
-        controller: irq.controller,
-    })
+    let hook = host.swizzle_irq?;
+    hook(
+        host,
+        PciIntxKey {
+            bus: bdf.bus,
+            device: bdf.device,
+            function: bdf.function,
+            pin,
+        },
+    )
 }
 
 /// Why a checked PCI configuration access was rejected.

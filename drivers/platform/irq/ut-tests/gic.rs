@@ -385,3 +385,9 @@ fn repeated_local_initialization_is_rejected_before_hardware_setup() {
         assert_eq!(karch::pmr::read(), saved);
     }
 }
+
+#[def_test]
+fn non_gic_firmware_node_is_not_admitted_by_the_gic_selector() {
+    let foreign = fwnode::FwNode::new(&FOREIGN_BACKEND, fwnode::FwNodeId::new(1));
+    assert!(!super::is_gic_compatible(foreign));
+}

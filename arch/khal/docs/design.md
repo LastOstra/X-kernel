@@ -117,8 +117,15 @@ does not cache those facts: it keeps only the node handle, avoiding a second
 expression of the same firmware truth. Mask, ancestor translation,
 coherency-default and IOMMU policy remain outside `khal`.
 Controller drivers own cell meaning through their registered domain
-translators. Platform bring-up passes the same root to GIC discovery. The PCI
-`interrupt-map` walk lives in `khal::firmware::pci`.
+translators. Platform bring-up passes the same root to GIC discovery.
+
+`khal::firmware::pci` is the device-tree PCI **filler**, not a bus core. It
+publishes `pci_base::PciHostBridge` / `PciWindow` facts and returns a raw
+`PciIntxSpec { controller, cells }` from the `interrupt-map` walk. It does not
+select GIC/PLIC, decode trigger flags, or install a legacy swizzle. Controller
+compatibility and cell interpretation belong to the irq driver; the integrating
+PCI host adapter installs the `swizzle_irq` function pointer on the bridge.
+ACPI MCFG and `_PRT` remain the ACPI-side fillers.
 
 The lazy index means device enumeration must not run before the allocator
 exists. Early console and PMU discovery use allocation-free

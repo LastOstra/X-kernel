@@ -124,6 +124,7 @@ display = { workspace = true, optional = true }
 input = { workspace = true, optional = true }
 net = { workspace = true, optional = true }
 pci = { workspace = true }
+pci_base.workspace = true
 vsock = { workspace = true, optional = true }
 virtio = { workspace = true, optional = true }
 zerocopy.workspace = true
@@ -144,6 +145,12 @@ kbuild_config = { workspace = true }
 
 [target.'cfg(target_arch = "x86_64")'.dependencies]
 acpi = { workspace = true }
+
+[target.'cfg(target_arch = "riscv64")'.dependencies]
+irq_driver = { workspace = true }
+
+[target.'cfg(target_arch = "aarch64")'.dependencies]
+irq_driver = { workspace = true }
 
 [lints]
 workspace = true

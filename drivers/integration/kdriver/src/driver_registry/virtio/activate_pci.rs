@@ -83,6 +83,8 @@ fn activate_virtio_pci(
         .ok_or(DriverError::BadState)?;
 
     let intx = device.first_irq();
+    #[cfg(not(target_arch = "x86_64"))]
+    let intx_host = crate::bus::firmware_host();
 
     let probed = virtio::probe_pci_device::<super::glue::VirtIoHalImpl, pci::MmioCam<'static>>(
         root,
@@ -90,6 +92,8 @@ fn activate_virtio_pci(
         &dev_info,
         config,
         intx,
+        #[cfg(not(target_arch = "x86_64"))]
+        intx_host.as_ref(),
         crate::resource::resource_provider(),
     );
 

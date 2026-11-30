@@ -19,7 +19,7 @@ It must not grow a parallel parser when the vendor interface is inconvenient.
 | internal `madt` | Boot lookup and public re-exports of vendor facts | MADT decoding or IRQ-controller policy |
 | internal `mcfg` | First-segment-zero selection | MCFG record decoding |
 | internal `fadt` | SystemIO/nonzero/u16-port selection for the existing power path | FADT offsets or GAS decoding |
-| internal `pci_window` | Transitional bounded search for a PCI host window | Resource descriptor field decoding or AML interpretation |
+| internal `pci_window` | Transitional bounded search for a PCI host window; returns `pci_base::PciWindow` | Resource descriptor field decoding or AML interpretation |
 | internal `host` | AML host failure vocabulary | OSL state, interpreter ownership |
 | internal `context` (x86) | One AML evaluation owner: table loading, `_PIC`, serialized namespace access, host-failure poisoning | AML object/resource field decoding, PCI routing policy, consumer wiring |
 | internal `prt` (x86) | Root-bridge selection, `_SEG`/`_BBN`/bus-range support scope, link resolution policy, descriptor/link caps, keyed error policy, owned lookup table | `_PRT`/`_CRS` wire-format decoding, PCI configuration, GSI/IO-APIC mapping, consumer routing |
@@ -72,7 +72,8 @@ lives in the vendor layer.
 - Root-entry traversal decodes RSDT/XSDT entries bytewise. XSDT entries start
   at table offset 36, so forming a `u64` reference there would be unaligned.
 - `pci_window` already uses the vendor borrowed address descriptor; the
-  transitional scan reads decoded facts, not packed fields.
+  transitional scan reads decoded facts, not packed fields. Its public result
+  is `pci_base::PciWindow`, not a crate-local host-window struct.
 - The vendor `PciRoutingTable::route` and `from_prt_path` helpers were removed.
   They evaluated AML and hard-coded the direct-GSI level/active-low/shared
   default plus source-index-zero support, so keeping them would have left a
@@ -98,7 +99,8 @@ layout.
 - Dependency direction is checkable: vendor `acpi` must not import host kernel
   crates, and internal ACPI must not depend on concrete provider, KIRQ, or
   controller implementations. The firmware crate depends on vendor `acpi`,
-  low-level address helpers, and the `AmlHost` contract only.
+  low-level address helpers, the `AmlHost` contract, and `pci_base` for the
+  neutral PCI host-window type.
 - Review of internal ACPI changes must inspect new byte offsets, descriptor-tag
   matches, and package field splitting. Ordinary byte operations are not
   forbidden, but protocol field interpretation in internal ACPI is a boundary
@@ -113,7 +115,9 @@ layout.
 
 The existing public imports remain valid. MADT facts and MCFG allocation facts
 are re-exported; `AcpiTableHeader` stays a compatibility snapshot because its
-signature and creator fields differ from the vendor type.
+signature and creator fields differ from the vendor type. `pci_base::PciWindow`
+is re-exported for PCI consumers, and `pci_window::find_pci_host_mem_window_from_init`
+returns that neutral type directly.
 
 ## Static Access Flow
 
@@ -275,12 +279,17 @@ new enumeration does not retry it. The context is retained with the table so
 the host/OSL lifetime remains valid; it is not a per-lookup lock.
 
 The PCI INTx route producer is not a `khal` seam. `pci` owns the Interrupt Pin
-read and `LegacyInterruptRoute`; `kdriver::bus::acpi_owner` publishes the x86
-`Gsi` lookup from the retained table; the non-x86 DT `Hwirq` producer stays in
-`pci`. Reading the pin, mapping the route, and recording the result belong to
-the PCI integration (`kdriver::bus::intx`, `bus::pci_backend`): the outcome is
-a driver-neutral `IntxRouteStatus` stored on the device, not a global BDF
-table, and probe-error policy belongs to the VirtIO integration.
+read and forwards a `PciIntxKey` to the `pci_base::PciHostBridge.swizzle_irq`
+hook supplied by the integration layer; `kdriver::bus::acpi_owner` publishes
+the x86 `Gsi` lookup as `PciIntxRouteKind::Gsi` from the retained table; the
+non-x86 DT `Hwirq` producer stays in the per-architecture integration hook.
+Reading the pin, mapping the route, and recording the result belong to the PCI
+integration (`kdriver::bus::intx`, `bus::pci_backend`): the outcome is a
+driver-neutral `IntxRouteStatus` stored on the device, not a global BDF table,
+and probe-error policy belongs to the VirtIO integration.
+
+`pci_base` is a direct dependency: ACPI produces its neutral `PciWindow` from
+`_CRS`, re-exports the type, and never defines a parallel host-window shape.
 
 ## Validation
 

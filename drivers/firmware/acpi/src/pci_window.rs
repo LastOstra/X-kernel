@@ -11,26 +11,14 @@
 //! are migrated, and behavior is verified. Link `_CRS` IRQ evaluation is a
 //! different fact and does not supersede this scan.
 
+use pci_base::PciWindow;
+
 use super::{
     desc,
     fadt::find_dsdt_address,
     raw::sdt_bytes,
     table::{SDT_HEADER_SIZE, validate_sdt_header},
 };
-
-/// One memory window advertised by a PCI host bridge `_CRS` resource
-/// template.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub struct PciHostMemWindow {
-    /// CPU physical base address of the window.
-    pub base: u64,
-    /// Window size in bytes.
-    pub size: u64,
-    /// Whether the descriptor marks the window prefetchable.
-    pub prefetchable: bool,
-    /// Whether the window came from a QWord (64-bit) descriptor.
-    pub is_64bit: bool,
-}
 
 /// Best-effort: find the primary PCI host bridge's first non-prefetchable
 /// memory window from the DSDT `_CRS` resource template.
@@ -44,7 +32,7 @@ pub struct PciHostMemWindow {
 /// indicate prefetchable. This is robust against typical
 /// QEMU / firmware-generated DSDTs but should not be relied on for arbitrary
 /// platforms — callers must treat its result as advisory.
-pub fn find_pci_host_mem_window_from_init() -> Option<PciHostMemWindow> {
+pub fn find_pci_host_mem_window_from_init() -> Option<PciWindow> {
     let rsdp = desc::rsdp_addr()?;
     let dsdt_addr = find_dsdt_address(rsdp)?;
     let header = validate_sdt_header(dsdt_addr, Some(*b"DSDT"))?;
@@ -53,7 +41,7 @@ pub fn find_pci_host_mem_window_from_init() -> Option<PciHostMemWindow> {
     scan_dsdt_for_pci_mem_window(body)
 }
 
-fn scan_dsdt_for_pci_mem_window(body: &[u8]) -> Option<PciHostMemWindow> {
+fn scan_dsdt_for_pci_mem_window(body: &[u8]) -> Option<PciWindow> {
     // EISA-encoded PNP0A08 / PNP0A03.
     const PNP0A08: [u8; 4] = [0x41, 0xD0, 0x0A, 0x08];
     const PNP0A03: [u8; 4] = [0x41, 0xD0, 0x0A, 0x03];
@@ -76,7 +64,7 @@ fn scan_dsdt_for_pci_mem_window(body: &[u8]) -> Option<PciHostMemWindow> {
     parse_resource_template_for_mem_window(bytes)
 }
 
-fn parse_resource_template_for_mem_window(bytes: &[u8]) -> Option<PciHostMemWindow> {
+fn parse_resource_template_for_mem_window(bytes: &[u8]) -> Option<PciWindow> {
     use acpi_rs::sdt::borrowed::resource::{address_descriptor, is_end_tag};
 
     let mut remaining = bytes;
@@ -90,11 +78,10 @@ fn parse_resource_template_for_mem_window(bytes: &[u8]) -> Option<PciHostMemWind
                 && resource.length != 0
                 && resource.minimum != 0
             {
-                return Some(PciHostMemWindow {
-                    base: resource.minimum,
+                return Some(PciWindow {
+                    cpu_base: resource.minimum,
                     size: resource.length,
                     prefetchable: false,
-                    is_64bit: resource.is_64bit,
                 });
             }
             remaining = &remaining[size..];
