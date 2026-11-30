@@ -378,14 +378,14 @@ impl Process {
         }
     }
 
-    /// Returns the scheduler runtime of all current and exited group members.
+    /// Reads the group's process CPU clock of the given Linux kind.
     ///
-    /// Like Linux `cpu_clock_sample_group` for `CPUCLOCK_SCHED`, an armed group
-    /// reads the running accumulator lock-free; an inactive group walks the
-    /// membership ledger. Call in task context without a run-queue or membership
-    /// lock.
-    pub fn process_cpu_time(&self) -> ktime_types::TimeSpan {
-        ktime_types::TimeSpan::from_nanos(self.cpu_timer_group_sample().sum_exec_runtime)
+    /// Like Linux `cpu_clock_sample_group`, an armed group reads the running
+    /// accumulator lock-free; an inactive group walks the membership ledger.
+    /// PROF and VIRT come from the same raw tick-classified split as SCHED.
+    /// Call in task context without a run-queue or membership lock.
+    pub fn process_cpu_clock(&self, kind: ktime_types::CpuClockKind) -> ktime_types::TimeSpan {
+        kind.span(&self.cpu_timer_group_sample())
     }
 
     /// Samples the group's raw user/system split and scheduler runtime.

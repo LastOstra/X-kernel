@@ -15,7 +15,7 @@ use kerrno::{KError, KResult};
 use khal::paging::MappingFlags;
 use ksignal::api::ProcessSignalManager;
 use ksync::{Mutex, MutexGuard};
-use ktime_types::{TaskCputime, TimeSpan};
+use ktime_types::{ClockId, TaskCputime, TimeSpan};
 use ktimer::{PosixTimerConfig, PosixTimerCreateNotify, TimerDelivery};
 use memaddr::VirtAddr;
 use memspace::{
@@ -774,7 +774,7 @@ impl Process {
     /// reservation; timer-map and alarm allocations retain their existing policy.
     pub fn create_posix_timer(
         &self,
-        clock_id: i32,
+        clock: ClockId,
         notify: PosixTimerCreateNotify,
     ) -> KResult<i32> {
         let runtime = self.runtime()?;
@@ -796,7 +796,7 @@ impl Process {
             }
             _ => ksignal::TimerSignalTarget::process(Arc::downgrade(runtime.signal_manager())),
         };
-        let config = PosixTimerConfig::new(clock_id, notify, origin, target)?;
+        let config = PosixTimerConfig::new(clock, notify, origin, target)?;
         let result = {
             let mut manager = runtime.timer_manager().lock();
             let result = manager.create_posix_timer(config);
@@ -822,12 +822,12 @@ impl Process {
     /// Returns `KError::NoSuchProcess` when runtime is gone and forwards the
     /// matching `ktimer::ProcessTimerManager::get_posix_timer` error contract.
     pub fn get_posix_timer(&self, timer_id: i32) -> KResult<(TimeSpan, TimeSpan)> {
-        let process_sched_runtime = self.process_cpu_time();
+        let sample = self.cpu_timer_group_sample();
         self.runtime().and_then(|runtime| {
             runtime
                 .timer_manager()
                 .lock()
-                .get_posix_timer(timer_id, process_sched_runtime)
+                .get_posix_timer(timer_id, &sample)
         })
     }
 
@@ -844,12 +844,11 @@ impl Process {
         interval: TimeSpan,
         value: TimeSpan,
     ) -> KResult<((TimeSpan, TimeSpan), Option<TimerDelivery>)> {
-        // Walk the group sample before the manager lock: it both feeds the
-        // SCHED deadline and seeds the accumulator on a rising edge.
+        // Walk the group sample before the manager lock: it feeds every CPU
+        // clock deadline and seeds the accumulator on a rising edge.
         let sample = self.cpu_timer_group_sample();
-        let process_sched_runtime = TimeSpan::from_nanos(sample.sum_exec_runtime);
         self.with_timer_manager_mut(sample, |manager| {
-            manager.set_posix_timer(timer_id, absolute, interval, value, process_sched_runtime)
+            manager.set_posix_timer(timer_id, absolute, interval, value, &sample)
         })
         .map(|update| update.finish())
     }

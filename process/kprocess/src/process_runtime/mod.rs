@@ -583,11 +583,9 @@ impl ksignal::TimerSignalOrigin for ProcessRuntime {
         } else {
             ktime_types::TaskCputime::default()
         };
-        let process_sched_runtime = ktime_types::TimeSpan::from_nanos(sample.sum_exec_runtime);
         let delivery = {
             let mut manager = self.timer_manager().lock();
-            let delivery =
-                manager.progress_posix_timer_record(timer_id, record, process_sched_runtime);
+            let delivery = manager.progress_posix_timer_record(timer_id, record, &sample);
             self.process.publish_cpu_timer_gate(
                 manager.any_cpu_timer_armed(),
                 manager.cpu_timer_nextevt(),
@@ -613,11 +611,9 @@ impl ksignal::TimerSignalOrigin for ProcessRuntime {
         } else {
             ktime_types::TaskCputime::default()
         };
-        let process_sched_runtime = ktime_types::TimeSpan::from_nanos(sample.sum_exec_runtime);
         let should_deliver = {
             let mut manager = self.timer_manager().lock();
-            let should_deliver =
-                manager.on_timer_signal_dequeued(timer_id, signal_seq, process_sched_runtime);
+            let should_deliver = manager.on_timer_signal_dequeued(timer_id, signal_seq, &sample);
             self.process.publish_cpu_timer_gate(
                 manager.any_cpu_timer_armed(),
                 manager.cpu_timer_nextevt(),

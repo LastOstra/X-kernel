@@ -8,7 +8,7 @@ use alloc::{collections::BTreeMap, vec::Vec};
 
 use kerrno::{KError, KResult};
 use khal::time::monotonic_time;
-use ktime_types::{ProcessCpuInstant, TaskCputime, TimeSpan};
+use ktime_types::{CpuClockKind, ProcessCpuInstant, TaskCputime, TimeSpan};
 use posix_types::ITimerType;
 
 use crate::{
@@ -81,13 +81,6 @@ pub struct ProcessTimerManager {
 }
 
 impl ProcessTimerManager {
-    /// CPU-clock base indices for the returned array, matching the kernel-side
-    /// `CPUCLOCK_PROF`/`CPUCLOCK_VIRT`/`CPUCLOCK_SCHED` layout that
-    /// `Process::cpu_timer_nextevt` publishes for the tick fastpath.
-    const BASE_PROF: usize = 0;
-    const BASE_SCHED: usize = 2;
-    const BASE_VIRT: usize = 1;
-
     /// Creates a new [`ProcessTimerManager`].
     pub fn new(owner_pid: Pid) -> Self {
         Self {
@@ -104,7 +97,7 @@ impl ProcessTimerManager {
     /// `sample` is one raw process CPU-time snapshot; like Linux
     /// `posix-cpu-timers`, CPU-timer state never consumes the adjusted split.
     pub fn get_itimer(&self, timer_type: ITimerType, sample: TaskCputime) -> (TimeSpan, TimeSpan) {
-        self.itimers[timer_type as usize].snapshot(Self::timer_clock_now(timer_type, sample))
+        self.itimers[timer_type as usize].snapshot(Self::timer_clock_now(timer_type, &sample))
     }
 
     /// Sets an interval timer and returns the previous state.
@@ -117,7 +110,7 @@ impl ProcessTimerManager {
         remaining: TimeSpan,
         sample: TaskCputime,
     ) -> (TimeSpan, TimeSpan) {
-        let now = Self::timer_clock_now(timer_type, sample);
+        let now = Self::timer_clock_now(timer_type, &sample);
         let deadline = if remaining.is_zero() {
             None
         } else {
@@ -148,8 +141,9 @@ impl ProcessTimerManager {
                 continue;
             }
 
-            // Wall-clock timers read their own clock internally; CPU time args are unused.
-            let expirations = timer.update(TimeSpan::ZERO);
+            // Wall-clock timers read their own clock internally; the CPU
+            // sample is never consulted on this path.
+            let expirations = timer.update(&TaskCputime::default());
             // A consumed queue entry is only a hint. If the wall clock moved
             // back before update, renew its scheduling without duplicating a
             // still-queued ticket. The ticket also deduplicates repeated polls.
@@ -172,26 +166,17 @@ impl ProcessTimerManager {
     /// The iterated sets must stay in sync with `any_cpu_timer_armed`; see
     /// the sync note there.
     pub fn poll_cpu_timers(&mut self, sample: TaskCputime) -> Vec<TimerDelivery> {
-        let process_utime = TimeSpan::from_nanos(sample.utime);
-        let process_stime = TimeSpan::from_nanos(sample.stime);
-        let process_sched_runtime = TimeSpan::from_nanos(sample.sum_exec_runtime);
         let mut deliveries = Vec::new();
 
-        if self.itimers[ITIMER_VIRTUAL_INDEX].update(TimerInstant::ProcessCpu(
-            ProcessCpuInstant::from_span_since_origin(process_utime),
-        )) > 0
-        {
-            deliveries.push(TimerDelivery::Process(TimerSignal::Legacy {
-                signo: timer_signal(ITimerType::Virtual),
-            }));
-        }
-        if self.itimers[ITIMER_PROF_INDEX].update(TimerInstant::ProcessCpu(
-            ProcessCpuInstant::from_span_since_origin(process_utime.saturating_add(process_stime)),
-        )) > 0
-        {
-            deliveries.push(TimerDelivery::Process(TimerSignal::Legacy {
-                signo: timer_signal(ITimerType::Prof),
-            }));
+        for (timer_type, index) in [
+            (ITimerType::Virtual, ITIMER_VIRTUAL_INDEX),
+            (ITimerType::Prof, ITIMER_PROF_INDEX),
+        ] {
+            if self.itimers[index].update(Self::timer_clock_now(timer_type, &sample)) > 0 {
+                deliveries.push(TimerDelivery::Process(TimerSignal::Legacy {
+                    signo: timer_signal(timer_type),
+                }));
+            }
         }
 
         for (timer_id, timer) in &mut self.posix_timers {
@@ -199,7 +184,7 @@ impl ProcessTimerManager {
                 continue;
             }
 
-            let expirations = timer.update(process_sched_runtime);
+            let expirations = timer.update(&sample);
             if let Some(delivery) = timer.collect_delivery(*timer_id, expirations) {
                 deliveries.push(delivery);
             }
@@ -238,16 +223,20 @@ impl ProcessTimerManager {
         let inactive = u64::MAX;
         let mut nextevt = [inactive; 3];
         if let Some(deadline_ns) = self.itimers[ITIMER_PROF_INDEX].cpu_deadline_ns() {
-            nextevt[Self::BASE_PROF] = deadline_ns;
+            nextevt[CpuClockKind::Prof as usize] = deadline_ns;
         }
         if let Some(deadline_ns) = self.itimers[ITIMER_VIRTUAL_INDEX].cpu_deadline_ns() {
-            nextevt[Self::BASE_VIRT] = deadline_ns;
+            nextevt[CpuClockKind::Virt as usize] = deadline_ns;
         }
         for timer in self.posix_timers.values() {
-            if let Some(deadline_ns) = timer.cpu_deadline_ns()
-                && deadline_ns < nextevt[Self::BASE_SCHED]
+            // Each POSIX CPU timer reports into the base of its own clock kind,
+            // sharing it with the legacy interval timer on the same clock
+            // (Linux `posix_cputimers.bases[CPUCLOCK_*]`).
+            if let Some(base) = timer.cpu_clock_base()
+                && let Some(deadline_ns) = timer.cpu_deadline_ns()
+                && deadline_ns < nextevt[base]
             {
-                nextevt[Self::BASE_SCHED] = deadline_ns;
+                nextevt[base] = deadline_ns;
             }
         }
         nextevt
@@ -296,7 +285,8 @@ impl ProcessTimerManager {
 
     /// Returns the current `(interval, remaining)` state of a POSIX timer.
     ///
-    /// `process_sched_runtime` is the owner process's scheduler CPU clock.
+    /// `sample` is one raw process CPU-time snapshot; the timer selects its
+    /// own clock kind from it, like [`Self::get_itimer`] does per type.
     ///
     /// # Errors
     ///
@@ -304,11 +294,11 @@ impl ProcessTimerManager {
     pub fn get_posix_timer(
         &self,
         timer_id: i32,
-        process_sched_runtime: TimeSpan,
+        sample: &TaskCputime,
     ) -> KResult<(TimeSpan, TimeSpan)> {
         self.posix_timers
             .get(&timer_id)
-            .map(|timer| timer.snapshot(process_sched_runtime))
+            .map(|timer| timer.snapshot(sample))
             .ok_or(KError::InvalidInput)
     }
 
@@ -342,7 +332,7 @@ impl ProcessTimerManager {
         absolute: bool,
         interval: TimeSpan,
         value: TimeSpan,
-        process_sched_runtime: TimeSpan,
+        sample: &TaskCputime,
     ) -> KResult<PosixTimerUpdate> {
         let signal_seq = self.next_posix_signal_seq.ok_or(KError::InvalidInput)?;
         let owner_pid = self.owner_pid;
@@ -350,7 +340,7 @@ impl ProcessTimerManager {
             .posix_timers
             .get_mut(&timer_id)
             .ok_or(KError::InvalidInput)?
-            .settime(absolute, interval, value, process_sched_runtime)?;
+            .settime(absolute, interval, value, sample)?;
 
         self.next_posix_signal_seq = signal_seq.checked_add(1);
         #[expect(
@@ -367,7 +357,7 @@ impl ProcessTimerManager {
         timer.arm_deadline(owner_pid);
         // The timer may have already expired; update() advances the deadline
         // if so, requiring a second arm to register the new deadline.
-        let expirations = timer.update(process_sched_runtime);
+        let expirations = timer.update(sample);
         let delivery = timer.collect_delivery(timer_id, expirations);
         timer.arm_deadline(owner_pid);
         Ok(PosixTimerUpdate {
@@ -446,13 +436,13 @@ impl ProcessTimerManager {
         &mut self,
         timer_id: i32,
         record: &ksignal::PreparedTimerRecord,
-        process_sched_runtime: TimeSpan,
+        sample: &TaskCputime,
     ) -> Option<TimerDelivery> {
         let timer = self.posix_timers.get_mut(&timer_id)?;
         if !timer.owns_record(record) {
             return None;
         }
-        let expirations = timer.update(process_sched_runtime);
+        let expirations = timer.update(sample);
         if timer.needs_alarm_task() {
             timer.arm_deadline(self.owner_pid);
         }
@@ -513,8 +503,9 @@ impl ProcessTimerManager {
     /// then clears the pending-signal state (freezing `last_overrun`); a stale
     /// sequence reports `false` so the signal is dropped.
     ///
-    /// `process_sched_runtime` is the owner process's scheduler CPU clock;
-    /// wall-clock-consuming timers read their clock internally.
+    /// `sample` is one raw process CPU-time snapshot; each CPU clock kind
+    /// selects its own reading from it, and wall-clock-consuming timers read
+    /// their clock internally.
     ///
     /// # Returns
     ///
@@ -524,14 +515,14 @@ impl ProcessTimerManager {
         &mut self,
         timer_id: i32,
         signal_seq: u64,
-        process_sched_runtime: TimeSpan,
+        sample: &TaskCputime,
     ) -> bool {
         let owner_pid = self.owner_pid;
         if let Some(timer) = self.posix_timers.get_mut(&timer_id) {
             if timer.signal_seq() != signal_seq {
                 return false;
             }
-            if timer.catch_up_queued_overrun(process_sched_runtime) {
+            if timer.catch_up_queued_overrun(sample) {
                 // The catch-up advanced the interval schedule, so the alarm
                 // entry must follow the new deadline.
                 timer.arm_deadline(owner_pid);
@@ -542,17 +533,18 @@ impl ProcessTimerManager {
         false
     }
 
-    fn timer_clock_now(timer_type: ITimerType, sample: TaskCputime) -> TimerInstant {
+    fn timer_clock_now(timer_type: ITimerType, sample: &TaskCputime) -> TimerInstant {
         match timer_type {
             ITimerType::Real => TimerInstant::Monotonic(monotonic_time()),
+            // The legacy timers alias Linux CPU clock kinds: VIRTUAL is
+            // `CPUCLOCK_VIRT`, PROF is `CPUCLOCK_PROF`. Sharing
+            // `CpuClockKind::span` with POSIX timers keeps one mapping.
             ITimerType::Virtual => TimerInstant::ProcessCpu(
-                ProcessCpuInstant::from_span_since_origin(TimeSpan::from_nanos(sample.utime)),
+                ProcessCpuInstant::from_span_since_origin(CpuClockKind::Virt.span(sample)),
             ),
-            ITimerType::Prof => {
-                TimerInstant::ProcessCpu(ProcessCpuInstant::from_span_since_origin(
-                    TimeSpan::from_nanos(sample.utime.saturating_add(sample.stime)),
-                ))
-            }
+            ITimerType::Prof => TimerInstant::ProcessCpu(
+                ProcessCpuInstant::from_span_since_origin(CpuClockKind::Prof.span(sample)),
+            ),
         }
     }
 

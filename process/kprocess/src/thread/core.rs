@@ -14,7 +14,7 @@ use ksignal::{SignalStack, api::ThreadSignalManager};
 use kspin::{SpinNoIrq, SpinNoPreempt};
 use ksync::{Mutex, RwLock};
 use ktask::KtaskRef;
-use ktime_types::TimeSpan;
+use ktime_types::{CpuClockKind, TimeSpan};
 #[cfg(feature = "tee")]
 use tee_task_iface::TeeSessionCtxTrait;
 
@@ -24,9 +24,7 @@ use super::{
 };
 use crate::{
     Pid, Process, ProcessForkConfig, ProcessRuntime, Tid, allocate_thread_task_number,
-    fork_process_runtime,
-    process::{CPU_BASE_PROF, CPU_BASE_SCHED, CPU_BASE_VIRT},
-    process_runtime::ExitAddressSpace,
+    fork_process_runtime, process_runtime::ExitAddressSpace,
 };
 
 /// The current user thread handle.
@@ -955,9 +953,9 @@ impl Thread {
         }
         let sample = group.cpu_timer_sample();
         let expired = (sample.utime.saturating_add(sample.stime)
-            >= group.cpu_nextevt(CPU_BASE_PROF))
-            || (sample.utime >= group.cpu_nextevt(CPU_BASE_VIRT))
-            || (sample.sum_exec_runtime >= group.cpu_nextevt(CPU_BASE_SCHED));
+            >= group.cpu_nextevt(CpuClockKind::Prof as usize))
+            || (sample.utime >= group.cpu_nextevt(CpuClockKind::Virt as usize))
+            || (sample.sum_exec_runtime >= group.cpu_nextevt(CpuClockKind::Sched as usize));
         if expired {
             self.cpu_timer_work_pending.store(true, Ordering::Release);
         }

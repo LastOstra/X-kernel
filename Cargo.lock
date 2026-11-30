@@ -3676,7 +3676,6 @@ dependencies = [
  "ktask",
  "ktime",
  "ktime_types",
- "linux-raw-sys",
  "log",
  "posix-types",
  "unittest",

@@ -6,7 +6,7 @@
 
 use kerrno::{KError, KResult};
 use khal::time::monotonic_time;
-use ktime_types::{ClockId, SystemTime, TimeSpan, TimeSpec};
+use ktime_types::{ClockId, CpuClockKind, SystemTime, TimeSpan, TimeSpec};
 use linux_raw_sys::general::{__kernel_clockid_t, timespec, timeval, timezone};
 use posix_types::{SystemTimeLike, TimeSpanLike, UserConstPtr, UserPtr};
 
@@ -52,10 +52,12 @@ pub(crate) fn sys_clock_gettime(
             ktime::monotonic_coarse().span_since_origin(),
             time_ns.monotonic_offset(),
         )?,
-        ClockId::ProcessCpu => {
-            timespec::from_time_span(kprocess::current_user_process().process_cpu_time())
+        ClockId::ProcessCpu(kind) => {
+            timespec::from_time_span(kprocess::current_user_process().process_cpu_clock(kind))
         }
-        ClockId::ThreadCpu => timespec::from_time_span(kprocess::current_thread_cpu_clock()),
+        ClockId::ThreadCpu(kind) => {
+            timespec::from_time_span(kprocess::current_thread_cpu_clock(kind))
+        }
     };
     ts.write_vm(value)?;
     Ok(0)
@@ -138,6 +140,14 @@ pub(crate) fn sys_clock_getres(
             ClockId::RealtimeCoarse | ClockId::MonotonicCoarse => {
                 TimeSpan::from_nanos(ktime::TICK_NS)
             }
+            // PROF/VIRT advance only per tick, so their resolution is the tick
+            // period; SCHED alone reads the scheduler's cycle-counter runtime
+            // and reports 1 ns. Dispatch on the decoded kind, sharing
+            // timekeeping's single `TICK_NS`.
+            ClockId::ProcessCpu(kind) | ClockId::ThreadCpu(kind) => match kind {
+                CpuClockKind::Sched => TimeSpan::from_nanos(1),
+                CpuClockKind::Prof | CpuClockKind::Virt => TimeSpan::from_nanos(ktime::TICK_NS),
+            },
             _ => TimeSpan::from_nanos(1),
         };
         res.write_vm(timespec::from_time_span(resolution))?;

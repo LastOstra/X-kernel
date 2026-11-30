@@ -26,7 +26,7 @@ mod timestamp;
 mod units;
 
 pub use clock_id::ClockId;
-pub use cputime::TaskCputime;
+pub use cputime::{CpuClockKind, TaskCputime};
 pub use frequency::Frequency;
 pub use instant::{
     Boottime, BoottimeInstant, Instant, Monotonic, MonotonicInstant, ProcessCpu, ProcessCpuInstant,
