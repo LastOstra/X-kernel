@@ -94,6 +94,28 @@ fn coarse_clock_values_step_on_the_tick_their_resolution_reports() {
     }
 }
 
+/// PROF/VIRT advance only per tick, so their resolution is the tick period;
+/// SCHED alone reads the scheduler's cycle-counter runtime and reports 1 ns.
+/// The resolution follows the decoded kind, not the process/thread scope: the
+/// FD-encoded kinds carry PROF/VIRT/SCHED in their low bits, while the named
+/// PROCESS/THREAD clocks are SCHED.
+#[def_test(user, serial)]
+fn cpu_clock_resolution_follows_the_kind_not_the_scope() {
+    let output = TestUserValue::from_value(timespec { tv_sec: 0, tv_nsec: 0 }).unwrap();
+    let getres = |clock: i32| -> i64 {
+        super::sys_clock_getres(clock, UserPtr::from(output.as_user_ptr())).unwrap();
+        output.read().tv_nsec
+    };
+    // PROF (-8 process / -4 thread) and VIRT (-7 / -3) resolve to the tick.
+    for clock in [-8, -4, -7, -3] {
+        assert_eq!(getres(clock), ktime::TICK_NS as i64);
+    }
+    // SCHED (-6 / -2) and the named SCHED clocks report 1 ns.
+    for clock in [-6, -2, CLOCK_PROCESS_CPUTIME_ID as i32, CLOCK_THREAD_CPUTIME_ID as i32] {
+        assert_eq!(getres(clock), 1);
+    }
+}
+
 #[def_test(user, serial)]
 fn clock_settime_rejects_query_only_clocks_before_reading_time() {
     // Address 1 is outside the valid user range. Prove BadAddress from
