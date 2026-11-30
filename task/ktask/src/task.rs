@@ -28,6 +28,8 @@ use kerrno::KResult;
 use khal::context::TaskContext;
 use kpoll::PollSet;
 use kspin::SpinNoIrq;
+#[cfg(feature = "hung-task")]
+use kspin::SpinNoPreempt;
 use memaddr::{VirtAddr, align_up_4k};
 
 use crate::{KCpuMask, KTask, KtaskRef, completion::CompletionWait};
@@ -519,10 +521,13 @@ pub struct TaskInner {
     /// Per-task watchdog recording (lock-free/NMI-safe).
     #[cfg(feature = "snapshot")]
     record_lock: PerTaskRecording,
+    /// Switch-out publishes the outgoing task's preceding wait-state updates
+    /// with Release. The scanner samples with Acquire and rechecks the count
+    /// to reject a wait observation or saved stack from a different switch-out.
     #[cfg(feature = "hung-task")]
     pub(crate) hung_switch_count: AtomicU64,
     #[cfg(feature = "hung-task")]
-    pub(crate) hung_wait: SpinNoIrq<crate::hung_task::WaitRecord>,
+    pub(crate) hung_wait: SpinNoPreempt<crate::hung_task::WaitRecord>,
     #[cfg(feature = "snapshot")]
     pub(crate) diagnostic_registration: crate::task_registry::Registration,
 }
@@ -1270,7 +1275,7 @@ impl TaskInner {
             #[cfg(feature = "hung-task")]
             hung_switch_count: AtomicU64::new(0),
             #[cfg(feature = "hung-task")]
-            hung_wait: SpinNoIrq::new(crate::hung_task::WaitRecord::default()),
+            hung_wait: SpinNoPreempt::new(crate::hung_task::WaitRecord::default()),
             #[cfg(feature = "snapshot")]
             diagnostic_registration: crate::task_registry::Registration::new(),
         }

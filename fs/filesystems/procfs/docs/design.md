@@ -309,8 +309,11 @@ limit of 16 pairs and does not support runtime resizing.
 
 With `hung-task`, the kernel sysctl directory publishes the watchdog's timeout,
 interval, scan limit, warning budget, panic threshold and detection count.
-These numeric nodes share the effective-root permission operations used by
-inotify limits. Reads and writes operate on the running scanner's policy.
+`hung_task_all_cpu_backtrace` requests a backtrace from every CPU after a
+reported scan. `hung_task_sys_info` selects additional diagnostic output.
+These nodes share the effective-root permission checks used by inotify limits.
+Every write, including through an inherited descriptor, requires a user thread
+with effective UID 0. Writes from kernel tasks return `EPERM`.
 
 ### fdinfo and inotify controls
 

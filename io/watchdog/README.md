@@ -30,7 +30,7 @@ The root-writable controls under `/proc/sys/kernel/` take effect at runtime.
 | `hung_task_timeout_secs` | 120 | Zero disables scanning. |
 | `hung_task_check_interval_secs` | 0 | Zero uses the timeout. The interval is capped at the timeout. |
 | `hung_task_check_count` | 4194304 | Maximum tasks examined in one scan. |
-| `hung_task_warnings` | 10 | Detailed reports until a clear scan or a budget write. Minus one allows unlimited reports. |
+| `hung_task_warnings` | 10 | Remaining detailed reports. A positive value decreases with each report. Write a new value to set the budget. Minus one allows unlimited reports. |
 | `hung_task_detect_count` | 0 | Cumulated observations, including repeats. Write zero to reset. |
 | `hung_task_panic` | 0 | Panic when this many tasks are detected in one scan. Zero continues execution. |
 | `hung_task_all_cpu_backtrace` | 0 | Non-zero adds an all-CPU backtrace after a reported scan. |

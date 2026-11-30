@@ -32,10 +32,12 @@ With `KFEAT_HUNG_TASK`, primary initialization starts one migratable
 `khungtaskd`. The thread waits on a generation-checked wait queue until the next
 scan or a timing sysctl write. It scans each present CPU's registry shard
 and yields between shards. The first observation of each switch count sets
-a baseline. A continuing stall can be reported on subsequent scans. A scan
-with zero detections restores the warning budget, even if `hung_task_check_count`
-limited the scan or was zero. The cumulative detection count is independent
-of that budget. Stack capture and formatting occur only for detailed reports.
+a baseline. A continuing stall can be reported on subsequent scans.
+`hung_task_warnings` exposes the remaining detailed reports. Each report consumes
+one when the value is positive. A scan with zero detections leaves the budget
+unchanged, including when `hung_task_check_count` is zero or limits the scan.
+The cumulative detection count advances even after the budget is exhausted.
+This follows [Linux v7.2 hung-task reporting](https://github.com/torvalds/linux/blob/v7.2/kernel/hung_task.c#L235-L269).
 
 By default, `hung_task_panic` is zero and scanning continues after a detection.
 Setting it to a positive value explicitly requests a kernel panic if a single

@@ -18,7 +18,6 @@ struct Policy {
     timeout_secs: u64,
     interval_secs: u64,
     max_tasks: usize,
-    warnings: i32,
     warnings_left: i32,
     panic_count: u32,
     detections: u64,
@@ -42,7 +41,6 @@ impl Policy {
             timeout_secs: kbuild_config::HUNG_TASK_TIMEOUT_SECS as u64,
             interval_secs: 0,
             max_tasks: 1 << 22,
-            warnings: 10,
             warnings_left: 10,
             panic_count: 0,
             detections: 0,
@@ -71,8 +69,7 @@ impl Policy {
                 self.max_tasks = value as usize
             }
             Control::Warnings if (-1..=i32::MAX as i64).contains(&value) => {
-                self.warnings = value as i32;
-                self.warnings_left = self.warnings;
+                self.warnings_left = value as i32;
             }
             Control::Panic if (0..=i32::MAX as i64).contains(&value) => {
                 self.panic_count = value as u32
@@ -111,7 +108,7 @@ pub enum Control {
     Interval,
     /// Maximum number of tasks examined per pass.
     CheckCount,
-    /// Detailed report budget, reset after a clear scan. Minus one is unlimited.
+    /// Remaining detailed reports. A write sets the budget. Minus one is unlimited.
     Warnings,
     /// Number of detections in one pass that triggers a panic. Zero continues.
     Panic,
@@ -131,7 +128,7 @@ impl Control {
             Self::Timeout => policy.timeout_secs.into(),
             Self::Interval => policy.interval_secs.into(),
             Self::CheckCount => policy.max_tasks as i128,
-            Self::Warnings => policy.warnings.into(),
+            Self::Warnings => policy.warnings_left.into(),
             Self::Panic => policy.panic_count.into(),
             Self::DetectCount => policy.detections.into(),
             Self::AllCpuBacktrace => policy.all_cpu_backtrace.into(),
@@ -196,30 +193,37 @@ fn scan(policy: Policy) {
         policy.max_tasks,
         |hung| {
             found += 1;
-            if POLICY.lock().note_detection(is_fatal(found)) {
+            let (report_task, warnings_left) = {
+                let mut policy = POLICY.lock();
+                let report_task = policy.note_detection(is_fatal(found));
+                (report_task, policy.warnings_left)
+            };
+            if report_task {
                 report(&hung);
+                if warnings_left == 0 {
+                    log::info!(
+                        "[hung-task] warning budget exhausted, see kernel.hung_task_warnings"
+                    );
+                }
             }
         },
     );
     if found == 0 {
-        let mut policy = POLICY.lock();
-        policy.warnings_left = policy.warnings;
         return;
     }
-    if warnings_at_start != 0 || is_fatal(found) {
-        emit_sys_info(&policy);
-    }
+    emit_sys_info(&policy, warnings_at_start != 0 || is_fatal(found));
     if is_fatal(found) {
         panic!("hung_task: {found} blocked tasks");
-    } else if POLICY.lock().warnings_left == 0 {
-        log::info!("[hung-task] {found} blocked tasks detected, warning budget exhausted");
     }
 }
 
-fn emit_sys_info(policy: &Policy) {
-    let mut mask = policy.sys_info | SYS_INFO_LOCKS;
-    if policy.all_cpu_backtrace != 0 {
-        mask |= SYS_INFO_ALL_BT;
+fn emit_sys_info(policy: &Policy, include_report_details: bool) {
+    let mut mask = policy.sys_info;
+    if include_report_details {
+        mask |= SYS_INFO_LOCKS;
+        if policy.all_cpu_backtrace != 0 {
+            mask |= SYS_INFO_ALL_BT;
+        }
     }
     if mask & (SYS_INFO_TASKS | SYS_INFO_BLOCKED_TASKS) != 0 {
         let blocked_only = mask & SYS_INFO_TASKS == 0;
