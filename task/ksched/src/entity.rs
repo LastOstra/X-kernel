@@ -21,8 +21,9 @@ use crate::{
 
 /// Zero-sized token: RQ-protected fields may be read or written.
 ///
-/// Constructed by [`SchedTask::init_attr_unpublished`] for a still-private
-/// task, or later by a run-queue owner that already holds the RQ lock.
+/// Constructed by [`SchedTask::init_attr_unpublished`] and
+/// [`SchedTask::set_nice_unpublished`] for a still-private task, or later by
+/// a run-queue owner that already holds the RQ lock.
 #[derive(Clone, Copy)]
 pub(crate) struct RqLocked(());
 
@@ -395,6 +396,36 @@ impl<T> SchedTask<T> {
         self.fair.weight.set(attr.nice.weight(), tok);
         self.publish_dispatch(attr, RtPrio::NONE, tok);
         Ok(())
+    }
+
+    /// Replace only [`SchedAttr::nice`] on a task no other CPU can reach.
+    ///
+    /// Policy and the inheritance boost stay as they are. There is no run
+    /// queue to lock or kick.
+    ///
+    /// # Safety
+    ///
+    /// The caller must exclusively own `self` as its creator: the task is
+    /// not published to any lookup registry (TID slot, cgroup member index,
+    /// identity registry), is not queued on or running under any run queue,
+    /// and no other CPU reads or writes its scheduling attribute. Any path
+    /// that reaches the task through a registry must use the locked
+    /// run-queue nice-update path instead.
+    pub unsafe fn set_nice_unpublished(&self, nice: Nice) {
+        // SAFETY: `RqLocked::assume()` licenses the two invariants this
+        // write needs, both established by the caller per the `# Safety`
+        // contract above and discharged at the call sites: (1) no other CPU
+        // can resolve or reference `self`, because no lookup registry (TID
+        // slot, cgroup member index, identity registry) holds an entry for
+        // the task yet, so no concurrent attribute reader or writer exists;
+        // (2) no run queue holds the entity, because the task has never been
+        // enqueued: activation is the only enqueue path and runs only after
+        // publication. With no concurrent reader or writer, the unsynchronized
+        // `RqCell` reads and the `set_attr` write cannot race anything.
+        let tok = unsafe { RqLocked::assume() };
+        let mut attr = self.attr.get(tok);
+        attr.nice = nice;
+        self.set_attr(attr, tok);
     }
 
     pub(crate) fn attr(&self, tok: RqLocked) -> SchedAttr {

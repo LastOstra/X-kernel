@@ -12,12 +12,21 @@ Stop (one slot per RQ) -> Deadline CBS+EDF -> RT FIFO/RR -> Fair EEVDF -> Idle
 - The caller must serialize access on one RQ. A running task leaves only
   through `yield_current`, `preempt_current`, `block_current`,
   `migrate_current`, or `exit_current`.
-- `Scheduler`'s public methods are safe. `RqLocked::assume()` appears in the
-  private `token()` and in `init_attr_unpublished`. The latter requires the
-  caller to still exclusively own a task that is not yet in the TID table and
-  not yet on any run queue. `ktask::init_task_sched_attr` is that path's
-  caller, used before clone publishes the task. This crate does not check the
-  lock itself.
+- `Scheduler`'s public methods are safe. Its private `Scheduler::token()`
+  calls `RqLocked::assume()` under the owning RQ lock, as do the Fair and
+  Deadline tree adapters when reading scheduling fields. The public methods
+  `SchedTask::init_attr_unpublished` and `SchedTask::set_nice_unpublished`
+  also call `RqLocked::assume()`.
+  Both require the creator to exclusively own a task that is still invisible
+  to lookup registries (TID slot, cgroup member index, identity registry).
+  The task must never have been enqueued, so no run queue holds its entity.
+  No other CPU may read or write its scheduling attribute. For
+  `SchedTask::set_nice_unpublished`, these are the caller's obligations
+  under the public `unsafe` API.
+  `ktask::init_task_sched_attr` (used before clone publishes the task) and
+  `ktask::set_task_weight_unpublished` (used by process publication before
+  any registry insertion) are those paths' callers. This crate does not
+  check the lock itself.
 - The scheduler trusts that the caller has already validated the task state
   it passes in. This crate checks structure only through
   `SchedAttr::validate`: a FIFO/RR priority must be in `1..=99`. Credential
@@ -273,7 +282,7 @@ comes from `ktask`'s per-CPU RQ lock and the IRQ/preemption constraints.
 | T-05 | A stale `curr` snapshot causes the wrong preemption or placement | Medium | A running entity's fields change without a refresh | `update_current` / `set_priority` refresh; test helpers sync explicitly |
 | T-06 | Idle-pull steals an entity that is still `on_cpu` | High | A remote `steal_ready_task` after yield/preempt enqueued the task | The scheduler removes only a ready waiter; the `ktask` predicate rejects `on_cpu` and does not `pick_next` |
 | T-07 | A stale Fair link, summary or cache selects or holds the wrong task | High | Removal, key changes, balancing or Drop violate tree invariants | Library balancing; RQ-serialized final-path repair; RETIRED reuse barrier; prepared invariant, oracle, ownership and reuse probes |
-| T-08 | `Scheduler` writes an `RqCell` without the RQ lock | High | The caller breaks the lock contract | Documented; the token is built at a `Scheduler` entry, at unpublished init, and inside tree `get_key` adapters that only run from class methods under a `Scheduler` entry |
+| T-08 | Concurrent access to an `RqCell` races with a write | High | The caller breaks the RQ-lock or exclusive-ownership contract | The owning RQ lock covers `Scheduler::token()` and tree adapter reads. The unpublished writers require exclusive creator ownership before any run queue holds the task entity. |
 | T-09 | The arbiter `curr` `Arc` is the only reference after Block | High | The caller does not hold the task separately | `leave` releases the arbiter reference; the caller must hold the task |
 | T-10 | A second Stop task appears on the same RQ | High | A repeated activate, a mistaken enqueue, or `install_current` while a waiter exists | `enqueue` and `set_curr` assert when the slot is already occupied |
 

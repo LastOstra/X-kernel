@@ -1539,9 +1539,13 @@ is the only store for a published task: the callback sees the live
 drops, so a second setter cannot publish a stale snapshot of fields it did
 not change. The callback must not sleep, copy user memory, or take another
 run-queue or credential lock.
-`init_task_sched_attr` is only
-for a task the caller still exclusively owns, before that task is published
-or activated.
+`init_task_sched_attr` and
+`set_task_weight_unpublished` are only for a task the caller still owns
+exclusively, before that task is published to any lookup registry or
+activated. `kprocess` uses the latter during task publication, after the
+cgroup membership reconcile and before the task becomes lookup-visible: the
+write neither locks nor kicks a run queue, and it cannot race the locked
+sched-attr writers that can reach a published task.
 `sched_rr_interval` reports `DEFAULT_RR_SLICE_NS` for `SCHED_RR` and zero
 otherwise.
 

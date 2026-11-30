@@ -364,11 +364,15 @@ impl PublishedUserTask {
     }
 
     /// Activates the published task, making it runnable.
+    ///
+    /// The cgroup CPU weight was already stored while the task was still
+    /// unpublished (see [`ProcessPublication::publish_task`]). Re-applying it
+    /// here would race the locked sched-attr writers that reach the task
+    /// through its published TID and could clobber an attribute they just
+    /// set.
     pub fn activate(mut self) -> KtaskRef {
         self.rollback.take();
         activate_task(&self.task);
-        let weight = self.task.cpu_weight();
-        ktask::set_task_weight(&self.task, weight);
         self.task.clone()
     }
 
@@ -620,6 +624,17 @@ impl ProcessPublication {
         } else {
             *cgroup_target = Some(task_cgroup);
         }
+        // The task is still invisible to lookups here: no member slot, TID
+        // slot, or identity-registry entry exists yet, so the locked
+        // sched-attr writers (cgroup weight re-apply, sched_setattr) cannot
+        // reach it, and activation (the only enqueue path) has not run yet,
+        // so no run queue reads the entity either. Store the cgroup CPU
+        // weight through the unpublished path now, after the membership
+        // reconcile above so a migration racing this publication yields the
+        // destination weight. Writing after visibility would race those
+        // writers; writing after enqueue could clobber a nice the running
+        // task sets for itself.
+        ktask::set_task_weight_unpublished(task, task.cpu_weight());
         let mut tables = self.tables.write();
         let domain = process_domain::write_lock();
         let member_slot =

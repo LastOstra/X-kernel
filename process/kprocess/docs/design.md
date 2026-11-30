@@ -146,7 +146,12 @@ retains init identity; orphan reparenting reserves an init relation slot.
   identity, then call `publish_user_task`. `publish_user_task_with` runs a
   caller initializer while the task is still private, then publishes it.
   `PublishedUserTask::commit` runs parent-side writeback before activation;
-  abort/drop rolls back publication.
+  abort/drop rolls back publication. Publication stores the cgroup CPU weight
+  through `ktask::set_task_weight_unpublished` after the cgroup membership
+  reconcile but before any member/TID/identity slot makes the task
+  lookup-visible: the unpublished write takes no run-queue lock and cannot
+  race the locked sched-attr writers. A weight write after enqueue could
+  replace a nice the task had already set.
 - Dynamic TA creation builds a parentless user process with
   `build_process_thread`, which returns cgroup reservation, thread identity, and
   runtime construction failures instead of panicking.

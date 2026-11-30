@@ -769,6 +769,34 @@ pub fn set_task_weight(task: &KtaskRef, weight: u32) -> bool {
     crate::run_queue::set_task_nice(task, weight_to_nice(scheduler_weight) as isize)
 }
 
+/// Applies a cgroup v2 `cpu.weight` value (1..=10000) to an unpublished task.
+///
+/// This is the [`set_task_weight`] path for a task the caller still owns
+/// exclusively: the task has no TID slot, identity-registry entry, or run
+/// queue seat, so no other CPU can read or write its scheduling attribute.
+/// The write takes no run-queue lock and kicks no CPU; the weight becomes
+/// the task's initial placement weight when it is later activated. Once the
+/// task is published to any lookup registry, only the locked
+/// [`set_task_weight`] path may be used.
+pub fn set_task_weight_unpublished(task: &KtaskRef, weight: u32) {
+    // cgroup cpu.weight is normalized to 100 for the default Linux share;
+    // convert it to the scheduler's 1024-scale weight before the nice lookup.
+    let scheduler_weight = (u64::from(weight) * 1024 / 100).clamp(1, 88_761) as u32;
+    // `weight_to_nice` clamps into the table and yields only valid nice values.
+    let nice = Nice::new(i32::from(weight_to_nice(scheduler_weight)))
+        .expect("weight_to_nice output stays within the valid nice range");
+    // SAFETY: the documented precondition (caller exclusively owns an
+    // unpublished task) is established by this function's sole caller,
+    // `kprocess::publication::publish_task`: it runs after the cgroup
+    // membership reconcile but before every visibility insertion (cgroup
+    // member slot, TID slot, identity-registry entry) and before
+    // `activate_task`, the only path that gives the task a run-queue seat.
+    // With no registry entry, no other CPU can resolve or reference the
+    // task, so no locked sched-attr writer or scheduler read can race this
+    // unsynchronized write.
+    unsafe { task.set_nice_unpublished(nice) };
+}
+
 /// Linux `prio_to_weight` for nice 0 inverted: returns the nice value whose
 /// load weight is nearest to `weight`. The table matches `kernel/sched/core.c`.
 pub(crate) fn weight_to_nice(weight: u32) -> i8 {
