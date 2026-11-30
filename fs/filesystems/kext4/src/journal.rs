@@ -284,19 +284,32 @@ impl Ext4SbInfo<'_> {
         journal: &MountedJournal,
         operation: impl FnOnce(&Ext4Storage, &JournalPersistence<'_>, &mut dyn FnMut()) -> Ext4Result<R>,
     ) -> Ext4Result<R> {
+        // PROBE, never commit: journal persistence contention.
+        let __t = ktask::monotonic_time().as_nanos_u64_saturating();
+        let mut __retries = 0usize;
         loop {
             if let Some(guard) = journal.persistence.try_lock() {
                 let persistence = JournalPersistence {
                     journal,
                     _guard: guard,
                 };
-                return self.with_journal_io(|storage, release| {
+                let __r = self.with_journal_io(|storage, release| {
                     let result = operation(storage, &persistence, release)
                         .map_err(|error| storage.fail_journal_operation(error));
                     drop(persistence);
                     result
                 });
+                let __d = (ktask::monotonic_time().as_nanos_u64_saturating() - __t) / 1000;
+                if __retries > 0 || __d > 10000 {
+                    unittest::ktest_println!(
+                        "XKPROBE journal_persistence retries={} us={}",
+                        __retries,
+                        __d
+                    );
+                }
+                return __r;
             }
+            __retries += 1;
             self.with_journal_io(|_, release| {
                 release();
                 drop(journal.lock_persistence());

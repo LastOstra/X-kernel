@@ -115,7 +115,16 @@ impl InodeWritebackIo {
     }
 
     pub(crate) fn wait_capacity(&self, shares_block: bool) {
+        // PROBE, never commit: slow-path capacity wait (4-slot queue full).
+        if !self.has_capacity(shares_block) {
+            unittest::ktest_println!("XKPROBE ENTER wait_capacity shares_block={}", shares_block);
+        }
+        let __t = ktask::monotonic_time().as_nanos_u64_saturating();
         self.changed.wait_until(|| self.has_capacity(shares_block));
+        let __d = (ktask::monotonic_time().as_nanos_u64_saturating() - __t) / 1000;
+        if __d > 2000 {
+            unittest::ktest_println!("XKPROBE wait_capacity us={}", __d);
+        }
     }
 
     /// Installs an entirely prepared request before any BIO can complete.
@@ -139,6 +148,12 @@ impl InodeWritebackIo {
     /// Waits a finite submission prefix. Later batches cannot extend this wait.
     /// Never hold mount protection or any lock needed by the completion worker.
     pub(crate) fn wait_through(&self, sequence: u64) {
+        // PROBE, never commit: drain outstanding writeback BIOs.
+        let __cur = self.snapshot();
+        if __cur > sequence {
+            unittest::ktest_println!("XKPROBE ENTER wait_through seq={} cur={}", sequence, __cur);
+        }
+        let __t = ktask::monotonic_time().as_nanos_u64_saturating();
         self.changed.wait_until(|| {
             self.state
                 .lock()
@@ -147,6 +162,10 @@ impl InodeWritebackIo {
                 .flatten()
                 .all(|(submitted, _)| *submitted > sequence)
         });
+        let __d = (ktask::monotonic_time().as_nanos_u64_saturating() - __t) / 1000;
+        if __d > 2000 {
+            unittest::ktest_println!("XKPROBE wait_through us={} seq={}", __d, sequence);
+        }
     }
 
     /// Called with submission excluded before mapping mutation or release.
@@ -160,8 +179,16 @@ impl InodeWritebackIo {
     pub(crate) fn flush_completions(&self) -> Ext4Result<()> {
         let work = self.work.lock().clone();
         if let Some(work) = work {
-            work.flush()
-                .map_err(|_| Ext4Error::Device(block::DriverError::BadState))?;
+            // PROBE, never commit: completion worker flush.
+            let __t = ktask::monotonic_time().as_nanos_u64_saturating();
+            let r = work
+                .flush()
+                .map_err(|_| Ext4Error::Device(block::DriverError::BadState));
+            let __d = (ktask::monotonic_time().as_nanos_u64_saturating() - __t) / 1000;
+            if __d > 2000 {
+                unittest::ktest_println!("XKPROBE flush_completions us={}", __d);
+            }
+            r?;
         }
         Ok(())
     }
@@ -170,6 +197,9 @@ impl InodeWritebackIo {
     fn complete_ready(&self) {
         // New completions requeue this identity while it runs. Bound one
         // occurrence so an ongoing producer cannot extend a flush forever.
+        // PROBE, never commit: completion worker progress (slots freed).
+        let __t = ktask::monotonic_time().as_nanos_u64_saturating();
+        let mut __freed = 0usize;
         for _ in 0..MAX_INFLIGHT_BATCHES {
             let ready = self
                 .state
@@ -181,12 +211,19 @@ impl InodeWritebackIo {
                 .min_by_key(|(_, sequence, _)| *sequence)
                 .filter(|(_, _, io)| io.is_ready())
                 .map(|(index, _, io)| (index, io.clone()));
-            let Some((index, io)) = ready else { return };
+            let Some((index, io)) = ready else {
+                let __d = (ktask::monotonic_time().as_nanos_u64_saturating() - __t) / 1000;
+                if __d > 2000 {
+                    unittest::ktest_println!("XKPROBE complete_ready freed={} us={}", __freed, __d);
+                }
+                return;
+            };
             let finish = io.finish.lock().take();
             if let Some(finish) = &finish {
                 finish(io.result());
             }
             self.state.lock().slots[index] = None;
+            __freed += 1;
             self.changed.notify_all(false);
             // The callback may still retain io in IRQ context. Remove and
             // destroy all sleeping captures here before its last Arc drops.
@@ -194,6 +231,10 @@ impl InodeWritebackIo {
             // Keep captures alive through removal and wakeup: dropping the last
             // VFS inode reference can enter eviction and wait for submission.
             drop(io);
+        }
+        let __d = (ktask::monotonic_time().as_nanos_u64_saturating() - __t) / 1000;
+        if __d > 2000 {
+            unittest::ktest_println!("XKPROBE complete_ready freed={} us={}", __freed, __d);
         }
     }
 }

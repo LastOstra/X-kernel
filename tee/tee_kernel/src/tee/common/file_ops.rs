@@ -199,24 +199,45 @@ impl FileVariant {
         );
         with_file(self, |file| {
             let mut pos = offset as u64;
-            file.read_from(buf, &mut pos)
+            // PROBE, never commit: read I/O latency.
+            let t0 = khal::time::monotonic_time_nanos();
+            let r = file
+                .read_from(buf, &mut pos)
                 .inspect_err(|e| error!("read_at from file failed: {:?}", e))
-                .map_err(|_| TEE_ERROR_GENERIC)
+                .map_err(|_| TEE_ERROR_GENERIC);
+            let __d = (khal::time::monotonic_time_nanos() - t0) / 1000;
+            if __d > 2000 {
+                unittest::ktest_println!("XKPROBE pread read_us={} ok={}", __d, r.is_ok());
+            }
+            r
         })
     }
 
     pub(crate) fn pwrite(&self, buf: &[u8], offset: usize) -> TeeResult<usize> {
         with_file(self, |file| {
             let mut pos = offset as u64;
+            // PROBE, never commit: split write vs fsync latency.
+            let t0 = khal::time::monotonic_time_nanos();
             let len = file
                 .write_from(buf, &mut pos)
                 .inspect_err(|e| error!("write_at to file failed: {:?}", e))
                 .map_err(|_| TEE_ERROR_GENERIC)?;
-
+            let t1 = khal::time::monotonic_time_nanos();
+            unittest::ktest_println!("XKPROBE ENTER pwrite_fsync len={}", len);
             file.fsync(true)
                 .inspect_err(|e| error!("pwrite: sync file failed: {:?}", e))
                 .map_err(|_| TEE_ERROR_GENERIC)?;
-
+            let t2 = khal::time::monotonic_time_nanos();
+            let w = (t1 - t0) / 1000;
+            let f = (t2 - t1) / 1000;
+            if w > 2000 || f > 2000 {
+                unittest::ktest_println!(
+                    "XKPROBE pwrite write_us={} fsync_us={} len={}",
+                    w,
+                    f,
+                    len
+                );
+            }
             Ok(len)
         })
     }

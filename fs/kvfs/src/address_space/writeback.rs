@@ -101,17 +101,34 @@ impl AddressSpace {
         if !ktask::is_sleepable_context() {
             return Err(VfsError::InvalidInput);
         }
+        // PROBE, never commit: split write_and_wait into capture/submit/wait.
+        let ns = || ktask::monotonic_time().as_nanos_u64_saturating();
+        let c0 = ns();
         let generation = self.writeback_errors.current_generation();
         let target = self.i_pages.capture_writeback_range(range)?;
-        let submitted = if target.is_empty() {
+        let empty = target.is_empty();
+        let c1 = ns();
+        let submitted = if empty {
             Ok(())
         } else {
             let mut control =
                 WritebackControl::range(target.start, (target.end - target.start) as usize)?;
             submit(&mut control)
         };
+        let c2 = ns();
         let waited = self.i_pages.wait_on_writeback_range(target);
+        let c3 = ns();
         let recorded = self.writeback_errors.check(generation);
+        let __d = (c2 - c1) / 1000;
+        if __d > 2000 {
+            unittest::ktest_println!(
+                "XKPROBE wwrange capture_us={} submit_us={} wait_us={} empty={}",
+                (c1 - c0) / 1000,
+                __d,
+                (c3 - c2) / 1000,
+                empty
+            );
+        }
         submitted.and(waited).and(recorded)
     }
 

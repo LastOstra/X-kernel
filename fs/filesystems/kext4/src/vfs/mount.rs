@@ -88,11 +88,22 @@ impl Ext4Mount {
     ) -> Ext4Result<()> {
         self.writable_features?;
         let snapshot = inode.sync_target(intent);
+        // PROBE, never commit: split sync_inode fast-data vs journal path.
+        let ns = || ktask::monotonic_time().as_nanos_u64_saturating();
+        let p0 = ns();
         if !snapshot.needs_timestamp_staging && snapshot.has_durable_metadata() {
             let result =
                 self.storage
                     .sync_data(inode, snapshot.generation, snapshot.needs_data_barrier);
             self.publish_abort(sb);
+            let __d = (ns() - p0) / 1000;
+            if __d > 2000 {
+                unittest::ktest_println!(
+                    "XKPROBE syncinode fast_data_us={} ok={}",
+                    __d,
+                    result.is_ok()
+                );
+            }
             return result;
         }
         let mut state = self.writeback(sb);
@@ -100,7 +111,13 @@ impl Ext4Mount {
         if intent.requires_full_metadata() && inode.has_dirty_timestamps() {
             state.write_inode_timestamps(inode)?;
         }
-        state.sync_inode(inode, intent)
+        unittest::ktest_println!("XKPROBE ENTER syncinode_journal");
+        let r = state.sync_inode(inode, intent);
+        let __d = (ns() - p0) / 1000;
+        if __d > 2000 {
+            unittest::ktest_println!("XKPROBE syncinode journal_us={} ok={}", __d, r.is_ok());
+        }
+        r
     }
 
     /// Metadata admission stabilizes quota/orphan state across the journal drain.

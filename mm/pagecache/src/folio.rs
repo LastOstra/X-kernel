@@ -294,8 +294,17 @@ impl Folio {
     pub(super) fn wait_writeback(&self, wait: &CompletionWait) {
         // A shared bit wait observes one completion. Without the folio lock,
         // writeback may restart before this task runs, so recheck here.
+        // PROBE, never commit: folio writeback completion wait.
+        if self.is_under_writeback() {
+            unittest::ktest_println!("XKPROBE ENTER folio_wait_writeback");
+        }
+        let __t = khal::time::monotonic_time_nanos();
         while self.is_under_writeback() {
             self.wait_for_bit(FolioWaitBit::Writeback, wait, WaitMode::Uninterruptible);
+        }
+        let __d = (khal::time::monotonic_time_nanos() - __t) / 1000;
+        if __d > 2000 {
+            unittest::ktest_println!("XKPROBE folio_wait_writeback us={}", __d);
         }
     }
 

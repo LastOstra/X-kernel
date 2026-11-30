@@ -21,6 +21,13 @@ KFEAT_DRIVER_VIRTIO_INPUT=y
 # KFEAT_CSV_HUK_KEY is not set
 # KFEAT_FS_FAT is not set
 KFEAT_FS_TIMES=y
+# PROBE, never commit: enable task backtrace dumps + watchdog/workqueue-stall/lock
+# diagnostics so a stuck unittest prints symbolizable stacks (make symbolize).
+KFEAT_SNAPSHOT=y
+KFEAT_WATCHDOG=y
+KFEAT_KWORK_STALL_CHECK=y
+KFEAT_SCHED_STAT=y
+KFEAT_LOCK_STAT=y
 KFEAT_NET=y
 # KFEAT_TA_VERIFY_WITH_ROOT is not set
 KFEAT_TEE=y

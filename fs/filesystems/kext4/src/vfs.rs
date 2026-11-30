@@ -1994,15 +1994,31 @@ impl FileOperations for Ext4Inode {
     fn fsync(&self, file: &VfsFile, range: Range<u64>, data_only: bool) -> VfsResult<()> {
         // Each caller waits for its data before selecting a metadata target;
         // only the transaction layer can reuse an earlier commit's progress.
+        // PROBE, never commit: split fsync into data-writeback wait vs sync_inode.
+        let ns = || ktask::monotonic_time().as_nanos_u64_saturating();
+        let t0 = ns();
         file.mapping().write_and_wait_range(range)?;
+        let t1 = ns();
         let super_block = ext4_super_block(file.inode())?;
         let ext4 = ext4_private(&super_block)?;
-        ext4.sync_inode(
-            &super_block,
-            self,
-            Ext4SyncIntent::from_data_only(data_only),
-        )
-        .map_err(into_vfs_err)
+        let r = ext4
+            .sync_inode(
+                &super_block,
+                self,
+                Ext4SyncIntent::from_data_only(data_only),
+            )
+            .map_err(into_vfs_err);
+        let a = (t1 - t0) / 1000;
+        let b = (ns() - t1) / 1000;
+        if a > 2000 || b > 2000 {
+            unittest::ktest_println!(
+                "XKPROBE fsync A_writeback_us={} B_syncinode_us={} ok={}",
+                a,
+                b,
+                r.is_ok()
+            );
+        }
+        r
     }
 
     fn release(&self, inode: &VfsInode, file: &VfsFile) -> VfsResult<()> {

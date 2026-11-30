@@ -299,6 +299,8 @@ impl MappingPages {
     /// # Errors
     /// Returns [`KError::InvalidInput`] outside sleepable task context.
     pub fn wait_on_writeback_range(&self, range: Range<u64>) -> KResult<()> {
+        // PROBE, never commit: data writeback completion wait.
+        let t0 = khal::time::monotonic_time_nanos();
         let wait = CompletionWait::prepare()?;
         if range.is_empty() {
             return Ok(());
@@ -316,6 +318,10 @@ impl MappingPages {
             for folio in batch.iter() {
                 folio.wait_writeback(&wait);
             }
+        }
+        let __d = (khal::time::monotonic_time_nanos() - t0) / 1000;
+        if __d > 2000 {
+            unittest::ktest_println!("XKPROBE wait_on_writeback_range us={}", __d);
         }
         Ok(())
     }

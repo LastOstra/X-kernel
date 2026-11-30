@@ -238,7 +238,14 @@ impl FilesystemDevice {
 
     /// Flushes pending device writes.
     pub(crate) fn flush(&self) -> Ext4Result<()> {
-        self.device.flush().map_err(Ext4Error::Device)
+        // PROBE, never commit: virtio-blk FLUSH command wait (slow only).
+        let __t = ktask::monotonic_time().as_nanos_u64_saturating();
+        let r = self.device.flush().map_err(Ext4Error::Device);
+        let __d = (ktask::monotonic_time().as_nanos_u64_saturating() - __t) / 1000;
+        if __d > 2000 {
+            unittest::ktest_println!("XKPROBE devflush us={} ok={}", __d, r.is_ok());
+        }
+        r
     }
 }
 

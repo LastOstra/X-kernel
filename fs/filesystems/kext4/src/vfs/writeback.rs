@@ -249,7 +249,14 @@ impl WritebackPass {
     fn drain_mapped(&mut self) -> VfsResult<()> {
         let mut first_error = None;
         for pending in self.pending_mapped.drain(..) {
+            // PROBE, never commit: mapped write BIO completion wait.
+            unittest::ktest_println!("XKPROBE ENTER io_wait");
+            let __t = ktask::monotonic_time().as_nanos_u64_saturating();
             let result = pending.io.wait();
+            let __d = (ktask::monotonic_time().as_nanos_u64_saturating() - __t) / 1000;
+            if __d > 2000 {
+                unittest::ktest_println!("XKPROBE io_wait us={}", __d);
+            }
             if let Err(error) = pending.context.finish(result) {
                 first_error.get_or_insert(error);
             }
@@ -273,11 +280,16 @@ pub(super) fn writepages(mapping: &AddressSpace, control: &mut WritebackControl)
         private: private.clone(),
         pending_mapped: Vec::new(),
     };
+    // PROBE, never commit: writepages submit phases.
+    let ns = || ktask::monotonic_time().as_nanos_u64_saturating();
+    let w0 = ns();
     let submitted = mapping.submit_cached_ranges(control, MAX_WRITEBACK_BYTES, |control, batch| {
         pass.submit(mapping, control, batch)
     });
+    let w1 = ns();
     // Always settle already submitted BIOs, including after a later admission error.
     let mapped_completed = pass.drain_mapped();
+    let w2 = ns();
     // Generic ALL preparation waits/revalidates selected busy folios. This
     // finite prefix also settles old clean or detached owners, so no entry-wide
     // drain is needed before selecting and submitting new work.
@@ -285,8 +297,21 @@ pub(super) fn writepages(mapping: &AddressSpace, control: &mut WritebackControl)
     drop(guard);
     if control.sync_mode() == WritebackSyncMode::All {
         queue.wait_through(target);
+        let w3 = ns();
         let released = queue.flush_completions().map_err(into_vfs_err);
+        let w4 = ns();
         let completed = errors.check(error_generation);
+        let __s = (w1 - w0) / 1000;
+        let __w = (w3 - w2) / 1000;
+        if __s > 2000 || __w > 2000 {
+            unittest::ktest_println!(
+                "XKPROBE writepages submit_us={} drain_us={} wait_through_us={} flush_comp_us={}",
+                __s,
+                (w2 - w1) / 1000,
+                __w,
+                (w4 - w3) / 1000
+            );
+        }
         return submitted.and(mapped_completed).and(released).and(completed);
     }
     submitted.and(mapped_completed)
