@@ -32,10 +32,16 @@ With `KFEAT_HUNG_TASK`, primary initialization starts one migratable
 `khungtaskd`. The thread waits on a generation-checked wait queue until the next
 scan or a timing sysctl write. It scans each present CPU's registry shard
 and yields between shards. The first observation of each switch count sets
-a baseline. A continuing stall can be reported on subsequent scans. One
-clear pass restores the warning budget. The per-pass panic threshold and
-cumulative detection counter are independent of that budget. Stack capture
-and formatting occur only when a detailed report is requested.
+a baseline. A continuing stall can be reported on subsequent scans. A scan
+with zero detections restores the warning budget, even if `hung_task_check_count`
+limited the scan or was zero. The cumulative detection count is independent
+of that budget. Stack capture and formatting occur only for detailed reports.
+
+By default, `hung_task_panic` is zero and scanning continues after a detection.
+Setting it to a positive value explicitly requests a kernel panic if a single
+scan detects at least that many hung tasks. Only root can enable this policy.
+The scanner emits diagnostics before honoring it, even with no warnings left.
+
 `RwLock` and `Semaphore` publish the same waiting and held-lock addresses as
 `Mutex`, so a report can name the lock and one task still holding it.
 System suspend pauses scanning from task freeze until that freeze is thawed.
