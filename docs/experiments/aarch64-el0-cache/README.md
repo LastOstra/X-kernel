@@ -131,6 +131,14 @@ EL1/EL0 regime. Setting SCTLR_EL1.DZE/UCT/UCI removes those controls' traps;
 other architectural and higher-level trap controls can still apply. The
 generated instruction stores currently target little-endian AArch64.
 
+The grant is now unconditional and therefore also applies to `vmm` feature
+builds, where the `SCTLR_EL1` write aliases `SCTLR_EL2` under VHE
+(`HCR_EL2.{E2H,TGE}={1,1}`). The validation tables above were recorded on
+non-VMM kernels. A VMM-build observation exists only indirectly: a
+llvmpipe-backed Weston, whose JIT flushes code with `DC CVAU`/`IC IVAU`,
+switches from SIGILL to a working GL renderer once the grant is present.
+Running this probe itself on a VMM build is still outstanding.
+
 Success under QEMU TCG does not establish real hardware instruction/data cache
 coherence, cross-CPU generated-code publication, heterogeneous cache geometry,
 VHE behavior, suspend/resume, or all instruction forms controlled by UCI.

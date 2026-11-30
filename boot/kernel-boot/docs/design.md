@@ -73,8 +73,7 @@ The existing page-table, executing-code and stack-mapping preconditions of
 ### User cache-access policy
 
 The read-modify-write that enables translation and caching stays unconditional;
-a following modify guarded by `#[cfg(not(feature = "vmm"))]` sets
-`UCT::DontTrap`, `UCI::DontTrap` and `DZE::DontTrap`.
+a following modify sets `UCT::DontTrap`, `UCI::DontTrap` and `DZE::DontTrap`.
 In the ordinary EL1/EL0 regime, these permit an EL0 `CTR_EL0` read, remove the
 SCTLR trap on cache-maintenance instructions such as `DC CVAU` and `IC IVAU`,
 and allow `DC ZVA` cache-line zeroing probed by vectorized memset and memcpy.
@@ -82,13 +81,12 @@ These operations are used by user runtimes to publish generated code.
 Relying on firmware/reset values can instead turn valid operations into SIGILL.
 
 The common per-CPU location gives primary and secondary CPUs the same policy.
-The VMM build keeps its existing policy: under VHE
-(`HCR_EL2.{E2H,TGE}={1,1}`) the same-named controls alias into `SCTLR_EL2`,
-and that regime is outside this audit.
-The `vmm` cfg is a build-time premise: those builds boot at EL2/VHE via
-`el::init_el2_vhe`; when such a build falls back to EL1 (`CurrentEL < 2`),
-the grant is compiled out and the reset policy remains — a pre-existing gap
-left to a future runtime regime check, not addressed here.
+The grant is not gated on the `vmm` feature: VMM builds stay at EL2 with VHE
+(`HCR_EL2.{E2H,TGE}={1,1}`), and there an `SCTLR_EL1` write aliases
+`SCTLR_EL2`, so the same bits govern EL0 traps. Without the grant, a VMM
+build's EL0 keeps reset values and a JIT's `DC CVAU`/`IC IVAU` cache flush
+traps, which llvmpipe and similar runtimes surface as SIGILL. Linux's
+`__cpu_setup` makes the same unconditional grant.
 Unrelated SCTLR fields and the existing post-write ISB remain unchanged.
 Linux's [initial SCTLR configuration](https://github.com/torvalds/linux/blob/v6.12/arch/arm64/include/asm/sysreg.h#L824)
 also includes DZE/UCT/UCI; LLVM's [AArch64 clear-cache implementation](https://github.com/llvm/llvm-project/blob/llvmorg-20.1.0/compiler-rt/lib/builtins/clear_cache.c)

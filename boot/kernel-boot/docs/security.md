@@ -51,11 +51,11 @@ User code must still follow the required translation, cache and barrier rules.
 Cache parameters become visible to userspace, and cache maintenance can affect
 timing and contention; the change makes no side-channel isolation guarantee.
 Heterogeneous systems need a separate policy for a safe common cache description.
-The VHE path aliases control-register accesses and is outside the demonstrated
-non-VMM regression scope; it must not be described as unaffected or validated.
-The `vmm` build gate is a compile-time premise: a vmm build that boots below
-EL2 keeps the reset policy for these controls — the pre-change state, not a
-newly audited configuration.
+VMM builds reach the same controls through the VHE alias: they boot at EL2 with
+`HCR_EL2.{E2H,TGE}={1,1}`, where an `SCTLR_EL1` write updates `SCTLR_EL2`, so
+the grant governs EL0 exactly as in the EL1 regime. A VMM build that ever ran
+below EL2 without the alias would fall back to reset values; that regime is not
+produced by the supported boot path.
 
 ### Failure analysis and review
 
