@@ -478,6 +478,7 @@ impl<H: Hal, T: Transport, const QS: usize, B: DmaBackend + Send> NetDevice
     }
 
     fn recycle_tx(&self) -> DriverResult {
+        // Release both locks between tokens so concurrent packet I/O can progress.
         loop {
             let mut bufs = self.bufs.lock();
             let mut inner = self.inner.lock();

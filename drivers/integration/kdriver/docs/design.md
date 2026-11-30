@@ -696,6 +696,9 @@ transports:
    exercise progress without disabling preemption across the wait.
 3. **Dispatch**: `dispatch_virtio_try_new` dispatches on `DeviceKind`:
    - `DeviceKind::Net` → `VirtIoNet::try_new` → `kclass::publish_net`
+     for MMIO dispatch. PCI net activation separately calls
+     `VirtIoNet::try_new_with_config_irq`, forwarding the transport's dedicated
+     configuration IRQ when present before publishing the device.
    - `DeviceKind::Block` → `block::activate` → IRQ setup → `kclass::publish_block`
    - `DeviceKind::Display` → `gpu::activate` → devres IRQ registration → PCI INTx enable when applicable → `gpu.start()` → `kclass::publish_display`.
      Activation captures the current `BindingRef` before acquiring resources;

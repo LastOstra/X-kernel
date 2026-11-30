@@ -120,9 +120,16 @@ fn device_backend_reclaims_mappings_after_reset_and_partial_probe() {
         let device =
             VirtIoNetDev::<MockHal, _, 32, _>::try_new_with_dma(transport, None, None, backend);
         assert_eq!(device.is_ok(), fail_share_at == usize::MAX);
-        assert!(counts.allocations.load(Ordering::Relaxed) >= 2);
-        let expected_mappings = fail_share_at.min(32);
+        // MockTransport uses two modern ring allocations for each queue.
+        assert_eq!(counts.allocations.load(Ordering::Relaxed), 4);
+        let mut expected_mappings = fail_share_at.min(32);
         assert_eq!(counts.mappings.load(Ordering::Relaxed), expected_mappings);
+        if let Ok(device) = &device {
+            let packet = device.alloc_tx_buf(64).unwrap();
+            device.send(packet).unwrap();
+            expected_mappings += 1;
+            assert_eq!(counts.mappings.load(Ordering::Relaxed), expected_mappings);
+        }
         drop(device);
         assert_eq!(counts.unmaps.load(Ordering::Relaxed), expected_mappings);
         assert_eq!(counts.unmaps_before_reset.load(Ordering::Relaxed), 0);
