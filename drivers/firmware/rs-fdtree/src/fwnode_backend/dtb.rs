@@ -100,15 +100,19 @@ impl<'s, 'a: 's> FwNodeOps<'s> for DtBackend<'a> {
     }
 
     fn parent(&self, id: FwNodeId) -> Option<FwNodeId> {
-        Some(FwNodeId::new(self.node(id)?.parent()?.offset()))
+        Some(FwNodeId::new(self.index().parent_of(id.raw())?.offset()))
     }
 
     fn first_child(&self, id: FwNodeId) -> Option<FwNodeId> {
-        Some(FwNodeId::new(self.node(id)?.first_child()?.offset()))
+        Some(FwNodeId::new(
+            self.index().first_child_of(id.raw())?.offset(),
+        ))
     }
 
     fn next_sibling(&self, id: FwNodeId) -> Option<FwNodeId> {
-        Some(FwNodeId::new(self.node(id)?.next_sibling()?.offset()))
+        Some(FwNodeId::new(
+            self.index().next_sibling_of(id.raw())?.offset(),
+        ))
     }
 
     fn is_available(&self, id: FwNodeId) -> Result<bool, FwError> {

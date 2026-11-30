@@ -109,8 +109,9 @@ impl<'b, 'a: 'b> FdtNode<'b, 'a> {
     /// Return the structural parent, or `None` for the root.
     ///
     /// Uses property-slice identity, not potentially duplicated node names.
-    /// This allocation-free lookup scans the tree: O(number of nodes), intended
-    /// for firmware discovery rather than runtime device operations.
+    /// This allocation-free lookup scans the tree: O(number of nodes). Prefer
+    /// [`NodeIndex::parent_of`](crate::NodeIndex::parent_of) once the index
+    /// exists; a walk that calls this per node is quadratic.
     pub fn parent(self) -> Option<Self> {
         let props = self.parent_props?;
         self.header
@@ -121,7 +122,10 @@ impl<'b, 'a: 'b> FdtNode<'b, 'a> {
     /// Returns the first direct child, or `None` for a leaf.
     ///
     /// Uses property-slice identity, not names. This allocation-free lookup
-    /// scans the tree: O(number of nodes), intended for firmware discovery.
+    /// scans the tree: O(number of nodes). Depth-first walks that call it once
+    /// per node are therefore quadratic; prefer
+    /// [`NodeIndex::first_child_of`](crate::NodeIndex::first_child_of) once the
+    /// index exists.
     pub fn first_child(self) -> Option<Self> {
         let props = self.props;
         self.header.all_nodes().find(|node| {
@@ -132,8 +136,8 @@ impl<'b, 'a: 'b> FdtNode<'b, 'a> {
 
     /// Returns the next direct sibling, or `None` for the last child.
     ///
-    /// This allocation-free lookup scans the tree: O(number of nodes),
-    /// intended for firmware discovery.
+    /// This allocation-free lookup scans the tree: O(number of nodes); prefer
+    /// [`NodeIndex::next_sibling_of`](crate::NodeIndex::next_sibling_of).
     pub fn next_sibling(self) -> Option<Self> {
         let parent_props = self.parent_props.map(|props| props.as_ptr());
         let mut after_self = false;

@@ -5,12 +5,15 @@
 //! Allocation-backed node index.
 //!
 //! The core parser stays allocation-free and rescans the structure block for
-//! every offset or phandle lookup. Once the kernel heap exists, this index
-//! records the same nodes during one traversal and answers both lookups with
-//! a binary search. The stored slices still borrow the immutable blob, so the
+//! every offset, phandle, or parent/child/sibling lookup. Once the kernel heap
+//! exists, this index records the same nodes during one traversal and answers
+//! those lookups with a binary search or a direct link. Traversal links matter
+//! for cost, not just style: a depth-first walk through the rescanning parser
+//! is quadratic in the node count, which turned firmware discovery into
+//! seconds on a 1500-node device tree. The stored slices still borrow the immutable blob, so the
 //! index adds only the `Vec` metadata.
 
-use alloc::vec::Vec;
+use alloc::{vec, vec::Vec};
 
 #[cfg(feature = "fwnode")]
 use fwnode::{FwError, FwNodeId};
@@ -29,6 +32,8 @@ use crate::{FdtNode, LinuxFdt, node::NodeParts};
 pub struct NodeIndex<'a> {
     tree: LinuxFdt<'a>,
     nodes: Vec<NodeParts<'a>>,
+    /// Parent/child/sibling links, one entry per indexed node.
+    links: Vec<NodeLinks>,
     /// `(phandle, node index)`, sorted by phandle.
     phandles: Vec<(u32, usize)>,
     #[cfg(feature = "fwnode")]
@@ -51,6 +56,71 @@ struct PhandleReference<'a> {
     property: &'a str,
     cells: Cells<'a>,
     offset_cells: usize,
+}
+
+/// Sentinel for "no such node" inside the link table. The index uses `u32`
+/// slots rather than `Option<usize>` to keep 4x fewer bytes per node; a
+/// 1500-node tree would otherwise spend tens of kilobytes on link metadata.
+const NO_NODE: u32 = u32::MAX;
+
+/// Parent/child/sibling links for one indexed node.
+///
+/// The raw parser answers these by rescanning the whole structure block, which
+/// makes a depth-first walk quadratic in the node count. The index already
+/// visits every node once, so resolving the links here turns traversal into
+/// O(1) per step.
+#[derive(Clone, Copy)]
+struct NodeLinks {
+    parent: u32,
+    first_child: u32,
+    next_sibling: u32,
+}
+
+impl NodeLinks {
+    const NONE: Self = Self {
+        parent: NO_NODE,
+        first_child: NO_NODE,
+        next_sibling: NO_NODE,
+    };
+}
+
+/// Resolves every parent/child/sibling link in one pass over `nodes`.
+///
+/// Nodes are stored in pre-order, so a parent always precedes its children.
+/// Property slices identify a node uniquely inside the structure block, which
+/// is the same identity the raw parser uses; sorting them once makes parent
+/// resolution a binary search, and a single forward pass threads each child
+/// into its parent's child list.
+fn build_links(nodes: &[NodeParts<'_>]) -> Vec<NodeLinks> {
+    let mut links = vec![NodeLinks::NONE; nodes.len()];
+    let mut last_child = vec![NO_NODE; nodes.len()];
+    let mut by_props: Vec<(usize, u32)> = nodes
+        .iter()
+        .enumerate()
+        .map(|(index, node)| (node.props.as_ptr() as usize, index as u32))
+        .collect();
+    by_props.sort_unstable_by_key(|entry| entry.0);
+
+    for (index, node) in nodes.iter().enumerate() {
+        let Some(parent_props) = node.parent_props else {
+            continue;
+        };
+        let key = parent_props.as_ptr() as usize;
+        let Ok(position) = by_props.binary_search_by_key(&key, |entry| entry.0) else {
+            continue;
+        };
+        let index = index as u32;
+        let parent = by_props[position].1;
+        links[index as usize].parent = parent;
+        let previous = last_child[parent as usize];
+        if previous == NO_NODE {
+            links[parent as usize].first_child = index;
+        } else {
+            links[previous as usize].next_sibling = index;
+        }
+        last_child[parent as usize] = index;
+    }
+    links
 }
 
 /// Reverse index for one phandle property: target node + property -> referrers.
@@ -235,9 +305,11 @@ impl<'a> NodeIndex<'a> {
                 malformed_properties,
             }
         };
+        let links = build_links(&nodes);
         Self {
             tree,
             nodes,
+            links,
             phandles,
             #[cfg(feature = "fwnode")]
             phandle_index,
@@ -266,6 +338,30 @@ impl<'a> NodeIndex<'a> {
             .binary_search_by_key(&offset, |node| node.offset)
             .ok()?;
         Some(self.node(index))
+    }
+
+    /// Returns the parent of the node at `offset`.
+    pub fn parent_of(&self, offset: u32) -> Option<FdtNode<'_, 'a>> {
+        self.linked(offset, |links| links.parent)
+    }
+
+    /// Returns the first child of the node at `offset`.
+    pub fn first_child_of(&self, offset: u32) -> Option<FdtNode<'_, 'a>> {
+        self.linked(offset, |links| links.first_child)
+    }
+
+    /// Returns the next sibling of the node at `offset`.
+    pub fn next_sibling_of(&self, offset: u32) -> Option<FdtNode<'_, 'a>> {
+        self.linked(offset, |links| links.next_sibling)
+    }
+
+    fn linked(&self, offset: u32, pick: impl FnOnce(&NodeLinks) -> u32) -> Option<FdtNode<'_, 'a>> {
+        let index = self
+            .nodes
+            .binary_search_by_key(&offset, |node| node.offset)
+            .ok()?;
+        let next = pick(&self.links[index]);
+        (next != NO_NODE).then(|| self.node(next as usize))
     }
 
     /// Returns the node named by `phandle`, honoring the legacy

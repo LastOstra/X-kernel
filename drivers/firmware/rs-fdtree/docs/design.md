@@ -96,9 +96,16 @@ declaration in firmware order, matching the linear lookup. The index stores
 borrowed node pieces (`NodeParts`), so it owns only the `Vec` metadata and
 still keeps the traversal-time `interrupt-parent` cache. `FdtNode`'s indexed
 accessors (`interrupt_parent_with`, `reference_with`, `irq_spec_with`) use the
-index for phandle resolution. The device-tree fwnode backend builds the index
-lazily on first node access, because the backend and its root handle are
-published before allocator setup; its `root()` path stays allocation-free.
+index for phandle resolution. The same traversal also resolves parent, first
+child and next sibling links, so `parent_of`/`first_child_of`/
+`next_sibling_of` are O(1) lookups after one binary search. That matters for
+cost: the allocation-free parser rescans the structure block per relation, so
+a depth-first walk built on it is quadratic, and firmware discovery over a
+1500-node tree cost seconds before the links existed. The device-tree fwnode
+backend builds the index lazily on first node access, because the backend and
+its root handle are published before allocator setup; its `root()` path stays
+allocation-free, and its `parent`/`first_child`/`next_sibling` operations use
+the links rather than the rescanning parser.
 
 When the `fwnode` feature is enabled, the same single traversal also builds
 `PhandleIndex`: a reverse index from `(target node, property name)` to the
