@@ -65,6 +65,7 @@ const EC_WFI_WFE: u32 = 0x1;
 const EC_HVC64: u32 = 0x16;
 const EC_SMC64: u32 = 0x17;
 const EC_DATA_ABORT_LOWER: u32 = 0x24;
+const EC_SYS64: u32 = 0x18;
 
 const KVMTOOL_NS16550_BASE: u64 = 0x0100_0000;
 const KVMTOOL_NS16550_SIZE: u64 = 0x100;
@@ -364,6 +365,7 @@ pub(super) fn complete_run_exit(
         EC_WFI_WFE => complete_wfx_exit(file, vcpu, esr),
         EC_HVC64 | EC_SMC64 => complete_psci_exit(file, vcpu),
         EC_DATA_ABORT_LOWER => complete_mmio_exit(file, vcpu, esr),
+        EC_SYS64 => complete_sysreg_exit(file, vcpu, esr),
         ec => {
             let ipa = (vcpu.arch.hpfar << 8) | (vcpu.arch.far & 0xfff);
             log::warn!(
@@ -379,6 +381,77 @@ pub(super) fn complete_run_exit(
             Err(VfsError::Io)
         }
     }
+}
+
+/// Inject the SGIs requested by a trapped `ICC_SGI1R_EL1`/`ICC_ASGI1R_EL1`/
+/// `ICC_SGI0R_EL1` write.
+///
+/// The bring-up vGIC has no in-hardware SGI generation, so the guest's IPI
+/// writes trap to EL2. Decode the target affinity/target-list fields and mark
+/// the INTID pending on each matching vCPU; the next list-register drain
+/// delivers it.
+fn inject_sgi(file: &KvmVcpuFile, value: u64) {
+    let intid = ((value >> 24) & 0xf) as u32;
+    if intid > 15 {
+        return;
+    }
+    let Some(vgic) = file.vm_file.vgic.lock().clone() else {
+        return;
+    };
+    let nr_vcpus = file.vm_file.next_vcpu_id.load(Ordering::Acquire).max(1);
+    let irm = (value >> 40) & 1 != 0;
+    if irm {
+        for target in 0..nr_vcpus {
+            vgic.set_pending(target as u32, intid);
+        }
+        return;
+    }
+    let aff1 = (value >> 16) & 0xff;
+    let aff2 = (value >> 32) & 0xff;
+    let aff3 = (value >> 48) & 0xff;
+    if aff1 != 0 || aff2 != 0 || aff3 != 0 {
+        return;
+    }
+    let rs = ((value >> 44) & 0xf) as u32;
+    let target_list = value & 0xffff;
+    for bit in 0..16u32 {
+        if target_list & (1 << bit) == 0 {
+            continue;
+        }
+        let target = rs * 16 + bit;
+        if target < nr_vcpus as u32 {
+            vgic.set_pending(target, intid);
+        }
+    }
+}
+
+fn complete_sysreg_exit(
+    file: &KvmVcpuFile,
+    vcpu: &mut Vcpu<CurrentArch>,
+    esr: u64,
+) -> VfsResult<bool> {
+    let iss = (esr & 0x1ff_ffff) as u32;
+    let op0 = (iss >> 20) & 0x3;
+    let op2 = (iss >> 17) & 0x7;
+    let op1 = (iss >> 14) & 0x7;
+    let crn = (iss >> 10) & 0xf;
+    let rt = ((iss >> 5) & 0x1f) as usize;
+    let crm = (iss >> 1) & 0xf;
+    let is_read = iss & 1 != 0;
+    // ICC_SGI1R_EL1 (op2=5), ICC_ASGI1R_EL1 (6) and ICC_SGI0R_EL1 (7).
+    if !is_read && op0 == 3 && op1 == 0 && crn == 12 && crm == 11 && (5..=7).contains(&op2) {
+        let value = if rt < 31 { vcpu.arch.gprs[rt] } else { 0 };
+        inject_sgi(file, value);
+        vcpu.arch.elr += 4;
+        file.write_run_u32(KVM_RUN_EXIT_REASON_OFF, 0);
+        return Ok(false);
+    }
+    log::warn!(
+        "[kvm] unhandled guest sysreg exit op0={op0} op1={op1} crn={crn} crm={crm} op2={op2} \
+         rt={rt} read={is_read} esr={esr:#x} elr={:#x}",
+        vcpu.arch.elr,
+    );
+    Err(VfsError::Io)
 }
 
 fn complete_wfx_exit(
