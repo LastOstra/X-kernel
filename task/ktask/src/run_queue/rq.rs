@@ -553,6 +553,7 @@ impl<G: BaseGuard> CurrentRunQueueRef<'_, G> {
         // wake latch is consumed again below, so a wake that raced with this
         // publication self-unblocks instead of being lost.
         debug_assert!(state.is_blocked());
+        let state = curr.idle_wait_state(state);
         curr.set_state(state);
         // Pending-signal inspection serializes with the signal-state writer,
         // which releases that lock before signal_task(). Once sleep is visible,
@@ -994,6 +995,9 @@ impl RunQueue {
 
         let cpu_id = this_cpu_id();
 
+        #[cfg(feature = "hung-task")]
+        prev_task.hung_switch_count.fetch_add(1, Ordering::Release);
+
         // Fire the context switch tracepoint.
         #[cfg(feature = "sched_stat")]
         sched_stat_inc(&sched_stat_cpu(cpu_id).switch);
@@ -1300,6 +1304,43 @@ fn task_rq_lock<G: BaseGuard>(task: &KtaskRef) -> TaskRqLock<'_, G> {
         drop(sched);
         G::release(state);
     }
+}
+
+/// Copy frames only while scheduler ownership excludes every wake enqueue.
+#[cfg(feature = "hung-task")]
+pub(crate) fn blocked_task_stack(task: &KtaskRef, switches: u64) -> Option<backtrace::Backtrace> {
+    let _irq = kspin::NoPreemptIrqSave::new();
+    #[cfg(feature = "smp")]
+    let rq = super::RUN_QUEUES.get(task.cpu_id().as_usize());
+    #[cfg(not(feature = "smp"))]
+    let rq = super::current_run_queue_ref();
+    let _scheduler = rq.scheduler.try_lock()?;
+    let _entity = task.try_lock_sched_entity()?;
+    if task.cpu_id() != rq.cpu_id
+        || task.state() != TaskState::Blocked
+        || task.hung_switch_count.load(Ordering::Acquire) != switches
+    {
+        return None;
+    }
+    #[cfg(feature = "smp")]
+    if task.on_cpu() {
+        return None;
+    }
+    let stack = task.kernel_stack_range()?;
+    let ctx = task.ctx();
+    #[cfg(target_arch = "aarch64")]
+    let (fp, ip) = (ctx.r29 as usize, ctx.lr as usize);
+    #[cfg(target_arch = "x86_64")]
+    let (fp, ip) = ctx.backtrace_frame()?;
+    #[cfg(any(target_arch = "riscv32", target_arch = "riscv64"))]
+    let (fp, ip) = (ctx.s0, ctx.ra);
+    #[cfg(target_arch = "loongarch64")]
+    // context_switch saves s0..s8 followed by fp in the ten-register array.
+    let (fp, ip) = (ctx.s[9], ctx.ra);
+    // SAFETY: the strong task ref owns this kernel stack. The Blocked task
+    // has finished switching out. A wake racing the state check must acquire
+    // its entity lock to enqueue it before it can execute on any CPU.
+    Some(unsafe { backtrace::Backtrace::capture_saved_stack(fp, ip, stack) })
 }
 
 struct TaskRqLock<'a, G: BaseGuard> {

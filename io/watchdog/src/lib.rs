@@ -25,6 +25,8 @@ pub trait WorkqueueStallInspectorIf {
     );
 }
 
+#[cfg(feature = "hung-task")]
+pub mod hung_task;
 pub mod init;
 pub mod lockup_detection;
 pub mod rendezvous;

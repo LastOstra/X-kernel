@@ -295,7 +295,7 @@ fn cpu_stopper_thread() {
         run_taken_stop_work(head);
         karch::enable_local_irq();
         let stopper = current_stopper();
-        stopper.park.wait_until(|| stopper.has_pending());
+        crate::with_expected_wait(|| stopper.park.wait_until(|| stopper.has_pending()));
     }
 }
 

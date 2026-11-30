@@ -118,6 +118,11 @@ set_max_depth(20);
 ⚠️ **Important**: Always call `init()` before capturing backtraces!
 
 - Ensure IP and FP ranges cover valid memory
+- For an off-CPU task, `Backtrace::capture_saved_stack` takes the saved FP and
+  IP and the exact kernel stack allocation range. The caller must keep the
+  stack alive and prevent the task from running throughout capture. Each
+  complete frame record is checked against this range before it is read.
+  Symbolication and printing can run after the scheduler releases the task.
 - `Backtrace::capture`/`capture_trap` unwind into a fixed 64-frame buffer without heap allocation (only `unwind_stack` returns a `Vec`)
 - Raw unwinding is designed for panic/NMI/lockup paths: no DWARF parsing,
   no demangling, no heap allocation (fixed frame buffer)

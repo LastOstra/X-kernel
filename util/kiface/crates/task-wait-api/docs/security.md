@@ -19,3 +19,7 @@ PreparedParking has a distinct contract: a cloned waker can outlive the scope
 and parking may return spuriously. It is a hint channel, not completion. Its
 provider retains the original allocation and task binding through the body;
 preparation may use fatal allocation, while park/waker cloning do not allocate.
+
+`park_idle` is reserved for a service waiting for new demand. Use `park`
+for an outstanding operation whose completion should remain observable to a
+hung-task scanner. The idle hint changes diagnostics only.

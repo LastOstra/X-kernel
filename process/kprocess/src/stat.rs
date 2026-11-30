@@ -225,6 +225,8 @@ impl TaskStat {
             | TaskState::BlockedInterruptible
             | TaskState::BlockedKillable
             | TaskState::Frozen => 'S',
+            // Linux reports TASK_IDLE as `I`: parked until new work, not D-state I/O.
+            TaskState::BlockedIdle => 'I',
             TaskState::Exited => 'Z',
         };
         let ppid = proc.parent().map_or(0, |p| p.pid());

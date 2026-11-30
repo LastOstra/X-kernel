@@ -26,6 +26,24 @@ system-workqueue check is no longer registered. Soft/hard lockup checks are unch
 Dependencies: `khal` (NMI, per-CPU state, and time), `ktask` (tasks, timer callbacks,
 and snapshots), and `ktime_types`.
 
+### Hung-task scanning
+
+With `KFEAT_HUNG_TASK`, primary initialization starts one migratable
+`khungtaskd`. The thread waits on a generation-checked wait queue until the next
+scan or a timing sysctl write. It scans each present CPU's registry shard
+and yields between shards. The first observation of each switch count sets
+a baseline. A continuing stall can be reported on subsequent scans. One
+clear pass restores the warning budget. The per-pass panic threshold and
+cumulative detection counter are independent of that budget. Stack capture
+and formatting occur only when a detailed report is requested.
+`RwLock` and `Semaphore` publish the same waiting and held-lock addresses as
+`Mutex`, so a report can name the lock and one task still holding it.
+System suspend pauses scanning from task freeze until that freeze is thawed.
+`hung_task_all_cpu_backtrace` and the `0x40` bit of `hung_task_sys_info` request
+the existing all-CPU snapshot. Memory, timer and ftrace sys_info bits are rejected.
+When CPU hardlockup detection is enabled, `KFEAT_WATCHDOG_NMI_MUTEX`
+separately controls registration of the fatal NMI lock-wait check.
+
 ## Background
 
 The system may become unresponsive when interrupts remain masked or tasks are not
@@ -104,7 +122,7 @@ must use it carefully.
 
 ### Hard-Lockup Check on Each NMI
 
-1. `check_watchdog_tasks()` scans the local CPU's queue (`HardLockupDetection` and
+1. `check_watchdog_tasks()` scans the local CPU's queue (`HardLockupDetection` and, when enabled,
    `MutexDeadlock`) and returns the task name when a check fails.
 2. On failure, if `ktask::snapshot::nmi_begin()` succeeds, call `rv::try_trigger()`.
    The CPU that wins the atomic compare-and-swap from Idle to Triggered becomes

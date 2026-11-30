@@ -79,6 +79,12 @@ pub trait PreparedParking {
     /// Requires sleepable context and no reader/service lock. Must not consume
     /// pending signals; the caller rechecks its completion predicate on return.
     fn park(&mut self);
+
+    /// Parks an idle service awaiting new requests, with the same wake contract.
+    /// Hosts can exclude this intentional wait from hung-task diagnostics.
+    fn park_idle(&mut self) {
+        self.park();
+    }
 }
 
 /// Preparation and task-bound parking using retained wake hints.

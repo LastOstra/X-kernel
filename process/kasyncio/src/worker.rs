@@ -175,7 +175,7 @@ fn worker_loop(ctx: Arc<AsyncContext>) {
                 if should_retire(&ctx) {
                     break;
                 }
-                match park_until_work(&ctx) {
+                match ktask::with_expected_wait(|| park_until_work(&ctx)) {
                     ParkOutcome::Work | ParkOutcome::ParkBound => park_failures = 0,
                     ParkOutcome::Interrupted => {
                         // A signal interrupted the idle wait. Signals without

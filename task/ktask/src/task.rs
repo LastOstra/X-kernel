@@ -92,6 +92,12 @@ pub enum TaskState {
     Ready                = 2,
     /// Task waits for an event-source wake, with no direct signal wake.
     Blocked              = 3,
+    /// Task is parked until new work arrives, with no outstanding completion.
+    ///
+    /// Signals do not wake it. A park inside [`crate::with_expected_wait`] that
+    /// is also waiting on a lock stays [`Self::Blocked`], so a stuck lock is
+    /// still visible to hung-task scanning.
+    BlockedIdle          = 8,
     /// Task is exited and waiting for being dropped.
     Exited               = 4,
     /// Task waits for an event or an unblocked signal.
@@ -107,7 +113,11 @@ impl TaskState {
     pub const fn is_blocked(self) -> bool {
         matches!(
             self,
-            Self::Blocked | Self::BlockedInterruptible | Self::BlockedKillable | Self::Frozen
+            Self::Blocked
+                | Self::BlockedIdle
+                | Self::BlockedInterruptible
+                | Self::BlockedKillable
+                | Self::Frozen
         )
     }
 }
@@ -434,6 +444,8 @@ pub struct TaskInner {
 
     entry: Cell<Option<TaskEntry>>,
     state: AtomicU8,
+    /// Nesting of [`crate::with_expected_wait`]. Only the owning task mutates it.
+    expected_wait_depth: AtomicUsize,
     // Shared by task-context request publication and the IRQ-off switch tail.
     pub(crate) freeze_request: kspin::SpinNoIrq<Option<Arc<crate::freezer::Request>>>,
     // Only explicit freezer-aware parking opts into request-driven task wakeup.
@@ -507,6 +519,10 @@ pub struct TaskInner {
     /// Per-task watchdog recording (lock-free/NMI-safe).
     #[cfg(feature = "snapshot")]
     record_lock: PerTaskRecording,
+    #[cfg(feature = "hung-task")]
+    pub(crate) hung_switch_count: AtomicU64,
+    #[cfg(feature = "hung-task")]
+    pub(crate) hung_wait: SpinNoIrq<crate::hung_task::WaitRecord>,
     #[cfg(feature = "snapshot")]
     pub(crate) diagnostic_registration: crate::task_registry::Registration,
 }
@@ -518,6 +534,7 @@ impl From<u8> for TaskState {
             1 => Self::Running,
             2 => Self::Ready,
             3 => Self::Blocked,
+            8 => Self::BlockedIdle,
             4 => Self::Exited,
             5 => Self::BlockedInterruptible,
             6 => Self::BlockedKillable,
@@ -914,6 +931,7 @@ impl TaskInner {
             let reason = match state {
                 TaskState::Running | TaskState::Ready => ScheduleOutReason::Runnable,
                 TaskState::Blocked
+                | TaskState::BlockedIdle
                 | TaskState::BlockedInterruptible
                 | TaskState::BlockedKillable
                 | TaskState::Frozen => ScheduleOutReason::Blocked,
@@ -936,6 +954,13 @@ impl TaskInner {
     #[inline]
     pub fn ctx(&self) -> &TaskContext {
         self.ctx.get()
+    }
+
+    #[cfg(feature = "hung-task")]
+    pub(crate) fn kernel_stack_range(&self) -> Option<core::ops::Range<usize>> {
+        self.kstack
+            .as_ref()
+            .map(|s| s.ptr.addr().get()..s.top().as_usize())
     }
 
     /// Returns the top address of the kernel stack.
@@ -1206,6 +1231,7 @@ impl TaskInner {
             start_time_ns: khal::time::monotonic_time_nanos(),
             entry: Cell::new(None),
             state: AtomicU8::new(TaskState::Ready as u8),
+            expected_wait_depth: AtomicUsize::new(0),
             freeze_request: kspin::SpinNoIrq::new(None),
             is_freezer_wait: AtomicBool::new(false),
             is_exit_complete: AtomicBool::new(false),
@@ -1241,6 +1267,10 @@ impl TaskInner {
             ctx: TaskContextCell::new(),
             #[cfg(feature = "snapshot")]
             record_lock: PerTaskRecording::new(),
+            #[cfg(feature = "hung-task")]
+            hung_switch_count: AtomicU64::new(0),
+            #[cfg(feature = "hung-task")]
+            hung_wait: SpinNoIrq::new(crate::hung_task::WaitRecord::default()),
             #[cfg(feature = "snapshot")]
             diagnostic_registration: crate::task_registry::Registration::new(),
         }
@@ -1336,6 +1366,29 @@ impl TaskInner {
     #[inline]
     pub(crate) fn set_state(&self, state: TaskState) {
         self.state.store(state as u8, Ordering::Release)
+    }
+
+    pub(crate) fn enter_expected_wait(&self) {
+        self.expected_wait_depth.fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub(crate) fn leave_expected_wait(&self) {
+        let previous = self.expected_wait_depth.fetch_sub(1, Ordering::Relaxed);
+        debug_assert!(previous > 0);
+    }
+
+    /// Publishes [`TaskState::BlockedIdle`] for an expected park that is not
+    /// waiting on a lock. Other requested states pass through unchanged.
+    pub(crate) fn idle_wait_state(&self, requested: TaskState) -> TaskState {
+        if requested != TaskState::Blocked || self.expected_wait_depth.load(Ordering::Relaxed) == 0
+        {
+            return requested;
+        }
+        #[cfg(feature = "snapshot")]
+        if self.waiting_lock() != 0 {
+            return requested;
+        }
+        TaskState::BlockedIdle
     }
 
     /// Transition the task state from `current_state` to `new_state`,
@@ -1539,6 +1592,11 @@ impl TaskInner {
     #[inline]
     pub(crate) fn lock_sched_entity(&self) -> kspin::SpinRawGuard<'_, ()> {
         self.sched_entity_lock.lock()
+    }
+
+    #[cfg(feature = "hung-task")]
+    pub(crate) fn try_lock_sched_entity(&self) -> Option<kspin::SpinRawGuard<'_, ()>> {
+        self.sched_entity_lock.try_lock()
     }
 
     /// Remember the CPU a deferred wake should enqueue onto.

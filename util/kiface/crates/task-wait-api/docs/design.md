@@ -42,3 +42,8 @@ and RCU admission policy stay with their respective consumers.
 TaskParkingIf lends PreparedParking directly from ktask's PreparedTaskWait.
 Its waker may outlive the borrow; early wake hints survive until park. Parking
 may return spuriously and never substitutes for completion acquisition.
+
+`PreparedParking::park_idle` identifies a service waiting for new demand.
+It preserves the wake latch and spurious-return semantics of `park`.
+Hosts can omit the idle interval from hung-task diagnostics while keeping
+ordinary completion and startup waits observable.

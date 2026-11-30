@@ -5,7 +5,7 @@
 This crate is a trusted kernel component.
 Its inputs are hardware events (timer interrupts and NMI/PMU overflows) and internal
 kernel state (task scheduling and mutexes).
-It accepts no user input.
+The hung-task sysctls accept numeric input from a privileged writer.
 
 The optional `WorkqueueStallInspectorIf` contract adds a trusted kernel provider taking
 CPU identity, a monotonic sample and a threshold. It accepts no raw pointers or
@@ -17,6 +17,14 @@ provider is invoked by the per-CPU watchdog task, never by IRQ/NMI checks.
 Before workqueue publication it may skip inspection. Queue stalls do not enter
 the fatal rendezvous; the legacy system-workqueue fatal check is removed.
 Enabling the feature requires exactly one `kiface` implementation at link time.
+
+The hung-task scanner requires a schedulable CPU and an available diagnostic
+registry slot for the task. The procfs nodes check global effective root on open for write and on
+each write. The default action logs. A positive panic threshold lets the
+administrator request a fatal stop independently of the NMI policy. The
+kernel log can contain raw return addresses, opaque lock addresses and a
+possible holder from bounded diagnostic snapshots. A reported waiter may
+wake before stack capture or printing.
 
 ## External Boundaries and Attack Surface
 

@@ -380,3 +380,8 @@ to the global stack.
 `/proc/net/ip_tables_names` lists the built-in IPv4 tables exposed by knet,
 with mode 0440 and no write operation. Table enumeration is global, like the
 current legacy table adapter; independent namespace rule stores are unsupported.
+
+Hung-task sysctls use a fixed 0644 mode. Opening for write and each write
+require global effective root, including writes through inherited descriptors.
+Malformed and out-of-range values leave the policy intact. A positive panic
+threshold gives the writer control over a fatal diagnostic action.

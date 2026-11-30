@@ -16,6 +16,7 @@ ignored = ["log", "iov_iter"]
 [features]
 default = []
 net = ["dep:knet"]
+hung-task = ["dep:watchdog", "watchdog/hung-task"]
 sysrq = ["ktask/snapshot"]
 tee = ["kprocess/tee", "dep:tee_task_iface"]
 lock_stat = ["dep:klockstat", "klockstat/stats"]
@@ -24,6 +25,7 @@ smp = []
 vmm = ["dep:kvmm"]
 
 [dependencies]
+watchdog = { workspace = true, optional = true }
 kalloc-types.workspace = true
 kfd_objects.workspace = true
 iov_iter.workspace = true

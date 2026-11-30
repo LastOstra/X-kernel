@@ -7,6 +7,8 @@
 use core::sync::atomic::{AtomicU32, Ordering};
 
 use event_listener::{Event, listener};
+#[cfg(feature = "watchdog")]
+use kiface_task_api::TaskLockDiagnosticsIf;
 use ktask::{LockOwner, LockOwnerState, future::block_on};
 
 use crate::util::{Spin, SpinConfig};
@@ -111,6 +113,7 @@ unsafe impl lock_api::RawRwLock for RawRwLock {
                 if self.spin_to_acquire(&mut unowned, || self.try_acquire_read()) {
                     #[cfg(feature = "stats")]
                     self.record_read_acquisitions();
+                    note_acquired(self);
                     return;
                 }
                 listener!(self.reader_event => listener);
@@ -120,6 +123,7 @@ unsafe impl lock_api::RawRwLock for RawRwLock {
                         self.record_read_contentions();
                         did_block = true;
                     }
+                    note_waiting(self);
                     block_on(listener);
                 }
                 continue;
@@ -140,6 +144,7 @@ unsafe impl lock_api::RawRwLock for RawRwLock {
                 Ok(_) => {
                     #[cfg(feature = "stats")]
                     self.record_read_acquisitions();
+                    note_acquired(self);
                     return;
                 }
                 Err(_) => continue,
@@ -164,6 +169,7 @@ unsafe impl lock_api::RawRwLock for RawRwLock {
         if acquired {
             #[cfg(feature = "stats")]
             self.record_read_acquisitions();
+            note_acquired(self);
         }
         acquired
     }
@@ -173,6 +179,7 @@ unsafe impl lock_api::RawRwLock for RawRwLock {
         // SAFETY: `lock_api` only calls `unlock_shared` for a previously
         // acquired shared lock, so decrementing the reader count and waking a
         // writer when the last reader leaves preserves the raw rwlock protocol.
+        note_released(self);
         let state = self.state.fetch_sub(1, Ordering::Release);
 
         // Wake up a waiting writer if this was the last reader
@@ -194,6 +201,7 @@ unsafe impl lock_api::RawRwLock for RawRwLock {
                 self.owner.set_current();
                 #[cfg(feature = "stats")]
                 self.record_write_acquisitions();
+                note_acquired(self);
                 return;
             }
             listener!(self.writer_event => listener);
@@ -203,6 +211,7 @@ unsafe impl lock_api::RawRwLock for RawRwLock {
                     self.record_write_contentions();
                     did_block = true;
                 }
+                note_waiting(self);
                 block_on(listener);
             }
         }
@@ -218,6 +227,7 @@ unsafe impl lock_api::RawRwLock for RawRwLock {
             self.owner.set_current();
             #[cfg(feature = "stats")]
             self.record_write_acquisitions();
+            note_acquired(self);
         }
         acquired
     }
@@ -227,6 +237,7 @@ unsafe impl lock_api::RawRwLock for RawRwLock {
         // SAFETY: `lock_api` only calls `unlock_exclusive` for the current
         // exclusive owner, so clearing the owner record, the write-lock bit,
         // and waking waiters preserves the raw rwlock state machine.
+        note_released(self);
         self.owner.clear();
         self.state.store(0, Ordering::Release);
 
@@ -416,6 +427,27 @@ impl<T> RwLock<T> {
     pub const fn const_new(raw: RawRwLock, val: T) -> Self {
         Self(lock_api::RwLock::const_new(raw, val))
     }
+}
+
+fn note_waiting(lock: &RawRwLock) {
+    #[cfg(feature = "watchdog")]
+    TaskLockDiagnosticsIf::lock_waiting(lock as *const RawRwLock as usize);
+    #[cfg(not(feature = "watchdog"))]
+    let _ = lock;
+}
+
+fn note_acquired(lock: &RawRwLock) {
+    #[cfg(feature = "watchdog")]
+    TaskLockDiagnosticsIf::lock_acquired(lock as *const RawRwLock as usize);
+    #[cfg(not(feature = "watchdog"))]
+    let _ = lock;
+}
+
+fn note_released(lock: &RawRwLock) {
+    #[cfg(feature = "watchdog")]
+    TaskLockDiagnosticsIf::lock_released(lock as *const RawRwLock as usize);
+    #[cfg(not(feature = "watchdog"))]
+    let _ = lock;
 }
 
 /// A read guard for a [`RwLock`].

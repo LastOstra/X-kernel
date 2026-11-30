@@ -153,7 +153,7 @@ fn cooperative_manager_freezes_idle_and_defers_stop_until_thaw() {
         )
         .unwrap(),
     );
-    while runtime.task.state() != ktask::TaskState::Blocked {
+    while runtime.task.state() != ktask::TaskState::BlockedIdle {
         ktask::yield_now();
     }
     let frozen = ktask::freezer::freeze_tasks(

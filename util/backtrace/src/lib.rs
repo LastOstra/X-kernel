@@ -247,9 +247,42 @@ impl Backtrace {
         }
     }
 
-    /// Visit each stack frame in the captured backtrace.
+    /// Copies a bounded frame chain from an inactive kernel task without logging.
     ///
-    /// Returns `None` if backtrace is not captured or DWARF is not available.
+    /// # Safety
+    /// The caller must own or pin the stack and exclude execution on it until
+    /// this returns. The saved registers must belong to that context and
+    /// `stack` must be its live kernel stack allocation.
+    pub unsafe fn capture_saved_stack(mut fp: usize, ip: usize, stack: Range<usize>) -> Self {
+        use arch::{ArchBacktrace, CurrentArch};
+        let mut frames = [Frame::new(0, 0); MAX_FRAMES];
+        frames[0] = Frame::new(fp, ip.wrapping_add(1));
+        let mut count = 1;
+        let size = core::mem::size_of::<Frame>();
+        for slot in frames
+            .iter_mut()
+            .skip(1)
+            .take(max_depth().saturating_sub(1))
+        {
+            let Some(start) = fp.checked_sub(CurrentArch::FRAME_OFFSET * size) else {
+                break;
+            };
+            if start < stack.start || stack.end.saturating_sub(start) < size {
+                break;
+            }
+            let Ok(frame) = Frame::read(fp) else { break };
+            *slot = frame;
+            count += 1;
+            if frame.fp <= fp {
+                break;
+            }
+            fp = frame.fp;
+        }
+        Self {
+            inner: Inner::Captured(frames, count),
+        }
+    }
+
     /// Visit each stack frame in the captured backtrace.
     ///
     /// Returns `None` if backtrace is not captured or DWARF is not available.

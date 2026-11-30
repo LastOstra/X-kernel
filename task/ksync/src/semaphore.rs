@@ -7,6 +7,8 @@
 use core::sync::atomic::{AtomicUsize, Ordering};
 
 use event_listener::{Event, listener};
+#[cfg(feature = "watchdog")]
+use kiface_task_api::TaskLockDiagnosticsIf;
 use ktask::future::block_on;
 
 /// A counting semaphore.
@@ -35,6 +37,7 @@ impl Semaphore {
             if count == 0 {
                 listener!(self.event => listener);
                 if self.count.load(Ordering::Acquire) == 0 {
+                    note_waiting(self);
                     block_on(listener);
                 }
                 continue;
@@ -46,7 +49,10 @@ impl Semaphore {
                 Ordering::Acquire,
                 Ordering::Relaxed,
             ) {
-                Ok(_) => return,
+                Ok(_) => {
+                    note_acquired(self);
+                    return;
+                }
                 Err(_) => continue,
             }
         }
@@ -72,7 +78,10 @@ impl Semaphore {
                 Ordering::Acquire,
                 Ordering::Relaxed,
             ) {
-                Ok(_) => return true,
+                Ok(_) => {
+                    note_acquired(self);
+                    return true;
+                }
                 Err(_) => continue,
             }
         }
@@ -86,6 +95,7 @@ impl Semaphore {
     /// Note: This method allows releasing more permits than the semaphore was
     /// initialized with. Callers are responsible for ensuring balanced acquire/release.
     pub fn release(&self) {
+        note_released(self);
         self.count.fetch_add(1, Ordering::Release);
         // Each release makes one additional permit available, so wake one
         // previously unnotified waiter even if another notification is pending.
@@ -111,6 +121,27 @@ impl Semaphore {
 /// The permit is automatically released when the guard is dropped.
 pub struct SemaphoreGuard<'a> {
     sem: &'a Semaphore,
+}
+
+fn note_waiting(lock: &Semaphore) {
+    #[cfg(feature = "watchdog")]
+    TaskLockDiagnosticsIf::lock_waiting(lock as *const Semaphore as usize);
+    #[cfg(not(feature = "watchdog"))]
+    let _ = lock;
+}
+
+fn note_acquired(lock: &Semaphore) {
+    #[cfg(feature = "watchdog")]
+    TaskLockDiagnosticsIf::lock_acquired(lock as *const Semaphore as usize);
+    #[cfg(not(feature = "watchdog"))]
+    let _ = lock;
+}
+
+fn note_released(lock: &Semaphore) {
+    #[cfg(feature = "watchdog")]
+    TaskLockDiagnosticsIf::lock_released(lock as *const Semaphore as usize);
+    #[cfg(not(feature = "watchdog"))]
+    let _ = lock;
 }
 
 impl Drop for SemaphoreGuard<'_> {

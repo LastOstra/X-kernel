@@ -56,7 +56,7 @@ fn shutdown_wakes_an_idle_parked_worker() {
     let ctx = AsyncContext::new().expect("context creation");
     let worker = spawn_direct(&ctx);
     wait_until(|| ctx.has_completions());
-    wait_until(|| worker.state() == TaskState::Blocked);
+    wait_until(|| worker.state() == TaskState::BlockedIdle);
 
     ctx.shutdown();
     wait_until(|| ctx.total_workers() == 0);
@@ -70,10 +70,10 @@ fn interrupt_alone_does_not_retire_an_idle_worker() {
     let ctx = AsyncContext::new().expect("context creation");
     let worker = spawn_direct(&ctx);
     wait_until(|| ctx.has_completions());
-    wait_until(|| worker.state() == TaskState::Blocked);
+    wait_until(|| worker.state() == TaskState::BlockedIdle);
 
     worker.interrupt();
-    wait_until(|| worker.state() == TaskState::Blocked);
+    wait_until(|| worker.state() == TaskState::BlockedIdle);
     assert_eq!(ctx.total_workers(), 1);
 
     ctx.shutdown();
@@ -89,7 +89,7 @@ fn worker_executes_a_second_op_after_reparking() {
     let ctx = AsyncContext::new().expect("context creation");
     let worker = spawn_direct(&ctx);
     wait_until(|| ctx.has_completions());
-    wait_until(|| worker.state() == TaskState::Blocked);
+    wait_until(|| worker.state() == TaskState::BlockedIdle);
     assert_eq!(ctx.total_workers(), 1);
 
     ctx.push_ready(PreparedOp { user_data: 2 })
@@ -99,7 +99,7 @@ fn worker_executes_a_second_op_after_reparking() {
             .into_iter()
             .any(|completion| completion.user_data == 2)
     });
-    wait_until(|| worker.state() == TaskState::Blocked);
+    wait_until(|| worker.state() == TaskState::BlockedIdle);
     wait_until(|| ctx.idle_workers() == 1);
 }
 

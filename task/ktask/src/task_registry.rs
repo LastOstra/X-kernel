@@ -42,11 +42,13 @@ impl TaskRegistry {
     }
 
     #[cfg(any(target_arch = "aarch64", target_arch = "x86_64", feature = "watchdog"))]
-    fn for_each(&self, cpu_id: LogicalCpuId, mut visit: impl FnMut(KtaskRef)) {
+    fn for_each_while(&self, cpu_id: LogicalCpuId, mut visit: impl FnMut(KtaskRef) -> bool) {
         for slot in &self.slots[cpu_id.as_usize()] {
             let task = slot.read().and_then(|weak| weak.upgrade());
-            if let Some(task) = task {
-                visit(task);
+            if let Some(task) = task
+                && !visit(task)
+            {
+                break;
             }
         }
     }
@@ -129,8 +131,16 @@ pub(crate) fn record_tracked_task(task: &KtaskRef) {
 /// Readers that acquired an owner before retirement may finish afterwards.
 /// Publishing/retiring slots are skipped, never waited upon from NMI.
 #[cfg(any(target_arch = "aarch64", target_arch = "x86_64", feature = "watchdog"))]
-pub(crate) fn for_each_tracked_task(cpu_id: LogicalCpuId, visit: impl FnMut(KtaskRef)) {
-    TASK_REGISTRY.for_each(cpu_id, visit);
+pub(crate) fn for_each_tracked_task(cpu_id: LogicalCpuId, mut visit: impl FnMut(KtaskRef)) {
+    TASK_REGISTRY.for_each_while(cpu_id, |task| {
+        visit(task);
+        true
+    });
+}
+
+#[cfg(feature = "hung-task")]
+pub(crate) fn visit_while(cpu: LogicalCpuId, visit: impl FnMut(KtaskRef) -> bool) {
+    TASK_REGISTRY.for_each_while(cpu, visit);
 }
 
 unittest::path_mod_test!(tests, "../ut-tests/task_registry.rs");

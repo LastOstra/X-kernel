@@ -15,7 +15,7 @@ use kvfs::{
     VfsInodeInit, VfsResult,
 };
 
-/// One `/proc/sys/fs/inotify/` control.
+/// A root-owned numeric sysctl with mode 0644.
 ///
 /// Linux checks `proc_sys_permission` on open and `sysctl_perm` on every write
 /// against the caller's *effective* uid, not the filesystem uid used by generic
@@ -25,11 +25,11 @@ use kvfs::{
 /// closure repeats it because the descriptor may be inherited. Like Linux's
 /// `proc_sys_setattr`, it rejects mode and owner changes so the fixed table
 /// mode reported by `getattr` is also the mode access checks enforce.
-struct InotifySysctlFile {
+struct RootSysctlFile {
     file: Arc<SimpleFile>,
 }
 
-impl InodeOperations for InotifySysctlFile {
+impl InodeOperations for RootSysctlFile {
     fn getattr(
         &self,
         idmap: &MountIdmap,
@@ -77,6 +77,21 @@ impl InodeOperations for InotifySysctlFile {
         Ok(())
     }
 }
+
+fn root_sysctl_inode(file: Arc<SimpleFile>) -> Arc<VfsInode> {
+    let node = Arc::new(RootSysctlFile { file });
+    let init: VfsInodeInit = node.file.inode_init();
+    VfsInode::new_file_with_operations(
+        node.clone(),
+        node.clone(),
+        node.file.clone(),
+        NodeFlags::NON_CACHEABLE,
+        init,
+    )
+}
+
+#[cfg(feature = "hung-task")]
+mod hung_task;
 
 /// One `/proc/sys/kernel` UTS name node.
 enum UtsNameField {
@@ -260,6 +275,8 @@ pub(crate) fn add_root_entries(root: &mut DirMapping, fs: Arc<SimpleFs>) {
 pub(crate) fn add_sys_entries(sys: &mut DirMapping, fs: Arc<SimpleFs>) {
     sys.add("kernel", {
         let mut kernel = DirMapping::new();
+        #[cfg(feature = "hung-task")]
+        hung_task::add_controls(&mut kernel, &fs);
         kernel.add(
             "pid_max",
             SimpleFile::new_regular(fs.clone(), || Ok("32768\n")),
@@ -448,16 +465,7 @@ pub(crate) fn add_sys_entries(sys: &mut DirMapping, fs: Arc<SimpleFs>) {
                         }
                     }),
                 );
-                let node = Arc::new(InotifySysctlFile { file });
-                let init: VfsInodeInit = node.file.inode_init();
-                let inode = VfsInode::new_file_with_operations(
-                    node.clone(),
-                    node.clone(),
-                    node.file.clone(),
-                    NodeFlags::NON_CACHEABLE,
-                    init,
-                );
-                inotify.add(name, inode);
+                inotify.add(name, root_sysctl_inode(file));
             }
             SimpleDir::new_maker(fs.clone(), Arc::new(inotify))
         });

@@ -463,7 +463,7 @@ fn cooperative_idle_worker_freezes_without_work_and_defers_new_demand_until_thaw
     let source = service.dispatch.create_source(probe.clone());
     let running = service.clone();
     let task = start(&service, move || running.run_worker(worker));
-    until(|| task.state() == ktask::TaskState::Blocked);
+    until(|| task.state() == ktask::TaskState::BlockedIdle);
     let cancellation = ktask::freezer::FreezeCancellation::new();
     let frozen = ktask::freezer::freeze_tasks(
         core::slice::from_ref(&task),
@@ -509,7 +509,8 @@ fn cooperative_worker_confirms_only_after_claimed_callback_finishes() {
     probe.hold_first.store(false, Ordering::Release);
     gate.notify_all(false);
     until(|| {
-        probe.completed.load(Ordering::Acquire) == 1 && task.state() == ktask::TaskState::Blocked
+        probe.completed.load(Ordering::Acquire) == 1
+            && task.state() == ktask::TaskState::BlockedIdle
     });
     for _ in 0..2 {
         let frozen = ktask::freezer::freeze_tasks(
@@ -529,7 +530,7 @@ fn default_idle_worker_does_not_implicitly_acknowledge_freezing() {
     let (service, worker) = prepare();
     let running = service.clone();
     let task = start(&service, move || running.run_worker(worker));
-    until(|| task.state() == ktask::TaskState::Blocked);
+    until(|| task.state() == ktask::TaskState::BlockedIdle);
     assert!(matches!(
         ktask::freezer::freeze_tasks(
             core::slice::from_ref(&task),
@@ -560,7 +561,7 @@ fn smp_cooperative_workers_hold_work_on_distinct_cpus_and_resume_each_round() {
         let task = start(&service, move || running.run_worker(worker));
         until(|| {
             probe.completed.load(Ordering::Acquire) == 1
-                && task.state() == ktask::TaskState::Blocked
+                && task.state() == ktask::TaskState::BlockedIdle
         });
         assert_eq!(probe.last_cpu.load(Ordering::Acquire), cpu.as_usize());
         fixtures.push((service, worker, task, probe, source));
@@ -587,7 +588,7 @@ fn smp_cooperative_workers_hold_work_on_distinct_cpus_and_resume_each_round() {
         for (service, _, task, probe, _) in &fixtures {
             until(|| {
                 probe.completed.load(Ordering::Acquire) == round + 1
-                    && task.state() == ktask::TaskState::Blocked
+                    && task.state() == ktask::TaskState::BlockedIdle
             });
             assert_eq!(
                 probe.last_cpu.load(Ordering::Acquire),

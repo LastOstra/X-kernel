@@ -16,6 +16,31 @@ NMI or timer IRQ context, does not panic or recover queues, and does not require
 workqueue callbacks to run in order to inspect their progress. The old fatal
 system-workqueue check is no longer registered.
 
+Enable `KFEAT_HUNG_TASK=y` with task snapshots for `khungtaskd`. It can run
+independently of the CPU lockup detectors. The default timeout is 120 seconds.
+The first scan of a blocked task establishes its switch-count
+baseline. A later scan can report the task if the count is unchanged for the
+timeout. Reports include a saved kernel call trace when available, the
+recorded lock address and a possible holder when diagnostics identify one.
+
+The root-writable controls under `/proc/sys/kernel/` take effect at runtime.
+
+| Control | Default | Effect |
+| --- | ---: | --- |
+| `hung_task_timeout_secs` | 120 | Zero disables scanning. |
+| `hung_task_check_interval_secs` | 0 | Zero uses the timeout. The interval is capped at the timeout. |
+| `hung_task_check_count` | 4194304 | Maximum tasks examined in one scan. |
+| `hung_task_warnings` | 10 | Detailed reports until a clear scan or a budget write. Minus one allows unlimited reports. |
+| `hung_task_detect_count` | 0 | Cumulated observations, including repeats. Write zero to reset. |
+| `hung_task_panic` | 0 | Panic when this many tasks are detected in one scan. Zero continues execution. |
+| `hung_task_all_cpu_backtrace` | 0 | Non-zero adds an all-CPU backtrace after a reported scan. |
+| `hung_task_sys_info` | 0 | Extra report bits: tasks `0x1`, locks `0x8`, all-CPU backtrace `0x40`, blocked tasks `0x80`. Other Linux bits are rejected. A reported scan always includes lock details. |
+
+The independent `KFEAT_WATCHDOG_NMI_MUTEX` check enters the fatal NMI dump
+after a lock wait exceeds 20 seconds. It defaults on with hardlockup for
+legacy configurations and defaults off when selecting hung-task monitoring
+in a fresh configuration. Saved configurations can explicitly enable both.
+
 The hard-lockup detector uses a periodic NMI to check each CPU's watchdog
 tasks, including whether timer interrupts are still arriving. On failure, all
 CPUs rendezvous, dump task snapshots, and the cause CPU panics.

@@ -173,7 +173,28 @@ pub struct SystemFrozenTasks {
     // Fields drop in declaration order: thaw existing tasks before reopening
     // admission and releasing deferred activations. Keep this field first.
     _frozen: FrozenTasks,
+    // Resume hung-task scanning only after the thaw above.
+    #[cfg(feature = "hung-task")]
+    _resume_hung_scan: ResumeHungScan,
     _gate: PublicationGate,
+}
+
+#[cfg(feature = "hung-task")]
+struct ResumeHungScan;
+
+#[cfg(feature = "hung-task")]
+impl ResumeHungScan {
+    fn arm() -> Self {
+        crate::hung_task::set_suspended(true);
+        Self
+    }
+}
+
+#[cfg(feature = "hung-task")]
+impl Drop for ResumeHungScan {
+    fn drop(&mut self) {
+        crate::hung_task::set_suspended(false);
+    }
 }
 
 /// Snapshots explicitly declared CPU-park-governed kernel infrastructure.
@@ -256,9 +277,20 @@ fn freeze_with_gate(
                 .load(core::sync::atomic::Ordering::Acquire)
             && !exempt.iter().any(|other| KtaskRef::ptr_eq(other, task))
     });
-    let frozen = freeze_tasks(&tasks, timeout, cancellation)?;
+    #[cfg(feature = "hung-task")]
+    let resume_hung_scan = ResumeHungScan::arm();
+    let frozen = match freeze_tasks(&tasks, timeout, cancellation) {
+        Ok(frozen) => frozen,
+        Err(error) => {
+            #[cfg(feature = "hung-task")]
+            drop(resume_hung_scan);
+            return Err(error);
+        }
+    };
     Ok(SystemFrozenTasks {
         _frozen: frozen,
+        #[cfg(feature = "hung-task")]
+        _resume_hung_scan: resume_hung_scan,
         _gate: gate,
     })
 }

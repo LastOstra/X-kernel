@@ -1095,8 +1095,38 @@ pub(crate) fn assert_sleepable_context(operation: &'static str) {
     );
 }
 
+/// Runs an intentional sleep or idle-service wait on the current task.
+///
+/// Plain parks inside the closure publish [`TaskState::BlockedIdle`]. A park
+/// that is already waiting on a lock stays [`TaskState::Blocked`]. Requires
+/// sleepable task context. Run callbacks and process queued work outside the
+/// scope. Nested scopes restore the previous depth.
+#[inline]
+pub fn with_expected_wait<R>(wait: impl FnOnce() -> R) -> R {
+    let _scope = ExpectedWaitScope::enter();
+    wait()
+}
+
+struct ExpectedWaitScope {
+    task: KtaskRef,
+}
+
+impl ExpectedWaitScope {
+    fn enter() -> Self {
+        let task = current().clone();
+        task.enter_expected_wait();
+        Self { task }
+    }
+}
+
+impl Drop for ExpectedWaitScope {
+    fn drop(&mut self) {
+        self.task.leave_expected_wait();
+    }
+}
+
 fn sleep_until_unchecked(deadline: ktime_types::MonotonicInstant) {
-    crate::future::block_on(crate::future::sleep_until(deadline));
+    with_expected_wait(|| crate::future::block_on(crate::future::sleep_until(deadline)));
 }
 
 fn can_sleep_task_context(task: &KtaskRef) -> bool {

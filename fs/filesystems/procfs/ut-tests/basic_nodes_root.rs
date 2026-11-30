@@ -308,3 +308,47 @@ fn cpuinfo_supports_partial_reads_and_rejects_writes() {
         Err(VfsError::BadFileDescriptor)
     );
 }
+
+/// Serializes writes to the live scan interval and restores the boot policy.
+#[cfg(feature = "hung-task")]
+#[def_test(user, serial)]
+fn hung_task_sysctls_validate_access_and_values() {
+    use watchdog::hung_task::Control;
+    let sb = SimpleFs::new_with(&TEST_FILE_SYSTEM_TYPE, 0, build_basic_root).unwrap();
+    let root = Mount::new_root(&sb).root_path();
+    let path = Filename::new("/sys/kernel/hung_task_check_interval_secs");
+    let open = |cred: Arc<kcred::Cred>| {
+        path.open_with_flags_at(
+            &root,
+            &root,
+            OpenFlags::READ_WRITE.bits(),
+            NodePermission::empty(),
+            NodePermission::empty(),
+            cred,
+        )
+    };
+    let mut unprivileged = kcred::Cred::root();
+    unprivileged.set_reuid(None, Some(1000)).unwrap();
+    unprivileged.set_fsuid(0);
+    assert_eq!(
+        open(Arc::new(unprivileged)).err(),
+        Some(VfsError::PermissionDenied)
+    );
+    let file = open(kcred::initial_cred()).unwrap();
+    let previous = Control::Interval.value();
+    let write = |bytes: &[u8]| file.write_from(bytes, &mut 0);
+    let valid = write(b"0x07\n");
+    let invalid = write(b"-2");
+    let thread = kprocess::current_user_thread();
+    let saved = thread.prepare_creds();
+    thread.commit_creds(kcred::Cred::new(1000, 1000));
+    let inherited = write(b"8");
+    thread.commit_creds(saved);
+    let mut value = [0; 16];
+    let count = file.read_from(&mut value, &mut 0).unwrap();
+    assert!(Control::Interval.set(previous as i64));
+    assert_eq!(valid, Ok(5));
+    assert_eq!(invalid, Err(VfsError::InvalidInput));
+    assert_eq!(inherited, Err(VfsError::OperationNotPermitted));
+    assert_eq!(&value[..count], b"7\n");
+}

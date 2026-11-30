@@ -438,6 +438,7 @@ kruntime::init_scheduler()/init_scheduler_secondary()
 | `WaitQueue` | Event-driven blocking wait API |
 | `timers` | Owned timer adapter, static CPU queues and timer IRQ heartbeat hook |
 | `snapshot` / `task_registry` | Optional diagnostics: snapshot / watchdog / NMI share a task walk. Mutex-wait checks sample the current tick after each task snapshot and drop a start time later than that sample. |
+| `hung_task` | Each genuine switch-out increments a per-task progress counter. The scanner timestamps its first observation of a new count on a blocked task. Unchanged counts past the deadline remain reportable. A bounded saved-stack walk acquires the owner scheduler and entity locks with try-locks and copies frames before formatting. |
 
 ### Prepared timer core dependency
 
@@ -981,8 +982,11 @@ Sources with their own keyed queues borrow `CompletionWait::notifier()` for a
 scoped registration and call `park_lock` outside their source lock. The source
 owns selection, grant and unlink; ktask owns the wake latch and task lifetime.
 The existing atomic task state distinguishes `Blocked` (event-only),
+`BlockedIdle` (parked until new work, with no outstanding completion),
 `BlockedInterruptible` and `BlockedKillable`; no separate signal-policy field
-is stored. `park_lock_killable` publishes `BlockedKillable`, then rechecks
+is stored. `with_expected_wait` publishes `BlockedIdle` for a plain park. A
+park that is already waiting on a lock stays `Blocked`. Ordinary signals do
+not wake `BlockedIdle`. `park_lock_killable` publishes `BlockedKillable`, then rechecks
 `UserTaskRuntime::fatal_signal_pending`. Signal writers release their
 pending-state lock before `signal_task`, so a concurrent kill either observes
 the sleeping state or is found by that recheck. The query must be nonblocking
@@ -994,7 +998,7 @@ running-task kicks. Its direct scheduler wake selects interruptible waits for
 ordinary signals and also killable waits for pending SIGKILL. The wake CAS
 matches the sampled state, so a stale selection cannot wake a subsequent
 event-only wait. Event sources and the generic `interrupt_task` API can wake
-all three sleeping states. Waiting-address snapshots are cleared by a scoped
+event-only, idle, interruptible and killable waits. `Frozen` stays with the freezer. Waiting-address snapshots are cleared by a scoped
 guard, and an `on_block` hook records contention before actual blocking.
 
 Both synchronous waits and `KWaker` reuse private `park::park_task`: consume an early
@@ -1651,7 +1655,7 @@ trigger calls `dump_sched_stats()` for allocation-free base output.
 
 ## Scheduler trace state
 
-The optional switch callback receives the outgoing task state from the leave decision (`Running=1`, `Ready=2`, `Blocked=3`, `Exited=4`, `BlockedInterruptible=5`, `BlockedKillable=6`, `Frozen=7`). Consumers can distinguish runnable delay from blocking when combined with wakeup events and embedded event timestamps. The leave path passes this state explicitly through reschedule and switch; a concurrent waker changing a sleeping state to Ready cannot overwrite the recorded block decision. The private local-helper switch also accepts an explicit leave-decision state. Its sole caller, `migrate_current`, transitions the outgoing task to Ready and passes Ready at that call site; the helper does not hardcode a migration-specific state. Callbacks run with interrupts disabled and must not block or schedule.
+The optional switch callback receives the outgoing task state from the leave decision (`Running=1`, `Ready=2`, `Blocked=3`, `Exited=4`, `BlockedInterruptible=5`, `BlockedKillable=6`, `Frozen=7`, `BlockedIdle=8`). Consumers can distinguish runnable delay from blocking when combined with wakeup events and embedded event timestamps. The leave path passes this state explicitly through reschedule and switch; a concurrent waker changing a sleeping state to Ready cannot overwrite the recorded block decision. The private local-helper switch also accepts an explicit leave-decision state. Its sole caller, `migrate_current`, transitions the outgoing task to Ready and passes Ready at that call site; the helper does not hardcode a migration-specific state. Callbacks run with interrupts disabled and must not block or schedule.
 
 ### Adjustable-clock waits
 

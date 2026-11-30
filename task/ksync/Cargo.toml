@@ -16,11 +16,12 @@ ignored = ["linkme"]
 
 [features]
 default = []
-watchdog = ["kmutex/watchdog"]
+watchdog = ["kmutex/watchdog", "dep:kiface-task-api"]
 stats = ["dep:klockstat", "dep:linkme", "klockstat/stats", "kmutex/stats", "kspin/stats"]
 
 [dependencies]
 ktask.workspace = true
+kiface-task-api = { workspace = true, optional = true }
 kmutex.workspace = true
 krtmutex.workspace = true
 event-listener.workspace = true

@@ -3505,6 +3505,7 @@ name = "ksync"
 version = "0.3.0-dev"
 dependencies = [
  "event-listener",
+ "kiface-task-api",
  "klockstat",
  "kmutex",
  "krtmutex",
@@ -4925,6 +4926,7 @@ dependencies = [
  "riscv",
  "tee_task_iface",
  "unittest",
+ "watchdog",
 ]
 
 [[package]]

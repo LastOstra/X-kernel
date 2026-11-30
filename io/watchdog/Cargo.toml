@@ -10,6 +10,8 @@ categories = ["no-std", "embedded", "hardware-support"]
 
 [features]
 default = []
+hung-task = ["ktask/hung-task"]
+nmi-mutex = ["nmi"]
 nmi = ["khal/nmi"]
 # Requires exactly one workqueue inspection provider when enabled.
 workqueue-stall-check = ["dep:kiface"]

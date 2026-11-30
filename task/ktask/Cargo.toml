@@ -14,6 +14,7 @@ default = []
 
 snapshot = ["dep:backtrace"]
 ipi = ["dep:kipi"]
+hung-task = ["watchdog", "kmutex/watchdog"]
 watchdog = ["snapshot"]
 preempt = ["kspin/preempt", "ktimer_core/preempt"]
 smp = []

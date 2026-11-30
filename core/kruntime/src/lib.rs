@@ -460,6 +460,8 @@ fn init_cpu_services() {
 
     #[cfg(feature = "watchdog")]
     watchdog::init_primary();
+    #[cfg(feature = "hung_task")]
+    watchdog::hung_task::start();
 
     // APs cannot complete while the primary is still zero. Release them before
     // drivers, which may themselves wait for work on those CPUs.

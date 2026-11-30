@@ -797,7 +797,7 @@ impl VsockBridge {
 
 fn rx_task() {
     loop {
-        match VSOCK_BRIDGE.pop_rx_event() {
+        match ktask::with_expected_wait(|| VSOCK_BRIDGE.pop_rx_event()) {
             Ok(event) => VSOCK_BRIDGE.handle_rx_event(event),
             Err(err) => {
                 warn!("vsock bridge receive registration failed: {err}");
@@ -809,7 +809,7 @@ fn rx_task() {
 
 fn tx_task() {
     loop {
-        let event = VSOCK_BRIDGE.wait_handle_event();
+        let event = ktask::with_expected_wait(|| VSOCK_BRIDGE.wait_handle_event());
         VSOCK_BRIDGE.handle_tipc_event(event);
     }
 }

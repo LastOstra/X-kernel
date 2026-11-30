@@ -44,7 +44,7 @@ fn init_common() {
     init_softlockup_detection();
 
     // Register mutex deadlock check (checked from NMI context only).
-    #[cfg(feature = "nmi")]
+    #[cfg(feature = "nmi-mutex")]
     crate::register_watchdog_task(&crate::watchdog_task::MUTEX_DEADLOCK_CHECK);
 
     #[cfg(feature = "nmi")]

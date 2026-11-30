@@ -30,6 +30,8 @@ mod migrate;
 mod ownership;
 mod placement;
 mod rq;
+#[cfg(feature = "hung-task")]
+pub(crate) use rq::blocked_task_stack;
 mod stats;
 
 #[cfg(unittest)]

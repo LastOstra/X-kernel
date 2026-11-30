@@ -56,12 +56,14 @@ impl NormalFreezePolicy {
                   kernel task and provider releases all selection/worker locks before parking"
     )]
     fn park(self, wait: &mut PreparedTaskWait) {
-        if self == Self::Cooperative {
-            wait.park_freezable()
-                .expect("worker wait remains sleepable");
-        } else {
-            wait.park();
-        }
+        ktask::with_expected_wait(|| {
+            if self == Self::Cooperative {
+                wait.park_freezable()
+                    .expect("worker wait remains sleepable");
+            } else {
+                wait.park();
+            }
+        });
     }
 }
 

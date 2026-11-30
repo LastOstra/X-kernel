@@ -24,6 +24,22 @@ config KFEAT_WATCHDOG
       Enable watchdog-driven diagnostic checks such as soft lockup detection
       and lock-wait heuristics.
 
+config KFEAT_HUNG_TASK
+    bool "Detect hung tasks"
+    depends on KFEAT_SNAPSHOT
+    default y if BUILD_TYPE_DEBUG && KFEAT_WATCHDOG
+    default n
+    help
+      Scan tracked tasks from a schedulable kernel thread. Report an ordinary
+      uninterruptible wait when successive scans observe no switches, with lock details
+      when available. Expected sleeps and idle service waits are excluded.
+
+config HUNG_TASK_TIMEOUT_SECS
+    usize "Hung task warning threshold in seconds"
+    depends on KFEAT_HUNG_TASK
+    range 0 86400
+    default 120
+
 config KFEAT_KWORK_STALL_CHECK
     bool "Prepared workqueue stall diagnostics"
     depends on KFEAT_WATCHDOG
@@ -52,6 +68,16 @@ config KFEAT_WATCHDOG_HARDLOCKUP
       source is selected together with NMI).  On AArch64 QEMU virt this is
       currently implemented through the PMU-backed periodic NMI source and
       global snapshot rendezvous.
+
+config KFEAT_WATCHDOG_NMI_MUTEX
+    bool "Fatal NMI check for long lock waits"
+    depends on KFEAT_WATCHDOG_HARDLOCKUP
+    default n if KFEAT_HUNG_TASK
+    default y
+    help
+      Preserve the legacy 20-second fatal lock-wait check in periodic NMI
+      context. With hung-task warnings enabled, select this separately when
+      a global dump and panic are wanted even if the scanner cannot run.
 
 config KFEAT_LOCK_STAT
     bool "Lock contention statistics (/proc/lock_stat)"

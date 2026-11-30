@@ -734,6 +734,15 @@ Failure policy:
   scheduling resumes from a consistent state.
 - **Reclaim tolerance.** DeferredArc waits for the final strong owner and transfers
   destruction to a normal worker without a separate exit queue.
+- **Hung-task diagnostics.** A task-owned expected-wait scope covers deliberate
+  synchronous sleeps and idle service parking. Recorded lock waits remain
+  eligible inside such a scope. Callbacks execute outside idle scopes. An
+  unclassified ordinary blocked task can be reported even when its workload
+  permits a long wait. The scanner releases the sample lock before reporting. Stack capture
+  checks the sampled switch count, blocked state, owner CPU and completed
+  switch-out while holding scheduler and entity locks. Frames are bounded by
+  the retained task stack allocation. A concurrent wake or lock contention
+  can make the stack unavailable.
 - **Diagnostics.** `snapshot` / `watchdog` share a task registry for lock-wait
   and backtrace checks. Mutex-wait elapsed rejects a future sample produced
   by a concurrent update. `watchdog_hardlockup` checks hard lockups in NMI

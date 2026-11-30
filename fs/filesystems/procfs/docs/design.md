@@ -305,6 +305,13 @@ a count of visible pts entries. Each read samples the provider without retaining
 a PTY resource. Unlike Linux's writable `pty/max`, this interface reports a fixed
 limit of 16 pairs and does not support runtime resizing.
 
+### Hung-task controls
+
+With `hung-task`, the kernel sysctl directory publishes the watchdog's timeout,
+interval, scan limit, warning budget, panic threshold and detection count.
+These numeric nodes share the effective-root permission operations used by
+inotify limits. Reads and writes operate on the running scanner's policy.
+
 ### fdinfo and inotify controls
 
 `/proc/<pid>/fdinfo/<fd>` and `/proc/<pid>/task/<tid>/fdinfo/<fd>` render the
