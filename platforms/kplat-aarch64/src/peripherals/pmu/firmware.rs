@@ -91,7 +91,24 @@ struct IrqCell {
 /// Resolves the authoritative firmware root and parses its PMU node. The root
 /// comes from `khal::firmware::fwnode_root`, the same published source used by
 /// GIC discovery; PMU does not construct a second DT backend/root entry.
+/// Firmware topology is immutable for the lifetime of the boot, but
+/// `parse_pmu_firmware()` walks the whole firmware tree (1564 nodes on the
+/// Orange Pi 5 Plus DTB) and costs seconds. `enable_irq()` runs it once per
+/// CPU, so the uncached form turned a per-CPU setup step into seconds per CPU
+/// (measured 3.4-7.9 s each, +23.6 s of boot time on RK3588). Cache the first
+/// result: the plan is `Copy` and the tree cannot change after handoff.
+static PLAN_CACHE: kspin::SpinNoIrq<Option<PmuIrqPlan>> = kspin::SpinNoIrq::new(None);
+
 pub(crate) fn parse_pmu_firmware() -> PmuIrqPlan {
+    if let Some(cached) = *PLAN_CACHE.lock() {
+        return cached;
+    }
+    let plan = parse_pmu_firmware_uncached();
+    *PLAN_CACHE.lock() = Some(plan);
+    plan
+}
+
+fn parse_pmu_firmware_uncached() -> PmuIrqPlan {
     let Some(root) = khal::firmware::fwnode_root() else {
         return PmuIrqPlan::Absent;
     };
