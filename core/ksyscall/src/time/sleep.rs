@@ -132,8 +132,8 @@ pub(crate) fn sys_clock_nanosleep(
     match clock {
         ClockId::Realtime | ClockId::Monotonic | ClockId::Boottime => {}
         ClockId::MonotonicRaw => return Err(KError::OperationNotSupported),
-        ClockId::ProcessCpu
-        | ClockId::ThreadCpu
+        ClockId::ProcessCpu(_)
+        | ClockId::ThreadCpu(_)
         | ClockId::RealtimeCoarse
         | ClockId::MonotonicCoarse => {
             warn!("Unsupported clock_id: {clock_id}");

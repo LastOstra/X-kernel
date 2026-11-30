@@ -8,9 +8,9 @@ use alloc::sync::Weak;
 
 use kerrno::{KError, KResult};
 use ksignal::{PreparedTimerRecord, Signo, TimerSignalOrigin, TimerSignalTarget};
-use ktime_types::{BoottimeInstant, MonotonicInstant, ProcessCpuInstant, SystemTime, TimeSpan};
-use linux_raw_sys::general::{
-    CLOCK_BOOTTIME, CLOCK_MONOTONIC, CLOCK_PROCESS_CPUTIME_ID, CLOCK_REALTIME,
+use ktime_types::{
+    BoottimeInstant, ClockId, CpuClockKind, MonotonicInstant, ProcessCpuInstant, SystemTime,
+    TaskCputime, TimeSpan,
 };
 
 use crate::{
@@ -76,22 +76,22 @@ impl PosixTimerConfig {
     /// # Errors
     /// Returns InvalidInput for an unsupported clock, or NoMemory if reservation fails.
     pub fn new(
-        clock_id: i32,
+        clock: ClockId,
         notify: PosixTimerCreateNotify,
         origin: Weak<dyn TimerSignalOrigin>,
         target: TimerSignalTarget,
     ) -> KResult<Self> {
-        Self::new_with_reservation(clock_id, notify, origin, target, PreparedTimerRecord::new)
+        Self::new_with_reservation(clock, notify, origin, target, PreparedTimerRecord::new)
     }
 
     fn new_with_reservation(
-        clock_id: i32,
+        clock: ClockId,
         notify: PosixTimerCreateNotify,
         origin: Weak<dyn TimerSignalOrigin>,
         target: TimerSignalTarget,
         reserve: impl FnOnce(Weak<dyn TimerSignalOrigin>) -> KResult<PreparedTimerRecord>,
     ) -> KResult<Self> {
-        let clock = PosixTimerClock::from_clock_id(clock_id).ok_or(KError::InvalidInput)?;
+        let clock = PosixTimerClock::from_clock_id(clock).ok_or(KError::InvalidInput)?;
         let record = match notify {
             PosixTimerCreateNotify::None => None,
             PosixTimerCreateNotify::Signal { .. } => Some(reserve(origin.clone())?),
@@ -172,27 +172,38 @@ pub(crate) enum PosixTimerClock {
     Realtime,
     Monotonic,
     Boottime,
-    ProcessCpu,
+    /// A Linux process CPU clock; the kind selects which part of one raw
+    /// `TaskCputime` sample drives this timer.
+    ProcessCpu(CpuClockKind),
 }
 
 impl PosixTimerClock {
-    pub(crate) fn from_clock_id(clock_id: i32) -> Option<Self> {
-        match clock_id as u32 {
-            CLOCK_REALTIME => Some(Self::Realtime),
-            CLOCK_MONOTONIC => Some(Self::Monotonic),
-            CLOCK_BOOTTIME => Some(Self::Boottime),
-            CLOCK_PROCESS_CPUTIME_ID => Some(Self::ProcessCpu),
-            _ => None,
+    /// Restricts an already-decoded semantic clock to the set a POSIX timer
+    /// can bind to, mirroring `timerfd_clock`. The syscall boundary decodes
+    /// the raw ABI once (including the FD-encoded CPU-clock target), so this
+    /// only selects the supported kinds and never re-parses clock IDs.
+    pub(crate) fn from_clock_id(clock: ClockId) -> Option<Self> {
+        match clock {
+            ClockId::Realtime => Some(Self::Realtime),
+            ClockId::Monotonic => Some(Self::Monotonic),
+            ClockId::Boottime => Some(Self::Boottime),
+            ClockId::ProcessCpu(kind) => Some(Self::ProcessCpu(kind)),
+            // Thread CPU clocks need per-thread timers; the raw and coarse
+            // wall clocks have no POSIX-timer mapping.
+            ClockId::ThreadCpu(_)
+            | ClockId::MonotonicRaw
+            | ClockId::RealtimeCoarse
+            | ClockId::MonotonicCoarse => None,
         }
     }
 
-    fn now(self, process_sched_runtime: TimeSpan) -> TimerInstant {
+    fn now(self, sample: &TaskCputime) -> TimerInstant {
         match self {
             Self::Realtime => TimerInstant::Realtime(ktime::realtime()),
             Self::Monotonic => TimerInstant::Monotonic(khal::time::monotonic_time()),
             Self::Boottime => TimerInstant::Boottime(ktime::boottime()),
-            Self::ProcessCpu => TimerInstant::ProcessCpu(
-                ProcessCpuInstant::from_span_since_origin(process_sched_runtime),
+            Self::ProcessCpu(kind) => TimerInstant::ProcessCpu(
+                ProcessCpuInstant::from_span_since_origin(kind.span(sample)),
             ),
         }
     }
@@ -209,14 +220,14 @@ impl PosixTimerClock {
             Self::Boottime => Some(TimerInstant::Boottime(
                 BoottimeInstant::from_span_since_origin(value),
             )),
-            Self::ProcessCpu => Some(TimerInstant::ProcessCpu(
+            Self::ProcessCpu(_) => Some(TimerInstant::ProcessCpu(
                 ProcessCpuInstant::from_span_since_origin(value),
             )),
         }
     }
 
     fn needs_alarm_task(self) -> bool {
-        !matches!(self, Self::ProcessCpu)
+        !matches!(self, Self::ProcessCpu(_))
     }
 }
 
@@ -298,9 +309,8 @@ impl PosixTimer {
         }
     }
 
-    pub(crate) fn snapshot(&self, process_sched_runtime: TimeSpan) -> (TimeSpan, TimeSpan) {
-        self.spec
-            .snapshot(self.armed_clock.now(process_sched_runtime))
+    pub(crate) fn snapshot(&self, sample: &TaskCputime) -> (TimeSpan, TimeSpan) {
+        self.spec.snapshot(self.armed_clock.now(sample))
     }
 
     pub(crate) fn settime(
@@ -308,14 +318,14 @@ impl PosixTimer {
         absolute: bool,
         interval: TimeSpan,
         value: TimeSpan,
-        process_sched_runtime: TimeSpan,
+        sample: &TaskCputime,
     ) -> KResult<(TimeSpan, TimeSpan)> {
         let armed_clock = if !absolute && self.clock == PosixTimerClock::Realtime {
             PosixTimerClock::Monotonic
         } else {
             self.clock
         };
-        let now = armed_clock.now(process_sched_runtime);
+        let now = armed_clock.now(sample);
         let deadline = if value.is_zero() {
             None
         } else {
@@ -328,7 +338,7 @@ impl PosixTimer {
                 .ok_or(KError::InvalidInput)?,
             )
         };
-        let old = self.snapshot(process_sched_runtime);
+        let old = self.snapshot(sample);
         // Snapshot in the old domain before replacing the armed clock.
         self.spec.replace(interval, deadline);
         self.armed_clock = armed_clock;
@@ -339,9 +349,8 @@ impl PosixTimer {
         Ok(old)
     }
 
-    pub(crate) fn update(&mut self, process_sched_runtime: TimeSpan) -> usize {
-        self.spec
-            .update(self.armed_clock.now(process_sched_runtime))
+    pub(crate) fn update(&mut self, sample: &TaskCputime) -> usize {
+        self.spec.update(self.armed_clock.now(sample))
     }
 
     pub(crate) fn needs_alarm_task(&self) -> bool {
@@ -349,7 +358,17 @@ impl PosixTimer {
     }
 
     pub(crate) fn is_process_cpu(&self) -> bool {
-        self.clock == PosixTimerClock::ProcessCpu
+        matches!(self.clock, PosixTimerClock::ProcessCpu(_))
+    }
+
+    /// The Linux `CPUCLOCK_*` kind driving this timer, if it is a process CPU
+    /// clock. The kind value doubles as the CPU-timer base index, matching
+    /// Linux `posix_cputimers.bases[]`.
+    pub(crate) fn cpu_clock_base(&self) -> Option<usize> {
+        match self.clock {
+            PosixTimerClock::ProcessCpu(kind) => Some(kind as usize),
+            _ => None,
+        }
     }
 
     pub(crate) fn is_armed(&self) -> bool {
@@ -424,11 +443,11 @@ impl PosixTimer {
     /// `true` when the interval schedule advanced, i.e. the caller must re-arm
     /// the alarm for the new deadline: a redundant re-arm re-enqueues an
     /// identical entry in the global alarm heap, which is not de-duplicated.
-    pub(crate) fn catch_up_queued_overrun(&mut self, process_sched_runtime: TimeSpan) -> bool {
+    pub(crate) fn catch_up_queued_overrun(&mut self, sample: &TaskCputime) -> bool {
         if !self.pending_signal {
             return false;
         }
-        let expirations = self.update(process_sched_runtime);
+        let expirations = self.update(sample);
         if expirations == 0 {
             return false;
         }

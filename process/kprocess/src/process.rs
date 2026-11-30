@@ -47,14 +47,10 @@ use crate::{
 pub(crate) const NO_VISIBLE_PARENT: u32 = u32::MAX;
 
 /// Number of CPU-clock bases a process CPU timer can target: PROF, VIRT, SCHED.
-/// Matches Linux `CPUCLOCK_MAX` and the `posix_cputimers.bases[]` array.
+/// Matches Linux `CPUCLOCK_MAX` and the `posix_cputimers.bases[]` array. Each
+/// base is indexed by its [`ktime_types::CpuClockKind`] discriminant, which
+/// mirrors the Linux `CPUCLOCK_*` value, so no separate index constants exist.
 pub(crate) const CPU_TIMER_BASES: usize = 3;
-/// Base index for the PROF clock (`utime + stime`), like Linux `CPUCLOCK_PROF`.
-pub(crate) const CPU_BASE_PROF: usize = 0;
-/// Base index for the VIRT clock (`utime`), like Linux `CPUCLOCK_VIRT`.
-pub(crate) const CPU_BASE_VIRT: usize = 1;
-/// Base index for the SCHED clock (`sum_exec_runtime`), like Linux `CPUCLOCK_SCHED`.
-pub(crate) const CPU_BASE_SCHED: usize = 2;
 /// Stored in a `cpu_timer_nextevt` base when no timer is armed on that clock,
 /// like Linux `expiry_cache_is_inactive` (all bases `U64_MAX`).
 pub(crate) const CPU_NEXT_EVT_INACTIVE: u64 = u64::MAX;
@@ -106,8 +102,9 @@ pub struct Process {
     /// membership walk. See [`ThreadGroupCputimer`].
     cpu_timer_running: ThreadGroupCputimer,
     /// Earliest pending CPU-timer deadline per clock base, in clock units
-    /// (ns), indexed [`CPU_BASE_PROF`]/[`CPU_BASE_VIRT`]/[`CPU_BASE_SCHED`];
-    /// [`CPU_NEXT_EVT_INACTIVE`] when that base has no armed timer.
+    /// (ns), indexed by the [`ktime_types::CpuClockKind`] discriminant
+    /// (PROF/VIRT/SCHED); [`CPU_NEXT_EVT_INACTIVE`] when that base has no armed
+    /// timer.
     ///
     /// Matches Linux `posix_cputimers.bases[].nextevt`. Re-derived from the
     /// timer manager on each arm/disarm/poll boundary; the tick fastpath reads

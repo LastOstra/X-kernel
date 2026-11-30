@@ -9,7 +9,7 @@ use fs_context::{FsStruct, init_fs};
 use kcred::Cred;
 use ksync::Mutex;
 use ktask::current;
-use ktime_types::TimeSpan;
+use ktime_types::{CpuClockKind, TimeSpan};
 
 use super::{AsThread, CurrentThread, Thread};
 use crate::{LiveAddressSpace, Pid, Process, Tid};
@@ -163,29 +163,43 @@ pub fn with_current_user_thread<R>(f: impl FnOnce(&Thread) -> R) -> R {
     f(thread)
 }
 
-/// Samples the calling thread's CPU clock from the scheduler runtime ledger.
+/// Samples the calling thread's CPU clock of the given Linux kind.
 ///
-/// This is the scheduler view Linux reports as `CPUCLOCK_SCHED`: time picked
-/// to run, not the user/system split adjusted for interval timers and rusage.
-/// Reading advances the clock; the running interval is charged before the
-/// value returns, as Linux refreshes `current` in `task_sched_runtime()`.
-/// The sampler takes no thread handle because only the owning run queue may
-/// advance a ledger: another task contributes its committed runtime through
-/// `KtaskRef::sum_exec_runtime_ns()`, which is what
-/// [`Process::process_cpu_time`](crate::Process::process_cpu_time) collects.
+/// Mirrors Linux `cpu_clock_sample`, dispatching by kind so each reads only
+/// what it needs:
 ///
-/// Execution context: requires only the current kernel task's shared
-/// execution path (any initialized task, user thread or kernel task; no
-/// process or thread-group state is read). Allowed from task and interrupt
-/// context once the scheduler is up. Never sleeps; it takes the local
-/// run-queue lock with IRQs and preemption masked, so the caller must not
-/// already hold that lock or a guard that implies it.
+/// * SCHED is the scheduler view (`task_sched_runtime()`): reading charges the
+///   running interval before the value returns.
+/// * PROF and VIRT read the raw tick-classified split (`task_cputime()`): the
+///   interval still running is not charged, so they advance per tick only.
+///
+/// Neither consumes the user/system split adjusted for interval timers and
+/// rusage. [`CpuClockKind::span`] remains the full-sample mapping for consumers
+/// that already hold a complete sample (group sampling, the tick), not a
+/// wrapper around this single-value read.
+///
+/// Execution context: PROF and VIRT require a current process thread, reading
+/// the calling thread's raw counters; SCHED requires only the current task's
+/// shared execution path (a user thread is not needed; no process or
+/// thread-group state is read). Never sleeps. SCHED takes the local run-queue
+/// lock with IRQs and preemption masked, so it is valid from task and interrupt
+/// context once the scheduler is up, but the caller must not already hold that
+/// lock or a guard that implies it; PROF and VIRT are lock-free reads valid
+/// from any context that may read the current thread.
 ///
 /// # Panics
 ///
-/// Panics if the current task or its run queue has not been initialized.
-pub fn current_thread_cpu_clock() -> TimeSpan {
-    TimeSpan::from_nanos(ktask::refresh_current_execution_runtime_ns())
+/// PROF and VIRT panic if the current task is not a user thread. SCHED panics
+/// if the current task or its run queue has not been initialized.
+pub fn current_thread_cpu_clock(kind: CpuClockKind) -> TimeSpan {
+    match kind {
+        CpuClockKind::Sched => TimeSpan::from_nanos(ktask::refresh_current_execution_runtime_ns()),
+        CpuClockKind::Prof => {
+            let (utime, stime) = current_user_thread().raw_cpu_time();
+            TimeSpan::from_nanos(utime.saturating_add(stime))
+        }
+        CpuClockKind::Virt => TimeSpan::from_nanos(current_user_thread().raw_cpu_time().0),
+    }
 }
 
 /// Current-task descriptor access, applying the process's live descriptor limit.

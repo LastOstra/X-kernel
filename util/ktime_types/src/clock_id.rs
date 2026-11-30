@@ -9,16 +9,18 @@
 /// Each operation decides which clocks it supports. This enum neither selects
 /// a clock source nor implies that every variant has a distinct implementation.
 /// Raw ABI parsing and subsystem-specific conversions belong to their adapters.
+use crate::CpuClockKind;
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum ClockId {
     /// Wall-clock time.
     Realtime,
     /// Monotonic elapsed time excluding suspended time.
     Monotonic,
-    /// CPU time consumed by a process.
-    ProcessCpu,
-    /// CPU time consumed by a thread.
-    ThreadCpu,
+    /// CPU time consumed by a process, of the selected Linux clock kind.
+    ProcessCpu(CpuClockKind),
+    /// CPU time consumed by a thread, of the selected Linux clock kind.
+    ThreadCpu(CpuClockKind),
     /// Unadjusted monotonic clock.
     MonotonicRaw,
     /// Coarse wall-clock time.
