@@ -25,6 +25,8 @@ unsafe extern "C" {
     fn el2_enter_guest(vcpu: *mut Aarch64Vcpu);
     fn kvmm_save_sysregs_el12(buf: *mut u8);
     fn kvmm_restore_sysregs_el12(buf: *mut u8);
+    fn kvmm_save_fp(buf: *mut FpContext);
+    fn kvmm_restore_fp(buf: *const FpContext);
     pub(crate) fn kvmm_guest_test_entry();
     pub(crate) fn kvmm_guest_test_entry_end();
 }
@@ -44,6 +46,22 @@ const PSCI_SYSTEM_OFF: u64 = 0x8400_0008;
 pub struct Aarch64Vhe;
 
 unittest::path_mod_test!(wfi_tests, "../../../ut-tests/wfi.rs");
+
+/// Guest/host FP/SIMD register image.
+///
+/// The FP/SIMD register file is shared between EL2 host code and the EL1
+/// guest. A guest exit can run host code that uses those registers, so they
+/// must be saved on exit and restored on entry, exactly like the GPRs.
+#[repr(C, align(16))]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct FpContext {
+    /// V0..V31 (128-bit SIMD/FP registers).
+    regs: [u128; 32],
+    /// FPCR.
+    fpcr: u64,
+    /// FPSR.
+    fpsr: u64,
+}
 
 /// AArch64 vCPU state matching avatar-next `vcpu_t` layout.
 ///
@@ -82,6 +100,10 @@ pub struct Aarch64Vcpu {
     pub cntv_ctl: u64,
     /// Guest CNTV_CVAL_EL02 saved on exit (offset 560).
     pub cntv_cval: u64,
+    /// Guest FP/SIMD state saved across host exits.
+    pub fp: FpContext,
+    /// Host FP/SIMD state saved while the guest owns the register file.
+    pub host_fp: FpContext,
 }
 
 impl Default for Aarch64Vcpu {
@@ -101,6 +123,8 @@ impl Default for Aarch64Vcpu {
             hpfar: 0,
             cntv_ctl: 0,
             cntv_cval: 0,
+            fp: FpContext::default(),
+            host_fp: FpContext::default(),
         }
     }
 }
@@ -281,6 +305,16 @@ impl VmmArch for Aarch64Vhe {
     }
 
     fn restore_guest_ctx(vcpu: &mut Vcpu<Self>) {
+        // The guest and host share the FP/SIMD register file. Preserve the
+        // host task's image, then install the guest's saved image.
+        // SAFETY: `host_fp` is a valid, aligned `FpContext` owned by the vCPU.
+        unsafe {
+            kvmm_save_fp(&mut vcpu.arch.host_fp);
+        }
+        // SAFETY: `fp` is a valid, aligned `FpContext` owned by the vCPU.
+        unsafe {
+            kvmm_restore_fp(&vcpu.arch.fp);
+        }
         if let Some(timer) = &vcpu.timer_residency {
             timer.enter();
         }
@@ -306,6 +340,11 @@ impl VmmArch for Aarch64Vhe {
             .as_ref()
             .is_some_and(|timer| timer.has_failed())
         {
+            // `restore_guest_ctx` already swapped in the guest FP image.
+            // SAFETY: host_fp holds the image saved by `restore_guest_ctx`.
+            unsafe {
+                kvmm_restore_fp(&vcpu.arch.host_fp);
+            }
             return false;
         }
         // SAFETY: el2_enter_guest saves/restores host state correctly.
@@ -375,6 +414,16 @@ impl VmmArch for Aarch64Vhe {
     }
 
     fn save_guest_ctx(vcpu: &mut Vcpu<Self>) {
+        // Save the guest's FP/SIMD image first, then give the register file
+        // back to the interrupted host task.
+        // SAFETY: `fp` is a valid, aligned `FpContext` owned by the vCPU.
+        unsafe {
+            kvmm_save_fp(&mut vcpu.arch.fp);
+        }
+        // SAFETY: `host_fp` is a valid, aligned `FpContext` owned by the vCPU.
+        unsafe {
+            kvmm_restore_fp(&vcpu.arch.host_fp);
+        }
         // SAFETY: sysregs buffer is 128-byte aligned within Aarch64Vcpu.
         unsafe {
             kvmm_save_sysregs_el12(vcpu.arch.sysregs.as_mut_ptr());
