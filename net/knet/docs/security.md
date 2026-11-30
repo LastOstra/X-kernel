@@ -818,6 +818,10 @@ An increase in available data-TX slots must wake the queue's capacity waiters af
 
 ### 22. TCP Close Lifecycle
 
+Peer FIN after a completed handshake must not turn connection completion into
+`ConnectionRefused`. `poll_connect` accepts both `Established` and `CloseWait`;
+normal receive EOF and reset-error handling remain separate.
+
 After the user file object is released, smoltcp handles with pending data, FIN, or retransmission state must remain in `SOCKET_SET`.
 If the receive queue contains unread data, the aborted connection's handle must be retained until RST is sent.
 A handle may be removed only after the protocol enters `Closed`.
