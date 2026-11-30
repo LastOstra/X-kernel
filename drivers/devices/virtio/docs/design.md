@@ -811,6 +811,19 @@ the requests module. They cover queue refill, retained memory, scatter
 addresses, transfer limits, errors, and close drain using real dependency
 descriptors.
 
+## Network queue DMA lifetime
+
+Both packet queues share the backend selected during probe. Rings use coherent
+allocations and packet buffers use streaming mappings. On probe failure or
+device removal the driver resets the transport, then detaches posted RX and TX
+buffers while their original storage is still owned by the device object.
+
+Host integration can supply a prepared `DmaBackend` through
+`VirtIoNetDev::try_new_with_dma` and `VirtIONetRaw::new_with_dma`. Backend clones
+retain the same device address space for both queues. `try_new` and `new` select
+`StaticHal` for existing callers. The host owns device admission, cache policy
+and address translation through the backend contract.
+
 ## IRQ-Driven RNG Adapter
 
 `rng.rs` provides `VirtIoRngDev`, which implements `HwrngDevice` through the

@@ -12,7 +12,9 @@ use driver_net::{
 };
 use driver_os_api::{DevIrq, IrqEvent, IrqOp, IrqResource};
 use kspin::{SpinNoIrq, SpinNoPreempt, static_lock};
-use virtio_drivers::{Hal, device::net::VirtIONetRaw as InnerDev, transport::Transport};
+use virtio_drivers::{
+    DmaBackend, Hal, StaticHal, device::net::VirtIONetRaw as InnerDev, transport::Transport,
+};
 
 use crate::as_driver_error;
 
@@ -27,8 +29,13 @@ trait VirtIoNetIrqAck: Send + Sync {
     fn schedule_rx(&self);
 }
 
-struct VirtIoNetIrqHandle<H: Hal, T: Transport, const QS: usize> {
-    inner: Arc<SpinNoIrq<InnerDev<H, T, QS>>>,
+struct VirtIoNetIrqHandle<
+    H: Hal,
+    T: Transport,
+    const QS: usize,
+    B: DmaBackend + Send = StaticHal<H>,
+> {
+    inner: Arc<SpinNoIrq<InnerDev<H, T, QS, B>>>,
     rx_scheduler: Arc<SpinNoIrq<Option<Arc<dyn NetRxScheduler>>>>,
     id: usize,
     irq: usize,
@@ -37,12 +44,20 @@ struct VirtIoNetIrqHandle<H: Hal, T: Transport, const QS: usize> {
 // SAFETY: VirtIoNetIrqHandle only accesses the device through SpinNoIrq,
 // which provides mutual exclusion. The inner InnerDev is safe to share
 // across threads when protected by a lock.
-unsafe impl<H: Hal, T: Transport, const QS: usize> Send for VirtIoNetIrqHandle<H, T, QS> {}
+unsafe impl<H: Hal, T: Transport, const QS: usize, B: DmaBackend + Send> Send
+    for VirtIoNetIrqHandle<H, T, QS, B>
+{
+}
 // SAFETY: VirtIoNetIrqHandle only accesses the device through SpinNoIrq,
 // which provides mutual exclusion for shared references as well.
-unsafe impl<H: Hal, T: Transport, const QS: usize> Sync for VirtIoNetIrqHandle<H, T, QS> {}
+unsafe impl<H: Hal, T: Transport, const QS: usize, B: DmaBackend + Send> Sync
+    for VirtIoNetIrqHandle<H, T, QS, B>
+{
+}
 
-impl<H: Hal, T: Transport, const QS: usize> VirtIoNetIrqAck for VirtIoNetIrqHandle<H, T, QS> {
+impl<H: Hal, T: Transport, const QS: usize, B: DmaBackend + Send> VirtIoNetIrqAck
+    for VirtIoNetIrqHandle<H, T, QS, B>
+{
     fn ack_interrupt(&self) -> bool {
         self.inner.lock().handle_interrupt()
     }
@@ -63,7 +78,7 @@ impl<H: Hal, T: Transport, const QS: usize> VirtIoNetIrqAck for VirtIoNetIrqHand
     }
 }
 
-impl<H: Hal, T: Transport, const QS: usize> VirtIoNetIrqHandle<H, T, QS> {
+impl<H: Hal, T: Transport, const QS: usize, B: DmaBackend + Send> VirtIoNetIrqHandle<H, T, QS, B> {
     /// Runs in hard IRQ context without a current process and must not sleep.
     /// Acquires the device's `SpinNoIrq`; callers must not already hold it.
     fn handle_config_interrupt(&self) -> bool {
@@ -108,17 +123,22 @@ fn handle_virtio_net_irq(irq: usize) -> IrqEvent {
     }
 }
 
-fn register_virtio_net_irq<H: Hal + 'static, T: Transport + 'static, const QS: usize>(
+fn register_virtio_net_irq<
+    H: Hal + 'static,
+    T: Transport + 'static,
+    const QS: usize,
+    B: DmaBackend + Send + 'static,
+>(
     irq_provider: &'static dyn IrqOp,
     irq: IrqResource,
-    inner: &Arc<SpinNoIrq<InnerDev<H, T, QS>>>,
+    inner: &Arc<SpinNoIrq<InnerDev<H, T, QS, B>>>,
     rx_scheduler: &Arc<SpinNoIrq<Option<Arc<dyn NetRxScheduler>>>>,
 ) -> DriverResult<usize> {
     let raw_irq = irq.virq().raw();
     let handle_id = NEXT_IRQ_HANDLE_ID.fetch_add(1, Ordering::Relaxed);
     NET_IRQ_HANDLES
         .lock()
-        .push(Arc::new(VirtIoNetIrqHandle::<H, T, QS> {
+        .push(Arc::new(VirtIoNetIrqHandle::<H, T, QS, B> {
             inner: inner.clone(),
             rx_scheduler: rx_scheduler.clone(),
             id: handle_id,
@@ -187,16 +207,12 @@ fn unregister_virtio_net_irq(irq: usize, handle_id: usize) {
 /// net.send(tx_buf)?;
 /// let rx_buf = net.recv()?;
 /// ```
-pub struct VirtIoNetDev<H: Hal, T: Transport, const QS: usize> {
+pub struct VirtIoNetDev<H: Hal, T: Transport, const QS: usize, B: DmaBackend + Send = StaticHal<H>>
+{
     bufs: SpinNoPreempt<NetBufState<QS>>,
     // Kept alive so that `NetBufBox`es in `bufs` remain valid.
-    #[expect(
-        dead_code,
-        reason = "CG-024-lint-exceptions: dead_code: Own the RX buffer pool for the lifetime of \
-                  the network device even when no direct field read is needed"
-    )]
     buf_pool: Arc<NetBufPool>,
-    inner: Arc<SpinNoIrq<InnerDev<H, T, QS>>>,
+    inner: Arc<SpinNoIrq<InnerDev<H, T, QS, B>>>,
     mac: MacAddress,
     irq: Option<usize>,
     irq_handle_id: Option<usize>,
@@ -218,14 +234,38 @@ struct NetBufState<const QS: usize> {
 // SAFETY: VirtIoNetDev's device state (InnerDev) is protected by SpinNoIrq and
 // its buffer bookkeeping by SpinNoPreempt. Both locks provide the mutual
 // exclusion required to transfer across threads and share immutable references.
-unsafe impl<H: Hal, T: Transport, const QS: usize> Send for VirtIoNetDev<H, T, QS> {}
+unsafe impl<H: Hal, T: Transport, const QS: usize, B: DmaBackend + Send> Send
+    for VirtIoNetDev<H, T, QS, B>
+{
+}
 // SAFETY: VirtIoNetDev's device state (InnerDev) is protected by SpinNoIrq and
 // its buffer bookkeeping by SpinNoPreempt, so shared references remain synchronized.
-unsafe impl<H: Hal, T: Transport, const QS: usize> Sync for VirtIoNetDev<H, T, QS> {}
+unsafe impl<H: Hal, T: Transport, const QS: usize, B: DmaBackend + Send> Sync
+    for VirtIoNetDev<H, T, QS, B>
+{
+}
 
-impl<H: Hal, T: Transport, const QS: usize> Drop for VirtIoNetDev<H, T, QS> {
+impl<H: Hal, T: Transport, const QS: usize, B: DmaBackend + Send> Drop
+    for VirtIoNetDev<H, T, QS, B>
+{
     fn drop(&mut self) {
-        self.inner.lock().shutdown();
+        {
+            let mut inner = self.inner.lock();
+            inner.shutdown();
+            let buffers = self.bufs.get_mut();
+            for (token, rx) in buffers.rx_buffers.iter_mut().enumerate() {
+                if let Some(rx) = rx {
+                    // SAFETY: reset stopped device access; each slot owns its posted buffer.
+                    unsafe { inner.detach_receive(token as u16, rx.buffer_mut()) };
+                }
+            }
+            for (token, tx) in buffers.tx_buffers.iter().enumerate() {
+                if let Some(tx) = tx {
+                    // SAFETY: the slot retains the submitted frame through queue reset.
+                    unsafe { inner.detach_transmit(token as u16, tx.frame()) };
+                }
+            }
+        }
         drop(self.config_irq_guard.take());
         if let (Some(irq), Some(handle_id)) = (self.irq, self.irq_handle_id) {
             unregister_virtio_net_irq(irq, handle_id);
@@ -233,7 +273,9 @@ impl<H: Hal, T: Transport, const QS: usize> Drop for VirtIoNetDev<H, T, QS> {
     }
 }
 
-impl<H: Hal + 'static, T: Transport + 'static, const QS: usize> VirtIoNetDev<H, T, QS> {
+impl<H: Hal + 'static, T: Transport + 'static, const QS: usize, B: DmaBackend + Send + 'static>
+    VirtIoNetDev<H, T, QS, B>
+{
     /// Registers a dedicated MSI-X configuration IRQ during device activation.
     ///
     /// Call in sleepable task context without device locks. The callback runs
@@ -274,6 +316,67 @@ impl<H: Hal + 'static, T: Transport + 'static, const QS: usize> VirtIoNetDev<H, 
         Ok(())
     }
 
+    /// Builds both queues using the device's prepared DMA backend in task context.
+    /// A failed probe resets the device before releasing posted buffers.
+    pub fn try_new_with_dma(
+        transport: T,
+        irq: Option<IrqResource>,
+        irq_provider: Option<&'static dyn IrqOp>,
+        backend: B,
+    ) -> DriverResult<Self> {
+        const NONE_BUF: Option<NetBufBox> = None;
+        let buf_pool = NetBufPool::new(2 * QS, NET_BUF_LEN)?;
+        let inner = InnerDev::new_with_dma(transport, backend).map_err(as_driver_error)?;
+        let mut device = Self {
+            bufs: SpinNoPreempt::new(NetBufState {
+                rx_buffers: [NONE_BUF; QS],
+                tx_buffers: [NONE_BUF; QS],
+                free_tx_bufs: Vec::with_capacity(QS),
+            }),
+            mac: MacAddress(inner.mac_address()),
+            inner: Arc::new(SpinNoIrq::new(inner)),
+            buf_pool,
+            irq: irq.map(|resource| resource.virq().raw()),
+            irq_handle_id: None,
+            config_irq_guard: None,
+            rx_scheduler: Arc::new(SpinNoIrq::new(None)),
+        };
+
+        let buffers = device.bufs.get_mut();
+        for _ in 0..QS {
+            let mut tx = device.buf_pool.alloc_boxed().ok_or(DriverError::NoMemory)?;
+            let header = device
+                .inner
+                .lock()
+                .fill_buffer_header(tx.buffer_mut())
+                .map_err(as_driver_error)?;
+            tx.set_hdr_len(header)?;
+            buffers.free_tx_bufs.push(tx);
+        }
+        for (token, slot) in buffers.rx_buffers.iter_mut().enumerate() {
+            let mut rx = device.buf_pool.alloc_boxed().ok_or(DriverError::NoMemory)?;
+            // SAFETY: rx owns initialized, exclusive storage and moves into the
+            // posted slot on success. The slot stays live until receive_complete
+            // releases its mapping, or reset stops device access and Drop calls
+            // detach_receive before releasing the buffer, including probe failure.
+            let posted = unsafe { device.inner.lock().receive_begin(rx.buffer_mut()) }
+                .map_err(as_driver_error)?;
+            assert_eq!(usize::from(posted), token);
+            *slot = Some(rx);
+        }
+        if let Some(resource) = irq {
+            device.irq_handle_id = Some(register_virtio_net_irq(
+                irq_provider.ok_or(DriverError::InvalidInput)?,
+                resource,
+                &device.inner,
+                &device.rx_scheduler,
+            )?);
+        }
+        Ok(device)
+    }
+}
+
+impl<H: Hal + 'static, T: Transport + 'static, const QS: usize> VirtIoNetDev<H, T, QS> {
     /// Creates a new driver instance and initializes the device, or returns
     /// an error if any step fails.
     ///
@@ -301,80 +404,13 @@ impl<H: Hal + 'static, T: Transport + 'static, const QS: usize> VirtIoNetDev<H, 
         irq: Option<IrqResource>,
         irq_provider: Option<&'static dyn IrqOp>,
     ) -> DriverResult<Self> {
-        // 0. Create a new driver instance.
-        const NONE_BUF: Option<NetBufBox> = None;
-        let inner = Arc::new(SpinNoIrq::new(
-            InnerDev::new(transport).map_err(as_driver_error)?,
-        ));
-        let mut rx_buffers = [NONE_BUF; QS];
-        let tx_buffers = [NONE_BUF; QS];
-        let buf_pool = NetBufPool::new(2 * QS, NET_BUF_LEN)?;
-        let mut free_tx_bufs = Vec::with_capacity(QS);
-
-        // 1. Fill all rx buffers.
-        for (i, rx_buf_place) in rx_buffers.iter_mut().enumerate() {
-            let mut rx_buf = buf_pool.alloc_boxed().ok_or(DriverError::NoMemory)?;
-            // SAFETY: `receive_begin` requires exclusive access to the buffer
-            // for the duration it is in the VirtIO queue. The buffer is owned
-            // by `rx_buf` and stored in `rx_buffers[i]` immediately after,
-            // ensuring it lives as long as the device holds the token.
-            let token = unsafe {
-                inner
-                    .lock()
-                    .receive_begin(rx_buf.buffer_mut())
-                    .map_err(as_driver_error)?
-            };
-            assert_eq!(token, i as u16);
-            *rx_buf_place = Some(rx_buf);
-        }
-
-        // 2. Allocate all tx buffers.
-        for _ in 0..QS {
-            let mut tx_buf = buf_pool.alloc_boxed().ok_or(DriverError::NoMemory)?;
-            // Fill header
-            let hdr_len = inner
-                .lock()
-                .fill_buffer_header(tx_buf.buffer_mut())
-                .or(Err(DriverError::InvalidInput))?;
-            tx_buf.set_hdr_len(hdr_len)?;
-            free_tx_bufs.push(tx_buf);
-        }
-
-        let mut irq_handle_id = None;
-        let rx_scheduler = Arc::new(SpinNoIrq::new(None));
-        if let Some(resource) = irq {
-            let irq_provider = irq_provider.ok_or(DriverError::InvalidInput)?;
-            irq_handle_id = Some(register_virtio_net_irq(
-                irq_provider,
-                resource,
-                &inner,
-                &rx_scheduler,
-            )?);
-        }
-        let irq = irq.map(|resource| resource.virq().raw());
-
-        // 3. Cache immutable device properties.
-        let mac = MacAddress(inner.lock().mac_address());
-
-        // 4. Return the driver instance.
-        Ok(Self {
-            bufs: SpinNoPreempt::new(NetBufState {
-                rx_buffers,
-                tx_buffers,
-                free_tx_bufs,
-            }),
-            buf_pool,
-            inner,
-            mac,
-            irq,
-            irq_handle_id,
-            config_irq_guard: None,
-            rx_scheduler,
-        })
+        Self::try_new_with_dma(transport, irq, irq_provider, StaticHal::default())
     }
 }
 
-impl<H: Hal, T: Transport, const QS: usize> Device for VirtIoNetDev<H, T, QS> {
+impl<H: Hal, T: Transport, const QS: usize, B: DmaBackend + Send> Device
+    for VirtIoNetDev<H, T, QS, B>
+{
     fn name(&self) -> &str {
         "virtio-net"
     }
@@ -388,7 +424,9 @@ impl<H: Hal, T: Transport, const QS: usize> Device for VirtIoNetDev<H, T, QS> {
     }
 }
 
-impl<H: Hal, T: Transport, const QS: usize> NetDevice for VirtIoNetDev<H, T, QS> {
+impl<H: Hal, T: Transport, const QS: usize, B: DmaBackend + Send> NetDevice
+    for VirtIoNetDev<H, T, QS, B>
+{
     #[inline]
     fn mac(&self) -> MacAddress {
         self.mac
@@ -441,31 +479,22 @@ impl<H: Hal, T: Transport, const QS: usize> NetDevice for VirtIoNetDev<H, T, QS>
 
     fn recycle_tx(&self) -> DriverResult {
         loop {
-            let token = {
-                let mut inner = self.inner.lock();
-                inner.poll_transmit()
-            };
-            let Some(token) = token else {
+            let mut bufs = self.bufs.lock();
+            let mut inner = self.inner.lock();
+            let Some(token) = inner.poll_transmit() else {
                 break;
             };
-            // Take the `bufs` lock only for the duration of a single token's
-            // bookkeeping so concurrent network I/O on this device is not
-            // blocked for the whole drain loop.
-            let mut bufs = self.bufs.lock();
-            let tx_buf = bufs.tx_buffers[token as usize]
-                .take()
-                .ok_or(DriverError::BadState)?;
-            // SAFETY: `transmit_complete` requires that the buffer frame
-            // matches the token's previously submitted buffer. We obtained
-            // `tx_buf` from `tx_buffers[token]`, which was placed there by
-            // `send()`, so the mapping is correct.
+            let slot = &mut bufs.tx_buffers[token as usize];
+            let tx_buf = slot.as_ref().ok_or(DriverError::BadState)?;
+            // SAFETY: send stored this exact submitted frame in tx_buffers[token].
+            // The buffer and device locks cover polling and completion. The slot
+            // retains the frame until successful completion releases its mapping.
             unsafe {
-                self.inner
-                    .lock()
+                inner
                     .transmit_complete(token, tx_buf.frame())
                     .map_err(as_driver_error)?;
             }
-            // Recycle the buffer.
+            let tx_buf = slot.take().ok_or(DriverError::BadState)?;
             bufs.free_tx_bufs.push(tx_buf);
         }
         Ok(())
@@ -476,10 +505,10 @@ impl<H: Hal, T: Transport, const QS: usize> NetDevice for VirtIoNetDev<H, T, QS>
         // The caller guarantees the handle is valid and not used elsewhere.
         let tx_buf = unsafe { NetBuf::from_handle(tx_buf) };
         let mut bufs = self.bufs.lock();
-        // SAFETY: `transmit_begin` requires exclusive access to the buffer
-        // frame for the duration it is in the VirtIO queue. We store the
-        // buffer in `tx_buffers[token]` immediately after, ensuring it
-        // remains valid until `recycle_tx()` retrieves it.
+        // SAFETY: tx_buf exclusively owns the initialized frame and moves into
+        // tx_buffers[token] on success. The slot retains it until recycle_tx
+        // completes the mapping, or Drop resets the device and calls
+        // detach_transmit before releasing the frame.
         let token = unsafe {
             self.inner
                 .lock()
@@ -503,19 +532,23 @@ impl<H: Hal, T: Transport, const QS: usize> NetDevice for VirtIoNetDev<H, T, QS>
             inner.poll_receive()
         };
         if let Some(token) = token {
-            let mut rx_buf = bufs.rx_buffers[token as usize]
-                .take()
-                .ok_or(DriverError::BadState)?;
-            // SAFETY: `receive_complete` requires that the buffer matches the
-            // token's previously submitted buffer. We obtained `rx_buf` from
-            // `rx_buffers[token]`, which was placed there during `try_new()`
-            // or `recycle_rx()`, so the mapping is correct.
-            let (hdr_len, pkt_len) = unsafe {
+            let slot = &mut bufs.rx_buffers[token as usize];
+            let rx_buf = slot.as_mut().ok_or(DriverError::BadState)?;
+            // SAFETY: the slot retains the same buffer submitted by
+            // try_new_with_dma or recycle_rx, exclusively held under bufs.
+            // Completion reclaims the mapping on success or invalid-length
+            // IoError, so those outcomes remove the slot below. Other errors
+            // retain it for device reset and detach_receive during Drop.
+            let completed = unsafe {
                 self.inner
                     .lock()
                     .receive_complete(token, rx_buf.buffer_mut())
-                    .map_err(as_driver_error)?
             };
+            if matches!(completed, Err(virtio_drivers::Error::IoError)) {
+                slot.take();
+            }
+            let (hdr_len, pkt_len) = completed.map_err(as_driver_error)?;
+            let mut rx_buf = slot.take().ok_or(DriverError::BadState)?;
             rx_buf.set_hdr_len(hdr_len)?;
             rx_buf.set_payload_len(pkt_len)?;
 

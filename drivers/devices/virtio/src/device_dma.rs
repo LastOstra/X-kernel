@@ -56,7 +56,7 @@ impl DeviceDmaBackend {
     ///
     /// # Safety
     /// Streaming map/unmap and their metadata allocation must be non-sleeping
-    /// and legal under the RNG request lock and in IRQ context. Coherent queue
+    /// and legal under the device queue lock and in IRQ context. Coherent queue
     /// allocation and release require the capability's construction/teardown
     /// context; the host must retain the device through IRQ drain and perform
     /// final queue destruction in that context. The supplied capability must

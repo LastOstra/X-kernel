@@ -3,11 +3,135 @@
 // See LICENSES for license details.
 
 use alloc::sync::Arc;
+use core::ptr::NonNull;
 
 use unittest::{assert, assert_eq, def_test};
 
 use super::*;
 use crate::mock_virtio::{MockHal, MockTransport};
+
+#[derive(Default)]
+struct DmaCounts {
+    allocations: AtomicUsize,
+    frees: AtomicUsize,
+    share_attempts: AtomicUsize,
+    mappings: AtomicUsize,
+    unmaps: AtomicUsize,
+    unmaps_before_reset: AtomicUsize,
+}
+
+#[derive(Clone)]
+struct RecordingDmaBackend {
+    counts: Arc<DmaCounts>,
+    status_history: Arc<SpinNoIrq<Vec<virtio_drivers::transport::DeviceStatus>>>,
+    fail_share_at: usize,
+}
+
+// SAFETY: allocation and streaming operations forward to MockHal's initialized,
+// identity-mapped storage with the original arguments. Clones share accounting
+// and the same address space. The injected failure retains no mapping.
+unsafe impl DmaBackend for RecordingDmaBackend {
+    fn allocate(
+        &self,
+        pages: usize,
+        direction: virtio_drivers::BufferDirection,
+        access_platform: bool,
+    ) -> virtio_drivers::Result<(virtio_drivers::PhysAddr, NonNull<u8>)> {
+        let allocation =
+            StaticHal::<MockHal>::default().allocate(pages, direction, access_platform)?;
+        self.counts.allocations.fetch_add(1, Ordering::Relaxed);
+        Ok(allocation)
+    }
+
+    unsafe fn deallocate(
+        &self,
+        address: virtio_drivers::PhysAddr,
+        buffer: NonNull<u8>,
+        pages: usize,
+        direction: virtio_drivers::BufferDirection,
+        access_platform: bool,
+    ) {
+        self.counts.frees.fetch_add(1, Ordering::Relaxed);
+        // SAFETY: the queue returns its exact live allocation after device reset.
+        unsafe {
+            StaticHal::<MockHal>::default().deallocate(
+                address,
+                buffer,
+                pages,
+                direction,
+                access_platform,
+            )
+        };
+    }
+
+    unsafe fn share(
+        &self,
+        buffer: NonNull<[u8]>,
+        direction: virtio_drivers::BufferDirection,
+        access_platform: bool,
+    ) -> virtio_drivers::Result<virtio_drivers::PhysAddr> {
+        let attempt = self.counts.share_attempts.fetch_add(1, Ordering::Relaxed);
+        if attempt == self.fail_share_at {
+            return Err(virtio_drivers::Error::DmaError);
+        }
+        // SAFETY: net retains the initialized buffer exclusively until unshare.
+        let address =
+            unsafe { StaticHal::<MockHal>::default().share(buffer, direction, access_platform) }?;
+        self.counts.mappings.fetch_add(1, Ordering::Relaxed);
+        Ok(address)
+    }
+
+    unsafe fn unshare(
+        &self,
+        address: virtio_drivers::PhysAddr,
+        buffer: NonNull<[u8]>,
+        direction: virtio_drivers::BufferDirection,
+        access_platform: bool,
+    ) {
+        if !self
+            .status_history
+            .lock()
+            .last()
+            .is_some_and(|status| status.is_empty())
+        {
+            self.counts
+                .unmaps_before_reset
+                .fetch_add(1, Ordering::Relaxed);
+        }
+        self.counts.unmaps.fetch_add(1, Ordering::Relaxed);
+        // SAFETY: Drop resets the device and supplies the original live buffer.
+        unsafe {
+            StaticHal::<MockHal>::default().unshare(address, buffer, direction, access_platform)
+        };
+    }
+}
+
+#[def_test]
+fn device_backend_reclaims_mappings_after_reset_and_partial_probe() {
+    for fail_share_at in [3, usize::MAX] {
+        let transport =
+            MockTransport::new_with_type(virtio_drivers::transport::DeviceType::Network);
+        let counts = Arc::new(DmaCounts::default());
+        let backend = RecordingDmaBackend {
+            counts: counts.clone(),
+            status_history: transport.status_history.clone(),
+            fail_share_at,
+        };
+        let device =
+            VirtIoNetDev::<MockHal, _, 32, _>::try_new_with_dma(transport, None, None, backend);
+        assert_eq!(device.is_ok(), fail_share_at == usize::MAX);
+        assert!(counts.allocations.load(Ordering::Relaxed) >= 2);
+        let expected_mappings = fail_share_at.min(32);
+        assert_eq!(counts.mappings.load(Ordering::Relaxed), expected_mappings);
+        drop(device);
+        assert_eq!(counts.unmaps.load(Ordering::Relaxed), expected_mappings);
+        assert_eq!(counts.unmaps_before_reset.load(Ordering::Relaxed), 0);
+        assert_eq!(
+            counts.allocations.load(Ordering::Relaxed),
+            counts.frees.load(Ordering::Relaxed)
+        );
+    }
+}
 
 struct MockIrqHandle {
     id: usize,

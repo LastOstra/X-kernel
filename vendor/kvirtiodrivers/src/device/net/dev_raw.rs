@@ -1,13 +1,19 @@
-use super::{Config, EthernetAddress, Features, Status, VirtioNetHdr, VirtioNetHdrLegacy};
-use super::{MIN_BUFFER_LEN, QUEUE_RECEIVE, QUEUE_TRANSMIT, SUPPORTED_FEATURES};
-use crate::config::read_config;
-use crate::hal::Hal;
-use crate::queue::VirtQueue;
-use crate::transport::{InterruptMode, InterruptStatus, Transport};
-use crate::{Error, Result};
 use core::mem::size_of;
+
 use log::{debug, info, warn};
 use zerocopy::IntoBytes;
+
+use super::{
+    Config, EthernetAddress, Features, MIN_BUFFER_LEN, QUEUE_RECEIVE, QUEUE_TRANSMIT,
+    SUPPORTED_FEATURES, Status, VirtioNetHdr, VirtioNetHdrLegacy,
+};
+use crate::{
+    Error, Result,
+    config::read_config,
+    hal::{DmaBackend, Hal, StaticHal},
+    queue::VirtQueue,
+    transport::{InterruptMode, InterruptStatus, Transport},
+};
 
 /// Raw driver for a VirtIO network device.
 ///
@@ -17,22 +23,32 @@ use zerocopy::IntoBytes;
 /// see [`VirtIONet`].
 ///
 /// [`VirtIONet`]: super::VirtIONet
-pub struct VirtIONetRaw<H: Hal, T: Transport, const QUEUE_SIZE: usize> {
+pub struct VirtIONetRaw<H: Hal, T: Transport, const QUEUE_SIZE: usize, B: DmaBackend = StaticHal<H>>
+{
     transport: T,
     mac: EthernetAddress,
     is_stopped: bool,
     status: Status,
     has_status: bool,
     config_generation: u32,
-    recv_queue: VirtQueue<H, QUEUE_SIZE>,
-    send_queue: VirtQueue<H, QUEUE_SIZE>,
+    recv_queue: VirtQueue<H, QUEUE_SIZE, B>,
+    send_queue: VirtQueue<H, QUEUE_SIZE, B>,
     /// Whether `num_buffers` is missing in the `virtio_net_hdr` struct.
     pub(crate) legacy_header: bool,
 }
 
 impl<H: Hal, T: Transport, const QUEUE_SIZE: usize> VirtIONetRaw<H, T, QUEUE_SIZE> {
     /// Create a new VirtIO-Net driver.
-    pub fn new(mut transport: T) -> Result<Self> {
+    pub fn new(transport: T) -> Result<Self> {
+        Self::new_with_dma(transport, StaticHal::default())
+    }
+}
+
+impl<H: Hal, T: Transport, const QUEUE_SIZE: usize, B: DmaBackend>
+    VirtIONetRaw<H, T, QUEUE_SIZE, B>
+{
+    /// Creates both queues in the DMA address space of this device.
+    pub fn new_with_dma(mut transport: T, backend: B) -> Result<Self> {
         let negotiated_features = transport.begin_init(SUPPORTED_FEATURES);
         info!("negotiated_features {:?}", negotiated_features);
 
@@ -47,20 +63,29 @@ impl<H: Hal, T: Transport, const QUEUE_SIZE: usize> VirtIONetRaw<H, T, QUEUE_SIZ
         let config_generation = transport.read_config_generation();
         debug!("Got MAC={:02x?}, status={:?}", mac, status);
 
-        let send_queue = VirtQueue::new(
+        let send_queue = VirtQueue::new_with_dma(
             &mut transport,
             QUEUE_TRANSMIT,
             negotiated_features.contains(Features::RING_INDIRECT_DESC),
             negotiated_features.contains(Features::RING_EVENT_IDX),
             negotiated_features.contains(Features::ACCESS_PLATFORM),
+            backend.clone(),
         )?;
-        let recv_queue = VirtQueue::new(
+        let recv_queue = match VirtQueue::new_with_dma(
             &mut transport,
             QUEUE_RECEIVE,
             negotiated_features.contains(Features::RING_INDIRECT_DESC),
             negotiated_features.contains(Features::RING_EVENT_IDX),
             negotiated_features.contains(Features::ACCESS_PLATFORM),
-        )?;
+            backend,
+        ) {
+            Ok(queue) => queue,
+            Err(error) => {
+                transport.reset();
+                transport.queue_unset(QUEUE_TRANSMIT);
+                return Err(error);
+            }
+        };
 
         transport.finish_init();
 
@@ -121,6 +146,30 @@ impl<H: Hal, T: Transport, const QUEUE_SIZE: usize> VirtIONetRaw<H, T, QUEUE_SIZ
             self.is_stopped = true;
             self.transport.reset();
         }
+    }
+
+    /// Releases a posted receive buffer after shutdown.
+    ///
+    /// # Safety
+    /// The device must be reset and `buffer` must match the submission at `token`.
+    pub unsafe fn detach_receive(&mut self, token: u16, buffer: &mut [u8]) {
+        // SAFETY: the caller stopped the queue and owns the original RX storage.
+        unsafe {
+            self.recv_queue
+                .detach_unused_buffer(token, &[], &mut [buffer])
+        };
+    }
+
+    /// Releases a posted transmit buffer after shutdown.
+    ///
+    /// # Safety
+    /// The device must be reset and `frame` must match the submission at `token`.
+    pub unsafe fn detach_transmit(&mut self, token: u16, frame: &[u8]) {
+        // SAFETY: the caller stopped the queue and owns the original TX frame.
+        unsafe {
+            self.send_queue
+                .detach_unused_buffer(token, &[frame], &mut [])
+        };
     }
 
     /// Disable interrupts.
@@ -363,7 +412,9 @@ impl<H: Hal, T: Transport, const QUEUE_SIZE: usize> VirtIONetRaw<H, T, QUEUE_SIZ
     }
 }
 
-impl<H: Hal, T: Transport, const QUEUE_SIZE: usize> Drop for VirtIONetRaw<H, T, QUEUE_SIZE> {
+impl<H: Hal, T: Transport, const QUEUE_SIZE: usize, B: DmaBackend> Drop
+    for VirtIONetRaw<H, T, QUEUE_SIZE, B>
+{
     fn drop(&mut self) {
         self.shutdown();
         // Clear any pointers pointing to DMA regions, so the device doesn't try to access them

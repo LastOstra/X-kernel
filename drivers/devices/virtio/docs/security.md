@@ -273,26 +273,30 @@ after successful resource unref. A device error therefore cannot turn an
 unconfirmed binding into an active binding or let a destroyed resource remain
 eligible for reuse.
 
-### 3. `receive_begin` In `VirtIoNetDev::try_new()` (`net.rs:263-278`)
+### 3. `receive_begin` In `VirtIoNetDev::try_new_with_dma()` (`src/net.rs`)
 
 ```rust
-let token = unsafe {
-    dev.inner.lock().receive_begin(rx_buf.buffer_mut()).map_err(as_driver_error)?
-};
+let posted = unsafe { device.inner.lock().receive_begin(rx.buffer_mut()) }
+    .map_err(as_driver_error)?;
+assert_eq!(usize::from(posted), token);
+*slot = Some(rx);
 ```
 
 **Invariant:** The supplied buffer remains valid and unmodified by other code
-from the return of `receive_begin()` until `receive_complete()` is called.
+from submission until `receive_complete()` releases the mapping, or until
+`detach_receive()` releases it after device reset.
 
-**Why it is safe:** `rx_buf` owns the buffer. After `try_new()` finishes, the
-buffer is stored in `rx_buffers[token]`, so its lifetime covers the device-use
-interval.
+**Why it is safe:** `rx` owns the buffer and moves into `rx_buffers[token]`
+after successful submission. The partially constructed device also owns every
+posted slot, so probe failure resets the device and detaches mappings before
+releasing packet storage.
 
 **Callers:**
 
-- `VirtIoNetDev::try_new()`, which stores the buffer in the `rx_buffers` array.
+- `VirtIoNetDev::try_new_with_dma()`, which stores each submitted buffer in
+  `rx_buffers`. `try_new()` delegates to this constructor with `StaticHal`.
 
-### 4. `from_handle` And `receive_begin` In `VirtIoNetDev::recycle_rx()` (`net.rs:366-388`)
+### 4. `from_handle` And `receive_begin` In `VirtIoNetDev::recycle_rx()` (`src/net.rs`)
 
 ```rust
 let mut rx_buf = unsafe { NetBuf::from_handle(rx_buf) };
@@ -317,26 +321,27 @@ let new_token = unsafe {
 
 - The upper network stack, which guarantees handle uniqueness.
 
-### 5. `transmit_complete` In `VirtIoNetDev::recycle_tx()` (`net.rs:390-420`)
+### 5. `transmit_complete` In `VirtIoNetDev::recycle_tx()` (`src/net.rs`)
 
 ```rust
 unsafe {
-    self.inner.lock().transmit_complete(token, tx_buf.frame()).map_err(as_driver_error)?;
+    inner.transmit_complete(token, tx_buf.frame()).map_err(as_driver_error)?;
 }
 ```
 
 **Invariant:** The buffer frame associated with `token` is the same frame as
 `tx_buf.frame()`.
 
-**Why it is safe:** `tx_buf` is removed from `tx_buffers[token]`, where `send()`
-placed it, so the token-to-buffer correspondence is correct.
+**Why it is safe:** `tx_buf` borrows `tx_buffers[token]`, where `send()` placed
+it. The buffer and device locks cover polling and completion. The slot is
+removed only after completion releases the mapping.
 
 **Callers:**
 
 - `VirtIoNetDev::recycle_tx()`, where the token and buffer come from the same
   array index.
 
-### 6. `from_handle` And `transmit_begin` In `VirtIoNetDev::send()` (`net.rs:422-439`)
+### 6. `from_handle` And `transmit_begin` In `VirtIoNetDev::send()` (`src/net.rs`)
 
 ```rust
 let tx_buf = unsafe { NetBuf::from_handle(tx_buf) };
@@ -349,33 +354,35 @@ let token = unsafe {
 
 - `from_handle`: The handle is valid and unused.
 - `transmit_begin`: The buffer frame remains valid until transmission
-  completes.
+  completion releases its mapping, or until `detach_transmit()` after reset.
 
 **Why it is safe:**
 
 - `from_handle`: The caller guarantees that the handle came from
   `alloc_tx_buf()` and is used exactly once.
 - `transmit_begin`: The buffer is stored in `tx_buffers[token]` until
-  `recycle_tx()` reclaims it.
+  `recycle_tx()` reclaims it or teardown resets the device and detaches it.
 
 **Callers:**
 
 - The upper network stack, which guarantees handle uniqueness.
 
-### 7. `receive_complete` In `VirtIoNetDev::recv()` (`net.rs:441-474`)
+### 7. `receive_complete` In `VirtIoNetDev::recv()` (`src/net.rs`)
 
 ```rust
-let (hdr_len, pkt_len) = unsafe {
-    self.inner.lock().receive_complete(token, rx_buf.buffer_mut()).map_err(as_driver_error)?
+let completed = unsafe {
+    self.inner.lock().receive_complete(token, rx_buf.buffer_mut())
 };
 ```
 
 **Invariant:** The buffer associated with `token` is the same buffer as
 `rx_buf.buffer_mut()`.
 
-**Why it is safe:** `rx_buf` is removed from `rx_buffers[token]`, where
-`try_new()` or `recycle_rx()` placed it, so the token-to-buffer correspondence
-is correct.
+**Why it is safe:** `rx_buf` borrows `rx_buffers[token]`, where
+`try_new_with_dma()` or `recycle_rx()` placed it. The slot remains owned during
+completion. It is removed on success or on the invalid-length `IoError` returned
+after descriptor reclamation; errors that retain the mapping also retain the
+slot for reset and detach.
 
 **Callers:**
 
@@ -505,7 +512,7 @@ allocation, and `fill` only leaks a `Box` after `add` succeeded.
 | `VirtIoBlkDev<H, T>` | `H: Hal, T: Transport` (manual impl) | `H: Hal, T: Transport` (manual impl) |
 | `VirtIoGpuDev<H, T, W>` | Derived from the shared GPU state (`T: Transport + Send`, `W: GpuHost`) | Derived from the operation mutex and IRQ-safe register lock |
 | `VirtIoInputDev<H, T>` | `Arc<VirtIoInputState<H, T>>`; state manually implements `Send` | `Arc<VirtIoInputState<H, T>>`; state manually implements `Sync` |
-| `VirtIoNetDev<H, T, QS>` | `H: Hal, T: Transport` (manual impl) | `H: Hal, T: Transport` (manual impl) |
+| `VirtIoNetDev<H, T, QS, B>` | `H: Hal, T: Transport, B: DmaBackend + Send` (manual impl) | `H: Hal, T: Transport, B: DmaBackend + Send` (manual impl) |
 | `VirtIoVsockDev<H, T, RX_BUF_SIZE>` | `H: Hal, T: Transport` (manual impl) | `H: Hal, T: Transport` (manual impl) |
 | `VirtIo9pDev<H, T>` | `H: Hal, T: Transport` (manual impl) | `H: Hal, T: Transport` (manual impl) |
 
@@ -731,3 +738,6 @@ a mutable notification decision, with saturation and a conservative full-cycle
 kick. It creates no address or allocation authority and is unaffected by a
 failed publication. Existing availability-index publication barriers still
 precede the event read and transport kick.
+
+Network queue teardown stops device access before releasing outstanding streaming
+mappings. RX copy-back during rollback therefore targets live packet storage.

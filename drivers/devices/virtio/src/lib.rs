@@ -52,9 +52,9 @@ mod net;
 #[cfg(feature = "net")]
 pub use self::net::VirtIoNetDev;
 
-#[cfg(feature = "rng")]
+#[cfg(any(feature = "rng", feature = "net"))]
 mod device_dma;
-#[cfg(feature = "rng")]
+#[cfg(any(feature = "rng", feature = "net"))]
 pub use self::device_dma::DeviceDmaBackend;
 #[cfg(feature = "rng")]
 mod rng;
@@ -81,7 +81,7 @@ use virtio_drivers::transport::{
     mmio::{VirtIOHeader, read_mmio_header},
 };
 pub use virtio_drivers::{
-    BufferDirection, Hal as VirtIoHal, PhysAddr, Result as VirtioResult,
+    BufferDirection, DmaBackend, Hal as VirtIoHal, PhysAddr, Result as VirtioResult, StaticHal,
     transport::{
         DeviceStatus, DeviceType, InterruptStatus, Transport,
         mmio::{MmioError, MmioHeaderInfo, MmioTransport, MmioVersion},
