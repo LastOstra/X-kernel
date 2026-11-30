@@ -128,6 +128,14 @@ mmap()/lseek()/DMA_BUF_IOCTL_SYNC on that descriptor
 `devfs` owns the `/dev/dma_heap/{system,cma}` nodes and only selects the heap
 name.
 
+`HeapBuffer` also exposes the two facts a device-side exporter needs:
+`bus_addr()` (the address a device may be programmed with) and `as_ptr()` (the
+kernel linear mapping, for reading descriptors the CPU wrote). `as_ptr()` is a
+raw pointer, not a slice, because the buffer may be mapped writable by
+userspace; a reader must use unaligned/volatile accesses and must not retain a
+reference across a wait. The consumer is `io/rknpu`, which reports `bus_addr()`
+in `MEM_CREATE` and reads task descriptors through `as_ptr()`.
+
 A request is rounded up to a whole page before it becomes the buffer's length,
 as `dma_heap_buffer_alloc` does. `lseek(SEEK_END)`, `mmap` and `SYNC` therefore
 speak about one length, and a sub-page request cannot expose a mapped tail that

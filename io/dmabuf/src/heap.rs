@@ -47,7 +47,7 @@ use core::{
 
 use kdma::{DmaBusAddress, DmaInfo};
 use kerrno::{KError, KResult};
-use memaddr::{PAGE_SIZE_4K, PhysAddr, VirtAddr};
+use memaddr::{PAGE_SIZE_4K, VirtAddr};
 
 use crate::object::{CpuAccess, DmaBuf, ExportId, MappedWindow};
 
@@ -73,8 +73,6 @@ pub struct HeapBuffer {
     kva: usize,
     /// Bus address the allocation was made with.
     bus_addr: DmaBusAddress,
-    /// Physical base, which is the window a user mapping covers.
-    paddr: PhysAddr,
     /// Page-aligned length; the one length every interface reports.
     size: usize,
     /// The exact layout the allocation was made with, so the free matches.
@@ -146,10 +144,32 @@ impl HeapBuffer {
             name,
             kva: info.cpu_addr.as_ptr() as usize,
             bus_addr: info.bus_addr,
-            paddr: kdma::b2p(info.bus_addr),
             size,
             layout,
         }))
+    }
+
+    /// Returns the bus address the allocation was made with.
+    ///
+    /// Only a device allowed to DMA this buffer may be programmed with it.
+    /// Kept because an exporter that shares a buffer with a device often has
+    /// to report the address in its own userspace ABI.
+    pub const fn bus_addr(&self) -> u64 {
+        self.bus_addr.as_u64()
+    }
+
+    /// Returns the buffer's kernel linear-map address.
+    ///
+    /// The pointer is valid for the buffer's length, [`DmaBuf::size_bytes`],
+    /// while `self` keeps the allocation alive. It is raw rather than a slice
+    /// because the buffer may also be mapped writable by userspace, so a
+    /// `&[u8]` would alias those writes; a
+    /// reader must use volatile/unaligned accesses and must not retain a
+    /// reference across a wait. The caller still owns the cache-maintenance
+    /// decision: `end_cpu_access` before a device reads, `begin_cpu_access`
+    /// before reading what a device wrote.
+    pub const fn as_ptr(&self) -> *const u8 {
+        self.kva as *const u8
     }
 
     /// Makes the CPU and a non-coherent device agree before the CPU reads.
@@ -181,7 +201,9 @@ impl DmaBuf for HeapBuffer {
     }
 
     fn window(&self) -> MappedWindow {
-        MappedWindow::new(self.paddr, self.size)
+        // The physical base is a pure derivation of the bus address; convert
+        // here instead of caching a second copy of the same fact.
+        MappedWindow::new(kdma::b2p(self.bus_addr), self.size)
     }
 
     fn begin_cpu_access(&self, access: CpuAccess) -> KResult<()> {
