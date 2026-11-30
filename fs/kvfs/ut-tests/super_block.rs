@@ -1334,3 +1334,79 @@ fn mapping_write_admission_reports_contention_without_waiting_under_an_mm_lock()
     drop(guard);
     assert!(sb.try_start_write().is_ok());
 }
+
+/// The `s_user_ns` gate that opens `reconfigure_super()` in Linux, checked here
+/// rather than at a syscall entry so both the `fsconfig` and the legacy
+/// `mount(2)` `MS_REMOUNT` routes are covered by one rule.
+#[def_test]
+fn reconfigure_requires_privilege_in_the_superblock_owner_namespace() {
+    // A task that unshared `CLONE_NEWUSER | CLONE_NEWNS`: any task may do this,
+    // the new mount namespace is owned by the new user namespace, and its cloned
+    // tree still exposes superblocks owned by the initial namespace. Such a task
+    // passes a mount-namespace-local `CAP_SYS_ADMIN` check but must not be able
+    // to remount a host superblock read-only.
+    let initial = kcred::initial_user_namespace();
+    let child = kcred::UserNamespace::new_child(&initial, 1000, 1000, false).unwrap();
+    let child_root = kcred::Cred::new(1000, 1000).with_user_namespace(child.clone());
+    let host = kcred::initial_cred();
+
+    // Denied: the superblock belongs to the initial namespace, and an
+    // uninstalled owner falls back to it. Rejected before `begin_reconfigure`,
+    // so neither the published flags nor the filesystem callback ever observed
+    // the request.
+    let sb = readonly_reconfigure_super_block(SuperBlockFlags::NOATIME);
+    let mut context = FsContext::new_reconfigure(
+        &sb,
+        None,
+        None,
+        SuperBlockFlags::RDONLY,
+        SuperBlockFlags::RDONLY,
+        &child_root,
+    )
+    .unwrap();
+    assert_eq!(
+        sb.reconfigure(&mut context),
+        Err(VfsError::OperationNotPermitted)
+    );
+    assert_eq!(sb.flags(), SuperBlockFlags::NOATIME);
+    assert_eq!(
+        sb.private::<AtomicUsize>().unwrap().load(Ordering::Relaxed),
+        0,
+        "a rejected reconfigure must not reach the filesystem callback"
+    );
+
+    // Allowed: the initial-namespace credential reconfigures the same
+    // superblock, so the gate does not over-restrict ordinary `remount`.
+    let sb = readonly_reconfigure_super_block(SuperBlockFlags::NOATIME);
+    let mut context = FsContext::new_reconfigure(
+        &sb,
+        None,
+        None,
+        SuperBlockFlags::RDONLY,
+        SuperBlockFlags::RDONLY,
+        &host,
+    )
+    .unwrap();
+    assert_eq!(sb.reconfigure(&mut context), Ok(()));
+    assert_eq!(sb.flags(), SuperBlockFlags::NOATIME | SuperBlockFlags::RDONLY);
+
+    // Allowed: authority flows downward, so the parent of a namespace keeps
+    // administration over a superblock that namespace created. This is the
+    // direction `has_cap_in` deliberately permits; only the upward request
+    // above is refused.
+    let sb = readonly_reconfigure_super_block(SuperBlockFlags::NOATIME);
+    sb.init_user_ns(child.clone());
+    let mut context = FsContext::new_reconfigure(
+        &sb,
+        None,
+        None,
+        SuperBlockFlags::RDONLY,
+        SuperBlockFlags::RDONLY,
+        &host,
+    )
+    .unwrap();
+    assert_eq!(sb.reconfigure(&mut context), Ok(()));
+    // The mask names only `SB_RDONLY`, so every other flag survives the merge;
+    // an earlier revision that reused `sb_flags` as the mask also rewrote them.
+    assert_eq!(sb.flags(), SuperBlockFlags::NOATIME | SuperBlockFlags::RDONLY);
+}

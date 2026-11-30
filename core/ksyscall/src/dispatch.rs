@@ -467,6 +467,7 @@ pub fn handle_syscall(
 
         // new mount API
         Sysno::fsopen => sys_fsopen(uctx.arg0().into(), uctx.arg1() as _),
+        Sysno::fspick => sys_fspick(uctx.arg0() as _, uctx.arg1().into(), uctx.arg2() as _),
         Sysno::fsconfig => sys_fsconfig(
             uctx.arg0() as _,
             uctx.arg1() as _,
@@ -957,7 +958,6 @@ pub fn handle_syscall(
         Sysno::fanotify_init
         | Sysno::userfaultfd
         | Sysno::perf_event_open
-        | Sysno::fspick
         | Sysno::memfd_secret => sys_dummy_fd(sysno),
 
         Sysno::timer_create => {

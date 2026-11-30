@@ -1362,7 +1362,8 @@ impl SuperBlock {
     /// # Errors
     ///
     /// Returns [`VfsError::InvalidInput`] if the context is not a reconfigure
-    /// transaction or targets another superblock. Filesystem-specific
+    /// transaction or targets another superblock, and EPERM if the caller is not
+    /// privileged over the user namespace that owns this superblock. Filesystem-specific
     /// validation errors are returned without changing the superblock flags.
     /// A read-only transition returns EBUSY while writers or zero-link inodes remain.
     /// A writable transition fails if a read-only notification precedes commit
@@ -1374,6 +1375,22 @@ impl SuperBlock {
             || !core::ptr::eq(self, context.super_block()?)
         {
             return Err(VfsError::InvalidInput);
+        }
+        // Linux starts `reconfigure_super()` with
+        // `if (!ns_capable(sb->s_user_ns, CAP_SYS_ADMIN)) return -EPERM;`.
+        // A mount-namespace-local check is not enough: an unprivileged task can
+        // always `unshare(CLONE_NEWUSER | CLONE_NEWNS)` and becomes
+        // `CAP_SYS_ADMIN` in the new mount namespace, whose cloned tree still
+        // exposes superblocks owned by the initial namespace. Reconfiguring
+        // one of those is a superblock-wide change (a read-only remount fails
+        // every writer of that filesystem), so ownership must be respected.
+        // Checked here rather than at a syscall entry so both the `fsconfig`
+        // and the legacy `mount(2)` `MS_REMOUNT` routes are covered at once.
+        if !context
+            .cred()
+            .has_cap_in(&self.user_ns(), kcred::CAP_SYS_ADMIN)
+        {
+            return Err(VfsError::OperationNotPermitted);
         }
         // Reject invalid caller policy before filesystem preparation. The
         // callback revalidates its final proposal at its own commit boundary.

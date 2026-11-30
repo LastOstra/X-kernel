@@ -2,14 +2,17 @@
 // Copyright 2025 KylinSoft Co., Ltd. <https://www.kylinos.cn/>
 // See LICENSES for license details.
 
-//! New mount API: `fsopen(2)`, `fsconfig(2)`, `fsmount(2)`, `move_mount(2)`.
+//! New mount API: `fsopen(2)`, `fspick(2)`, `fsconfig(2)`, `fsmount(2)`,
+//! `move_mount(2)`.
 //!
 //! systemd mounts service credential stores and builds service mount
 //! namespaces with these calls. An fs-context fd accumulates mount options;
 //! `FSCONFIG_CMD_CREATE` constructs the superblock; `fsmount(2)` wraps it in a
 //! detached mount; and `move_mount(2)` attaches that mount at a target path.
-//! Only the subset systemd exercises is implemented; unsupported requests
-//! report `EINVAL`/`EOPNOTSUPP` so callers can fall back.
+//! `fspick(2)` builds the same fd around an already mounted superblock so
+//! `FSCONFIG_CMD_RECONFIGURE` can remount it.
+//! Only the subset systemd and util-linux exercise is implemented; unsupported
+//! requests report `EINVAL`/`EOPNOTSUPP` so callers can fall back.
 
 use alloc::{string::String, sync::Arc, vec::Vec};
 use core::ffi::{c_char, c_int, c_void};
@@ -36,6 +39,18 @@ const FSCONFIG_SET_FLAG: u32 = 0;
 const FSCONFIG_SET_STRING: u32 = 1;
 const FSCONFIG_CMD_CREATE: u32 = 6;
 const FSCONFIG_CMD_RECONFIGURE: u32 = 7;
+
+// fspick(2) flags; linux_raw_sys does not expose them either.
+const FSPICK_CLOEXEC: u32 = 0x0000_0001;
+const FSPICK_SYMLINK_NOFOLLOW: u32 = 0x0000_0002;
+const FSPICK_NO_AUTOMOUNT: u32 = 0x0000_0004;
+const FSPICK_EMPTY_PATH: u32 = 0x0000_0008;
+
+/// Every `FSPICK_*` bit `fspick(2)` accepts (`FSPICK_VALID_FLAGS` in Linux's
+/// `fs/namespace.c`). `FSPICK_NO_AUTOMOUNT` needs no behaviour of its own: this
+/// kernel never automounts during a walk.
+const FSPICK_VALID_FLAGS: u32 =
+    FSPICK_CLOEXEC | FSPICK_SYMLINK_NOFOLLOW | FSPICK_NO_AUTOMOUNT | FSPICK_EMPTY_PATH;
 
 // mount_attr(2) atime group; linux_raw_sys exposes the individual bits but not
 // the mask used to clear the whole policy.
@@ -135,6 +150,15 @@ struct FsContextState {
     /// joined into the legacy mount-data string at `FSCONFIG_CMD_CREATE`.
     options: Vec<String>,
     sb_flags: SuperBlockFlags,
+    /// The subset of `sb_flags` the caller asked to change, mirroring Linux's
+    /// separate `sb_flags`/`sb_flags_mask` in `struct fs_context`.
+    ///
+    /// `SuperBlock::reconfigure` merges with
+    /// `(initial & !mask) | (sb_flags & mask)`, so a request that clears a bit
+    /// must still name that bit in the mask. Reusing `sb_flags` as the mask
+    /// would reduce the merge to `initial | sb_flags`, which can only set flags:
+    /// `remount,rw` would then report success and leave the superblock read-only.
+    sb_flags_mask: SuperBlockFlags,
     super_block: Option<Arc<SuperBlock>>,
 }
 
@@ -203,6 +227,7 @@ pub fn sys_fsopen(fs_type: UserConstPtr<c_char>, flags: u32) -> KResult<isize> {
         source: None,
         options: Vec::new(),
         sb_flags: SuperBlockFlags::empty(),
+        sb_flags_mask: SuperBlockFlags::empty(),
         super_block: None,
     };
     let file = AnonInodeFs::global().get_file(
@@ -218,6 +243,117 @@ pub fn sys_fsopen(fs_type: UserConstPtr<c_char>, flags: u32) -> KResult<isize> {
     kprocess::current_files()
         .add_file(file, flags & FSOPEN_CLOEXEC != 0)
         .map(|fd| fd as isize)
+}
+
+/// Picks the superblock mounted at a path into a new fs-context fd (`fspick(2)`).
+///
+/// The context already holds that superblock, so `fsconfig(2)` reconfigures it
+/// and `fsmount(2)`/`move_mount(2)` reattach it -- the sequence util-linux uses
+/// for `mount -o remount`. The context's writable flags start from the live
+/// superblock with `SB_RDONLY` as the only bit a reconfigure may change, so
+/// `fsconfig(FSCONFIG_SET_FLAG, "rw")` clears read-only and unrelated flags
+/// survive.
+///
+/// The path must name a mount root, as in Linux: `fspick` below a mount root is
+/// `EINVAL`, because a remount there is not a superblock operation. Authority is
+/// checked before the flag word and before the pathname is copied, so an
+/// unprivileged caller gets `EPERM` even with an undefined bit or a bad pointer.
+///
+/// # Execution context
+///
+/// Requires a current process thread: it reads the caller's fd table and
+/// credentials. It may sleep (pathname lookup, anonymous-inode file creation and
+/// fd allocation), so callers must hold no spinlock and no IRQ-disable or
+/// preempt-disable guard.
+pub fn sys_fspick(dfd: c_int, path: UserConstPtr<c_char>, flags: u32) -> KResult<isize> {
+    // The context handed back can reconfigure a live superblock, so Linux gates
+    // `fspick` on CAP_SYS_ADMIN like the other mount entry points here.
+    // Ordered first, as Linux's `fspick()` runs `may_mount()` before validating
+    // the flag word and before copying the pathname: an unprivileged caller must
+    // get EPERM even with an undefined bit or a bad path pointer.
+    let cred = kprocess::current_cred();
+    require_mount_privilege(&cred)?;
+    if flags & !FSPICK_VALID_FLAGS != 0 {
+        return Err(KError::InvalidInput);
+    }
+    let path = path.load_string_with_max_len(PATH_MAX)?;
+    debug!("sys_fspick <= dfd: {dfd}, path: {path:?}, flags: {flags:#x}");
+    let filename = Filename::new(path.as_str());
+    // The two path-resolution bits go straight into the walk, the way
+    // `open_tree` forwards its AT_* pair.
+    let mut lookup = LookupFlags::follow();
+    if flags & FSPICK_SYMLINK_NOFOLLOW != 0 {
+        lookup = LookupFlags::no_follow();
+    }
+    if flags & FSPICK_EMPTY_PATH != 0 {
+        lookup |= LookupFlags::EMPTY_PATH;
+    }
+    let source = if path.is_empty() && flags & FSPICK_EMPTY_PATH != 0 && dfd != AT_FDCWD {
+        kprocess::current_files().get_file(dfd)?.path().clone()
+    } else {
+        with_fs_at(dfd, &filename, |fs| {
+            filename.lookup_at(fs.root(), fs.pwd(), LookupIntent::Open, lookup, &cred)
+        })?
+    };
+    // Linux requires the target to name a mount root. Without this, `fspick`
+    // on any directory inside a mount would succeed and hand back a context
+    // that reconfigures the whole superblock, which is not what a remount of
+    // that path means.
+    if !source.dentry_is_mount_root() {
+        return Err(KError::InvalidInput);
+    }
+    let mount = source.mount();
+    let super_block = mount.super_block().clone();
+    // Seed the flags from the live superblock and mark `SB_RDONLY` as the only
+    // bit a reconfigure may change, exactly as Linux's `do_fspick()` builds
+    // `fs_context_for_reconfigure(dentry, sb->s_flags, SB_RDONLY)`. Carrying the
+    // current flags keeps unrelated bits (for example `NOATIME`) inside the
+    // requested value, and the narrow mask keeps them out of the merge.
+    let state = FsContextState {
+        fs_type: String::from(super_block.name()),
+        source: None,
+        options: Vec::new(),
+        sb_flags: mount.super_block_flags(),
+        sb_flags_mask: SuperBlockFlags::RDONLY,
+        super_block: Some(super_block),
+    };
+    let file = AnonInodeFs::global().get_file(
+        "[fscontext]",
+        Arc::new(MountApiFops),
+        Arc::new(FsContextFd {
+            state: Mutex::new(state),
+        }),
+        FMode::READ | FMode::WRITE,
+        OpenFlags::READ_WRITE,
+        cred,
+    )?;
+    kprocess::current_files()
+        .add_file(file, flags & FSPICK_CLOEXEC != 0)
+        .map(|fd| fd as isize)
+}
+
+/// Consumes one `FSCONFIG_SET_FLAG` key on an fs-context state.
+///
+/// Linux handles `ro`/`rw` in `vfs_parse_sb_flag()`, which both writes the
+/// requested `SB_RDONLY` value and adds the bit to `sb_flags_mask`. The two
+/// halves are inseparable: `SuperBlock::reconfigure` merges with
+/// `(initial & !mask) | (value & mask)`, so a request that clears `RDONLY`
+/// without naming it in the mask has the clear dropped, and `mount -o remount,rw`
+/// would report success while leaving the superblock read-only.
+///
+/// Forwarding `rw` as a filesystem option instead would reach
+/// `Ext4MountOptions::parse`, whose whitelist rejects it with `EINVAL`; that is
+/// how xfstests `generic/379` failed on `-o acl,user_xattr -o rw,rw -o rw`.
+///
+/// Every other key is accumulated as a filesystem option, matching Linux's
+/// fall-through to the filesystem's own parameter parser.
+fn apply_flag_key(state: &mut FsContextState, key: &str) {
+    if key == "ro" || key == "rw" {
+        state.sb_flags.set(SuperBlockFlags::RDONLY, key == "ro");
+        state.sb_flags_mask.insert(SuperBlockFlags::RDONLY);
+    } else {
+        state.options.push(String::from(key));
+    }
 }
 
 /// Configures an fs-context fd (`fsconfig(2)`).
@@ -244,12 +380,7 @@ pub fn sys_fsconfig(
     match cmd {
         FSCONFIG_SET_FLAG => {
             let key = key.load_string_with_max_len(PATH_MAX)?;
-            // `ro` is a superblock flag, not a filesystem mount option.
-            if key == "ro" {
-                state.sb_flags.insert(SuperBlockFlags::RDONLY);
-            } else {
-                state.options.push(key);
-            }
+            apply_flag_key(&mut state, &key);
         }
         FSCONFIG_SET_STRING => {
             let key = key.load_string_with_max_len(PATH_MAX)?;
@@ -295,12 +426,21 @@ pub fn sys_fsconfig(
         FSCONFIG_CMD_RECONFIGURE => {
             let super_block = state.super_block.as_ref().ok_or(KError::InvalidInput)?;
             let cred = kprocess::current_cred();
+            // A reconfigure has to see the options accumulated on this context,
+            // parsed by the filesystem exactly as `FSCONFIG_CMD_CREATE` does, so
+            // an option it does not know is rejected instead of dropped. Handing
+            // over no data made every `mount -o remount,<option>` silently
+            // ignore `<option>`; xfstests generic/082 depends on an unknown
+            // option failing the remount and leaving quota enabled, and instead
+            // saw the remount succeed and suspend quota. An empty option list
+            // still renders as an empty string, which parses to the defaults.
+            let data = state.options.join(",");
             let mut context = FsContext::new_reconfigure(
                 super_block.as_ref(),
                 state.source.as_deref(),
-                None,
+                Some(data.as_bytes()),
                 state.sb_flags,
-                state.sb_flags,
+                state.sb_flags_mask,
                 &cred,
             )?;
             super_block.reconfigure(&mut context)?;

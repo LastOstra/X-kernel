@@ -44,7 +44,7 @@ posix/fs/
 │   ├── metadata.rs     # chown/chmod/utime/utimensat
 │   ├── xattr.rs        # set/get/list/remove xattr syscall families
 │   ├── mount.rs        # mount/umount2/pivot_root (legacy mount API)
-│   ├── mount_api.rs    # fsopen/fsconfig/fsmount/move_mount (new mount API subset)
+│   ├── mount_api.rs    # fsopen/fspick/fsconfig/fsmount/move_mount (new mount API subset)
 │   ├── stat.rs         # stat/fstatat/statx/access/statfs
 │   ├── ioctl.rs        # ioctl dispatch, file attributes and FIEMAP ABI handling
 │   ├── quota.rs        # quotactl/quotactl_fd (with quota/xfs.rs)
@@ -97,7 +97,7 @@ core/ksyscall
 | `metadata` | Modifies owner, permissions and timestamps |
 | `xattr` | Implements set/get/list/remove xattr for three target forms (pathname, no-follow and fd), copies bounded input names and values, and handles list size queries/`ERANGE` with a single bounded writer |
 | `mount` | Maps Linux mount flags to `kvfs::MountFlags`, looks up the implementation by registered `FileSystemType`, and handles non-recursive and recursive bind (`MS_BIND|MS_REC`), `MS_MOVE`, remount, `pivot_root`, the four propagation requests (`MS_PRIVATE`/`MS_SLAVE`/`MS_SHARED`/`MS_UNBINDABLE`, the last two validated no-ops because KVFS models no shared groups), and `umount2` (accepts `UMOUNT_NOFOLLOW`/`MNT_DETACH`). All mutations require `CAP_SYS_ADMIN` via `require_mount_privilege` |
-| `mount_api` | New mount API subset (`fsopen`/`fsconfig`/`fsmount`/`move_mount`/`open_tree`/`mount_setattr`) consumed by `core/ksyscall` dispatch. `fsopen` creates an `anon_inodefs` fs-context fd; `fsconfig` accumulates options/`source` and builds the superblock via `kvfs::FsContext::get_tree`; `fsmount` wraps it in a detached mount (`MntNamespace::create_detached_mount`); `move_mount` attaches it (`MntNamespace::attach_detached_mount`); `open_tree` returns a mount fd naming an existing mount or a clone of its subtree (`MntNamespace::clone_mount_tree`); `mount_setattr` changes a mount's `MOUNT_ATTR_*` flags (`MntNamespace::set_mount_attributes{,_on}`). Only the systemd subset is implemented; unsupported commands/flags return `EINVAL`/`EOPNOTSUPP`. Five entries enforce `CAP_SYS_ADMIN`; `open_tree` requires it only on its `OPEN_TREE_CLONE` branch, as Linux's `may_mount()` runs only for `detached` |
+| `mount_api` | New mount API subset (`fsopen`/`fspick`/`fsconfig`/`fsmount`/`move_mount`/`open_tree`/`mount_setattr`) consumed by `core/ksyscall` dispatch. `fsopen` creates an `anon_inodefs` fs-context fd; `fspick` creates one that already holds the superblock mounted at a path (which must be a mount root, as in Linux), seeded with that superblock's flags and `SB_RDONLY` as the only writable mask bit, so `fsconfig(FSCONFIG_CMD_RECONFIGURE)` can remount it in either direction; `fsconfig` accumulates options/`source` (consuming the `ro`/`rw` flag keys into `SuperBlockFlags::RDONLY` **and the reconfigure mask**, as Linux's `vfs_parse_fs_param` does, since `(current & !mask) | (value & mask)` drops a clear whose bit is absent from the mask) and builds the superblock via `kvfs::FsContext::get_tree`; `fsmount` wraps it in a detached mount (`MntNamespace::create_detached_mount`); `move_mount` attaches it (`MntNamespace::attach_detached_mount`); `open_tree` returns a mount fd naming an existing mount or a clone of its subtree (`MntNamespace::clone_mount_tree`); `mount_setattr` changes a mount's `MOUNT_ATTR_*` flags (`MntNamespace::set_mount_attributes{,_on}`). Only the systemd and util-linux remount subset is implemented; unsupported commands/flags return `EINVAL`/`EOPNOTSUPP`. Six entries enforce `CAP_SYS_ADMIN`; `open_tree` requires it only on its `OPEN_TREE_CLONE` branch, as Linux's `may_mount()` runs only for `detached`. A reconfigure is additionally gated by `kvfs::SuperBlock::reconfigure` on the superblock's owning user namespace |
 | `stat` | Converts VFS metadata, access checks and statfs information |
 | `ioctl` | Handles `FIONBIO`, inode FIEMAP and file attributes, and forwards other commands to `FileLike::ioctl`; unrecognized commands return `ENOTTY` and are only logged with `debug!` |
 | `sync` | Forwards sync requests to the filesystem, or to the filesystem of the open object |
@@ -490,7 +490,8 @@ the open semantics of device nodes are handled by the VFS/device file operations
 New code should avoid entering complex paths that may call back into the same resource while holding the fd table or directory offset lock.
 
 The new mount API adds two per-fd shared states. An fs-context fd wraps
-`FsContextState` in a `Mutex`: `fsconfig` mutates it one option at a time and
+`FsContextState` in a `Mutex`, whether `fsopen` created it empty or `fspick`
+seeded it from a live superblock: `fsconfig` mutates it one option at a time and
 `fsmount` clones the accumulated context before `get_tree`, so two operations
 on the same context fd serialize on that lock instead of observing a partially
 accumulated option set. A mount fd wraps the detached mount in a

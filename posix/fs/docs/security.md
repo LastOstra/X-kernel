@@ -47,13 +47,13 @@ kfd resources / kvfs / device and pipe implementations
 |------|----------|----------|
 | User path strings | `openat`, `linkat`, `statx`, `mount`, `move_mount` | Null pointers, strings not NUL-terminated, over-long strings, path traversal, symbolic link loops |
 | mount data byte page | `mount(..., data)` | Bad pointers, crossing into unreadable pages, binary content, and malicious or unknown options interpreted by the specific filesystem |
-| New mount API inputs | `fsopen`, `fsconfig`, `fsmount`, `move_mount`, `open_tree`, `mount_setattr` | Unregistered fs type, unknown commands/flags/`MOUNT_ATTR_*` bits, missing superblock, non-empty `from_path`, undersized `mount_attr`, unprivileged caller (`CAP_SYS_ADMIN` for all but the non-cloning `open_tree`) |
+| New mount API inputs | `fsopen`, `fspick`, `fsconfig`, `fsmount`, `move_mount`, `open_tree`, `mount_setattr` | Unregistered fs type, unknown commands/flags/`FSPICK_*` bits/`MOUNT_ATTR_*` bits, missing superblock, non-mount-root `fspick` path, non-empty `from_path`, undersized `mount_attr`, unprivileged caller (`CAP_SYS_ADMIN` for all but the non-cloning `open_tree`) |
 | User read/write buffers | `read`, `write`, `readlinkat`, `getdents64`, `statfs` | Bad addresses, short buffers, cross-page access failures, malformed kernel information written back |
 | xattr names and values | `set/get/list/remove*xattr` | Missing NUL terminator, over-long name/value/list, non-UTF-8 suffix, short output buffers, namespace privilege violations |
 | User iovec | `readv`, `writev`, `preadv2`, `pwritev2` | Too many iovecs, range overflow, wrong read/write direction |
 | fd numbers | Almost all fd syscalls | Closed fds, type mismatch, fd reuse, confusion of `CLOEXEC`/non-blocking flags |
 | Current process state | `chdir`, `openat`, `close_range` | Process resource lock, fs_struct updates, umask and current directory semantics |
-| Mount namespace (new API) | `open_tree`, `mount_setattr` | Cloning or re-attribute a subtree before `CAP_SYS_ADMIN`; `O_PATH` vs read access; unknown `MOUNT_ATTR_*` bits |
+| Mount namespace (new API) | `fspick`, `fsconfig` (reconfigure), `open_tree`, `mount_setattr` | Picking, cloning, reconfiguring or re-attributing a subtree before `CAP_SYS_ADMIN`; reconfiguring a superblock owned by another user namespace; `O_PATH` vs read access; unknown `FSPICK_*`/`MOUNT_ATTR_*` bits |
 | VFS magic link | `/proc/self/fd/<fd>`, `/proc/<pid>/fd/<fd>` | Cross-process fd access, target process exit, concurrent fd table changes, no-follow policy |
 | VFS/device objects | `open`, `ioctl`, `mount`, `syncfs` | Device-specific ioctls, terminal objects, mount flags, differences between filesystem implementations |
 | FIEMAP variable-length output | `ioctl(FS_IOC_FIEMAP)` | User-declared extent count, address of the array after the header, block mappings returned by the backend |
@@ -95,14 +95,29 @@ and check that a short buffer is not written, that normal output does not go pas
 ### New mount API input validation
 
 The new mount API (`mount_api.rs`) validates every user-controlled branch before touching namespace state.
-Five entries enforce `CAP_SYS_ADMIN` via `require_mount_privilege` (the same authority as legacy `mount(2)`);
+Six entries enforce `CAP_SYS_ADMIN` via `require_mount_privilege` (the same authority as legacy `mount(2)`);
 `open_tree` requires it only on its cloning branch, because Linux calls `may_mount()` only for `detached`
-(see that entry below). The legacy `mount` entry is described in its own row above:
+(see that entry below). That check is namespace-local, so it is not sufficient for a reconfigure: `kvfs`
+additionally gates `SuperBlock::reconfigure` on `CAP_SYS_ADMIN` in the superblock's owning user namespace
+(Linux's `ns_capable(sb->s_user_ns, ...)` opening of `reconfigure_super()`), which covers both the `fsconfig`
+and the legacy `MS_REMOUNT` routes. The legacy `mount` entry is described in its own row above:
 
 - `fsopen`: `flags & !FSOPEN_CLOEXEC != 0` → `InvalidInput`; the fs type name is bounded by `PATH_MAX` and must be
   registered (`kvfs::get_filesystem_type`), otherwise `NoSuchDevice`. The fs-context fd is an `anon_inodefs` anonymous inode.
+- `fspick`: requires `CAP_SYS_ADMIN` because the returned context can reconfigure a live superblock, checked first, so an
+  unprivileged caller gets `EPERM` before the flag word (`InvalidInput` for `flags & !FSPICK_VALID_FLAGS != 0`, where the valid
+  word is `FSPICK_CLOEXEC | FSPICK_SYMLINK_NOFOLLOW | FSPICK_NO_AUTOMOUNT | FSPICK_EMPTY_PATH`) or the `PATH_MAX`-bounded path
+  is touched — Linux's `may_mount()` → flag word → `getname()` order. The resolved path must name a mount root
+  (`dentry_is_mount_root`), otherwise `InvalidInput`: fspicking a directory below a mount would otherwise reconfigure the whole
+  superblock from a path that is not a remount target. The context is seeded with that superblock's current flags and
+  `SB_RDONLY` as the only writable mask bit, so `rw` really clears read-only while unrelated flags stay untouched.
 - `fsconfig`: unknown `cmd` → `InvalidInput`; `FSCONFIG_CMD_CREATE` is rejected with `InvalidInput` once a superblock already
   exists; the `source` key is stored as the mount source (not folded into the option string). Key/value strings are bounded by `PATH_MAX`.
+  An `FSCONFIG_SET_FLAG` key of `ro` or `rw` sets or clears `SuperBlockFlags::RDONLY` and marks that bit in the reconfigure
+  mask, instead of being appended to the option string, matching Linux's `vfs_parse_fs_param`; forwarding it made a filesystem
+  parser answer `EINVAL` for a plain `-o rw`. `FSCONFIG_CMD_RECONFIGURE` must then pass the two words separately: the merge is
+  `(current & !mask) | (value & mask)`, so reusing `value` as the mask drops every clear and turns `remount,rw` into a silent
+  no-op that still returns success.
 - `fsmount`: `flags & !FSMOUNT_CLOEXEC != 0` → `InvalidInput`; the context must already hold a superblock, otherwise `InvalidInput`.
 - `move_mount`: `flags & !MOVE_MOUNT_F_EMPTY_PATH != 0` → `InvalidInput`; a non-empty `from_path` → `InvalidInput`
   (only detached `fsmount` mounts are supported). The target path is resolved before the `fsmount` mount is consumed, so a
