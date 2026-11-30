@@ -721,7 +721,7 @@ stateDiagram-v2
     Busy --> Listening : listen ok
     Busy --> PreviousState : operation error
 
-    Connecting --> Connected : smoltcp established
+    Connecting --> Connected : Established or CloseWait
 
     Connecting --> Closed : poll_connect observes failure
 
@@ -753,8 +753,8 @@ stateDiagram-v2
 | `Busy` | `Idle` | `bind` succeeds and records the local endpoint. |
 | `Busy` | `Connecting` | `connect` starts the smoltcp connection. |
 | `Busy` | `Listening` | `listen` registers the socket in `ListenTable`. |
-| `Connecting` | `Connected` | `poll_connect` observes smoltcp `Established`. |
-| `Connecting` | `Closed` | `poll_connect` observes a state other than `SynSent` or `Established`. |
+| `Connecting` | `Connected` | `poll_connect` observes smoltcp `Established` or `CloseWait`; the handshake has completed even if the peer's FIN arrived before completion was observed. |
+| `Connecting` | `Closed` | `poll_connect` observes a state other than `SynSent`, `Established`, or `CloseWait`. |
 | `Connected` | `Closed` | `shutdown_inner` handles `Shutdown::Both`, including the file-drop path. A directional shutdown only changes its shutdown flag. |
 | `Listening` | `Busy` | `shutdown_inner` acquires the listener state lock. |
 | `Busy` | `Closed` | Listener shutdown removes its entry and bound endpoint. |

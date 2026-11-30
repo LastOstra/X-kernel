@@ -88,6 +88,9 @@ fn validate_keepalive_range(value: u32, max: u32) -> KResult<()> {
 }
 
 /// A TCP socket that provides POSIX-like APIs.
+///
+/// Connection establishment succeeds even if the peer has already closed its
+/// send half; subsequent reads observe the queued data followed by EOF.
 pub struct TcpSocket {
     state: StateLock,
     /// Network namespace captured when the socket was created; low-port bind
@@ -406,7 +409,8 @@ impl TcpSocket {
         let mut events = IoEvents::empty();
         let writable = self.with_smol_socket(|socket| match socket.state() {
             smol::State::SynSent => false, // wait for connection
-            smol::State::Established => {
+            // The peer may send FIN before connect observes the completed handshake.
+            smol::State::Established | smol::State::CloseWait => {
                 self.state.set(State::Connected); // connected
                 if let Some(remote) = socket.remote_endpoint() {
                     debug!("TCP socket {}: connected to {}", self.handle, remote);
