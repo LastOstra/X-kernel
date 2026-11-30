@@ -2,10 +2,10 @@
 // Copyright 2025 KylinSoft Co., Ltd. <https://www.kylinos.cn/>
 // See LICENSES for license details.
 
-use alloc::{boxed::Box, sync::Arc};
+use alloc::boxed::Box;
 
 use driver_base::{Device, DeviceKind};
-use kdevice::{BusTypeId, CompatibleAliasMatcher, DeviceDriver, DeviceMatcher, DeviceObject};
+use kdevice::{BusTypeId, CompatibleAliasMatcher, DeviceDriver, DeviceMatcher};
 
 use crate::driver_registry::BoxedDriver;
 
