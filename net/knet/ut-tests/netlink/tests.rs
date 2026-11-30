@@ -6824,6 +6824,228 @@ fn test_netlink_buffer_force_options_resize_the_queues() {
     );
 }
 
+/// Audit user-space records are accepted, and acknowledged only on request.
+///
+/// `audit_receive_msg` returns success for a user-space record
+/// (`AUDIT_USER`, `1100..=1199`, `2100..=2999`) while auditing is disabled, and
+/// `audit_receive` answers with `NLMSG_ERROR(error = 0)` only when the sender
+/// set `NLM_F_ACK`. Refusing these records with `EINVAL` fails every PAM login,
+/// because `pam_unix` reports its account checks through
+/// `audit_log_acct_message`.
+#[def_test(serial)]
+fn test_audit_user_record_is_accepted_and_acknowledged_on_request() {
+    const AUDIT_USER_ACCT: u16 = 1101;
+
+    let socket = NetlinkSocket::new(NETLINK_AUDIT, NetlinkSocketType::Raw);
+    socket
+        .bind(SocketAddrEx::Netlink(NetlinkAddr {
+            pid: 661,
+            groups: 0,
+        }))
+        .unwrap();
+    let payload = b"op=PAM:accounting\x00".to_vec();
+
+    let request = build_nlmsg(
+        AUDIT_USER_ACCT,
+        11,
+        NLM_F_REQUEST | NLM_F_ACK,
+        payload.clone(),
+    );
+    assert_eq!(
+        socket.send_with_cred(
+            Cursor::new(request.as_slice()),
+            SendOptions::default(),
+            &Cred::root(),
+        ),
+        Ok(request.len())
+    );
+    let packet = pop_event(&socket);
+    assert_eq!(read_u16_ne(&packet.data, 4), Some(NLMSG_ERROR));
+    assert_eq!(read_i32_ne(&packet.data, NLMSG_HDR_LEN), Some(0));
+
+    // A successful record is acknowledged only when the sender asked for it.
+    let request = build_nlmsg(AUDIT_USER_ACCT, 12, NLM_F_REQUEST, payload);
+    assert_eq!(
+        socket.send_with_cred(
+            Cursor::new(request.as_slice()),
+            SendOptions::default(),
+            &Cred::root(),
+        ),
+        Ok(request.len())
+    );
+    assert!(socket.inner.rx_queue.lock().is_empty());
+}
+
+/// An unprivileged sender cannot inject audit records.
+#[def_test(serial)]
+fn test_audit_user_record_requires_cap_audit_write() {
+    const AUDIT_USER_ACCT: u16 = 1101;
+
+    let socket = NetlinkSocket::new(NETLINK_AUDIT, NetlinkSocketType::Raw);
+    socket
+        .bind(SocketAddrEx::Netlink(NetlinkAddr {
+            pid: 662,
+            groups: 0,
+        }))
+        .unwrap();
+    let request = build_nlmsg(
+        AUDIT_USER_ACCT,
+        13,
+        NLM_F_REQUEST | NLM_F_ACK,
+        b"x\x00".to_vec(),
+    );
+    assert_eq!(
+        socket.send_with_cred(
+            Cursor::new(request.as_slice()),
+            SendOptions::default(),
+            &Cred::new(1000, 1000),
+        ),
+        Ok(request.len())
+    );
+    let packet = pop_event(&socket);
+    assert_eq!(read_u16_ne(&packet.data, 4), Some(NLMSG_ERROR));
+    assert_eq!(
+        read_i32_ne(&packet.data, NLMSG_HDR_LEN),
+        Some(-LinuxError::EPERM.into_raw())
+    );
+}
+
+/// Audit control requests remain unimplemented, so they stay `EINVAL`.
+#[def_test(serial)]
+fn test_audit_control_request_is_refused_with_einval() {
+    const AUDIT_GET: u16 = 1000;
+
+    let socket = NetlinkSocket::new(NETLINK_AUDIT, NetlinkSocketType::Raw);
+    socket
+        .bind(SocketAddrEx::Netlink(NetlinkAddr {
+            pid: 663,
+            groups: 0,
+        }))
+        .unwrap();
+    let request = build_nlmsg(AUDIT_GET, 14, NLM_F_REQUEST | NLM_F_ACK, Vec::new());
+    assert_eq!(
+        socket.send_with_cred(
+            Cursor::new(request.as_slice()),
+            SendOptions::default(),
+            &Cred::root(),
+        ),
+        Ok(request.len())
+    );
+    let packet = pop_event(&socket);
+    assert_eq!(read_u16_ne(&packet.data, 4), Some(NLMSG_ERROR));
+    assert_eq!(
+        read_i32_ne(&packet.data, NLMSG_HDR_LEN),
+        Some(-LinuxError::EINVAL.into_raw())
+    );
+}
+
+/// Audit control requests separate the capability failure from the
+/// unimplemented request, and the deprecated rule requests are refused even
+/// to a capable caller.
+#[def_test(serial)]
+fn test_audit_control_request_requires_cap_audit_control() {
+    const AUDIT_GET: u16 = 1000;
+    const AUDIT_LIST: u16 = 1002;
+
+    let socket = NetlinkSocket::new(NETLINK_AUDIT, NetlinkSocketType::Raw);
+    socket
+        .bind(SocketAddrEx::Netlink(NetlinkAddr {
+            pid: 664,
+            groups: 0,
+        }))
+        .unwrap();
+
+    let request = build_nlmsg(AUDIT_GET, 15, NLM_F_REQUEST | NLM_F_ACK, Vec::new());
+    assert_eq!(
+        socket.send_with_cred(
+            Cursor::new(request.as_slice()),
+            SendOptions::default(),
+            &Cred::new(1000, 1000),
+        ),
+        Ok(request.len())
+    );
+    let packet = pop_event(&socket);
+    assert_eq!(
+        read_i32_ne(&packet.data, NLMSG_HDR_LEN),
+        Some(-LinuxError::EPERM.into_raw())
+    );
+
+    // `audit_netlink_ok` answers the deprecated rule requests with
+    // EOPNOTSUPP before it consults any capability.
+    let request = build_nlmsg(AUDIT_LIST, 16, NLM_F_REQUEST | NLM_F_ACK, Vec::new());
+    assert_eq!(
+        socket.send_with_cred(
+            Cursor::new(request.as_slice()),
+            SendOptions::default(),
+            &Cred::root(),
+        ),
+        Ok(request.len())
+    );
+    let packet = pop_event(&socket);
+    assert_eq!(
+        read_i32_ne(&packet.data, NLMSG_HDR_LEN),
+        Some(-LinuxError::EOPNOTSUPP.into_raw())
+    );
+}
+
+/// An audit record needs `CAP_AUDIT_WRITE` in the socket opener as well as in
+/// the sender when the send names no destination.
+#[def_test(serial)]
+fn test_audit_user_record_requires_cap_audit_write_in_the_opener() {
+    const AUDIT_USER_ACCT: u16 = 1101;
+
+    let socket = NetlinkSocket::new(NETLINK_AUDIT, NetlinkSocketType::Raw);
+    socket
+        .bind(SocketAddrEx::Netlink(NetlinkAddr {
+            pid: 665,
+            groups: 0,
+        }))
+        .unwrap();
+    let request = build_nlmsg(
+        AUDIT_USER_ACCT,
+        17,
+        NLM_F_REQUEST | NLM_F_ACK,
+        b"op=PAM:accounting\x00".to_vec(),
+    );
+
+    // A privileged sender on a socket opened by an unprivileged task cannot
+    // forge an audit record.
+    assert_eq!(
+        socket.send_with_cred(
+            Cursor::new(request.as_slice()),
+            SendOptions {
+                opener_cred: Some(Cred::new(1000, 1000)),
+                ..SendOptions::default()
+            },
+            &Cred::root(),
+        ),
+        Ok(request.len())
+    );
+    let packet = pop_event(&socket);
+    assert_eq!(
+        read_i32_ne(&packet.data, NLMSG_HDR_LEN),
+        Some(-LinuxError::EPERM.into_raw())
+    );
+
+    // An explicit destination sets `NETLINK_SKB_DST`, which exempts the
+    // opener from the check.
+    assert_eq!(
+        socket.send_with_cred(
+            Cursor::new(request.as_slice()),
+            SendOptions {
+                to: Some(SocketAddrEx::Netlink(NetlinkAddr::default())),
+                opener_cred: Some(Cred::new(1000, 1000)),
+                ..SendOptions::default()
+            },
+            &Cred::root(),
+        ),
+        Ok(request.len())
+    );
+    let packet = pop_event(&socket);
+    assert_eq!(read_u16_ne(&packet.data, 4), Some(NLMSG_ERROR));
+    assert_eq!(read_i32_ne(&packet.data, NLMSG_HDR_LEN), Some(0));
+}
+
 #[def_test(serial)]
 fn test_uevent_multicast_is_scoped_to_uevent_sockets() {
     let route_subscriber = NetlinkSocket::new(NETLINK_ROUTE, NetlinkSocketType::Raw);

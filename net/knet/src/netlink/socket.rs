@@ -5,7 +5,7 @@
 use alloc::{format, sync::Arc, vec::Vec};
 use core::sync::atomic::Ordering;
 
-use kcred::{CAP_NET_ADMIN, CAP_SYS_ADMIN, Cred};
+use kcred::{CAP_AUDIT_CONTROL, CAP_AUDIT_WRITE, CAP_NET_ADMIN, CAP_SYS_ADMIN, Cred};
 use kerrno::{KError, KResult, LinuxError};
 use kio::prelude::*;
 use kpoll::{IoEvents, PollContext, PollRegisterError, PollSet, Pollable};
@@ -51,6 +51,117 @@ fn net_capable(cred: &Cred, cap: u32) -> bool {
             || cred.has_cap(cap),
             |namespace| cred.has_cap_in(namespace.owner(), cap),
         )
+}
+
+/// The privileged operations one netlink send may perform.
+///
+/// The caller resolves each capability once, so the send path never depends on
+/// the execution context it runs in, and adding a protocol check does not add a
+/// positional boolean to every caller.
+#[derive(Clone, Copy)]
+struct SendAuthority {
+    can_route_mutate: bool,
+    can_uevent: bool,
+    audit: AuditAuthority,
+}
+
+impl SendAuthority {
+    /// A credential-free caller, which cannot establish any authority.
+    const fn none() -> Self {
+        Self {
+            can_route_mutate: false,
+            can_uevent: false,
+            audit: AuditAuthority::none(),
+        }
+    }
+}
+
+/// What `audit_netlink_ok()` checks before it looks at a message type.
+///
+/// Linux caps audit capabilities in the initial user namespace
+/// (`netlink_capable()`), and refuses everything from a nested user namespace
+/// outright, so the scope is part of the authority and not a per-type check.
+#[derive(Clone, Copy)]
+struct AuditAuthority {
+    in_initial_user_namespace: bool,
+    in_initial_pid_namespace: bool,
+    can_write: bool,
+    can_control: bool,
+}
+
+impl AuditAuthority {
+    const fn none() -> Self {
+        Self {
+            in_initial_user_namespace: false,
+            in_initial_pid_namespace: false,
+            can_write: false,
+            can_control: false,
+        }
+    }
+}
+
+/// Audit message types `audit_netlink_ok` accepts from user space.
+///
+/// These are the records emitters such as libaudit send; every other type is a
+/// control request. Values from `include/uapi/linux/audit.h`.
+const AUDIT_USER: u16 = 1005;
+const AUDIT_FIRST_USER_MSG: u16 = 1100;
+const AUDIT_LAST_USER_MSG: u16 = 1199;
+const AUDIT_FIRST_USER_MSG2: u16 = 2100;
+const AUDIT_LAST_USER_MSG2: u16 = 2999;
+
+fn is_audit_user_message(msg_type: u16) -> bool {
+    msg_type == AUDIT_USER
+        || (AUDIT_FIRST_USER_MSG..=AUDIT_LAST_USER_MSG).contains(&msg_type)
+        || (AUDIT_FIRST_USER_MSG2..=AUDIT_LAST_USER_MSG2).contains(&msg_type)
+}
+
+/// Audit control message types, also from `include/uapi/linux/audit.h`.
+const AUDIT_LIST: u16 = 1002;
+const AUDIT_ADD: u16 = 1003;
+const AUDIT_DEL: u16 = 1004;
+const AUDIT_GET: u16 = 1000;
+const AUDIT_SET: u16 = 1001;
+const AUDIT_SIGNAL_INFO: u16 = 1010;
+const AUDIT_ADD_RULE: u16 = 1011;
+const AUDIT_DEL_RULE: u16 = 1012;
+const AUDIT_LIST_RULES: u16 = 1013;
+const AUDIT_TRIM: u16 = 1014;
+const AUDIT_MAKE_EQUIV: u16 = 1015;
+const AUDIT_TTY_GET: u16 = 1016;
+const AUDIT_TTY_SET: u16 = 1017;
+const AUDIT_SET_FEATURE: u16 = 1018;
+const AUDIT_GET_FEATURE: u16 = 1019;
+
+/// Returns the error Linux `audit_netlink_ok()` raises for `msg_type`.
+///
+/// The verdict reaches userspace as the ack of the send, so its exact value
+/// matters beyond auditing: Linux answers any message from a non-initial user
+/// namespace with `ECONNREFUSED` on purpose, because a PAM stack reads that as
+/// "this kernel has no audit" and lets the login proceed, while `EPERM` makes
+/// it reject every login.
+fn audit_netlink_error(msg_type: u16, audit: AuditAuthority) -> Option<LinuxError> {
+    if !audit.in_initial_user_namespace {
+        return Some(LinuxError::ECONNREFUSED);
+    }
+    match msg_type {
+        // The deprecated rule-list requests are refused even to auditd.
+        AUDIT_LIST | AUDIT_ADD | AUDIT_DEL => Some(LinuxError::EOPNOTSUPP),
+        AUDIT_GET | AUDIT_SET | AUDIT_SIGNAL_INFO | AUDIT_ADD_RULE | AUDIT_DEL_RULE
+        | AUDIT_LIST_RULES | AUDIT_TRIM | AUDIT_MAKE_EQUIV | AUDIT_TTY_GET | AUDIT_TTY_SET
+        | AUDIT_SET_FEATURE | AUDIT_GET_FEATURE => {
+            // Auditd's requests only count from the initial PID namespace.
+            // This kernel has no audit subsystem to answer them with, so a
+            // permitted request still ends as `EINVAL`.
+            if !audit.in_initial_pid_namespace || !audit.can_control {
+                Some(LinuxError::EPERM)
+            } else {
+                Some(LinuxError::EINVAL)
+            }
+        }
+        _ if is_audit_user_message(msg_type) => (!audit.can_write).then_some(LinuxError::EPERM),
+        _ => Some(LinuxError::EINVAL),
+    }
 }
 
 /// Minimal AF_NETLINK socket.
@@ -213,11 +324,27 @@ impl NetlinkSocket {
         options: SendOptions,
         sender_cred: &Cred,
     ) -> KResult<usize> {
+        // Linux `netlink_capable()` tests the initial user namespace, which
+        // `Cred::has_cap` encodes; `net_capable` would answer for the user
+        // namespace owning the network namespace instead.
+        let audit = AuditAuthority {
+            in_initial_user_namespace: sender_cred.user_ns().level() == 0,
+            // Kernel-context callers have no user process to inspect; they run
+            // in the initial PID namespace, like the kernel threads Linux
+            // checks with `task_active_pid_ns(current)`.
+            in_initial_pid_namespace: kprocess::try_current_user_process()
+                .is_none_or(|process| process.active_pid_namespace().is_root()),
+            can_write: sender_cred.has_cap(CAP_AUDIT_WRITE),
+            can_control: sender_cred.has_cap(CAP_AUDIT_CONTROL),
+        };
         self.send_inner(
             src,
             options,
-            net_capable(sender_cred, CAP_NET_ADMIN),
-            net_capable(sender_cred, CAP_SYS_ADMIN),
+            SendAuthority {
+                can_route_mutate: net_capable(sender_cred, CAP_NET_ADMIN),
+                can_uevent: net_capable(sender_cred, CAP_SYS_ADMIN),
+                audit,
+            },
             sender_cred.ruid(),
         )
     }
@@ -231,8 +358,7 @@ impl NetlinkSocket {
         &self,
         mut src: impl Read + IoBuf,
         options: SendOptions,
-        sender_can_route_mutate: bool,
-        sender_can_uevent: bool,
+        authority: SendAuthority,
         requesting_uid: u32,
     ) -> KResult<usize> {
         // Linux `netlink_sendmsg` rejects out-of-band requests before the
@@ -258,19 +384,33 @@ impl NetlinkSocket {
         let opener_can_route_mutate = options
             .opener_cred
             .as_ref()
-            .map_or(sender_can_route_mutate, |cred| {
+            .map_or(authority.can_route_mutate, |cred| {
                 net_capable(cred, CAP_NET_ADMIN)
             });
         let opener_can_uevent = options
             .opener_cred
             .as_ref()
-            .map_or(sender_can_uevent, |cred| net_capable(cred, CAP_SYS_ADMIN));
+            .map_or(authority.can_uevent, |cred| {
+                net_capable(cred, CAP_SYS_ADMIN)
+            });
+        let opener_can_audit_write = options
+            .opener_cred
+            .as_ref()
+            .map_or(authority.audit.can_write, |cred| {
+                cred.has_cap(CAP_AUDIT_WRITE)
+            });
+        let opener_can_audit_control = options
+            .opener_cred
+            .as_ref()
+            .map_or(authority.audit.can_control, |cred| {
+                cred.has_cap(CAP_AUDIT_CONTROL)
+            });
         // Linux authorises the destination supplied in `msg_name`; a connected
         // destination was authorised by `connect()` and is not rechecked
         // against the credentials of each later send.
         if let Some(destination) = explicit_destination
             && (destination.pid != 0 || destination.groups != 0)
-            && !sender_can_route_mutate
+            && !authority.can_route_mutate
             && !port::allows_unprivileged_send(self.inner.protocol)
         {
             return Err(LinuxError::EPERM.into());
@@ -279,13 +419,22 @@ impl NetlinkSocket {
         // sender to hold the capability unless the skb carries an explicit
         // destination (`NETLINK_SKB_DST`).  An explicit PID 0 still sets that
         // flag, so only an addressless or connected send needs the opener.
-        // The two kernel protocols use different capabilities: rtnetlink
-        // requires `CAP_NET_ADMIN`, while the uevent callback requires
-        // `CAP_SYS_ADMIN`.
+        // The three kernel protocols use different capabilities: rtnetlink
+        // requires `CAP_NET_ADMIN`, the uevent callback requires
+        // `CAP_SYS_ADMIN`, and audit requires `CAP_AUDIT_WRITE` or
+        // `CAP_AUDIT_CONTROL` depending on the message type.
         let kernel_can_route_mutate =
-            sender_can_route_mutate && (has_explicit_destination || opener_can_route_mutate);
+            authority.can_route_mutate && (has_explicit_destination || opener_can_route_mutate);
         let kernel_can_uevent =
-            sender_can_uevent && (has_explicit_destination || opener_can_uevent);
+            authority.can_uevent && (has_explicit_destination || opener_can_uevent);
+        let audit = AuditAuthority {
+            in_initial_user_namespace: authority.audit.in_initial_user_namespace,
+            in_initial_pid_namespace: authority.audit.in_initial_pid_namespace,
+            can_write: authority.audit.can_write
+                && (has_explicit_destination || opener_can_audit_write),
+            can_control: authority.audit.can_control
+                && (has_explicit_destination || opener_can_audit_control),
+        };
         // The socket lock serialises `bind`, `connect`, and send. In
         // particular, a connected socket's destination, the multicast source
         // port, and its group mask must form one consistent snapshot. Reading
@@ -363,12 +512,10 @@ impl NetlinkSocket {
             self.push_responses(responses);
         } else if self.inner.protocol == NETLINK_AUDIT {
             // This kernel has no audit subsystem, and Linux's `audit_receive` is
-            // void: the send succeeds and `audit_receive_msg`'s error travels
-            // back as an `NLMSG_ERROR` ack, emitted here through the same
-            // `build_error_response` path rtnetlink uses. Answering success
-            // without the ack is what stalls a caller that set `NLM_F_ACK`, so
-            // the ack is the part that must exist, not the errno.
-            let responses = self.push_audit_unsupported(&request);
+            // void: `audit_netlink_ok`'s verdict travels back as an
+            // `NLMSG_ERROR` ack. A caller that set `NLM_F_ACK` waits for that
+            // reply, so every rejection must be acknowledged.
+            let responses = self.push_audit_replies(&request, audit);
             self.push_responses(responses);
         } else {
             // Linux always ends `netlink_sendmsg` with a unicast to the
@@ -380,21 +527,27 @@ impl NetlinkSocket {
         Ok(request.len())
     }
 
-    /// Enqueues generated replies on a best-effort basis.
+    /// Builds the replies a message to the (absent) audit subsystem earns.
     ///
-    /// Linux sends ACKs and dump replies with `MSG_DONTWAIT` to the requesting
-    /// port.  A full receive queue drops that individual reply while the send
-    /// still succeeds and any mutation has already taken effect.  In
-    /// particular there is no aggregate reservation that could turn a full
-    /// reply queue into `ENOBUFS` before running the request.
-    /// Builds the `NLMSG_ERROR` replies a message to the (absent) audit
-    /// subsystem earns.
+    /// `audit_netlink_ok` is the verdict function: it rejects every message
+    /// from a nested user namespace with `ECONNREFUSED`, lets
+    /// `CAP_AUDIT_WRITE` holders through for user-space records
+    /// (`AUDIT_USER`, `1100..=1199`, `2100..=2999`), and keeps control
+    /// requests for an `auditd` in the initial PID namespace holding
+    /// `CAP_AUDIT_CONTROL`. `audit_receive_msg` then accepts a user-space
+    /// record without logging while auditing is disabled, which is this
+    /// kernel's state; the permitted control requests have no subsystem to
+    /// answer them and stay `EINVAL`.
     ///
-    /// Every message type is unimplemented, which is `EINVAL` in
-    /// `audit_receive_msg`, and an error ack is reported whether or not the
-    /// caller asked for one (`audit_receive`: "send an ack if the user asked for
-    /// one ... or if there was an error").
-    fn push_audit_unsupported(&self, request: &[u8]) -> Vec<NetlinkPacket> {
+    /// Refusing the user-space records breaks logins, not just auditing:
+    /// `pam_unix` reports every account check through libaudit's
+    /// `audit_log_acct_message` (`AUDIT_USER_ACCT`), and Linux accepts that
+    /// record precisely so a kernel without auditing does not fail the PAM
+    /// call. `audit_receive` acknowledges a message when the sender set
+    /// `NLM_F_ACK` or when processing failed, so a successful record is
+    /// acknowledged only on request while an error always is.
+    fn push_audit_replies(&self, request: &[u8], audit: AuditAuthority) -> Vec<NetlinkPacket> {
+        let cap_ack = self.inner.cap_ack.load(Ordering::Relaxed);
         let mut responses = Vec::new();
         let mut remaining = request;
         while let Some(header) = NlMsgHeader::read(remaining) {
@@ -402,15 +555,21 @@ impl NetlinkSocket {
             if message_len < NLMSG_HDR_LEN || message_len > remaining.len() {
                 break;
             }
-            responses.push(NetlinkPacket {
-                from: NetlinkAddr { pid: 0, groups: 0 },
-                data: build_error_response_with_cap(
-                    remaining,
-                    LinuxError::EINVAL,
-                    self.inner.cap_ack.load(Ordering::Relaxed),
-                ),
-                credentials: None,
-            });
+            let data = match audit_netlink_error(header.msg_type, audit) {
+                Some(errno) => build_error_response_with_cap(remaining, errno, cap_ack),
+                // `netlink_ack` caps a success reply at the header regardless of
+                // `NETLINK_CAP_ACK`, and `audit_receive` only sends one when the
+                // sender asked for it.
+                None if header.flags & NLM_F_ACK != 0 => build_ack_response(remaining),
+                None => Vec::new(),
+            };
+            if !data.is_empty() {
+                responses.push(NetlinkPacket {
+                    from: NetlinkAddr { pid: 0, groups: 0 },
+                    data,
+                    credentials: None,
+                });
+            }
             let step = align(message_len).min(remaining.len());
             if step == 0 {
                 break;
@@ -427,6 +586,13 @@ impl NetlinkSocket {
         )
     }
 
+    /// Enqueues generated replies on a best-effort basis.
+    ///
+    /// Linux sends ACKs and dump replies with `MSG_DONTWAIT` to the requesting
+    /// port.  A full receive queue drops that individual reply while the send
+    /// still succeeds and any mutation has already taken effect.  In
+    /// particular there is no aggregate reservation that could turn a full
+    /// reply queue into `ENOBUFS` before running the request.
     fn push_responses(&self, responses: Vec<NetlinkPacket>) {
         let mut queue = self.inner.rx_queue.lock();
         let mut pushed_any = false;
@@ -736,7 +902,7 @@ impl SocketOps for NetlinkSocket {
     fn send(&self, src: impl Read + IoBuf, options: SendOptions) -> KResult<usize> {
         // Credential-free callers cannot establish authority. Kernel callers
         // performing rtnetlink mutations must use send_with_cred explicitly.
-        self.send_inner(src, options, false, false, 0)
+        self.send_inner(src, options, SendAuthority::none(), 0)
     }
 
     fn recv(&self, mut dst: impl Write + IoBufMut, mut options: RecvOptions<'_>) -> KResult<usize> {

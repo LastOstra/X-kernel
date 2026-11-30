@@ -1767,7 +1767,7 @@ Linux implicitly reads credentials from the task context through `current_cred()
 
 Credentials follow the call path, keeping their lifetime separate from Unix sockets, path-lookup state, and dentries. `sock_alloc_file` explicitly receives `Arc<Cred>` and stores it in `VfsFile::cred`; the socket object retains only its own state. Entry points obtain the current task's credentials, and knet uses the supplied credentials throughout the operation.
 
-### Credentials for rtnetlink Bind and Sends
+### Credentials for Kernel-Protocol Bind and Sends
 
 Netlink sockets can be passed between processes, and an addressless or
 connected send to a kernel protocol is authorized through Linux's
@@ -1776,14 +1776,21 @@ credential captured when the socket file was opened must hold the protocol
 capability. An explicit `msg_name` destination sets `NETLINK_SKB_DST` and is
 authorized against the current sender only. Rtnetlink route mutation and
 nonzero destination authorization require effective `CAP_NET_ADMIN`; the
-`NETLINK_KOBJECT_UEVENT` receive callback requires `CAP_SYS_ADMIN`. POSIX bind
-and send take a current-credential snapshot at entry. Bind passes it through
-`Socket::bind_with_cred` so `rtnetlink_bind` can reject the reverse-path groups
-without `CAP_NET_ADMIN`; send passes it through `Socket::send_with_cred`, along
-with the opener snapshot in `SendOptions`, to the protocol checks. Kernel
-callers outside a user-task context specify credentials explicitly through
-`bind_with_cred`, `connect_with_cred`, or `send_with_cred`; the credential-free
-`SocketOps` paths have no administrative authority.
+`NETLINK_KOBJECT_UEVENT` receive callback requires `CAP_SYS_ADMIN`; the
+`NETLINK_AUDIT` receiver follows `audit_netlink_ok()`, so user-space records
+need `CAP_AUDIT_WRITE` and control requests need `CAP_AUDIT_CONTROL` in the
+initial PID namespace, while a message from any other user namespace is
+refused with `ECONNREFUSED` before its type is considered. The audit
+capabilities are checked in the initial user namespace, like
+`netlink_capable()`, rather than in the namespace owning the network
+namespace. POSIX bind and send take a current-credential snapshot at entry.
+Bind passes it through `Socket::bind_with_cred` so `rtnetlink_bind` can
+reject the reverse-path groups without `CAP_NET_ADMIN`; send passes it
+through `Socket::send_with_cred`, along with the opener snapshot in
+`SendOptions`, to the protocol checks. Kernel callers outside a user-task
+context specify credentials explicitly through `bind_with_cred`,
+`connect_with_cred`, or `send_with_cred`; the credential-free `SocketOps`
+paths have no administrative authority.
 
 ### Credentials for Unix Messages and Peer Queries
 
