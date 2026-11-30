@@ -159,3 +159,45 @@ fn timer_create_validation_order_preserves_empty_owner() -> TestResult {
     assert!(matches!(deleted, Ok(0) | Err(KError::InvalidInput)));
     outcome
 }
+
+/// The syscall boundary admits Linux FD-encoded process CPU clocks that name
+/// this process (zero PID or its own PID) with any `CPUCLOCK_*` kind, and
+/// rejects per-thread targets, the CLOCKFD-shaped values, and clocks naming
+/// some other process (which would need a permission model this kernel lacks).
+#[def_test(user, serial)]
+fn timer_create_admits_self_process_fd_cpu_clocks() -> TestResult {
+    let mut created: alloc::vec::Vec<i32> = alloc::vec::Vec::new();
+    let outcome = (|| -> TestResult {
+        for clock in [-8, -7, -6] {
+            let output = TestUserValue::from_value(-1i32).unwrap();
+            assert_eq!(
+                sys_timer_create(
+                    clock,
+                    UserConstPtr::default(),
+                    UserPtr::from(output.as_user_ptr()),
+                ),
+                Ok(0),
+                "FD-encoded self-process clock {clock} must be accepted"
+            );
+            created.push(output.read());
+        }
+        for clock in [-4, -1, -48] {
+            let output = TestUserValue::from_value(-1i32).unwrap();
+            assert_eq!(
+                sys_timer_create(
+                    clock,
+                    UserConstPtr::default(),
+                    UserPtr::from(output.as_user_ptr()),
+                ),
+                Err(KError::InvalidInput),
+                "per-thread, CLOCKFD-shaped, or foreign-PID clock {clock} must be rejected"
+            );
+            assert_eq!(output.read(), -1);
+        }
+        TestResult::Ok
+    })();
+    for timer_id in created {
+        assert_eq!(sys_timer_delete(timer_id), Ok(0));
+    }
+    outcome
+}

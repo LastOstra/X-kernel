@@ -4,8 +4,7 @@
 
 use khal::time::monotonic_time;
 use ksignal::Signo;
-use ktime_types::{TaskCputime, TimeSpan};
-use linux_raw_sys::general::{CLOCK_MONOTONIC, CLOCK_PROCESS_CPUTIME_ID};
+use ktime_types::{ClockId, CpuClockKind, TaskCputime, TimeSpan};
 use posix_types::ITimerType;
 use unittest::def_test;
 
@@ -24,11 +23,11 @@ impl ksignal::TimerSignalOrigin for InactiveOrigin {
 }
 
 fn configuration(
-    clock_id: i32,
+    clock: ClockId,
     notify: PosixTimerCreateNotify,
 ) -> kerrno::KResult<PosixTimerConfig> {
     PosixTimerConfig::new(
-        clock_id,
+        clock,
         notify,
         alloc::sync::Weak::<InactiveOrigin>::new(),
         ksignal::TimerSignalTarget::process(alloc::sync::Weak::new()),
@@ -46,7 +45,7 @@ fn cpu_sample(utime_ns: u64, stime_ns: u64, runtime_ns: u64) -> TaskCputime {
 #[def_test]
 fn configuration_rejects_unsupported_clock() {
     assert!(matches!(
-        configuration(-1, PosixTimerCreateNotify::None),
+        configuration(ClockId::MonotonicRaw, PosixTimerCreateNotify::None),
         Err(kerrno::KError::InvalidInput)
     ));
 }
@@ -57,7 +56,7 @@ fn process_cpu_posix_timer_uses_scheduler_runtime() {
     let timer_id = manager
         .create_posix_timer(
             configuration(
-                CLOCK_PROCESS_CPUTIME_ID as i32,
+                ClockId::ProcessCpu(CpuClockKind::Sched),
                 PosixTimerCreateNotify::Signal {
                     signo: Signo::SIGALRM,
                     target_tid: None,
@@ -72,9 +71,7 @@ fn process_cpu_posix_timer_uses_scheduler_runtime() {
             timer_id,
             false,
             TimeSpan::ZERO,
-            TimeSpan::from_nanos(5),
-            TimeSpan::from_nanos(10),
-        )
+            TimeSpan::from_nanos(5), &cpu_sample(0, 0, 10),)
         .unwrap()
         .finish();
 
@@ -90,7 +87,7 @@ fn deleted_timer_rejects_completion_before_releasing_ownership() {
     let timer_id = manager
         .create_posix_timer(
             PosixTimerConfig::new(
-                CLOCK_PROCESS_CPUTIME_ID as i32,
+                ClockId::ProcessCpu(CpuClockKind::Sched),
                 PosixTimerCreateNotify::None,
                 weak,
                 ksignal::TimerSignalTarget::process(alloc::sync::Weak::new()),
@@ -103,10 +100,10 @@ fn deleted_timer_rejects_completion_before_releasing_ownership() {
     assert_eq!(alloc::sync::Arc::weak_count(&origin), 1);
     assert!(
         manager
-            .get_posix_timer(timer_id, TimeSpan::ZERO)
+            .get_posix_timer(timer_id, &cpu_sample(0, 0, 0))
             .is_err()
     );
-    assert!(!manager.on_timer_signal_dequeued(timer_id, sequence, TimeSpan::ZERO));
+    assert!(!manager.on_timer_signal_dequeued(timer_id, sequence, &cpu_sample(0, 0, 0)));
     assert!(matches!(
         manager.delete_posix_timer(timer_id),
         Err(kerrno::KError::InvalidInput)
@@ -115,19 +112,19 @@ fn deleted_timer_rejects_completion_before_releasing_ownership() {
     let successor = manager
         .create_posix_timer(
             configuration(
-                CLOCK_PROCESS_CPUTIME_ID as i32,
+                ClockId::ProcessCpu(CpuClockKind::Sched),
                 PosixTimerCreateNotify::None,
             )
             .unwrap(),
         )
         .unwrap();
     assert_eq!(successor, timer_id);
-    assert!(!manager.on_timer_signal_dequeued(successor, sequence, TimeSpan::ZERO));
+    assert!(!manager.on_timer_signal_dequeued(successor, sequence, &cpu_sample(0, 0, 0)));
     drop(retired);
     assert_eq!(alloc::sync::Arc::weak_count(&origin), 0);
     assert!(
         manager
-            .get_posix_timer(successor, TimeSpan::ZERO)
+            .get_posix_timer(successor, &cpu_sample(0, 0, 0))
             .is_ok()
     );
     drop(manager.delete_posix_timer(successor).unwrap());
@@ -142,7 +139,7 @@ fn cleared_timer_map_retains_owners_until_unlocked_release() {
         let timer_id = manager
             .create_posix_timer(
                 PosixTimerConfig::new(
-                    CLOCK_PROCESS_CPUTIME_ID as i32,
+                    ClockId::ProcessCpu(CpuClockKind::Sched),
                     PosixTimerCreateNotify::None,
                     weak,
                     ksignal::TimerSignalTarget::process(alloc::sync::Weak::new()),
@@ -155,9 +152,7 @@ fn cleared_timer_map_retains_owners_until_unlocked_release() {
                 timer_id,
                 false,
                 TimeSpan::ZERO,
-                TimeSpan::from_nanos(10),
-                TimeSpan::ZERO,
-            )
+                TimeSpan::from_nanos(10), &cpu_sample(0, 0, 0),)
             .unwrap()
             .finish();
     }
@@ -169,7 +164,7 @@ fn cleared_timer_map_retains_owners_until_unlocked_release() {
     assert!(!manager.any_cpu_timer_armed());
     assert_eq!(manager.next_posix_signal_seq, next_sequence);
     assert_eq!(alloc::sync::Arc::weak_count(&origin), 2);
-    assert!(!manager.on_timer_signal_dequeued(1, sequence, TimeSpan::ZERO));
+    assert!(!manager.on_timer_signal_dequeued(1, sequence, &cpu_sample(0, 0, 0)));
     drop(manager.clear_posix_timers());
     assert_eq!(alloc::sync::Arc::weak_count(&origin), 2);
     drop(retired);
@@ -182,7 +177,7 @@ fn generation_exhaustion_rejects_creation_without_consuming_identity() {
     manager.next_posix_signal_seq = Some(u64::MAX);
     let timer_id = manager
         .create_posix_timer(
-            configuration(CLOCK_MONOTONIC as i32, PosixTimerCreateNotify::None).unwrap(),
+            configuration(ClockId::Monotonic, PosixTimerCreateNotify::None).unwrap(),
         )
         .unwrap();
     assert_eq!(manager.posix_timer_signal_seq(timer_id), Some(u64::MAX));
@@ -190,7 +185,7 @@ fn generation_exhaustion_rejects_creation_without_consuming_identity() {
     let next_id = manager.next_posix_timer_id;
     let rejected = manager
         .create_posix_timer_with_id(
-            configuration(CLOCK_MONOTONIC as i32, PosixTimerCreateNotify::None).unwrap(),
+            configuration(ClockId::Monotonic, PosixTimerCreateNotify::None).unwrap(),
             |_| panic!("exhausted generation must reject before ID allocation"),
         )
         .unwrap_err();
@@ -209,7 +204,7 @@ fn generation_exhaustion_preserves_armed_timer_and_allows_deletion() {
     let timer_id = manager
         .create_posix_timer(
             configuration(
-                CLOCK_PROCESS_CPUTIME_ID as i32,
+                ClockId::ProcessCpu(CpuClockKind::Sched),
                 PosixTimerCreateNotify::None,
             )
             .unwrap(),
@@ -222,9 +217,7 @@ fn generation_exhaustion_preserves_armed_timer_and_allows_deletion() {
                 -1,
                 false,
                 TimeSpan::ZERO,
-                TimeSpan::ZERO,
-                TimeSpan::ZERO
-            )
+                TimeSpan::ZERO, &cpu_sample(0, 0, 0))
             .is_err()
     );
     assert_eq!(manager.next_posix_signal_seq, Some(u64::MAX));
@@ -233,9 +226,7 @@ fn generation_exhaustion_preserves_armed_timer_and_allows_deletion() {
             timer_id,
             false,
             TimeSpan::ZERO,
-            TimeSpan::MAX,
-            TimeSpan::from_nanos(1),
-        ),
+            TimeSpan::MAX, &cpu_sample(0, 0, 1),),
         Err(kerrno::KError::InvalidInput)
     ));
     assert_eq!(manager.next_posix_signal_seq, Some(u64::MAX));
@@ -244,27 +235,23 @@ fn generation_exhaustion_preserves_armed_timer_and_allows_deletion() {
             timer_id,
             false,
             TimeSpan::from_nanos(3),
-            TimeSpan::from_nanos(10),
-            TimeSpan::ZERO,
-        )
+            TimeSpan::from_nanos(10), &cpu_sample(0, 0, 0),)
         .unwrap()
         .finish();
     let before = manager
-        .get_posix_timer(timer_id, TimeSpan::ZERO)
+        .get_posix_timer(timer_id, &cpu_sample(0, 0, 0))
         .unwrap();
     assert!(matches!(
         manager.set_posix_timer(
             timer_id,
             false,
             TimeSpan::ZERO,
-            TimeSpan::ZERO,
-            TimeSpan::ZERO
-        ),
+            TimeSpan::ZERO, &cpu_sample(0, 0, 0)),
         Err(kerrno::KError::InvalidInput)
     ));
     assert_eq!(
         manager
-            .get_posix_timer(timer_id, TimeSpan::ZERO)
+            .get_posix_timer(timer_id, &cpu_sample(0, 0, 0))
             .unwrap(),
         before
     );
@@ -276,7 +263,7 @@ fn generation_exhaustion_preserves_armed_timer_and_allows_deletion() {
 #[def_test]
 fn prepared_configuration_publishes_only_when_consumed() {
     let mut manager = ProcessTimerManager::new(1);
-    let config = configuration(CLOCK_MONOTONIC as i32, PosixTimerCreateNotify::None).unwrap();
+    let config = configuration(ClockId::Monotonic, PosixTimerCreateNotify::None).unwrap();
     let next_id = manager.next_posix_timer_id;
     let next_sequence = manager.next_posix_signal_seq;
     assert!(manager.posix_timers.is_empty());
@@ -292,7 +279,7 @@ fn prepared_configuration_publishes_only_when_consumed() {
 fn rejected_admission_returns_configuration_without_publishing() {
     let mut manager = ProcessTimerManager::new(1);
     let config = configuration(
-        CLOCK_PROCESS_CPUTIME_ID as i32,
+        ClockId::ProcessCpu(CpuClockKind::Sched),
         PosixTimerCreateNotify::Signal {
             signo: Signo::SIGRTMIN,
             target_tid: Some(42),
@@ -320,9 +307,7 @@ fn rejected_admission_returns_configuration_without_publishing() {
             timer_id,
             false,
             TimeSpan::ZERO,
-            TimeSpan::from_nanos(1),
-            TimeSpan::ZERO,
-        )
+            TimeSpan::from_nanos(1), &cpu_sample(0, 0, 0),)
         .unwrap()
         .finish();
     let deliveries = manager.poll_cpu_timers(cpu_sample(1, 0, 1));
@@ -369,7 +354,7 @@ fn test_any_cpu_timer_armed_tracks_arm_and_disarm() {
     let timer_id = manager
         .create_posix_timer(
             configuration(
-                CLOCK_PROCESS_CPUTIME_ID as i32,
+                ClockId::ProcessCpu(CpuClockKind::Sched),
                 PosixTimerCreateNotify::Signal {
                     signo: Signo::SIGRTMIN,
                     target_tid: None,
@@ -384,9 +369,7 @@ fn test_any_cpu_timer_armed_tracks_arm_and_disarm() {
             timer_id,
             false,
             TimeSpan::from_nanos(5),
-            TimeSpan::from_nanos(5),
-            TimeSpan::ZERO,
-        )
+            TimeSpan::from_nanos(5), &cpu_sample(0, 0, 0),)
         .unwrap()
         .finish();
     assert!(manager.any_cpu_timer_armed());
@@ -511,7 +494,7 @@ fn cpu_timer_nextevt_uses_earliest_posix_sched_deadline() {
     let first = manager
         .create_posix_timer(
             configuration(
-                CLOCK_PROCESS_CPUTIME_ID as i32,
+                ClockId::ProcessCpu(CpuClockKind::Sched),
                 PosixTimerCreateNotify::Signal {
                     signo: Signo::SIGALRM,
                     target_tid: None,
@@ -524,7 +507,7 @@ fn cpu_timer_nextevt_uses_earliest_posix_sched_deadline() {
     let second = manager
         .create_posix_timer(
             configuration(
-                CLOCK_PROCESS_CPUTIME_ID as i32,
+                ClockId::ProcessCpu(CpuClockKind::Sched),
                 PosixTimerCreateNotify::Signal {
                     signo: Signo::SIGALRM,
                     target_tid: None,
@@ -542,9 +525,7 @@ fn cpu_timer_nextevt_uses_earliest_posix_sched_deadline() {
             first,
             false,
             TimeSpan::ZERO,
-            TimeSpan::from_nanos(50),
-            TimeSpan::from_nanos(100),
-        )
+            TimeSpan::from_nanos(50), &cpu_sample(0, 0, 100),)
         .unwrap()
         .finish();
     manager
@@ -552,9 +533,7 @@ fn cpu_timer_nextevt_uses_earliest_posix_sched_deadline() {
             second,
             false,
             TimeSpan::ZERO,
-            TimeSpan::from_nanos(30),
-            TimeSpan::from_nanos(100),
-        )
+            TimeSpan::from_nanos(30), &cpu_sample(0, 0, 100),)
         .unwrap()
         .finish();
     assert_eq!(manager.cpu_timer_nextevt(), [u64::MAX, u64::MAX, 130]);
@@ -566,7 +545,7 @@ fn test_posix_timer_signal_seq_invalidates_stale_signal() {
     let timer_id = manager
         .create_posix_timer(
             configuration(
-                CLOCK_PROCESS_CPUTIME_ID as i32,
+                ClockId::ProcessCpu(CpuClockKind::Sched),
                 PosixTimerCreateNotify::Signal {
                     signo: Signo::SIGRTMIN,
                     target_tid: None,
@@ -581,9 +560,7 @@ fn test_posix_timer_signal_seq_invalidates_stale_signal() {
             timer_id,
             false,
             TimeSpan::ZERO,
-            TimeSpan::from_nanos(1),
-            TimeSpan::ZERO,
-        )
+            TimeSpan::from_nanos(1), &cpu_sample(0, 0, 0),)
         .unwrap()
         .finish();
     assert!(delivery.is_none());
@@ -607,16 +584,12 @@ fn test_posix_timer_signal_seq_invalidates_stale_signal() {
             timer_id,
             false,
             TimeSpan::ZERO,
-            TimeSpan::from_nanos(10),
-            TimeSpan::from_nanos(1),
-        )
+            TimeSpan::from_nanos(10), &cpu_sample(0, 0, 1),)
         .unwrap()
         .finish();
     assert!(!manager.on_timer_signal_dequeued(
         timer_id,
-        stale_signal_seq,
-        TimeSpan::from_nanos(1),
-    ));
+        stale_signal_seq, &cpu_sample(0, 0, 1),));
     let current_seq = manager.posix_timer_signal_seq(timer_id).unwrap();
     assert_eq!(current_seq as u32, stale_signal_seq as u32);
     assert_ne!(current_seq, stale_signal_seq);
@@ -632,7 +605,7 @@ fn dequeued_notification_absorbs_intervals_due_before_delivery() {
     let timer_id = manager
         .create_posix_timer(
             configuration(
-                CLOCK_PROCESS_CPUTIME_ID as i32,
+                ClockId::ProcessCpu(CpuClockKind::Sched),
                 PosixTimerCreateNotify::Signal {
                     signo: Signo::SIGALRM,
                     target_tid: None,
@@ -647,9 +620,7 @@ fn dequeued_notification_absorbs_intervals_due_before_delivery() {
             timer_id,
             false,
             TimeSpan::from_nanos(3),
-            TimeSpan::from_nanos(2),
-            TimeSpan::ZERO,
-        )
+            TimeSpan::from_nanos(2), &cpu_sample(0, 0, 0),)
         .unwrap()
         .finish();
     assert!(delivery.is_none());
@@ -668,9 +639,7 @@ fn dequeued_notification_absorbs_intervals_due_before_delivery() {
     };
     assert!(manager.on_timer_signal_dequeued(
         timer_id,
-        signal_seq,
-        TimeSpan::from_nanos(8),
-    ));
+        signal_seq, &cpu_sample(0, 0, 8),));
     // Both elapsed intervals belong to the delivered notification.
     assert_eq!(manager.get_posix_timer_overrun(timer_id), Ok(2));
     // They were absorbed, so the timer stays quiet until the next interval.
@@ -697,7 +666,7 @@ fn dequeued_notification_rearms_the_advanced_alarm() {
     let timer_id = manager
         .create_posix_timer(
             configuration(
-                CLOCK_MONOTONIC as i32,
+                ClockId::Monotonic,
                 PosixTimerCreateNotify::Signal {
                     signo: Signo::SIGRTMIN,
                     target_tid: None,
@@ -718,9 +687,7 @@ fn dequeued_notification_rearms_the_advanced_alarm() {
             timer_id,
             true,
             TimeSpan::from_millis(1),
-            past,
-            TimeSpan::ZERO,
-        )
+            past, &cpu_sample(0, 0, 0),)
         .unwrap()
         .finish();
     let TimerDelivery::Process(TimerSignal::Posix { notification, .. }) =
@@ -744,7 +711,7 @@ fn dequeued_notification_rearms_the_advanced_alarm() {
         ktask::sleep(TimeSpan::from_millis(1));
     }
     assert!(
-        manager.on_timer_signal_dequeued(timer_id, signal_seq, TimeSpan::ZERO,)
+        manager.on_timer_signal_dequeued(timer_id, signal_seq, &cpu_sample(0, 0, 0),)
     );
     let armed_after_dequeue = manager
         .posix_timer_alarm_deadline(timer_id)
@@ -765,7 +732,7 @@ fn dequeue_cpu_time_gate_matches_the_manager_admission() {
     let timer_id = manager
         .create_posix_timer(
             configuration(
-                CLOCK_PROCESS_CPUTIME_ID as i32,
+                ClockId::ProcessCpu(CpuClockKind::Sched),
                 PosixTimerCreateNotify::Signal {
                     signo: Signo::SIGALRM,
                     target_tid: None,
@@ -780,9 +747,7 @@ fn dequeue_cpu_time_gate_matches_the_manager_admission() {
             timer_id,
             false,
             TimeSpan::from_nanos(3),
-            TimeSpan::from_nanos(2),
-            TimeSpan::ZERO,
-        )
+            TimeSpan::from_nanos(2), &cpu_sample(0, 0, 0),)
         .unwrap()
         .finish();
     let delivery = manager
@@ -804,9 +769,7 @@ fn dequeue_cpu_time_gate_matches_the_manager_admission() {
             timer_id,
             false,
             TimeSpan::from_nanos(3),
-            TimeSpan::from_nanos(2),
-            TimeSpan::from_nanos(2),
-        )
+            TimeSpan::from_nanos(2), &cpu_sample(0, 0, 2),)
         .unwrap()
         .finish();
     assert!(!manager.posix_timer_dequeue_needs_cpu_times(timer_id, signal_seq));
@@ -817,7 +780,7 @@ fn dequeue_cpu_time_gate_matches_the_manager_admission() {
     let wall_clock_id = manager
         .create_posix_timer(
             configuration(
-                CLOCK_MONOTONIC as i32,
+                ClockId::Monotonic,
                 PosixTimerCreateNotify::Signal {
                     signo: Signo::SIGRTMIN,
                     target_tid: None,
@@ -834,4 +797,168 @@ fn dequeue_cpu_time_gate_matches_the_manager_admission() {
 
     // Unknown timers are not sampled.
     assert!(!manager.posix_timer_dequeue_needs_cpu_times(i32::MAX, signal_seq));
+}
+
+/// A POSIX timer binds any process CPU-clock kind (PROF/VIRT/SCHED) from the
+/// already-decoded semantic clock; the FD-encoded ABI is decoded once at the
+/// syscall boundary, not here. Thread CPU clocks need per-thread timers, and
+/// the raw/coarse wall clocks have no POSIX-timer mapping, so all are rejected.
+#[def_test]
+fn configuration_accepts_process_cpu_clock_kinds() {
+    for kind in [CpuClockKind::Prof, CpuClockKind::Virt, CpuClockKind::Sched] {
+        assert!(
+            configuration(ClockId::ProcessCpu(kind), PosixTimerCreateNotify::None).is_ok(),
+            "process CPU clock kind {kind:?} must be accepted"
+        );
+        assert!(
+            configuration(ClockId::ThreadCpu(kind), PosixTimerCreateNotify::None).is_err(),
+            "thread CPU clock kind {kind:?} must be rejected until per-thread timers exist"
+        );
+    }
+    for clock in [
+        ClockId::MonotonicRaw,
+        ClockId::RealtimeCoarse,
+        ClockId::MonotonicCoarse,
+    ] {
+        assert!(
+            configuration(clock, PosixTimerCreateNotify::None).is_err(),
+            "clock {clock:?} has no POSIX-timer mapping"
+        );
+    }
+}
+
+/// Each POSIX CPU-clock kind caches its deadline on its own base, sharing
+/// that base with the interval timer of the same kind — Linux keeps both
+/// users in one `posix_cputimers.bases[]` entry and the tick reads a single
+/// `nextevt` per base.
+#[def_test]
+fn posix_cpu_timer_kinds_route_to_their_bases() {
+    let mut manager = ProcessTimerManager::new(1);
+    let signal = |signo| PosixTimerCreateNotify::Signal {
+        signo,
+        target_tid: None,
+        value: PosixTimerSigValue::TimerId,
+    };
+    let prof = manager
+        .create_posix_timer(configuration(ClockId::ProcessCpu(CpuClockKind::Prof), signal(Signo::SIGALRM)).unwrap())
+        .unwrap();
+    let virt = manager
+        .create_posix_timer(configuration(ClockId::ProcessCpu(CpuClockKind::Virt), signal(Signo::SIGRTMIN)).unwrap())
+        .unwrap();
+    manager
+        .set_posix_timer(
+            prof,
+            false,
+            TimeSpan::ZERO,
+            TimeSpan::from_nanos(40),
+            &cpu_sample(0, 0, 0),
+        )
+        .unwrap()
+        .finish();
+    manager
+        .set_posix_timer(
+            virt,
+            false,
+            TimeSpan::ZERO,
+            TimeSpan::from_nanos(30),
+            &cpu_sample(0, 0, 0),
+        )
+        .unwrap()
+        .finish();
+    assert_eq!(manager.cpu_timer_nextevt(), [40, 30, u64::MAX]);
+
+    // A later ITIMER_PROF deadline must not raise the shared PROF base above
+    // the earlier POSIX deadline, and an earlier one wins in the same slot.
+    manager.set_itimer(
+        ITimerType::Prof,
+        TimeSpan::ZERO,
+        TimeSpan::from_nanos(50),
+        cpu_sample(0, 0, 0),
+    );
+    assert_eq!(manager.cpu_timer_nextevt(), [40, 30, u64::MAX]);
+    manager.set_itimer(
+        ITimerType::Prof,
+        TimeSpan::ZERO,
+        TimeSpan::from_nanos(20),
+        cpu_sample(0, 0, 0),
+    );
+    assert_eq!(manager.cpu_timer_nextevt(), [20, 30, u64::MAX]);
+
+    drop(manager.delete_posix_timer(prof).unwrap());
+    drop(manager.delete_posix_timer(virt).unwrap());
+    assert_eq!(manager.cpu_timer_nextevt(), [20, u64::MAX, u64::MAX]);
+}
+
+/// Every POSIX CPU timer reads its own clock from the one raw sample:
+/// PROF expires on `utime+stime`, VIRT on `utime`, SCHED on the scheduler
+/// runtime (Linux `store_samples` + per-base expiry selection). A sample that
+/// only carries the split must never mature a SCHED timer, and vice versa.
+#[def_test]
+fn posix_cpu_timer_kinds_select_their_sample_clock() {
+    let mut manager = ProcessTimerManager::new(1);
+    let signal = |signo| PosixTimerCreateNotify::Signal {
+        signo,
+        target_tid: None,
+        value: PosixTimerSigValue::TimerId,
+    };
+    let prof = manager
+        .create_posix_timer(configuration(ClockId::ProcessCpu(CpuClockKind::Prof), signal(Signo::SIGALRM)).unwrap())
+        .unwrap();
+    let virt = manager
+        .create_posix_timer(configuration(ClockId::ProcessCpu(CpuClockKind::Virt), signal(Signo::SIGALRM)).unwrap())
+        .unwrap();
+    let sched = manager
+        .create_posix_timer(
+            configuration(
+                ClockId::ProcessCpu(CpuClockKind::Sched),
+                signal(Signo::SIGALRM),
+            )
+            .unwrap(),
+        )
+        .unwrap();
+    for timer_id in [prof, virt, sched] {
+        manager
+            .set_posix_timer(
+                timer_id,
+                false,
+                TimeSpan::ZERO,
+                TimeSpan::from_nanos(10),
+                &cpu_sample(0, 0, 0),
+            )
+            .unwrap()
+            .finish();
+    }
+
+    // utime+stime = 12 crosses PROF's deadline; utime = 6 and runtime = 1
+    // stay under VIRT's and SCHED's.
+    let deliveries = manager.poll_cpu_timers(cpu_sample(6, 6, 1));
+    let ids: alloc::vec::Vec<i32> = deliveries
+        .iter()
+        .map(|delivery| match delivery {
+            TimerDelivery::Process(TimerSignal::Posix { notification, .. }) => {
+                notification.receipt().unwrap().timer_id()
+            }
+            _ => panic!("expected a POSIX timer signal"),
+        })
+        .collect();
+    assert_eq!(ids, alloc::vec![prof]);
+
+    // utime = runtime = 10 crosses both remaining deadlines while PROF is
+    // already disarmed: the two remaining deliveries are exactly VIRT and
+    // SCHED, proving they read different fields of the same sample.
+    let deliveries = manager.poll_cpu_timers(cpu_sample(10, 10, 10));
+    let mut ids: alloc::vec::Vec<i32> = deliveries
+        .iter()
+        .map(|delivery| match delivery {
+            TimerDelivery::Process(TimerSignal::Posix { notification, .. }) => {
+                notification.receipt().unwrap().timer_id()
+            }
+            _ => panic!("expected a POSIX timer signal"),
+        })
+        .collect();
+    ids.sort_unstable();
+    let mut expected = alloc::vec![virt, sched];
+    expected.sort_unstable();
+    assert_eq!(ids, expected);
+    assert!(manager.poll_cpu_timers(cpu_sample(20, 20, 20)).is_empty());
 }

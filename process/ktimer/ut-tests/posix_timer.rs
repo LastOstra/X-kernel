@@ -34,10 +34,20 @@ fn new_timer(
     )
 }
 
+/// A raw sample carrying only a scheduler runtime: the SCHED clock kind reads
+/// it unchanged, so timer behaviour is asserted against the runtime value.
+fn sched_sample(runtime_ns: u64) -> TaskCputime {
+    TaskCputime {
+        utime: 0,
+        stime: 0,
+        sum_exec_runtime: runtime_ns,
+    }
+}
+
 #[def_test]
 fn rearmed_one_shot_waits_for_old_record_without_overwriting_payload() {
     let mut timer = new_timer(
-        PosixTimerClock::ProcessCpu,
+        PosixTimerClock::ProcessCpu(CpuClockKind::Sched),
         PosixTimerCreateNotify::Signal {
             signo: Signo::SIGRTMIN,
             target_tid: None,
@@ -50,11 +60,9 @@ fn rearmed_one_shot_waits_for_old_record_without_overwriting_payload() {
         .settime(
             false,
             TimeSpan::ZERO,
-            TimeSpan::from_nanos(1),
-            TimeSpan::ZERO,
-        )
+            TimeSpan::from_nanos(1), &sched_sample(0),)
         .unwrap();
-    let expired = timer.update(TimeSpan::from_nanos(1));
+    let expired = timer.update(&sched_sample(1));
     let TimerDelivery::Process(TimerSignal::Posix {
         notification: old, ..
     }) = timer.collect_delivery(1, expired).unwrap()
@@ -66,12 +74,10 @@ fn rearmed_one_shot_waits_for_old_record_without_overwriting_payload() {
         .settime(
             false,
             TimeSpan::ZERO,
-            TimeSpan::from_nanos(1),
-            TimeSpan::from_nanos(1),
-        )
+            TimeSpan::from_nanos(1), &sched_sample(1),)
         .unwrap();
     timer.set_signal_seq(2);
-    let expired = timer.update(TimeSpan::from_nanos(2));
+    let expired = timer.update(&sched_sample(2));
     assert!(timer.collect_delivery(1, expired).is_none());
     assert!(!timer.is_armed());
     assert_eq!(timer.deferred_expirations, 1);
@@ -93,7 +99,7 @@ fn rearmed_one_shot_waits_for_old_record_without_overwriting_payload() {
 #[def_test]
 fn accounting_cut_defers_new_expirations_until_receipt_release() {
     let mut timer = new_timer(
-        PosixTimerClock::ProcessCpu,
+        PosixTimerClock::ProcessCpu(CpuClockKind::Sched),
         PosixTimerCreateNotify::Signal {
             signo: Signo::SIGRTMIN,
             target_tid: None,
@@ -124,7 +130,7 @@ fn accounting_cut_defers_new_expirations_until_receipt_release() {
 fn reservation_failure_is_before_admission_and_sigev_none_skips_it() {
     let mut attempts = 0;
     let result = PosixTimerConfig::new_with_reservation(
-        CLOCK_PROCESS_CPUTIME_ID as i32,
+        ClockId::ProcessCpu(CpuClockKind::Sched),
         PosixTimerCreateNotify::Signal {
             signo: Signo::SIGRTMIN,
             target_tid: None,
@@ -140,7 +146,7 @@ fn reservation_failure_is_before_admission_and_sigev_none_skips_it() {
     assert!(matches!(result, Err(KError::NoMemory)));
     assert_eq!(attempts, 1);
     let config = PosixTimerConfig::new_with_reservation(
-        CLOCK_PROCESS_CPUTIME_ID as i32,
+        ClockId::ProcessCpu(CpuClockKind::Sched),
         PosixTimerCreateNotify::None,
         Weak::<InactiveOrigin>::new(),
         TimerSignalTarget::process(Weak::new()),
@@ -153,7 +159,7 @@ fn reservation_failure_is_before_admission_and_sigev_none_skips_it() {
     assert!(config.record.is_none());
     assert_eq!(attempts, 1);
     let result = PosixTimerConfig::new_with_reservation(
-        -1,
+        ClockId::MonotonicRaw,
         PosixTimerCreateNotify::None,
         Weak::<InactiveOrigin>::new(),
         TimerSignalTarget::process(Weak::new()),
@@ -178,9 +184,7 @@ fn relative_realtime_overflow_preserves_timer_state() {
         .settime(
             false,
             TimeSpan::from_secs(2),
-            TimeSpan::from_secs(10),
-            TimeSpan::ZERO,
-        )
+            TimeSpan::from_secs(10), &sched_sample(0),)
         .unwrap();
     let deadline = timer.spec.deadline();
 
@@ -188,16 +192,14 @@ fn relative_realtime_overflow_preserves_timer_state() {
         timer.settime(
             false,
             TimeSpan::ZERO,
-            TimeSpan::MAX,
-            TimeSpan::ZERO,
-        ),
+            TimeSpan::MAX, &sched_sample(0),),
         Err(KError::InvalidInput)
     );
     assert_eq!(timer.spec.deadline(), deadline);
     assert_eq!(
         timer
             .spec
-            .snapshot(timer.armed_clock.now(TimeSpan::ZERO))
+            .snapshot(timer.armed_clock.now( &sched_sample(0)))
             .0,
         TimeSpan::from_secs(2)
     );
@@ -210,7 +212,7 @@ fn relative_realtime_overflow_preserves_timer_state() {
 #[def_test]
 fn whole_counter_width_expirations_saturate_instead_of_wrapping() {
     let mut timer = new_timer(
-        PosixTimerClock::ProcessCpu,
+        PosixTimerClock::ProcessCpu(CpuClockKind::Sched),
         PosixTimerCreateNotify::Signal {
             signo: Signo::SIGALRM,
             target_tid: None,
@@ -223,14 +225,12 @@ fn whole_counter_width_expirations_saturate_instead_of_wrapping() {
         .settime(
             false,
             TimeSpan::from_nanos(1),
-            TimeSpan::from_nanos(1),
-            TimeSpan::ZERO,
-        )
+            TimeSpan::from_nanos(1), &sched_sample(0),)
         .unwrap();
     // The deadline is one nanosecond past the CPU-time origin, so a `2^32`
     // nanosecond total leaves `2^32 - 1` overdue nanoseconds and `2^32`
     // skipped periods at a one-nanosecond interval.
-    let expirations = timer.update(TimeSpan::from_nanos(1u64 << 32));
+    let expirations = timer.update(&sched_sample(1u64 << 32));
     assert_eq!(expirations, 1usize << 32);
 
     let delivery = timer
@@ -256,9 +256,7 @@ fn realtime_rearming_snapshots_the_previous_clock_domain() {
         .settime(
             false,
             TimeSpan::from_secs(2),
-            TimeSpan::from_secs(60),
-            TimeSpan::ZERO,
-        )
+            TimeSpan::from_secs(60), &sched_sample(0),)
         .unwrap();
     assert!(matches!(
         timer.spec.deadline(),
@@ -272,9 +270,7 @@ fn realtime_rearming_snapshots_the_previous_clock_domain() {
         .settime(
             true,
             TimeSpan::ZERO,
-            absolute,
-            TimeSpan::ZERO,
-        )
+            absolute, &sched_sample(0),)
         .unwrap();
     assert_eq!(old.0, TimeSpan::from_secs(2));
     assert!(old.1 <= TimeSpan::from_secs(60));
@@ -286,9 +282,7 @@ fn realtime_rearming_snapshots_the_previous_clock_domain() {
         .settime(
             false,
             TimeSpan::ZERO,
-            TimeSpan::from_secs(60),
-            TimeSpan::ZERO,
-        )
+            TimeSpan::from_secs(60), &sched_sample(0),)
         .unwrap();
     assert!(old.1 <= TimeSpan::from_secs(90));
     assert!(matches!(
@@ -309,9 +303,7 @@ fn boottime_alarm_preserves_original_deadline() {
         .settime(
             false,
             TimeSpan::ZERO,
-            TimeSpan::from_secs(60),
-            TimeSpan::ZERO,
-        )
+            TimeSpan::from_secs(60), &sched_sample(0),)
         .unwrap();
     // Set alarm state without publishing a global queue entry.
     assert!(matches!(

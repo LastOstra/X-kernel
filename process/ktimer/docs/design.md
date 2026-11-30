@@ -773,11 +773,25 @@ outbound `siginfo` union using its full-width pointer member.
 - `ProcessTimerManager` is serialized by the owning `ProcessRuntime`'s
   `Arc<Mutex<..>>` (`kprocess::process_runtime`). Its methods run on
   syscall and user-return paths; they do not sleep.
-- `poll_cpu_timers`, `get_itimer` and `set_itimer` take one caller-supplied
-  raw `TaskCputime` snapshot of the same process, so every timer in a pass
-  shares a single time base. `ITIMER_VIRTUAL` uses user time, `ITIMER_PROF`
-  uses user plus system, and POSIX process-CPU timers use scheduler runtime;
-  like Linux `posix-cpu-timers`, none of them consumes the adjusted split.
+- `poll_cpu_timers`, `get_itimer`, `set_itimer` and the POSIX timer
+  operations take one caller-supplied raw `TaskCputime` snapshot of the same
+  process, so every timer in a pass shares a single time base. Each CPU clock
+  reads its own part of that snapshot through the one `CpuClockKind::span`
+  mapping (Linux `store_samples`): `ITIMER_VIRTUAL` and a POSIX VIRT timer
+  use user time, `ITIMER_PROF` and a POSIX PROF timer use user plus system,
+  and a POSIX SCHED timer (the named `CLOCK_PROCESS_CPUTIME_ID`, or its
+  FD-encoded form at PID 0) uses scheduler runtime. `timer_create` accepts
+  the Linux process CPU clocks of any `CPUCLOCK_PROF`/`VIRT`/`SCHED` kind.
+  The syscall boundary in `ksyscall` decodes the raw clock ID once —
+  including the FD-encoded negative form, whose target it validates as this
+  process — and passes the discriminated `ClockId` down;
+  `PosixTimerClock::from_clock_id` only restricts that decoded clock to the
+  timer-supported subset (mirroring `timerfd_clock`) and never re-parses the
+  ABI. Thread CPU clocks stay rejected until per-thread timers exist. Like
+  Linux `posix-cpu-timers`, none of them consumes the adjusted split.
+  A POSIX CPU timer caches its deadline on its kind's base, shared with the
+  interval timer of the same kind — Linux keeps both users in one
+  `posix_cputimers.bases[]` entry.
   While the group is armed, `kprocess` supplies that snapshot from the running
   group accumulator lock-free (Linux `check_process_timers` /
   `cpu_clock_sample_group`); only an inactive group falls back to a membership

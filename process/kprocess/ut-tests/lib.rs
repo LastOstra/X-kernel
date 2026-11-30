@@ -17,7 +17,7 @@ use khal::{
 use kpoll::PollRegistrations;
 use ksignal::Signo;
 use ktask::{TaskInner, prepare_task};
-use ktime_types::{TaskCputime, TimeSpan};
+use ktime_types::{ClockId, TaskCputime, TimeSpan};
 use memspace::VmRuntimeRef;
 use unittest::{assert, assert_eq, def_test};
 
@@ -2204,11 +2204,11 @@ fn test_process_scheduler_clock_retains_runtime_during_sibling_exit() {
         ktask::yield_now();
     }
     assert!(ready.load(Ordering::Acquire));
-    let mut previous = process.process_cpu_time();
+    let mut previous = process.process_cpu_clock(ktime_types::CpuClockKind::Sched);
     assert!(previous.as_nanos_u64_saturating() >= worker_sample.load(Ordering::Acquire));
     retire.store(true, Ordering::Release);
     while !done.load(Ordering::Acquire) && khal::time::monotonic_time() < timeout {
-        let current = process.process_cpu_time();
+        let current = process.process_cpu_clock(ktime_types::CpuClockKind::Sched);
         assert!(current >= previous);
         previous = current;
         ktask::yield_now();
@@ -2216,14 +2216,14 @@ fn test_process_scheduler_clock_retains_runtime_during_sibling_exit() {
     assert!(done.load(Ordering::Acquire));
     assert!(!was_last.load(Ordering::Acquire));
     assert_eq!(worker.join(), 0);
-    assert!(process.process_cpu_time() >= previous);
+    assert!(process.process_cpu_clock(ktime_types::CpuClockKind::Sched) >= previous);
     for sibling in &siblings {
         assert!(!process.exit_thread(sibling, 0, true));
-        assert!(process.process_cpu_time() >= previous);
+        assert!(process.process_cpu_clock(ktime_types::CpuClockKind::Sched) >= previous);
     }
     assert!(process.exit_thread(&leader, 0, true));
     process.exit_with_publication(ProcessExitPublication::WaitableZombie);
-    assert!(process.process_cpu_time() >= previous);
+    assert!(process.process_cpu_clock(ktime_types::CpuClockKind::Sched) >= previous);
     process.free();
 }
 
@@ -2243,14 +2243,14 @@ fn test_last_exiting_thread_remains_in_scheduler_clock_until_publication() {
         let was_last = was_last.clone();
         move || {
             was_last.store(process.exit_thread(&ktask::current().clone(), 0, true), Ordering::Release);
-            before.store(process.process_cpu_time().as_nanos_u64_saturating(), Ordering::Release);
+            before.store(process.process_cpu_clock(ktime_types::CpuClockKind::Sched).as_nanos_u64_saturating(), Ordering::Release);
             let until = khal::time::monotonic_time() + TimeSpan::from_millis(25);
             while khal::time::monotonic_time() < until {
                 core::hint::spin_loop();
             }
-            after.store(process.process_cpu_time().as_nanos_u64_saturating(), Ordering::Release);
+            after.store(process.process_cpu_clock(ktime_types::CpuClockKind::Sched).as_nanos_u64_saturating(), Ordering::Release);
             process_exit::finalize_process_exit(&process);
-            published.store(process.process_cpu_time().as_nanos_u64_saturating(), Ordering::Release);
+            published.store(process.process_cpu_clock(ktime_types::CpuClockKind::Sched).as_nanos_u64_saturating(), Ordering::Release);
         }
     });
     process_publication().publish_task(&worker).unwrap();
@@ -2262,7 +2262,7 @@ fn test_last_exiting_thread_remains_in_scheduler_clock_until_publication() {
     let published = published.load(Ordering::Acquire);
     assert!(after >= before.saturating_add(10_000_000));
     assert!(published >= after);
-    assert_eq!(process.process_cpu_time().as_nanos_u64_saturating(), published);
+    assert_eq!(process.process_cpu_clock(ktime_types::CpuClockKind::Sched).as_nanos_u64_saturating(), published);
     process.free();
 }
 
@@ -4880,6 +4880,36 @@ fn test_cpu_timer_gate_skips_poll_before_runtime_lookup() {
     );
 }
 
+/// The thread CPU clock kinds read the current thread's own raw sample:
+/// VIRT the tick-committed user split, PROF the split sum, SCHED the
+/// scheduler runtime refreshed at read time (Linux `thread_group_cputime`
+/// for a single task and `task_sched_runtime`). The split only advances per
+/// tick, so two reads may agree; the runtime always moves with wall time.
+#[def_test(user, serial)]
+fn thread_cpu_clock_kinds_select_the_thread_sample() {
+    let thread = crate::current_user_thread();
+    let (utime, stime) = thread.raw_cpu_time();
+    assert_eq!(
+        crate::current_thread_cpu_clock(ktime_types::CpuClockKind::Virt)
+            .as_nanos_u64_saturating(),
+        utime
+    );
+    assert_eq!(
+        crate::current_thread_cpu_clock(ktime_types::CpuClockKind::Prof)
+            .as_nanos_u64_saturating(),
+        utime.saturating_add(stime)
+    );
+    let sched = crate::current_thread_cpu_clock(ktime_types::CpuClockKind::Sched);
+    assert!(sched.as_nanos_u64_saturating() > 0, "a running thread has runtime");
+    // The SCHED clock refreshes per read like Linux `task_sched_runtime`;
+    // blocking always advances the execution clock.
+    ktask::sleep(TimeSpan::from_millis(1));
+    assert!(
+        crate::current_thread_cpu_clock(ktime_types::CpuClockKind::Sched) > sched,
+        "the SCHED clock must advance across a sleep, got {sched:?}"
+    );
+}
+
 /// An armed group CPU clock samples the running accumulator, not a fresh walk,
 /// and the arm edge seeds it from the authoritative membership walk.
 ///
@@ -4919,6 +4949,27 @@ fn armed_group_clock_reads_running_accumulator_not_a_walk() {
     let walked = process.cpu_timer_group_sample();
     let walked_prof_ns = walked.utime.saturating_add(walked.stime);
     assert!(walked_prof_ns > 0, "the fixture walk must be non-zero");
+    // Each CPU clock kind reads its own part of the one raw group sample
+    // (Linux `store_samples`): PROF the split sum, VIRT the user part, SCHED
+    // the scheduler runtime.
+    assert_eq!(
+        process
+            .process_cpu_clock(ktime_types::CpuClockKind::Prof)
+            .as_nanos_u64_saturating(),
+        walked_prof_ns
+    );
+    assert_eq!(
+        process
+            .process_cpu_clock(ktime_types::CpuClockKind::Virt)
+            .as_nanos_u64_saturating(),
+        walked.utime
+    );
+    assert_eq!(
+        process
+            .process_cpu_clock(ktime_types::CpuClockKind::Sched)
+            .as_nanos_u64_saturating(),
+        walked.sum_exec_runtime
+    );
 
     process.publish_cpu_timer_gate(true, [u64::MAX, u64::MAX, u64::MAX], walked);
     let sample = process.cpu_timer_sample();
@@ -4931,11 +4982,11 @@ fn armed_group_clock_reads_running_accumulator_not_a_walk() {
     process.add_group_exec_runtime(5_000_000);
     let fed_ns = sample.sum_exec_runtime.saturating_add(5_000_000);
     assert_eq!(process.cpu_timer_group_sample().sum_exec_runtime, fed_ns);
-    assert_eq!(process.process_cpu_time().as_nanos_u64_saturating(), fed_ns);
+    assert_eq!(process.process_cpu_clock(ktime_types::CpuClockKind::Sched).as_nanos_u64_saturating(), fed_ns);
 
     process.set_cpu_timers_armed(false);
     assert!(
-        process.process_cpu_time().as_nanos_u64_saturating() < fed_ns,
+        process.process_cpu_clock(ktime_types::CpuClockKind::Sched).as_nanos_u64_saturating() < fed_ns,
         "an inactive group must fall back to the membership walk"
     );
 }
@@ -5009,19 +5060,18 @@ fn process_timer_expiry_crosses_threads_to_the_user_return_thread() {
 
 #[def_test(serial)]
 fn test_timer_creation_validates_after_runtime_lookup_before_admission() {
-    const CLOCK_MONOTONIC: i32 = 1;
     let detached = ensure_init().fork(9_152);
     assert_eq!(
-        detached.create_posix_timer(-1, ktimer::PosixTimerCreateNotify::None),
+        detached.create_posix_timer(ClockId::Monotonic, ktimer::PosixTimerCreateNotify::None),
         Err(kerrno::KError::NoSuchProcess)
     );
     let (process, _task) = process_with_address_space(9_153, mapped_test_address_space());
     assert_eq!(
-        process.create_posix_timer(-1, ktimer::PosixTimerCreateNotify::None),
+        process.create_posix_timer(ClockId::MonotonicRaw, ktimer::PosixTimerCreateNotify::None),
         Err(kerrno::KError::InvalidInput)
     );
     let timer_id = process
-        .create_posix_timer(CLOCK_MONOTONIC, ktimer::PosixTimerCreateNotify::None)
+        .create_posix_timer(ClockId::Monotonic, ktimer::PosixTimerCreateNotify::None)
         .unwrap();
     assert_eq!(timer_id, 1);
     assert!(!process.cpu_timers_armed());
@@ -5030,14 +5080,13 @@ fn test_timer_creation_validates_after_runtime_lookup_before_admission() {
 
 #[def_test(serial)]
 fn test_timer_completion_is_bound_to_originating_runtime() {
-    const CLOCK_PROCESS_CPUTIME_ID: i32 = 2;
     let (first, _first_task) = process_with_address_space(9_154, mapped_test_address_space());
     let (second, _second_task) = process_with_address_space(9_155, mapped_test_address_space());
     let mut notifications = Vec::new();
     for process in [&first, &second] {
         let timer_id = process
             .create_posix_timer(
-                CLOCK_PROCESS_CPUTIME_ID,
+                ClockId::ProcessCpu(ktime_types::CpuClockKind::Sched),
                 ktimer::PosixTimerCreateNotify::Signal {
                     signo: ksignal::Signo::SIGRTMIN,
                     target_tid: None,
@@ -5053,8 +5102,7 @@ fn test_timer_completion_is_bound_to_originating_runtime() {
                 timer_id,
                 false,
                 TimeSpan::from_nanos(1),
-                TimeSpan::from_nanos(1),
-                TimeSpan::ZERO,
+                TimeSpan::from_nanos(1), &cpu_sample(0, 0, 0),
             )
             .unwrap();
         notifications.extend(manager.poll_cpu_timers(cpu_sample(3, 0, 3)));
@@ -5116,7 +5164,7 @@ fn test_ignored_periodic_timer_replays_with_accumulated_overruns() {
     let runtime = owner.runtime_ref().unwrap();
     let timer_id = owner
         .create_posix_timer(
-            2,
+            ClockId::ProcessCpu(ktime_types::CpuClockKind::Sched),
             ktimer::PosixTimerCreateNotify::Signal {
                 signo: Signo::SIGUSR1,
                 target_tid: None,
@@ -5131,8 +5179,7 @@ fn test_ignored_periodic_timer_replays_with_accumulated_overruns() {
             timer_id,
             false,
             TimeSpan::from_nanos(1),
-            TimeSpan::from_nanos(1),
-            TimeSpan::ZERO,
+            TimeSpan::from_nanos(1), &cpu_sample(0, 0, 0),
         )
         .unwrap();
     update.finish();
@@ -5185,7 +5232,7 @@ fn test_distinct_posix_timers_deliver_the_same_standard_signal() {
     for timer_id in &mut timer_ids {
         *timer_id = owner
             .create_posix_timer(
-                2,
+                ClockId::ProcessCpu(ktime_types::CpuClockKind::Sched),
                 ktimer::PosixTimerCreateNotify::Signal {
                     signo: Signo::SIGUSR1,
                     target_tid: None,
@@ -5200,8 +5247,7 @@ fn test_distinct_posix_timers_deliver_the_same_standard_signal() {
                 *timer_id,
                 false,
                 TimeSpan::ZERO,
-                TimeSpan::from_nanos(1),
-                TimeSpan::ZERO,
+                TimeSpan::from_nanos(1), &cpu_sample(0, 0, 0),
             )
             .unwrap();
         update.finish();
@@ -5245,7 +5291,7 @@ fn test_timer_rearm_and_delete_cancel_pending_without_acknowledgement() {
     for operation in 0..3 {
         let timer_id = owner
             .create_posix_timer(
-                2,
+                ClockId::ProcessCpu(ktime_types::CpuClockKind::Sched),
                 ktimer::PosixTimerCreateNotify::Signal {
                     signo: Signo::SIGRTMIN,
                     target_tid: None,
@@ -5261,8 +5307,7 @@ fn test_timer_rearm_and_delete_cancel_pending_without_acknowledgement() {
                     timer_id,
                     false,
                     TimeSpan::ZERO,
-                    TimeSpan::from_nanos(1),
-                    TimeSpan::ZERO,
+                    TimeSpan::from_nanos(1), &cpu_sample(0, 0, 0),
                 )
                 .unwrap();
             let delivery = manager
@@ -5311,7 +5356,7 @@ fn test_returned_record_progresses_rearmed_cpu_one_shot_without_another_tick() {
     let published = prepare_user_task(task).publish().unwrap();
     let timer_id = owner
         .create_posix_timer(
-            2,
+            ClockId::ProcessCpu(ktime_types::CpuClockKind::Sched),
             ktimer::PosixTimerCreateNotify::Signal {
                 signo: Signo::SIGRTMIN,
                 target_tid: None,
@@ -5327,8 +5372,7 @@ fn test_returned_record_progresses_rearmed_cpu_one_shot_without_another_tick() {
                 timer_id,
                 false,
                 TimeSpan::ZERO,
-                TimeSpan::from_nanos(1),
-                TimeSpan::ZERO,
+                TimeSpan::from_nanos(1), &cpu_sample(0, 0, 0),
             )
             .unwrap();
         let old = manager
@@ -5339,8 +5383,7 @@ fn test_returned_record_progresses_rearmed_cpu_one_shot_without_another_tick() {
                 timer_id,
                 true,
                 TimeSpan::ZERO,
-                TimeSpan::from_nanos(1),
-                TimeSpan::from_nanos(2),
+                TimeSpan::from_nanos(1), &cpu_sample(0, 0, 2),
             )
             .unwrap();
         assert!(!manager.any_cpu_timer_armed());
@@ -5382,7 +5425,7 @@ fn test_timer_dispatch_uses_captured_target_not_numeric_envelope() {
         let published_other = prepare_user_task(other_task).publish().unwrap();
         let timer_id = owner
             .create_posix_timer(
-                2,
+                ClockId::ProcessCpu(ktime_types::CpuClockKind::Sched),
                 ktimer::PosixTimerCreateNotify::Signal {
                     signo: Signo::SIGUSR1,
                     target_tid: directed.then_some(owner.pid()),
@@ -5398,8 +5441,7 @@ fn test_timer_dispatch_uses_captured_target_not_numeric_envelope() {
                     timer_id,
                     false,
                     TimeSpan::ZERO,
-                    TimeSpan::from_nanos(1),
-                    TimeSpan::ZERO,
+                    TimeSpan::from_nanos(1), &cpu_sample(0, 0, 0),
                 )
                 .unwrap();
             let delivery = manager
