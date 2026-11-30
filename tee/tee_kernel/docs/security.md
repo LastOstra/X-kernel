@@ -99,7 +99,9 @@ OUT_OF_MEMORY. Syscall-specific limits and null checks remain at the callers.
 Crypto syscall staging uses KERNEL before state changes; object-locked attribute
 export, secret creation, populate memrefs, and storage serialization/write staging
 use NOWAIT to avoid reclaim under their serialization locks. NOWAIT does not
-make user faults or filesystem calls nonblocking. Allocation policy applies only
+make user faults or filesystem calls nonblocking. ECC public coordinates are
+padded to their curve field width before the output capacity check; a wider
+coordinate is BAD_STATE and is never truncated. Allocation policy applies only
 to these owners, not nested Vec, Arc or crypto-library allocations.
 
 Storage create stages data before pobj reference admission. Enumeration reserves

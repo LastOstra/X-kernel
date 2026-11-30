@@ -27,7 +27,7 @@ use super::{
             EccKeypair, EccPublicKey, Ed25519Keypair, Ed25519PublicKey, RsaKeypair, X448Keypair,
             X448PublicKey, X25519Keypair, X25519PublicKey, crypto_acipher_gen_ecc_key,
             crypto_acipher_gen_ed25519_key, crypto_acipher_gen_x448_key,
-            crypto_acipher_gen_x25519_key,
+            crypto_acipher_gen_x25519_key, ecc_curve_field_byte_len, tee_curve_to_ecc_curve,
         },
         crypto_impl::crypto_acipher_gen_rsa_key,
     },
@@ -2074,6 +2074,41 @@ pub(super) fn syscall_cryp_obj_restrict_usage(obj_id: c_ulong, usage: c_ulong) -
     Ok(())
 }
 
+/// BigNum export trims leading zeros, while GP exposes ECC public coordinates as
+/// fixed-width field elements. Pad at the syscall boundary, where the key's curve
+/// is known, instead of changing minimal bignum encoding for every attribute.
+fn ecc_public_coordinate_field_len(o: &TeeObj, attr_id: u32) -> Option<usize> {
+    if !matches!(
+        attr_id,
+        TEE_ATTR_ECC_PUBLIC_VALUE_X | TEE_ATTR_ECC_PUBLIC_VALUE_Y
+    ) {
+        return None;
+    }
+
+    let curve = match o.attr.first()? {
+        TeeCryptObj::EccKeypair(key) => key.curve,
+        TeeCryptObj::EccPublicKey(key) => key.curve,
+        _ => return None,
+    };
+    let curve = tee_curve_to_ecc_curve(curve).ok()?;
+    Some(ecc_curve_field_byte_len(curve))
+}
+
+fn pad_ecc_coordinate_export(exported: KBox<[u8]>, field_byte_len: usize) -> TeeResult<KBox<[u8]>> {
+    if exported.len() > field_byte_len {
+        return Err(TEE_ERROR_BAD_STATE);
+    }
+    if exported.len() == field_byte_len {
+        return Ok(exported);
+    }
+
+    let mut padded: KBox<[u8]> = KBox::new_slice_with_flags(0, field_byte_len, AllocFlags::NOWAIT)
+        .map_err(TeeError::from)?;
+    let start = field_byte_len - exported.len();
+    padded[start..].copy_from_slice(&exported);
+    Ok(padded)
+}
+
 /// Get the attribute of the object
 ///
 /// # Arguments
@@ -2143,8 +2178,13 @@ pub(super) fn syscall_cryp_obj_get_attr(
     // let attr = (o.attr[idx] as *const u8) as *const u8;
     // return ops.export_to_bytes(attr, sess, buffer, size);
     if !o.attr.is_empty() {
+        let field_byte_len = ecc_public_coordinate_field_len(&o, attr_id as u32);
         let attr_ref = o.attr[0].get_attr_by_id(attr_id)?;
         let exported = attr_ref.export_to_bytes()?;
+        let exported = match field_byte_len {
+            Some(field_byte_len) => pad_ecc_coordinate_export(exported, field_byte_len)?,
+            None => exported,
+        };
         user_size
             .write_vm(exported.len() as c_ulong)
             .map_err(TeeError::from)?;

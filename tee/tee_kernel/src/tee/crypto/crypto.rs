@@ -278,7 +278,7 @@ pub(crate) fn tee_curve_to_ecc_curve(curve: u32) -> TeeResult<EccCurve> {
 pub(crate) struct EccPublicKey {
     pub x: BigNum,
     pub y: BigNum,
-    curve: u32,
+    pub(crate) curve: u32,
     // ops: Box<dyn crypto_ecc_public_ops>,
 }
 

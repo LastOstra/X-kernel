@@ -436,20 +436,45 @@ fn test_syscall_cryp_obj_alloc() {
 }
 
 #[unittest::def_test(user)]
-fn test_syscall_cryp_obj_get_attr() {
+fn test_syscall_cryp_obj_get_attr_pads_ecc_public_coordinates() {
     let obj_id = TestUserValue::<c_uint>::from_value(0).unwrap();
-    let result =
-        syscall_cryp_obj_alloc(TEE_TYPE_ECDSA_PUBLIC_KEY as _, 256, obj_id.as_user_ptr());
-    assert!(result.is_ok());
-    let _obj_id = obj_id.read();
-    let _buffer: [u8; 8] = [1; 8];
-    let _size: u64 = 8;
-    // TODO: need to implement syscall_cryp_obj_get_attr
-    // let result = syscall_cryp_obj_get_attr(obj_id, TEE_ATTR_ECC_CURVE as c_ulong, &mut buffer, &mut size);
-    // info!("result: {:x?}, size: {}, buffer: {:?}", result, size, buffer);
-    // assert!(result.is_ok());
-    // assert_eq!(size, 8);
-    // assert_eq!(&buffer[..4], &[0x00, 0x00, 0x00, 0x00]);
+    syscall_cryp_obj_alloc(TEE_TYPE_SM2_DSA_KEYPAIR as _, 256, obj_id.as_user_ptr()).unwrap();
+    let obj_id = obj_id.read() as c_ulong;
+
+    syscall_obj_generate_key(obj_id, 256, core::ptr::null(), 0).unwrap();
+
+    let short_x = [0x11u8];
+    let short_y = [0x22u8, 0x33];
+    {
+        let obj_arc = tee_obj_get(obj_id as TeeObjIdType).unwrap();
+        let mut obj = obj_arc.lock();
+        let TeeCryptObj::EccKeypair(key) = &mut obj.attr[0] else {
+            panic!("expected SM2 keypair");
+        };
+        crypto_bignum_bin2bn(&short_x, &mut key.x).unwrap();
+        crypto_bignum_bin2bn(&short_y, &mut key.y).unwrap();
+    }
+
+    for (attr_id, expected) in [
+        (TEE_ATTR_ECC_PUBLIC_VALUE_X, short_x.as_slice()),
+        (TEE_ATTR_ECC_PUBLIC_VALUE_Y, short_y.as_slice()),
+    ] {
+        let output = crate::TestUserBuffer::new(32).unwrap();
+        let size = TestUserValue::<c_ulong>::from_value(32).unwrap();
+        syscall_cryp_obj_get_attr(
+            obj_id,
+            attr_id as c_ulong,
+            output.as_user_ptr::<c_void>(),
+            size.as_user_ptr(),
+        )
+        .unwrap();
+        assert_eq!(size.read(), 32);
+
+        let exported = output.read_bytes(32).unwrap();
+        let prefix_len = 32 - expected.len();
+        assert!(exported[..prefix_len].iter().all(|byte| *byte == 0));
+        assert_eq!(&exported[prefix_len..], expected);
+    }
 }
 
 #[unittest::def_test(user)]

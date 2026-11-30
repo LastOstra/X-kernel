@@ -128,6 +128,14 @@ the call, so neither Box nor KBox ownership is needed. This removes an allocatio
 without adding a reclaim point under the caller's object lock. Algorithm
 selection, error propagation and nested crypto-library allocations are unchanged.
 
+## ECC public coordinate export
+
+`syscall_cryp_obj_get_attr` exports `TEE_ATTR_ECC_PUBLIC_VALUE_X` and
+`TEE_ATTR_ECC_PUBLIC_VALUE_Y` as fixed-width big-endian field elements of the
+key's curve. The crypto layer keeps coordinates as trimmed big numbers, so
+padding happens at the syscall boundary where the curve is known. A coordinate
+wider than its curve field is rejected instead of being silently truncated.
+
 ## Fallible syscall and crypto buffers
 
 `tee_svc_storage`, `tee_svc_cryp` and `tee_svc_cryp2` use KBox byte slices
