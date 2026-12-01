@@ -3,9 +3,10 @@
 // See LICENSES for license details.
 
 //! `facts_export`: writes a per-crate code-facts file (items with field
-//! types, MIR call edges, functions used as values, uses of statics, consts,
-//! variants and fields, trait impls, kiface symbols, atomic and unsafe sites)
-//! for the review code index.
+//! types and effective visibility, MIR call edges, functions used as values,
+//! uses of statics, consts, variants and fields, paths and macros naming
+//! other crates, trait impls, kiface symbols, atomic and unsafe sites) for
+//! the review code index.
 //!
 //! The pass emits no diagnostics and does nothing unless the environment
 //! variable [`ENABLE_ENV`] is `1`. Then each crate the driver checks writes
@@ -41,6 +42,7 @@ mod items;
 mod json;
 mod paths;
 mod uses;
+mod xrefs;
 
 use std::{
     collections::{HashMap, HashSet},
@@ -132,6 +134,7 @@ impl<'tcx> LateLintPass<'tcx> for FactsExport {
         exporter.header(&stem);
         exporter.items();
         exporter.bodies();
+        exporter.xrefs();
         let elapsed_us = u64::try_from(started.elapsed().as_micros()).unwrap_or(u64::MAX);
         exporter.counts.insert("export_us", elapsed_us);
         let bytes = exporter.buf.len() as u64;

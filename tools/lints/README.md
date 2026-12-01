@@ -112,9 +112,9 @@ macro internals, per-item allowances, and host tests with the gate disabled.
 `src/facts_export/` is a pass that reports nothing. It exports what the
 compiler knows about the scanned code (items with field types and
 effective visibility, call edges, functions used as values, uses of statics,
-consts, variants and fields, trait impls, link symbols, atomic orderings,
-`unsafe` blocks) for the review code index, which otherwise works from names
-only.
+consts, variants and fields, paths and macros that name other crates, trait
+impls, link symbols, atomic orderings, `unsafe` blocks) for the review code
+index, which otherwise works from names only.
 
 ```bash
 make dylint FACTS_OUT=target/facts/kplat-aarch64
@@ -180,6 +180,7 @@ version they do not know. Each line is one JSON object; `t` is its kind.
 | `call` | a MIR call or drop edge: `caller`, `caller_root` (enclosing fn of a closure), place, `kind`, `callee_name`, `callee`, `callee_file`, `callee_line`, `callee_owner`, `resolved`, `resolved_owner`, `trait`, `recv`, `generic`, `source` (operator overloading and other non-call syntax), `symbol` (foreign calls), `ty` (dropped type), `orderings` (atomic calls), `in_unsafe`, `inlined`, and for fn-pointer and `Fn*` calls `via_param`, `via_field`, `via_value` or, in a closure, `via_capture` (+ `via_outer`, `via_outer_param`) |
 | `ref` | a function or closure used as a value: `caller`, `caller_root`, place, `target`, `closure`, `callee_file`, `callee_line` (where `target` is defined), and where it goes: `passed_to` + `arg` (argument of a call) or `field` (stored into a field) |
 | `use` | a use of a static, const, enum variant, field or struct: `caller`, `caller_root`, place, `kind` (`static`, `const`, `variant`, `field`, `struct`), `target`, `access` (`read`, `mut`, `construct`, `match`, `ref`), `target_file`, `target_line` |
+| `xref` | a path or macro naming another crate's item: `target`, `ctx` (`use`, `path`, `macro`), `owner`, `file`, `line`, `macro` |
 | `site` | an `unsafe` block: `kind`, `owner`, place |
 | `counts` | last line: totals by kind, `export_us`, `bytes` |
 
@@ -208,6 +209,21 @@ version they do not know. Each line is one JSON object; `t` is its kind.
   through a public interface (a public function's return type, a public
   field's type); absent when no other crate can reach it. Impls and closures
   have neither.
+- *Cross-crate names* (`xref`) come from the HIR, so they include what MIR
+  does not keep: types in signatures and fields, trait bounds, `use` items,
+  patterns, paths in expressions, `asm!` `sym` operands, and the macros
+  (bang, attribute, derive) that produced the code. Every resolved path is
+  recorded, together with the modules and types its leading segments name;
+  macros are recorded at their invocation, innermost first. Only targets in
+  another crate outside `core`, `alloc` and `std` are written: uses within
+  the crate are left to the MIR records. A tuple struct or variant named as
+  a constructor is keyed by the struct or variant. `ctx` is `use` for a
+  path in a `use` item, `macro` for a macro and `path` otherwise; `owner`
+  is the key of the item, impl item or trait item the name is written in
+  (for a `use` item, the item itself), and `macro` the outermost macro the
+  place comes from, as for other places. One record per target, line and
+  `ctx`: items that one macro invocation generates share a line, and the
+  first of them is the `owner`.
 - *Uses* come from MIR: place projections (field reads and writes, variant
   downcasts), constants (statics by address, named consts), aggregates
   (constructions) and switches on a discriminant (`match` on a variant).

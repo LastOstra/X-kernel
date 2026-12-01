@@ -26,7 +26,7 @@ use super::{
 
 /// Crates whose items are not recorded as uses: every body uses `Option`,
 /// `Result` and their internals, which would drown the kernel's own uses.
-const STD_CRATES: &[&str] = &["core", "alloc", "std", "compiler_builtins"];
+pub(super) const STD_CRATES: &[&str] = &["core", "alloc", "std", "compiler_builtins"];
 
 /// One use of a definition.
 struct Use {

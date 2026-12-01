@@ -10,8 +10,24 @@ use std::{env, fs, path::PathBuf};
 use serde_json::Value;
 
 use super::{ENABLE_ENV, SCHEMA};
+use crate::testing::{self, MockCrate};
 
 const LINT: &str = "facts_export";
+
+/// Another crate for `xref` records, which only name non-local targets.
+const MOCK_DEP: MockCrate = MockCrate {
+    name: "factsdep",
+    proc_macro: false,
+    source: r#"pub struct Dep;
+pub struct Tuple(pub u32);
+pub trait DepTrait {}
+pub fn dep_fn() -> u32 { 1 }
+#[macro_export]
+macro_rules! dep_value {
+    () => { 5 };
+}
+"#,
+};
 
 /// Sample crate covering each record kind and call kind. The pass reports
 /// nothing, so the expected compiler output is empty.
@@ -170,6 +186,18 @@ pub fn hidden() -> inner::Hidden {
     inner::Hidden
 }
 
+// Cross-crate names that MIR does not keep.
+use factsdep::DepTrait;
+
+fn takes_dep(dep: &factsdep::Dep) {}
+
+fn bounded<T: DepTrait>(value: T) {}
+
+fn dep_uses() -> u32 {
+    let tuple = factsdep::Tuple(1);
+    factsdep::dep_value!() + factsdep::dep_fn() + tuple.0
+}
+
 fn main() {
     caller();
     run_with(1, |x| x);
@@ -203,7 +231,7 @@ fn ui() {
     // A stale file from an earlier run would hide a broken exporter.
     let _ = fs::remove_file(&path);
     assert!(SOURCE.contains(&format!("rustc-env:{ENABLE_ENV}=1")));
-    crate::testing::run_ui(LINT, SOURCE, "", &[]);
+    testing::run_ui(LINT, SOURCE, "", &[MOCK_DEP]);
 
     let text = fs::read_to_string(&path)
         .unwrap_or_else(|error| panic!("cannot read {}: {error}", path.display()));
@@ -422,6 +450,48 @@ fn ui() {
     assert_eq!(fields[1]["vis"], "priv");
     assert_eq!(fields[1].get("evis"), None);
 
+    // `xref` records name other crates' items in signatures, bounds, `use`
+    // items, expressions and macro invocations; constructors are keyed by
+    // their struct.
+    let xref = |target: &str, ctx: &str, owner: &str| {
+        find(&|r| {
+            r.str("t") == Some("xref")
+                && r.str("target") == Some(target)
+                && r.str("ctx") == Some(ctx)
+                && r.str("owner").is_some_and(|o| o.contains(owner))
+        })
+        .unwrap_or_else(|| panic!("no {ctx} xref of {target} in {owner}:\n{text}"))
+    };
+    xref("factsdep::DepTrait", "use", "::{use#");
+    assert!(
+        find(&|r| r.str("t") == Some("xref")
+            && r.str("ctx") == Some("path")
+            && r.str("owner").is_some_and(|o| o.contains("::{use#")))
+        .is_none(),
+        "paths in `use` items are recorded once, as `use`:\n{text}"
+    );
+    xref("factsdep::Dep", "path", "::takes_dep");
+    xref("factsdep::DepTrait", "path", "::bounded");
+    xref("factsdep::Tuple", "path", "::dep_uses");
+    xref("factsdep::dep_fn", "path", "::dep_uses");
+    let mac = xref("factsdep::dep_value", "macro", "::dep_uses");
+    assert!(mac.0.get("line").and_then(Value::as_u64).is_some());
+    assert!(
+        find(&|r| r.str("t") == Some("xref")
+            && r.str("target").is_some_and(|t| {
+                t.starts_with("core::") || t.starts_with("std::") || t.starts_with("alloc::")
+            }))
+        .is_none(),
+        "standard library targets are not recorded:\n{text}"
+    );
+    assert!(
+        find(&|r| r.str("t") == Some("xref")
+            && r.str("target")
+                .is_some_and(|t| t.starts_with("facts_export::")))
+        .is_none(),
+        "local targets are not recorded:\n{text}"
+    );
+
     let counts = records.last().and_then(|r| r.0.get("counts")).unwrap();
     let count = |key: &str| counts.get(key).and_then(Value::as_u64).unwrap_or(0);
     // `describe` formats an argument: the plumbing is counted, not written.
@@ -431,4 +501,5 @@ fn ui() {
     // consumes its MIR; the coroutine of `ready` has only optimised MIR left.
     assert!(count("mir_ctfe_const") > 0, "counts: {counts}");
     assert!(count("mir_optimized_coroutine") > 0, "counts: {counts}");
+    assert!(count("xrefs") > 0, "counts: {counts}");
 }
