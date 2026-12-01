@@ -198,7 +198,7 @@ _HOOKS_BOOTSTRAP := $(shell \
 .PHONY: unittest unittest_no_fail_fast
 .PHONY: defconfig oldconfig olddefconfig menuconfig saveconfig savedefconfig gen-const
 .PHONY: rootfs uapps rootfs-uapps teefs disk_img ramdisk_img
-.PHONY: install-tools check_deps deps check_header header check_lints check_test_layout check_host_tests fmt hooks clean distclean symbolize
+.PHONY: install-tools check_deps deps check_header header check_lints check_test_layout check_host_tests check_agent_docs fmt hooks clean distclean symbolize
 .PHONY: ci-test
 
 all: build
@@ -425,6 +425,11 @@ check_test_layout:
 
 check_host_tests:
 	@$(XKMAKE) hygiene host-tests
+
+# Paths, links, skill metadata and make commands in agent-facing docs; see
+# scripts/check_agent_docs.py. Needs no .config.
+check_agent_docs:
+	@python3 scripts/check_agent_docs.py
 
 # x86-only dependency regression; CI runs this on its native x86_64 leg.
 .PHONY: check_x2apic
