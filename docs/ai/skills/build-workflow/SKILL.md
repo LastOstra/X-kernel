@@ -1,3 +1,8 @@
+---
+name: build-workflow
+description: Configure, build, run, and validate X-Kernel through the Makefile and XKMake. Covers preparing .config from a platform defconfig, make build/clippy/run/unittest/doc, rootfs and disk images, formatting, and symbolizing panic backtraces. Use when building or running the kernel in QEMU, running unit tests or lint checks, choosing the right make target, changing the log level, symbolizing a crash log, or when a build fails and you need the canonical command instead of bare cargo.
+---
+
 # Build Workflow
 
 Use this skill to configure, build, and run X-Kernel through the repository

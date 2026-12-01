@@ -1,3 +1,8 @@
+---
+name: xkernel-mm-design-workflow
+description: Multi-agent, design-first workflow for X-Kernel memory subsystem work. Coordinates a Linux MM expert, an X-Kernel memory designer, and a design arbiter until the design freezes, then drives implementation through coder, reviewer, and tester roles. Use when designing or redesigning part of X-Kernel memory management (address spaces, VMAs, mmap, page faults, anonymous and file-backed memory, COW, brk, madvise) or implementing a frozen MM design. Not for bug localization or a generic Linux MM tutorial.
+---
+
 # X-Kernel MM Design Workflow
 
 Use this skill when the task is to design part of the X-Kernel memory

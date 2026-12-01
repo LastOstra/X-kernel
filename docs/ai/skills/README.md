@@ -14,7 +14,13 @@ Goals:
 Conventions:
 
 - Each skill lives in its own directory.
-- Each skill entry file is named `SKILL.md`.
+- Each skill entry file is named `SKILL.md` and starts with YAML frontmatter
+  holding `name` (equal to the directory name) and `description` (what the
+  skill does and when to use it). Tools load only these two fields until the
+  skill is used.
+- `.agents/skills` and `.claude/skills` at the repository root are symlinks
+  to this directory, so Codex, Claude Code, and other Agent Skills tools
+  discover the skills without reading this index.
 - Skills should describe when they apply,
   the assumptions they rely on,
   and the exact commands or checks to run.

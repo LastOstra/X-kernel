@@ -1,3 +1,8 @@
+---
+name: code-guidelines
+description: Route Rust kernel code writing and review in X-Kernel to the right coding rules. Points to the CG rule registry in docs/code-guidelines/ and to topic files on naming, comments and rustdoc, API design, unsafe and SAFETY comments, concurrency and atomics, error handling and logging, modules and attributes, performance, commits and tests, and assembly. Use before writing, editing, or reviewing kernel Rust code, adding or changing lint attributes or allow/expect exceptions, touching unsafe, locks, syscall boundaries, or hot paths.
+---
+
 # Code Guidelines
 
 Use this skill when an AI agent needs to write,

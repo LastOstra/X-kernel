@@ -1,3 +1,8 @@
+---
+name: module-docs
+description: Create, update, or review module documentation for X-Kernel crates (docs/design.md, docs/security.md, and the rustdoc that must stay in sync with code). Defines the document split, section structure, unsafe traceability, table formats, and when a code change requires a doc update. Use when adding a new crate, changing a documented crate's public API, architecture, execution context, lifecycle, unsafe boundaries, or trust boundaries, or when reviewing whether a patch kept its design.md and security.md accurate.
+---
+
 # Module Docs
 
 Use this skill when an AI agent needs to create,

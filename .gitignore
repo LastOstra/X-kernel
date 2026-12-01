@@ -57,7 +57,9 @@ target/kbuild/
 /ci-test/
 
 # Tool-specific agent instructions stay local; shared guidance lives in AGENTS.md and docs/ai/skills/
-/.claude/
+# .claude/skills is the tracked discovery link to docs/ai/skills.
+/.claude/*
+!/.claude/skills
 CLAUDE.md
 
 /uapps/memfd-test/out/
