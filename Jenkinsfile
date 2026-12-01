@@ -108,6 +108,8 @@ def setupStageName() { return 'Setup: Rustfmt toolchain' }
 
 def rustfmtStageName() { return 'Check: Rustfmt' }
 
+def agentDocsStageName() { return 'Check: Agent docs' }
+
 def prepareSourceStashStageName() { return 'Prepare: Source snapshot stash' }
 
 def preparePostMetaStashStageName() { return 'Prepare: Post meta stash' }
@@ -532,6 +534,7 @@ def ciSequentialStages() {
         [name: sourceStageName(), failure: '源码准备失败（可能是分支分叉需要 rebase）'],
         [name: setupStageName(), failure: 'rustfmt 工具链安装失败'],
         [name: rustfmtStageName(), failure: 'cargo fmt --check 发现格式问题'],
+        [name: agentDocsStageName(), failure: 'agent 文档中有失效的路径或链接、不合规的技能或不存在的 make 目标'],
         [name: prepareSourceStashStageName(), failure: '源码快照 stash 失败，arch leg 无法 unstash'],
         [name: preparePostMetaStashStageName(), failure: 'Post 元数据 stash 失败，Gitee finalize 可能不可用'],
     ]
@@ -704,6 +707,9 @@ def runPrepareStages() {
         }
         runCiStage(rustfmtStageName(), ciFailureDetail(rustfmtStageName())) {
             runRustfmt()
+        }
+        runCiStage(agentDocsStageName(), ciFailureDetail(agentDocsStageName())) {
+            runAgentDocsCheck()
         }
         prepareSucceeded = true
     } catch (e) {
@@ -968,6 +974,16 @@ def runRustfmt() {
     withCleanSourceWorkspace('rustfmt') {
         ciSh(rustfmtStageName(), 'Check Rust formatting',
             "cargo +\"${AUX_RUST_TOOLCHAIN}\" fmt --all --check")
+    }
+}
+
+def runAgentDocsCheck() {
+    initStageLog(agentDocsStageName())
+    withCleanSourceWorkspace('agent-docs') {
+        // Call the script, not `make check_agent_docs`: the Makefile probes
+        // rustc, and Prepare installs only the rustfmt toolchain.
+        ciSh(agentDocsStageName(), 'Check agent-facing docs',
+            'python3 scripts/check_agent_docs.py')
     }
 }
 
