@@ -59,7 +59,7 @@ use rustc_span::{ExpnKind, FileName, Span, Symbol};
 use self::{bodies::RefContext, json::Record};
 
 /// Version of the facts record format.
-pub(crate) const SCHEMA: &str = "xkernel-facts/0.3";
+pub(crate) const SCHEMA: &str = "xkernel-facts/0.4";
 /// Enables the export when set to `1`.
 pub(crate) const ENABLE_ENV: &str = "XKERNEL_FACTS";
 /// Repository root, set by `xkmake` for every scan; source paths under it
