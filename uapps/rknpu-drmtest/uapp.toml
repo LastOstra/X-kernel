@@ -1,0 +1,25 @@
+[package]
+name = "rknpu-drmtest"
+description = "RK3588 NPU userspace-ABI acceptance test (runs with no NPU present)"
+enabled = true
+order = 55
+
+[prepare]
+env = [
+  "CC=aarch64-linux-musl-gcc",
+]
+commands = [
+  "aarch64-linux-musl-gcc -static -O2 -Wall -Wextra -o drmtest drmtest.c",
+]
+
+[[install]]
+src = "drmtest"
+dest = "/usr/bin/drmtest"
+mode = "0755"
+
+# Started at boot so that a `make run` transcript carries the verdict by itself.
+# Foreground, and without `exit`: the test is short, and its output belongs in
+# the log ahead of whatever the shell does next.
+[[autostart]]
+name = "rknpu-drmtest"
+command = "/usr/bin/drmtest"

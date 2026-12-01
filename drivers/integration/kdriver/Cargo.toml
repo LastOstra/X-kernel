@@ -95,6 +95,8 @@ fxmac = ["any_firmware_driver", "net"]
 ahci = ["any_firmware_driver", "block"]
 bcm2835-sdhci = ["any_firmware_driver", "block"]
 sdmmc = ["any_firmware_driver", "block"]
+# RK3588 NPU: a platform driver plus the DRM-shaped card substrate it attaches.
+rknpu = ["dep:rknpu-drm", "dep:ktask", "any_firmware_driver"]
 
 default = []
 
@@ -115,6 +117,7 @@ hwrng = { workspace = true, optional = true }
 ktask = { workspace = true, optional = true }
 kcompletion = { workspace = true, optional = true }
 ksync.workspace = true
+tock-registers.workspace = true
 kirq = { workspace = true, optional = true }
 kcpu_id_map = { workspace = true, optional = true }
 intrusive-collections = { workspace = true, optional = true }
@@ -130,6 +133,7 @@ virtio = { workspace = true, optional = true }
 zerocopy.workspace = true
 khal = { workspace = true }
 rs_fdtree = { workspace = true, features = ["fwnode"] }
+rknpu-drm = { workspace = true, optional = true }
 ktime_types = { workspace = true }
 memspace = { workspace = true }
 kspin.workspace = true

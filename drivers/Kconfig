@@ -363,4 +363,17 @@ config KFEAT_DRIVER_VIRTIO_INPUT
     help
       Enable the virtio-input input device driver.
 
+comment "AI accelerator drivers"
+
+config KFEAT_DRIVER_RKNPU
+    bool "Rockchip RK3588 NPU driver"
+    depends on ARCH_AARCH64 && KFEAT_DMA_HEAP
+    default y if MACHINE_AARCH64_RK3588
+    help
+      The RK3588 three-core NPU on the device model: device-tree matched,
+      power domains brought up through PMU1, per-core MMIO and interrupt
+      ownership, and the DRM-shaped card the vendor runtime speaks to. The
+      device is not a cache-coherent DMA master, so its buffers are
+      allocated cacheable and maintained explicitly.
+
 endmenu # Device Drivers

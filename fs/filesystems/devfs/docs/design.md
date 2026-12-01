@@ -177,8 +177,12 @@ kclass input/display activation
 instance, the projected files (the primary `DeviceFile` plus, for a DRM node,
 the render minor's file), the removal callback, and the `DeviceNode` snapshot
 used for lookup. Both `DeviceFile`s of a DRM node share one `DrmDevice`; the
-render file is removed with the primary one. `DeviceNode` remains the identity authority and is shared directly
-by other projections such as sysfs.
+render file is removed with the primary one. A DRM node whose driver name is
+`rknpu` is the exception: it is not a display class device, so it projects the
+`rknpu-drm` card instead — a stateless substrate that serves the vendor
+runtime's buffer ABI whether or not an NPU engine is attached. `DeviceNode`
+remains the identity authority and is shared directly by other projections
+such as sysfs.
 
 `DynamicDeviceDir` is the non-caching `SimpleDirOps` implementation behind
 `/dev/input` and `/dev/dri`. It filters projection records by

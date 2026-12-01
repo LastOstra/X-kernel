@@ -56,6 +56,7 @@ impl PlatformBackend {
         feature = "ahci",
         feature = "bcm2835-sdhci",
         feature = "sdmmc",
+        feature = "rknpu",
         unittest,
     ))]
     fn register_static_device(
@@ -413,6 +414,27 @@ impl PlatformBackend {
                 },
                 DeviceIdentity::Platform(PlatformIdentity {
                     alias: Some("ramdisk"),
+                    firmware_id: None,
+                }),
+                ResourceSet::new(),
+            )?;
+        }
+
+        // --- RK3588 NPU card substrate ---
+        // The DRM-shaped card exists whether or not an NPU was found. Device
+        // nodes are publication-scoped, so the substrate needs a bound device
+        // to own its node; this static device is that binding.
+        #[cfg(feature = "rknpu")]
+        {
+            use kdevice::{DeviceIdentity, DeviceLocation, PlatformIdentity, ResourceSet};
+            Self::register_static_device(
+                context,
+                bus_id,
+                DeviceLocation::PlatformStatic {
+                    id: self.id_alloc.alloc()?,
+                },
+                DeviceIdentity::Platform(PlatformIdentity {
+                    alias: Some("rknpu-card"),
                     firmware_id: None,
                 }),
                 ResourceSet::new(),

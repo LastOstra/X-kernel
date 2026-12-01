@@ -154,6 +154,55 @@ fn display_files(
     Ok(Some((file, render_file, on_remove)))
 }
 
+/// Project one `drm` node.
+///
+/// One `drm` subsystem, two kinds of card. A display is a class device, so the
+/// node key resolves back to it and the card is built from that. The RK3588
+/// NPU is not a class device at all — it presents the DRM-shaped ABI the
+/// vendor runtime probes for — so its node is published directly and the
+/// driver name is the only thing that distinguishes it.
+fn drm_files(
+    fs: Arc<SimpleFs>,
+    number: DeviceId,
+    render: Option<DeviceId>,
+    node: DeviceNode,
+) -> VfsResult<Option<NodeFiles>> {
+    #[cfg(feature = "rknpu")]
+    if node.driver_name() == rknpu_drm::abi::DRIVER_NAME {
+        return rknpu_files(fs, number, render);
+    }
+    display_files(fs, number, render, node)
+}
+
+/// A card node for the RK3588 NPU.
+///
+/// The card is a substrate: it serves the buffer half of the ABI whether or
+/// not an engine is attached. Both minors share one stateless file-operations
+/// table; per-open state lives in the file that owns it, and the card holds no
+/// mapping or hardware of its own.
+#[cfg(feature = "rknpu")]
+fn rknpu_files(
+    fs: Arc<SimpleFs>,
+    number: DeviceId,
+    render: Option<DeviceId>,
+) -> VfsResult<Option<NodeFiles>> {
+    let card: Arc<dyn kvfs::DeviceFileOps> = Arc::new(rknpu_drm::RknpuCard);
+    let file = DeviceFile::new_character(fs.clone(), number, card.clone())?;
+    let render_file = match render {
+        Some(render) => match DeviceFile::new_character(fs, render, card) {
+            Ok(file) => Some(file),
+            Err(error) => {
+                // Do not leave the primary character device registered without
+                // a projection record: that would make it unremovable.
+                let _ = cdev_del(number, 1);
+                return Err(error);
+            }
+        },
+        None => None,
+    };
+    Ok(Some((file, render_file, Arc::new(|| {}))))
+}
+
 fn add_device(projection: &mut DeviceProjection, node: DeviceNode) {
     if projection.records.contains_key(&node.key()) {
         return;
@@ -169,7 +218,7 @@ fn add_device(projection: &mut DeviceProjection, node: DeviceNode) {
             .map(|file| file.map(|(file, on_remove)| (file, None, on_remove))),
         #[cfg(not(feature = "input"))]
         DeviceNodeKind::Input => Ok(None),
-        DeviceNodeKind::Drm => display_files(projection.fs.clone(), number, render, node.clone()),
+        DeviceNodeKind::Drm => drm_files(projection.fs.clone(), number, render, node.clone()),
     };
     let file = match file {
         Ok(file) => file,

@@ -11,6 +11,7 @@ documentation.workspace = true
 
 [features]
 dma-heap = ["dep:dmabuf", "dmabuf/heap"]
+rknpu = ["dep:rknpu-drm"]
 input = ["kclass/input", "dep:inputdev"]
 serial = ["kclass/char", "dep:console_driver"]
 memtrack = ["kalloc/tracking", "dep:gimli"]
@@ -20,6 +21,7 @@ vmm = ["dep:kvmm-api"]
 
 [dependencies]
 dmabuf = { workspace = true, optional = true }
+rknpu-drm = { workspace = true, optional = true }
 kalloc-types.workspace = true
 memaddr.workspace = true
 pagecache.workspace = true

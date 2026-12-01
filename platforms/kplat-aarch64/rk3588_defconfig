@@ -31,6 +31,8 @@ KFEAT_CHAR=y
 KFEAT_DRIVER_CONSOLE_NS16550_MMIO=y
 # dma-buf heap: the NPU runtime's buffer source.
 KFEAT_DMA_HEAP=y
+# Three-core NPU @ 0xfdab0000 (device-tree matched; power domains via PMU1).
+KFEAT_DRIVER_RKNPU=y
 # KFEAT_DRIVER_CONSOLE_PL011 is not set
 # KFEAT_ALLOC_BUDDY is not set
 # KFEAT_ALLOC_TLSF is not set

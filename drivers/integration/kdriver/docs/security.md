@@ -165,6 +165,29 @@ Threat analysis should cover:
 
 ## Unsafe Code Inventory
 
+### RK3588 NPU Register Window
+
+`driver_registry/npu/regs.rs` has one hand-written `unsafe` boundary:
+`Regs::regs` turns the validated MMIO base into `&L` so the
+`tock_registers` tokens can perform volatile accesses. `Regs::new` checks
+once that the mapped window covers `size_of::<L>()` and is aligned for `L`;
+`Regs` is `pub(super)`, so no code outside the NPU module can wrap an
+arbitrary address. The base comes from `devm_iomap` and is owned for the
+binding's lifetime; `register_structs!` fixes each register's offset and
+access width at compile time, so a wrong offset cannot silently escape the
+window. `Regs` carries no reference and is `Send + Sync`, which allows the
+same window to be reached from the hardirq handler; the handler runs only
+while the mapping is live, before the binding's devres cleanup unmaps it.
+
+`npu/engine.rs::task_at` reads a packed task descriptor with
+`read_unaligned` through the `HeapBuffer::as_ptr` address. The checks are:
+the pointer is non-null, every descriptor offset and size is bounds-checked
+against the buffer length supplied by the card, and the `Arc<HeapBuffer>`
+is held for the whole submission. A timeout cannot stop the core on this
+port, so the card snapshots the file's objects before submission and
+quarantines that snapshot instead of returning freeable memory while the
+core may still DMA from it.
+
 ### Block IRQ Provider Delegation
 
 block_irq adds no unsafe code and no IRQ membership registry. Each registered

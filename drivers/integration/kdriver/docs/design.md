@@ -161,7 +161,7 @@ outside that guarantee.
 | `PciBackend` | PCI bus: ECAM/MmioCam enumeration, BAR allocation, host-bridge / PCI-to-PCI-bridge adoption |
 | `driver-os-api-xkernel` | x-kernel resource provider implementation; bridges `memspace` (iomap), `kirq` (irq), `kdma` (dma) |
 | VirtIO driver family | Each VirtIO device type yields two `DeviceDriver` descriptors (PCI/MMIO) sharing one activation path |
-| Platform driver family | ramdisk, AHCI, bcm2835-sdhci, sdmmc, fxmac, and other platform device drivers |
+| Platform driver family | ramdisk, AHCI, bcm2835-sdhci, sdmmc, fxmac, RK3588 NPU, and other platform device drivers |
 
 `DriverRegistrar` delegates to `kdevice::register_driver_object`, which
 immediately scans the descriptors that still await a binding — both `Pending`
