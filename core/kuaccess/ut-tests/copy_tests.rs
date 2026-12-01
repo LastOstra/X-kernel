@@ -28,7 +28,7 @@ enum FaultBehavior {
     AdmissionWait,
     AdmissionReprotect(VirtAddr),
     NoProgress,
-    /// Resolves immediately, so trap-handler resolution succeeds in place.
+    /// Resolves immediately after the copy or atomic fixup returns to the task.
     Immediate,
 }
 
@@ -107,6 +107,8 @@ impl VmRuntimeOps for SleepableBacking {
             wait.waker().wake_by_ref();
             wait.park();
         }
+        assert!(ktask::is_sleepable_context());
+        assert!(!khal::context::in_exception_context());
         let attempt = self.faults.fetch_add(1, Ordering::Relaxed) + 1;
         match self.behavior {
             FaultBehavior::StagedWrite
@@ -518,12 +520,44 @@ fn user_pagefault_guard_suppresses_trap_resolution_in_access_window() {
     assert_eq!(suppressed, Err(MemError::NoAccess));
     assert_eq!(backing.faults.load(Ordering::Relaxed), 0);
     assert!(!thread.pagefault_disabled());
+    {
+        let _nofault = thread.pagefault_guard();
+        assert_eq!(atomic_load_u32(start.as_usize()), Err(MemError::NoAccess));
+        assert_eq!(backing.faults.load(Ordering::Relaxed), 0);
+    }
 
-    // The faultable variant keeps resolving the same page inside the window.
+    // The faultable variant resolves after fixup returns to IRQ-enabled task
+    // context, even when the caller has an outer access window.
     let resolved = access_user_memory(|| atomic_load_u32(start.as_usize()));
     assert_eq!(resolved, Ok(0));
     assert_eq!(backing.faults.load(Ordering::Relaxed), 1);
     assert!(!thread.pagefault_disabled());
 
+    space.lock().unmap(start, PAGE_SIZE_4K).unwrap();
+}
+
+#[def_test(user)]
+fn irq_off_user_faults_do_not_enter_address_space_work() {
+    let curr = current();
+    let space = curr.as_thread().process().address_space().unwrap();
+    let start = VirtAddr::from_usize(kaddr_layout::USER_HEAP_BASE + 0x1100_0000);
+    let backing = Arc::new(SleepableBacking {
+        pages: PrivateBackend::new(start, PageSize::Size4K),
+        faults: AtomicUsize::new(0),
+        behavior: FaultBehavior::Normal,
+    });
+    let flags = MappingFlags::USER | MappingFlags::READ | MappingFlags::WRITE;
+    backing.install(&mut space.lock(), start, PAGE_SIZE_4K, flags);
+    {
+        let _irq = IrqSave::new();
+        assert_eq!(atomic_load_u32(start.as_usize()), Err(MemError::NoAccess));
+        assert_eq!(fault_in_user_writeable(start.as_usize()), Err(MemError::NoAccess));
+        let mut vm = Vm::new();
+        let mut bytes = [MaybeUninit::uninit(); 4];
+        assert_eq!(vm.read_mem(start.as_usize(), &mut bytes), Err(MemError::NoAccess));
+    }
+    assert_eq!(backing.faults.load(Ordering::Relaxed), 0);
+    assert_eq!(atomic_load_u32(start.as_usize()), Ok(0));
+    assert_eq!(backing.faults.load(Ordering::Relaxed), 1);
     space.lock().unmap(start, PAGE_SIZE_4K).unwrap();
 }

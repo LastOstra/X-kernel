@@ -469,8 +469,9 @@ any stale remote translation. Boot waits therefore need no shootdown polling.
 The primary publishes remote-shootdown readiness after the CPU-service
 rendezvous and before runtime mapping admission. Kernel mapping operations
 reject non-sleepable contexts before acquiring the task mutex. They check
-`try_finish()` and retain backing and VA reservations on invalidation failure.
-The transport keeps its existing failure policy.
+synchronous `finish()` before publishing the mapping or releasing backing.
+The transport waits for required acknowledgements with periodic diagnostics;
+it does not return an incomplete invalidation result.
 
 ## DMA and kernel mapping readiness
 

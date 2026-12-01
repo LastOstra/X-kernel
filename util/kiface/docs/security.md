@@ -69,3 +69,13 @@ async methods, explicit extern methods, variadic methods, and default bodies.
 These restrictions keep the generated ABI surface small while the crate is used
 to replace existing single-provider `crate_interface` and accidental `linkme`
 entry wiring.
+
+## DMA mapping completion contract
+
+`kiface-mm-api::DmaMappingCompletion` owns optional detached invalidation work.
+Its callback returns `()` and must finish the required invalidation before
+returning. Explicit `complete` and Drop each run the callback at most once and
+establish synchronous completion. Callers release locks that could obstruct a
+remote CPU before either boundary. Validation and PTE-edit failures remain
+`DmaMappingIf::set_mode` errors; no boolean result permits incomplete TLB work to
+be treated as completed mapping state.

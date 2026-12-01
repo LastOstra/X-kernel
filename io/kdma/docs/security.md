@@ -183,3 +183,13 @@ An unpublished coherent allocation whose Coherent transition fails attempts a
 Normal-mode restore before returning its backing. Failure of that restore keeps
 the pages quarantined. The synchronous `release_after_restore` boundary gates
 both physical reuse and successful-free bookkeeping, including dma-trace.
+
+## Synchronous mapping invalidation
+
+`DmaMappingCompletion::complete` and its destructor return only after the
+provider has completed invalidation. The callback returns `()`, so coherent
+allocation or release cannot turn incomplete TLB invalidation into a recoverable
+boolean result. `confirm_mapping` completes any detached work before continuing.
+Range validation, allocation, platform sharing and PTE-edit errors retain their
+existing error contracts; they are separate from TLB completion. All mapping
+changes and completion stay outside the IRQ-safe allocator metadata lock.

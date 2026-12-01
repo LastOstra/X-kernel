@@ -299,8 +299,7 @@ do not own their source table pages and do not restore or release those holds.
 The table owner must end hardware use and complete required translation
 retirement before destroying owned storage. The existing AArch64 user-ASID
 invalidation path in `PageTable64::drop` remains the final reclamation gate:
-failed completion preserves table frames and all unrecovered managed data
-transfers. Reference counting retains storage; it does not replace address-space
+synchronous completion precedes table-frame and remaining managed-data release. Reference counting retains storage; it does not replace address-space
 exit, remote-CPU coordination or TLB shootdown. Managed data leaves use the
 separate provider below.
 
@@ -357,10 +356,10 @@ managed hold into bounded retirement storage. Recovery acquires no new hold.
 Only confirmed completion releases it, with full invalidation for huge leaves.
 Retirement still keeps 16 holds inline and may fallibly spill to at most 256;
 spill OOM or a full batch attempts an intermediate drain while retaining the
-recovered hold. Unconfirmed completion keeps holds and a full retry; unresolved
-guard destruction or an unstorable hold stays pinned. There is no asynchronous
-reaper. Synchronous revocation still uses `try_finish()` and handles its typed
-completion error; retained lifetime does not establish revoked permissions.
+recovered hold. All flush hooks return `()` only after their scope completes.
+`finish`, automatic drains and Drop synchronously release the batch; no failed
+flush is converted into a permanently pinned hold. An unresponsive CPU may
+prevent completion indefinitely, with periodic retry and stall diagnostics.
 
 Inactive-tree destruction recovers every owned base/huge managed leaf exactly
 once before descriptor-frame release, skipping borrowed roots and honoring the
@@ -377,16 +376,18 @@ their PTEs hold independent managed references. VMM and device consumers retain
 their separately documented contracts. A raw
 install still transfers no mapping hold. Raw replacement cannot change a managed leaf's normalized PA;
 same-PA updates preserve category, and permission clearing retires its old hold.
-Existing raw release paths using `finish()` can still release backing after an
-unconfirmed shootdown. The adapter does not make those paths safe: they need a
-separate ownership transfer or retained backing on `try_finish()` error. The
-provider grants no content-access or device-completion authority.
+Raw backing remains live until synchronous `finish`, Drop or detached
+completion returns. This establishes translation retirement without creating a
+mapping hold. The provider grants no content-access or device-completion authority.
 
 The PageRef regression cases retain real allocator inventory/reuse and
 exact/compound lifetime checks, using `map`, `map_sized` and
 `replace_if_same` for reference-consuming mapping transactions and explicit raw
-names for PA-only fixtures. Inactive test tables do not verify hardware
-shootdown or prove an architecture's private category-bit selection.
+names for PA-only fixtures. Tests that pin allocator inventory checks across
+page-table edits use `NoPreempt`: synchronous `finish()` and implicit edit/table
+destruction require IRQ delivery to remain enabled, even for inactive tables.
+Inactive test tables do not verify hardware shootdown or prove an architecture's
+private category-bit selection.
 
 ## Reset-aware system sleep interface
 

@@ -867,7 +867,7 @@ fn sparse_unmap_cleanup_releases_only_tokens_for_missing_ptes() {
         // guard, while retaining the still-present leaf's source identity.
         pgtbl.unmap(runtime.start).expect("clear first file PTE");
         runtime.release_unmapped_file_pages(range, &mut pgtbl);
-        assert!(pgtbl.try_finish().unwrap().had_pending(),
+        assert!(pgtbl.finish().had_pending(),
             "content cleanup must not consume the PTE retirement boundary");
         assert!(matches!(
             pgtbl.query(runtime.start),

@@ -213,9 +213,9 @@ impl From<PtError> for PteReplaceError {
 
 /// Work observed at one automatic page-table retirement boundary.
 ///
-/// This is diagnostic batching information, not a completion proof. Managed
-/// holds remain owned internally until invalidation completes. Call
-/// [`crate::PageTableMut::try_finish`] when synchronous invalidation is required.
+/// Returned after synchronous invalidation and managed-reference retirement.
+/// The flag describes work pending at this boundary; earlier automatic drains
+/// have also completed before the caller proceeds.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct TlbFlushReceipt {
     had_pending: bool,
@@ -233,30 +233,6 @@ impl TlbFlushReceipt {
         self.had_pending
     }
 }
-
-/// Why a requested TLB invalidation could not complete synchronously.
-///
-/// These outcomes govern retirement inside the page-table layer. They do not
-/// transfer or release a managed mapping hold. Ordinary managed callers rely on
-/// automatic retention; synchronous operations receive an error from
-/// [`crate::PageTableMut::try_finish`] and must not claim revocation completed.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum TlbFlushError {
-    /// Remote CPU services cannot yet accept and acknowledge shootdowns.
-    NotReady,
-    /// A nested request must wait for its initiator's active request to finish.
-    Deferred,
-    /// At least one required target did not acknowledge before the wait ended.
-    TimedOut,
-    /// The metadata provider cannot establish the requested remote scope.
-    UnsupportedScope,
-}
-
-/// Completion result at the architecture/shootdown retirement boundary.
-///
-/// `Ok(())` confirms the whole requested scope. Errors leave backing retirement
-/// pending; local hardware invalidations that always complete return `()`.
-pub type TlbFlushResult = Result<(), TlbFlushError>;
 
 #[cfg(feature = "kerrno")]
 impl From<PtError> for kerrno::KError {
@@ -358,63 +334,44 @@ pub trait PagingMetaData: Sync + Send {
     #[inline]
     fn fence_fresh_map() {}
 
-    /// Invalidates translations for this user address space.
+    /// Synchronously invalidates this user address space on every relevant CPU.
     ///
-    /// `Ok(())` requires synchronous completion, including architectural
-    /// barriers and any required remote acknowledgements. The default supports
-    /// single-CPU use only; SMP providers must establish their full scope.
-    ///
-    /// # Errors
-    /// Returns an error when completion is unavailable, deferred or timed out.
-    /// The default returns UnsupportedScope in SMP builds.
+    /// The default uses the all-CPU scope. Architecture providers may narrow it
+    /// only when their ASID or residency protocol proves that scope sufficient.
     #[inline]
-    fn flush_tlb_process(vaddr: Option<Self::VirtAddr>) -> TlbFlushResult {
-        Self::flush_tlb(vaddr);
-        if cfg!(feature = "smp") {
-            Err(TlbFlushError::UnsupportedScope)
-        } else {
-            Ok(())
-        }
+    fn flush_tlb_process(vaddr: Option<Self::VirtAddr>) {
+        Self::flush_tlb_all_cpus(vaddr);
     }
 
-    /// Invalidates a user address space for an explicit residency mask.
+    /// Synchronously invalidates an explicit user-address-space residency mask.
     ///
-    /// # Errors
-    /// Returns an error unless the whole requested scope completed. The default
-    /// supports an empty remote scope only; SMP architectures override it.
+    /// The default conservatively invalidates all CPUs. Software shootdown
+    /// architectures override it to target only the supplied mask.
     #[cfg(feature = "smp")]
     #[inline]
-    fn flush_tlb_process_mask(
-        vaddr: Option<Self::VirtAddr>,
-        target_mask: KCpuMask,
-    ) -> TlbFlushResult {
+    fn flush_tlb_process_mask(vaddr: Option<Self::VirtAddr>, _target_mask: KCpuMask) {
+        Self::flush_tlb_all_cpus(vaddr);
+    }
+
+    /// Synchronously invalidates this address space's ASID when supported.
+    /// The default delegates without narrowing the invalidation scope.
+    #[inline]
+    fn flush_tlb_process_asid(vaddr: Option<Self::VirtAddr>, _asid: u16) {
+        Self::flush_tlb_process(vaddr);
+    }
+
+    /// Synchronously invalidates kernel translations on all relevant CPUs.
+    ///
+    /// SMP providers must implement the full scope, including publication
+    /// barriers and remote completion. Returning without completion is forbidden.
+    #[cfg(feature = "smp")]
+    fn flush_tlb_all_cpus(vaddr: Option<Self::VirtAddr>);
+
+    /// Synchronously invalidates kernel translations on the sole CPU.
+    #[cfg(not(feature = "smp"))]
+    #[inline]
+    fn flush_tlb_all_cpus(vaddr: Option<Self::VirtAddr>) {
         Self::flush_tlb(vaddr);
-        if target_mask.is_empty() {
-            Ok(())
-        } else {
-            Err(TlbFlushError::UnsupportedScope)
-        }
-    }
-
-    /// Invalidates this address space's ASID when supported by the architecture.
-    /// The default delegates to flush_tlb_process without narrowing its scope.
-    ///
-    /// # Errors
-    /// Returns the delegated completion error; no error authorizes backing reuse.
-    #[inline]
-    fn flush_tlb_process_asid(vaddr: Option<Self::VirtAddr>, _asid: u16) -> TlbFlushResult {
-        Self::flush_tlb_process(vaddr)
-    }
-
-    /// Invalidates kernel translations on all CPUs that can retain them.
-    /// Software shootdown architectures override this hook for the all-CPU scope.
-    ///
-    /// # Errors
-    /// Returns an error unless every relevant CPU completed invalidation. The
-    /// default supports single-CPU use only.
-    #[inline]
-    fn flush_tlb_all_cpus(vaddr: Option<Self::VirtAddr>) -> TlbFlushResult {
-        Self::flush_tlb_process(vaddr)
     }
 }
 
@@ -437,10 +394,15 @@ pub trait TlbFlushIf {
     /// entry mapping `vaddr`.  The local CPU flush is the caller's
     /// responsibility — this method only handles remote CPUs.
     ///
-    /// # Errors
-    /// Returns an error when remote completion is unavailable, deferred or timed
-    /// out. Only Ok(()) confirms the requested scope.
-    fn flush_process_mask(vaddr: Option<VirtAddr>, target_mask: KCpuMask) -> TlbFlushResult;
+    /// Does not return until every required remote CPU has acknowledged.
+    /// Runtime software shootdowns require task context with local IRQs enabled,
+    /// outside IRQ, softirq, BH-excluded and NMI paths. The caller must not hold
+    /// a lock that prevents a target from reaching its IPI handler.
+    ///
+    /// # Panics
+    /// Runtime software providers assert the initiation context before publishing
+    /// a request; IRQ-off or interrupt-like calls violate that contract.
+    fn flush_process_mask(vaddr: Option<VirtAddr>, target_mask: KCpuMask);
 
     /// Flush TLB entries on **all** online CPUs, regardless of task
     /// residency.  This is required for modifications to the global kernel
@@ -451,10 +413,15 @@ pub trait TlbFlushIf {
     /// entry mapping `vaddr`. The local CPU flush is the caller's
     /// responsibility — this method only handles remote CPUs.
     ///
-    /// # Errors
-    /// Returns an error when remote completion is unavailable, deferred or timed
-    /// out. Only Ok(()) confirms the requested scope.
-    fn flush_all_cpus(vaddr: Option<VirtAddr>) -> TlbFlushResult;
+    /// Does not return until every required remote CPU has acknowledged.
+    /// Runtime software shootdowns require task context with local IRQs enabled,
+    /// outside IRQ, softirq, BH-excluded and NMI paths. The caller must not hold
+    /// a lock that prevents a target from reaching its IPI handler.
+    ///
+    /// # Panics
+    /// Runtime software providers assert the initiation context before publishing
+    /// a request; IRQ-off or interrupt-like calls violate that contract.
+    fn flush_all_cpus(vaddr: Option<VirtAddr>);
 }
 
 /// Hooks for allocating and mapping page table frames.

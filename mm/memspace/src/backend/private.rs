@@ -6,9 +6,7 @@
 
 use alloc::{sync::Arc, vec::Vec};
 
-use anon::{
-    AnonPrivateObject, AnonPrivatePageCommitError, AnonPrivateViewGuard, RetiredAnonPrivatePage,
-};
+use anon::{AnonPrivateObject, AnonPrivatePageCommitError, AnonPrivateViewGuard};
 use kerrno::{KError, KResult};
 use khal::{
     mem::p2v,
@@ -425,11 +423,8 @@ pub fn cow_private_object_page(
         };
     // Logical sharing must remain conservative while an old private mapping
     // can still observe this page, even though its physical hold is independent.
-    if pgtbl.try_finish().is_ok() {
-        drop(retired);
-    } else {
-        core::mem::forget(retired);
-    }
+    pgtbl.finish();
+    drop(retired);
     if flags.contains(MappingFlags::EXECUTE) {
         karch::flush_icache_range(p2v(new_paddr), size.into());
     }
@@ -533,16 +528,13 @@ pub fn map_existing_private_object_page(
     Ok(ExistingPrivatePageResult::Resolved)
 }
 
-/// Unmaps a private range and removes its object slots without a release list.
+/// Unmaps a private range and removes its object slots after synchronous retirement.
 ///
-/// Confirmed retirement drops old logical shares. Unconfirmed retirement keeps
-/// those shares permanently, as for single-page COW, but still removes their
-/// object slots so a new fault cannot restore discarded contents. This reports
-/// software cleanup, not proof of remote revocation on a completion error.
+/// The old logical shares stay live until every required TLB invalidation has
+/// completed, so a sibling cannot reuse COW backing while stale access exists.
 ///
 /// # Errors
-/// Returns a sparse-unmap error with original object slots intact. Completion
-/// errors do not become a new error in the MM's infallible teardown path.
+/// Returns a sparse-unmap error with the original object slots intact.
 pub fn unmap_private_object_range(
     object: &Arc<AnonPrivateObject>,
     object_start: u64,
@@ -550,45 +542,18 @@ pub fn unmap_private_object_range(
     size: PageSize,
     pgtbl: &mut PageTableMut,
 ) -> KResult {
-    unmap_private_object_range_with_retirement(
-        object,
-        object_start,
-        range,
-        size,
-        pgtbl,
-        |pgtbl| pgtbl.try_finish().map(|_| ()),
-        core::mem::forget,
-    )
-}
-
-// Private callbacks allow deterministic completion-failure tests without global
-// TLB hooks or leaking fixture pages. Production retains failed shares forever.
-fn unmap_private_object_range_with_retirement(
-    object: &Arc<AnonPrivateObject>,
-    object_start: u64,
-    range: VirtAddrRange,
-    size: PageSize,
-    pgtbl: &mut PageTableMut,
-    finish_fn: impl FnOnce(&mut PageTableMut) -> page_table::TlbFlushResult,
-    retain_fn: impl FnMut(RetiredAnonPrivatePage),
-) -> KResult {
     pgtbl
         .unmap_sparse_region(range.start, range.size(), size)
         .map_err(super::map_paging_err)?;
-    if finish_fn(pgtbl).is_ok() {
-        object.remove_range(object_start, range.size());
-    } else {
-        // Forget only the affected old shares, not the whole object or its
-        // unaffected slots. PTE retirement retains its own physical holds.
-        object.retire_range(object_start, range.size(), retain_fn);
-    }
+    pgtbl.finish();
+    object.remove_range(object_start, range.size());
     Ok(())
 }
 
 /// Discards one private-anon object range for `MADV_DONTNEED`.
 ///
-/// Successful PTE removal ends the range's object association. Unconfirmed
-/// old-access retirement retains its removed logical shares conservatively.
+/// Synchronous PTE retirement ends the range's object association only after
+/// stale access has been revoked on every relevant CPU.
 /// Object-side invalidation keeps registered aliases consistent; physical
 /// references retire independently in the page-table/allocator layer.
 pub fn discard_private_object_range(

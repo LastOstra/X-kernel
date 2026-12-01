@@ -15,11 +15,13 @@ pages with `MADV_DONTNEED` preserves the VMA commitment. VMA unmap and clear
 release the corresponding charge exactly once, including fork failure cleanup.
 
 Private range teardown excludes new faults/fork while removing PTEs and object
-association. Confirmed TLB completion permits `AnonPrivateObject::remove_range`
-to drop logical shares. Otherwise `retire_range` removes the same slots but
-transfers their guards outside the object lock for conservative retention. No
-raw-frame callback or temporary release array is needed. A partial page-table
-walk failure leaves original slots and their logical COW shares intact.
+association. After a successful sparse page-table walk, `PageTableMut::finish()`
+synchronously completes required invalidation before
+`AnonPrivateObject::remove_range` removes the affected slots and drops their
+logical shares. If a required target never acknowledges, teardown remains in
+that wait with the logical shares still owned. No raw-frame callback or temporary
+release array is needed. A partial page-table walk failure leaves original slots
+and their logical COW shares intact.
 Independent PTE references protect physical storage through retirement. Clearing
 an MM allocates no VMA or private-page snapshot lists, but this is not an
 end-to-end NOFAIL exit guarantee.
@@ -257,9 +259,14 @@ validated private range with `copy_nonoverlapping` under MM/COW exclusion.
 
 ## Invalidation Completion Notification Order
 
-The runtime completion callback must come after PTE removal and TLB finish, and is
-serialized by the same exclusive MM lock; it may only release the runtime references of the notified range and must not additionally clear other mappings. A failed invalidation
-must not trigger the callback, so PTEs that may still be visible are always protected by a backing reference.
+`VmRuntimeOps::on_invalidate_complete(range)` runs under the exclusive MM lock
+only after the notified range's PTE removal and synchronous `PageTableMut::finish()`
+have completed. It may release only that range's runtime references and must not
+clear other mappings. If a page-table edit fails after a cleared prefix,
+`zap_present_range` completes that prefix's invalidation before notifying it;
+the unprocessed suffix keeps its references and the request remains retryable.
+TLB completion has no failure return. A required target that never acknowledges
+keeps execution in the synchronous wait, before the callback or backing release.
 
 ## DMA Mapping Capability
 
@@ -309,9 +316,10 @@ table access, or preserves a raw source's external ownership protocol. Failed
 destination preparation removes only the prepared prefix; source PTEs and their
 runtime owners remain intact. After all destinations exist, source PTE removal
 retires its holds while destination holds independently retain the same pages.
-Folio/content-token release has no TLB-completion dependency. Existing finish
-advances retirement; global synchronous return guarantees remain a separate
-TODO, with no new retry, pending-state or recovery engine introduced here.
+Folio/content-token release has no TLB-completion dependency. `PageTableMut::finish()`
+completes required invalidation before releasing retired PTE holds; destination
+holds independently retain the relocated pages. This completion boundary has no
+ordinary error return or failed-flush retention path.
 
 ## Owned Linear Mapping Page Retention
 
@@ -354,16 +362,15 @@ COW logical shares are separate from physical references. The owning-MM mutex
 must exclude source fork reservation between an exclusivity check and writable
 publication; observer handles and PTE clones do not grant or remove logical
 shares. Old logical-slot guards survive until old-owner access retirement:
-`try_finish` success permits drop, while unconfirmed completion conservatively
-retains the committed single-page replacement guard. Range cleanup uses the
-same policy for the removed slots: no `WouldBlock` reaches the infallible exit
-caller, and a refault cannot restore the discarded association. Only affected
-guards are forgotten, not the whole object. Physical retention alone cannot
+synchronous `finish` completes before the committed single-page replacement
+guard is dropped. Range cleanup first removes PTEs, completes invalidation and
+then removes affected logical slots. No failed-flush hold is forgotten, and a
+refault cannot restore the discarded association. Physical retention alone cannot
 prevent a sibling from writing contents still observable through an old private
-translation. Forgotten range/single-page guards retain memory and sharing
-indefinitely, without a global bound or recovery machinery. Software cleanup
-success on this error path does not prove remote permissions were revoked;
-that synchronous completion contract remains separate work.
+translation. Both committed single-page replacement and range cleanup wait for
+synchronous invalidation before ending the removed logical shares. A permanently
+unresponsive target can block that completion indefinitely; the old logical
+shares remain owned throughout the wait, and cleanup has not returned.
 
 Candidate-consuming object transactions validate exact geometry and compare the
 slot before invoking the PTE commit. Clone/map/compare failure leaves the old

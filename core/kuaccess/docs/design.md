@@ -38,7 +38,7 @@ syscall / runtime
 - `access_user_memory()` requires the current task to resolve to a thread.
 - User-string loads access user addresses, so they may sleep and resolve page faults.
 - Ordinary `osvm` copy entry points require a sleepable thread context and do not disable IRQs themselves. A page fault returns through the exception-table fixup, then the calling task fills the page back in. Filling a file page may wait for block I/O.
-- The trap handler takes over a fault only while the current thread's `accessing_user_memory` window is open and its fault-suppression depth is zero. Atomic nofault access raises that depth for the instruction, matching Linux `pagefault_disable()`.
+- Trap-time resolution is rejected while an exception frame is active or the task cannot sleep. An `accessing_user_memory` window does not override this check. Atomic nofault access also raises the thread's fault-suppression depth for the instruction, matching Linux `pagefault_disable()`.
 
 ## Algorithms
 
@@ -54,7 +54,7 @@ syscall / runtime
 ### User atomic access
 
 1. Check 4-byte alignment and the user address range.
-2. Faultable loads use the `access_user_memory()` window. Compare-exchange uses the nofault primitive and, after a fault, resolves the write in task context before retrying.
+2. Faultable loads and compare-exchange first use their nofault primitives. A fault returns through the exception-table fixup, then the task resolves the required read or write before retrying.
 3. Load uses a naturally aligned read-only 32-bit load. The nofault compare-exchange exclusive/atomic sequence runs under `IrqSave`.
 4. Success returns the observed value or `(exchanged, observed)`. A fault maps to `MemError::NoAccess`.
 
@@ -77,6 +77,7 @@ These primitives give futex and robust-list paths a TOCTOU-free read or update o
 
 - User-string loads stay in `kuaccess` rather than a syscall crate because they are part of "how to access user memory safely", not of one syscall family.
 - Only string-level helpers are kept. This crate does not grow into a general user-argument parsing layer.
+- The trap handler rejects IRQ-masked or otherwise non-sleepable resolution before entering MM. Copies and atomic slow paths apply the same sleepable-context check after fixup; resident accesses may still succeed without fault resolution.
 - The trap handler's external ABI is still `bool`, but that bool is only the adapter result of architecture trap dispatch. MM semantics come from `PageFaultOutcome`, so `kuaccess` does not define its own fault classification.
 
 ## Regression tests
@@ -103,3 +104,14 @@ waits for admission outside MM and retains its materialization progress bound.
 Prefaulting never writes a probe value into the user's buffer and does not pin
 the mapping. The caller must release source folio and backing-provider locks
 before invoking it, then retry through the nofault copy operation.
+
+### Shootdown context at user-access faults
+
+`atomic_load_u32` resolves missing read mappings through the existing per-page
+copy retry path, after the exception-table fixup returns to the task. The load
+remains a read-only atomic operation and never faults a read-only page for write.
+`handle_page_fault`, ordinary copy retries and `fault_in_user_writeable` refuse
+non-sleepable MM work, so an IRQ-off caller cannot reach remote TLB completion
+through these access helpers. Nofault operations still report `NoAccess` without
+filling pages. User-atomic and copy tests verify both task-context fill and
+IRQ-off rejection without a backing-provider invocation.

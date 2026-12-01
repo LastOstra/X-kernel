@@ -50,11 +50,19 @@ fn failed_restore_preserves_the_coherent_allocation_trace() {
 }
 
 #[def_test]
-fn coherent_allocation_requires_positive_confirmation() {
-    use super::confirm_mapping;
+fn coherent_allocation_returns_after_pending_invalidation_completes() {
+    use core::sync::atomic::{AtomicBool, Ordering};
 
+    use super::confirm_mapping;
+    let completed = alloc::sync::Arc::new(AtomicBool::new(false));
+    let callback_completed = alloc::sync::Arc::clone(&completed);
     assert!(confirm_mapping(Ok(None)).is_ok());
-    assert!(confirm_mapping(Ok(Some(DmaMappingCompletion::new(|| true)))).is_ok());
-    assert!(confirm_mapping(Ok(Some(DmaMappingCompletion::new(|| false)))).is_err());
+    assert!(
+        confirm_mapping(Ok(Some(DmaMappingCompletion::new(move || {
+            callback_completed.store(true, Ordering::Release);
+        }))))
+        .is_ok()
+    );
+    assert!(completed.load(Ordering::Acquire));
     assert!(confirm_mapping(Err(AllocError::NoMemory)).is_err());
 }

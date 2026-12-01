@@ -336,6 +336,6 @@ fn readonly_mapping_lifetime_does_not_require_the_content_lock() {
     }.unwrap().unwrap();
     assert!(token.matches_paddr(edit.query(address).unwrap().0));
     edit.unmap(address).unwrap();
-    edit.try_finish().unwrap();
+    edit.finish();
     drop(content);
 }

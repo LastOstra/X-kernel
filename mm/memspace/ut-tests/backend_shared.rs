@@ -45,17 +45,17 @@ fn shared_alias_ptes_keep_storage_after_runtime_drop() {
     let flags = MappingFlags::READ | MappingFlags::WRITE;
     BackendOps::map(&left, VirtAddrRange::from_start_size(first, PAGE_SIZE_4K), flags, &mut edit).unwrap();
     BackendOps::map(&right, VirtAddrRange::from_start_size(second, PAGE_SIZE_4K), flags, &mut edit).unwrap();
-    edit.try_finish().unwrap();
+    edit.finish();
     let physical = edit.query(first).unwrap().0;
     assert_eq!(edit.query(second).unwrap().0, physical);
     drop(left);
     drop(right);
     edit.unmap(first).unwrap();
-    edit.try_finish().unwrap();
+    edit.finish();
     assert_eq!(edit.query(second).unwrap().0, physical);
     assert_eq!(kalloc::global_allocator().usages().get(kalloc::UsageKind::VirtMem), initial + PAGE_SIZE_4K);
     edit.unmap(second).unwrap();
     assert_eq!(kalloc::global_allocator().usages().get(kalloc::UsageKind::VirtMem), initial + PAGE_SIZE_4K);
-    edit.try_finish().unwrap();
+    edit.finish();
     assert_eq!(kalloc::global_allocator().usages().get(kalloc::UsageKind::VirtMem), initial);
 }

@@ -3,10 +3,10 @@
 // See LICENSES for license details.
 
 #[cfg(all(feature = "smp", not(target_arch = "aarch64")))]
-use core::ptr::NonNull;
+use core::{ptr::NonNull, sync::atomic::AtomicBool};
 use core::{
     cell::UnsafeCell,
-    sync::atomic::{AtomicBool, AtomicUsize, Ordering},
+    sync::atomic::{AtomicUsize, Ordering},
 };
 
 #[cfg(all(feature = "smp", not(target_arch = "aarch64")))]
@@ -16,7 +16,7 @@ use unittest::def_test;
 
 use crate::{
     PageSize, PageTable64, PageTableEntry, PagingFlags, PagingHandler, PagingMetaData,
-    PteReplaceError, TlbFlushResult,
+    PteReplaceError,
 };
 
 #[repr(transparent)]
@@ -107,6 +107,10 @@ impl PagingMetaData for TestMeta {
     const PA_MAX_BITS: usize = usize::BITS as usize - 1;
     const VA_MAX_BITS: usize = usize::BITS as usize - 1;
 
+    fn flush_tlb_all_cpus(vaddr: Option<Self::VirtAddr>) {
+        Self::flush_tlb(vaddr);
+    }
+
     fn vaddr_is_valid(_vaddr: usize) -> bool {
         true
     }
@@ -117,18 +121,12 @@ impl PagingMetaData for TestMeta {
 
     fn flush_tlb(_vaddr: Option<Self::VirtAddr>) {}
 
-    fn flush_tlb_process(vaddr: Option<Self::VirtAddr>) -> TlbFlushResult {
+    fn flush_tlb_process(vaddr: Option<Self::VirtAddr>) {
         Self::flush_tlb(vaddr);
-        Ok(())
     }
 
     #[cfg(all(feature = "smp", not(target_arch = "aarch64")))]
-    fn flush_tlb_process_mask(
-        _vaddr: Option<Self::VirtAddr>,
-        _target_mask: KCpuMask,
-    ) -> TlbFlushResult {
-        Ok(())
-    }
+    fn flush_tlb_process_mask(_vaddr: Option<Self::VirtAddr>, _target_mask: KCpuMask) {}
 }
 
 /// Per-instance provider context owned by a single test case.
@@ -407,14 +405,13 @@ fn replace_if_same_reports_changed_without_overwrite() {
     );
 }
 
-/// Metadata whose all-CPU invalidation is observable and can fail once.
+/// Metadata whose synchronous all-CPU invalidation is observable.
 ///
 /// Only the deferred-invalidation test uses this type, so its counters cannot
 /// be polluted by sibling test cases.
 struct DeferredTestMeta;
 
 static ALL_CPU_FLUSHES: AtomicUsize = AtomicUsize::new(0);
-static FAIL_NEXT_ALL_CPU_FLUSH: AtomicBool = AtomicBool::new(false);
 
 impl PagingMetaData for DeferredTestMeta {
     type VirtAddr = VirtAddr;
@@ -433,18 +430,13 @@ impl PagingMetaData for DeferredTestMeta {
 
     fn flush_tlb(_vaddr: Option<Self::VirtAddr>) {}
 
-    fn flush_tlb_process(vaddr: Option<Self::VirtAddr>) -> TlbFlushResult {
+    fn flush_tlb_process(vaddr: Option<Self::VirtAddr>) {
         Self::flush_tlb(vaddr);
-        Ok(())
     }
 
-    fn flush_tlb_all_cpus(vaddr: Option<Self::VirtAddr>) -> TlbFlushResult {
+    fn flush_tlb_all_cpus(vaddr: Option<Self::VirtAddr>) {
         ALL_CPU_FLUSHES.fetch_add(1, Ordering::Relaxed);
-        if FAIL_NEXT_ALL_CPU_FLUSH.swap(false, Ordering::Relaxed) {
-            return Err(crate::TlbFlushError::TimedOut);
-        }
         Self::flush_tlb(vaddr);
-        Ok(())
     }
 }
 
@@ -493,7 +485,7 @@ fn deferred_kernel_invalidation_detaches_the_shootdown() {
         "the detached invalidation must not remain with the guard"
     );
     drop(modify);
-    assert_eq!(deferred.complete(), Ok(()));
+    deferred.complete();
 }
 
 #[def_test]
@@ -518,7 +510,6 @@ fn deferred_kernel_invalidation_rejects_user_tables() {
 #[def_test]
 fn deferred_kernel_invalidation_performs_and_retries_the_shootdown() {
     ALL_CPU_FLUSHES.store(0, Ordering::Relaxed);
-    FAIL_NEXT_ALL_CPU_FLUSH.store(false, Ordering::Relaxed);
 
     let mut table = DeferredTestPageTable::try_new_kernel().expect("kernel test page table");
     let mut modify = table.modify();
@@ -544,16 +535,14 @@ fn deferred_kernel_invalidation_performs_and_retries_the_shootdown() {
         0,
         "the guard drop must not repeat the detached flush"
     );
-    assert_eq!(deferred.complete(), Ok(()));
+    deferred.complete();
     assert_eq!(
         ALL_CPU_FLUSHES.load(Ordering::Relaxed),
         1,
         "complete must perform the all-CPU shootdown"
     );
 
-    // A failed scoped shootdown must be retried as a full flush instead of
-    // silently leaving stale translations.
-    FAIL_NEXT_ALL_CPU_FLUSH.store(true, Ordering::Relaxed);
+    // Dropping a detached completion establishes the same synchronous boundary.
     let mut modify = table.modify();
     modify
         .map_raw(
@@ -567,11 +556,11 @@ fn deferred_kernel_invalidation_performs_and_retries_the_shootdown() {
         .defer_kernel_invalidation()
         .expect("retry mapping records an invalidation");
     drop(modify);
-    assert_eq!(deferred.complete(), Ok(()));
+    drop(deferred);
     assert_eq!(
         ALL_CPU_FLUSHES.load(Ordering::Relaxed),
-        3,
-        "a failed attempt must be followed by one full-flush retry"
+        2,
+        "dropping a completion must perform the all-CPU shootdown"
     );
 }
 
@@ -898,18 +887,18 @@ fn sparse_unmap_supports_three_levels_and_high_addresses() {
         const PA_MAX_BITS: usize = 48;
         const VA_MAX_BITS: usize = 39;
 
+        fn flush_tlb_all_cpus(vaddr: Option<Self::VirtAddr>) {
+            Self::flush_tlb(vaddr);
+        }
+
         fn flush_tlb(_vaddr: Option<VirtAddr>) {}
 
-        fn flush_tlb_process(vaddr: Option<VirtAddr>) -> TlbFlushResult {
+        fn flush_tlb_process(vaddr: Option<VirtAddr>) {
             Self::flush_tlb(vaddr);
-            Ok(())
         }
 
         #[cfg(feature = "smp")]
-        fn flush_tlb_process_mask(
-            vaddr: Option<VirtAddr>,
-            _mask: kcpu_id_map::KCpuMask,
-        ) -> TlbFlushResult {
+        fn flush_tlb_process_mask(vaddr: Option<VirtAddr>, _mask: kcpu_id_map::KCpuMask) {
             Self::flush_tlb_process(vaddr)
         }
     }
@@ -995,12 +984,12 @@ fn user_page_table_flush_uses_installed_process_mask() {
 mod aarch64_drop {
     use core::{
         ptr::NonNull,
-        sync::atomic::{AtomicBool, AtomicU16, AtomicUsize, Ordering},
+        sync::atomic::{AtomicU16, AtomicUsize, Ordering},
     };
 
     use super::{
         PageSize, PageTable64, PagingFlags, PagingHandler, PagingMetaData, PhysAddr, TestEntry,
-        TestHandler, TestMeta, TlbFlushResult, VirtAddr, def_test, paddr, vaddr,
+        TestHandler, TestMeta, VirtAddr, def_test, paddr, vaddr,
     };
 
     // Only the serial tests below use these probes. The scoped guard resets
@@ -1011,7 +1000,6 @@ mod aarch64_drop {
     static OTHER_FLUSHES: AtomicUsize = AtomicUsize::new(0);
     static FREED_FRAMES: AtomicUsize = AtomicUsize::new(0);
     static FREED_WITHOUT_ASID_FLUSH: AtomicUsize = AtomicUsize::new(0);
-    static FAIL_ASID_FLUSH: AtomicBool = AtomicBool::new(false);
 
     struct ProbeGuard;
 
@@ -1027,7 +1015,6 @@ mod aarch64_drop {
             OTHER_FLUSHES.store(0, Ordering::Relaxed);
             FREED_FRAMES.store(0, Ordering::Relaxed);
             FREED_WITHOUT_ASID_FLUSH.store(0, Ordering::Relaxed);
-            FAIL_ASID_FLUSH.store(false, Ordering::Relaxed);
         }
     }
 
@@ -1046,6 +1033,10 @@ mod aarch64_drop {
         const PA_MAX_BITS: usize = TestMeta::PA_MAX_BITS;
         const VA_MAX_BITS: usize = TestMeta::VA_MAX_BITS;
 
+        fn flush_tlb_all_cpus(vaddr: Option<Self::VirtAddr>) {
+            Self::flush_tlb(vaddr);
+        }
+
         fn vaddr_is_valid(addr: usize) -> bool {
             TestMeta::vaddr_is_valid(addr)
         }
@@ -1058,17 +1049,13 @@ mod aarch64_drop {
             OTHER_FLUSHES.fetch_add(1, Ordering::Relaxed);
         }
 
-        fn flush_tlb_process_asid(vaddr: Option<VirtAddr>, asid: u16) -> TlbFlushResult {
-            if FAIL_ASID_FLUSH.load(Ordering::Relaxed) {
-                return Err(crate::TlbFlushError::Deferred);
-            }
+        fn flush_tlb_process_asid(vaddr: Option<VirtAddr>, asid: u16) {
             if vaddr.is_none() {
                 LAST_ASID.store(asid, Ordering::Relaxed);
                 ASID_FLUSHES.fetch_add(1, Ordering::Relaxed);
             } else {
                 OTHER_FLUSHES.fetch_add(1, Ordering::Relaxed);
             }
-            Ok(())
         }
     }
 
@@ -1163,23 +1150,6 @@ mod aarch64_drop {
     }
 
     #[def_test(serial)]
-    fn user_drop_keeps_table_storage_when_final_asid_retirement_is_unconfirmed() {
-        let _probe = ProbeGuard::new();
-        let asid = AtomicU16::new(9);
-        let mut table = DropPageTable::try_new().expect("user page table");
-        // SAFETY: asid remains live throughout this inactive test table's
-        // destruction; the callback reads only that test-owned atomic.
-        unsafe { table.set_user_asid_provider(NonNull::from(&asid).cast(), current_asid) };
-        map_test_page(&mut table);
-        FAIL_ASID_FLUSH.store(true, Ordering::Relaxed);
-        drop(table);
-        // TestHandler uses a static frame pool, so pinning these synthetic
-        // transfers does not leak allocator backing or require a global reaper.
-        assert_eq!(FREED_FRAMES.load(Ordering::Relaxed), 0);
-        assert_eq!(ASID_FLUSHES.load(Ordering::Relaxed), 0);
-    }
-
-    #[def_test(serial)]
     fn user_drop_without_provider_skips_asid_flush() {
         let _probe = ProbeGuard::new();
         let mut table = DropPageTable::try_new().expect("user page table");
@@ -1226,6 +1196,10 @@ impl PagingMetaData for FreshMapMeta {
     const PA_MAX_BITS: usize = usize::BITS as usize - 1;
     const VA_MAX_BITS: usize = usize::BITS as usize - 1;
 
+    fn flush_tlb_all_cpus(vaddr: Option<Self::VirtAddr>) {
+        Self::flush_tlb(vaddr);
+    }
+
     fn vaddr_is_valid(_vaddr: usize) -> bool {
         true
     }
@@ -1238,16 +1212,12 @@ impl PagingMetaData for FreshMapMeta {
         FRESH_MAP_INVALIDATIONS.fetch_add(1, Ordering::Relaxed);
     }
 
-    fn flush_tlb_process(vaddr: Option<Self::VirtAddr>) -> TlbFlushResult {
+    fn flush_tlb_process(vaddr: Option<Self::VirtAddr>) {
         Self::flush_tlb(vaddr);
-        Ok(())
     }
 
     #[cfg(feature = "smp")]
-    fn flush_tlb_process_mask(
-        vaddr: Option<Self::VirtAddr>,
-        _mask: kcpu_id_map::KCpuMask,
-    ) -> TlbFlushResult {
+    fn flush_tlb_process_mask(vaddr: Option<Self::VirtAddr>, _mask: kcpu_id_map::KCpuMask) {
         Self::flush_tlb_process(vaddr)
     }
 

@@ -16,7 +16,6 @@ use unittest::def_test;
 use super::tests::TestEntry;
 use crate::{
     PageSize, PageTable64, PageTableEntry, PagingFlags, PagingHandler, PagingMetaData, PtError,
-    TlbFlushError, TlbFlushResult,
 };
 
 struct Lifetime {
@@ -35,8 +34,6 @@ struct Trace {
     fences: AtomicUsize,
     fail_next_allocation: AtomicBool,
     fail_next_clone: AtomicBool,
-    fail_next_flush: AtomicBool,
-    prevent_flush_completion: AtomicBool,
     forbidden_table: AtomicUsize,
 }
 
@@ -98,8 +95,6 @@ impl Fixture {
             fences: AtomicUsize::new(0),
             fail_next_allocation: AtomicBool::new(false),
             fail_next_clone: AtomicBool::new(false),
-            fail_next_flush: AtomicBool::new(false),
-            prevent_flush_completion: AtomicBool::new(false),
             forbidden_table: AtomicUsize::new(0),
         });
         assert!(
@@ -263,34 +258,17 @@ impl PagingMetaData for GatherMeta {
         with_active_trace(|trace| trace.invalidate(address));
     }
 
-    fn flush_tlb_process(address: Option<VirtAddr>) -> TlbFlushResult {
+    fn flush_tlb_process(address: Option<VirtAddr>) {
         Self::flush_tlb(address);
-        Ok(())
     }
 
     #[cfg(feature = "smp")]
-    fn flush_tlb_process_mask(
-        address: Option<VirtAddr>,
-        _mask: kcpu_id_map::KCpuMask,
-    ) -> TlbFlushResult {
+    fn flush_tlb_process_mask(address: Option<VirtAddr>, _mask: kcpu_id_map::KCpuMask) {
         Self::flush_tlb_process(address)
     }
 
-    fn flush_tlb_all_cpus(address: Option<VirtAddr>) -> TlbFlushResult {
-        let mut completed = false;
-        with_active_trace(|trace| {
-            if !trace.prevent_flush_completion.load(Ordering::Relaxed)
-                && !trace.fail_next_flush.swap(false, Ordering::Relaxed)
-            {
-                trace.invalidate(address);
-                completed = true;
-            }
-        });
-        if completed {
-            Ok(())
-        } else {
-            Err(TlbFlushError::TimedOut)
-        }
+    fn flush_tlb_all_cpus(address: Option<VirtAddr>) {
+        Self::flush_tlb(address);
     }
 
     fn fence_fresh_map() {
@@ -822,22 +800,20 @@ fn borrowed_subtrees_keep_source_holds_and_refuse_borrower_mutation() {
 }
 
 #[def_test(serial)]
-fn unconfirmed_shootdown_retains_data_until_a_successful_full_retry() {
+fn finish_releases_data_after_synchronous_invalidation() {
     let fixture = Fixture::new([(0, PAGE_SIZE_4K)]);
     let mut table = Table::try_new_kernel().unwrap();
     let mut edit = table.modify();
     edit.map(VirtAddr::from(0), fixture.reference(0), PagingFlags::READ)
         .unwrap();
-    edit.try_finish().unwrap();
+    edit.finish();
     fixture.0.withdraw(0);
     edit.unmap(VirtAddr::from(0)).unwrap();
-    fixture.0.fail_next_flush.store(true, Ordering::Relaxed);
-    assert_eq!(edit.try_finish(), Err(TlbFlushError::TimedOut));
     fixture.0.assert_drops(0, 0);
-    assert!(matches!(edit.flush, super::ToFlush::Full));
-    edit.try_finish().unwrap();
+    assert!(edit.finish().had_pending());
     fixture.0.assert_drops(0, 1);
-    fixture.0.assert_counts(0, 1);
+    fixture.0.assert_counts(1, 0);
+    assert!(!edit.finish().had_pending());
 }
 
 #[def_test(serial)]
@@ -862,9 +838,9 @@ fn empty_permissions_and_invalid_capabilities_install_no_owned_leaf() {
 }
 
 #[def_test(serial)]
-fn guard_drop_does_not_release_a_hold_after_unconfirmed_invalidation() {
-    // This synthetic capability contains no heap allocation or actual backing;
-    // forgetting it can test destructor suppression without leaking test RAM.
+fn guard_drop_completes_invalidation_and_releases_its_hold() {
+    // The synthetic capability records destructor ordering without allocating
+    // actual backing for its test-only physical address.
     static RELEASES: AtomicUsize = AtomicUsize::new(0);
     struct Hold;
     impl Drop for Hold {
@@ -913,7 +889,7 @@ fn guard_drop_does_not_release_a_hold_after_unconfirmed_invalidation() {
     let mut edit = table.modify();
     edit.map(VirtAddr::from(0), Hold, PagingFlags::READ)
         .unwrap();
-    edit.try_finish().unwrap();
+    edit.finish();
     // This provider deliberately keeps the default unsupported clone hook.
     assert_eq!(
         edit.map_existing(VirtAddr::from(0), VirtAddr::from(PAGE_SIZE_4K)),
@@ -922,18 +898,15 @@ fn guard_drop_does_not_release_a_hold_after_unconfirmed_invalidation() {
     assert!(edit.query(VirtAddr::from(0)).is_ok());
     assert_eq!(RELEASES.load(Ordering::Relaxed), 0);
     edit.unmap(VirtAddr::from(0)).unwrap();
-    fixture
-        .0
-        .prevent_flush_completion
-        .store(true, Ordering::Relaxed);
     drop(edit);
-    assert_eq!(RELEASES.load(Ordering::Relaxed), 0);
+    fixture.0.assert_counts(1, 0);
+    assert_eq!(RELEASES.load(Ordering::Relaxed), 1);
     drop(table);
-    assert_eq!(RELEASES.load(Ordering::Relaxed), 0);
+    assert_eq!(RELEASES.load(Ordering::Relaxed), 1);
 }
 
 #[def_test(serial)]
-fn automatic_finish_keeps_ownership_without_a_caller_completion_check() {
+fn automatic_finish_completes_retirement_without_a_second_attempt() {
     let fixture = Fixture::new([(0, PAGE_SIZE_4K)]);
     let mut table = Table::try_new_kernel().unwrap();
     let mut edit = table.modify();
@@ -942,19 +915,14 @@ fn automatic_finish_keeps_ownership_without_a_caller_completion_check() {
     edit.finish();
     fixture.0.withdraw(0);
     edit.unmap(VirtAddr::from(0)).unwrap();
-    fixture.0.fail_next_flush.store(true, Ordering::Relaxed);
-    // Automatic callers can ignore the diagnostic receipt. The guard, rather
-    // than the caller, must retain ownership and the full retry after failure.
-    edit.finish();
-    fixture.0.assert_drops(0, 0);
-    assert!(matches!(edit.flush, super::ToFlush::Full));
     edit.finish();
     fixture.0.assert_drops(0, 1);
+    assert!(matches!(edit.flush, super::ToFlush::None));
     assert!(!edit.finish().had_pending());
 }
 
 #[def_test(serial)]
-fn synchronous_permission_revocation_reports_failure_without_a_retired_hold() {
+fn finish_completes_permission_revocation_without_a_retired_hold() {
     let fixture = Fixture::new([(0, PAGE_SIZE_4K)]);
     let mut table = Table::try_new_kernel().unwrap();
     let mut edit = table.modify();
@@ -964,19 +932,17 @@ fn synchronous_permission_revocation_reports_failure_without_a_retired_hold() {
         PagingFlags::READ | PagingFlags::WRITE,
     )
     .unwrap();
-    edit.try_finish().unwrap();
+    edit.finish();
     edit.protect(VirtAddr::from(0), PagingFlags::READ).unwrap();
-    fixture.0.fail_next_flush.store(true, Ordering::Relaxed);
-    assert_eq!(edit.try_finish(), Err(TlbFlushError::TimedOut));
+    assert!(edit.finish().had_pending());
     fixture.0.assert_drops(0, 0);
-    assert!(edit.try_finish().unwrap().had_pending());
     assert_eq!(
         edit.query_entry(VirtAddr::from(0)).unwrap().flags(),
         PagingFlags::READ
     );
     fixture.0.withdraw(0);
     edit.unmap(VirtAddr::from(0)).unwrap();
-    edit.try_finish().unwrap();
+    edit.finish();
     fixture.0.assert_drops(0, 1);
 }
 
@@ -995,7 +961,7 @@ fn owned_leaf_transfers_without_acquiring_an_extra_reference() {
     edit.unmap(VirtAddr::from(0)).unwrap();
     assert_eq!(Arc::strong_count(&fixture.0), 2);
     fixture.0.assert_drops(0, 0);
-    edit.try_finish().unwrap();
+    edit.finish();
     assert_eq!(Arc::strong_count(&fixture.0), 1);
     fixture.0.assert_drops(0, 1);
 }
@@ -1020,12 +986,12 @@ fn owned_aliases_retire_their_own_transfers_independently() {
     fixture.0.withdraw(0);
     edit.unmap(VirtAddr::from(0)).unwrap();
     fixture.0.assert_drops(0, 0);
-    edit.try_finish().unwrap();
+    edit.finish();
     fixture.0.assert_drops(0, 1);
     assert_eq!(Arc::strong_count(&fixture.0), 2);
     assert!(edit.query(VirtAddr::from(size as usize)).is_ok());
     edit.unmap(VirtAddr::from(size as usize)).unwrap();
-    edit.try_finish().unwrap();
+    edit.finish();
     fixture.0.assert_drops(0, 2);
 }
 
@@ -1053,12 +1019,12 @@ fn raw_alias_does_not_acquire_or_release_a_managed_transfer() {
             .is_managed()
     );
     edit.unmap(VirtAddr::from(PAGE_SIZE_4K)).unwrap();
-    edit.try_finish().unwrap();
+    edit.finish();
     fixture.0.assert_drops(0, 0);
     assert_eq!(Arc::strong_count(&fixture.0), 2);
     fixture.0.withdraw(0);
     edit.unmap(VirtAddr::from(0)).unwrap();
-    edit.try_finish().unwrap();
+    edit.finish();
     fixture.0.assert_drops(0, 1);
 }
 
@@ -1091,7 +1057,7 @@ fn inactive_tree_destruction_recovers_live_base_and_huge_leaf_transfers() {
 }
 
 #[def_test(serial)]
-fn empty_replacement_releases_unpublished_input_but_retains_the_old_mapping_on_failure() {
+fn empty_replacement_releases_the_old_mapping_only_after_finish() {
     let fixture = Fixture::new([(0, PAGE_SIZE_4K), (0, PAGE_SIZE_4K)]);
     let mut table = Table::try_new_kernel().unwrap();
     let mut edit = table.modify();
@@ -1110,10 +1076,7 @@ fn empty_replacement_releases_unpublished_input_but_retains_the_old_mapping_on_f
     .unwrap();
     fixture.0.assert_drops(1, 1);
     fixture.0.assert_drops(0, 0);
-    fixture.0.fail_next_flush.store(true, Ordering::Relaxed);
-    assert_eq!(edit.try_finish(), Err(TlbFlushError::TimedOut));
-    fixture.0.assert_drops(0, 0);
-    edit.try_finish().unwrap();
+    edit.finish();
     fixture.0.assert_drops(0, 1);
 }
 
@@ -1132,7 +1095,7 @@ fn three_level_tree_destruction_recovers_a_root_huge_leaf() {
             GatherMeta::flush_tlb(address);
         }
 
-        fn flush_tlb_all_cpus(address: Option<VirtAddr>) -> TlbFlushResult {
+        fn flush_tlb_all_cpus(address: Option<VirtAddr>) {
             GatherMeta::flush_tlb_all_cpus(address)
         }
     }

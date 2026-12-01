@@ -26,40 +26,36 @@ pub enum DmaMappingMode {
 /// The caller completes it after releasing any lock it holds around the mode
 /// change. A CPU that needs such a lock spins with interrupts disabled and
 /// cannot acknowledge a TLB shootdown, so completing while the lock is held
-/// can stall the initiator until its bounded give-up.
+/// can prevent synchronous completion indefinitely.
 pub struct DmaMappingCompletion {
-    complete: Option<Box<dyn FnOnce() -> bool + Send>>,
+    complete: Option<Box<dyn FnOnce() + Send>>,
 }
 
 impl DmaMappingCompletion {
-    /// Wraps completion work that reports whether the invalidation succeeded.
-    pub fn new(complete: impl FnOnce() -> bool + Send + 'static) -> Self {
+    /// Wraps work that completes the invalidation synchronously.
+    pub fn new(complete: impl FnOnce() + Send + 'static) -> Self {
         Self {
             complete: Some(Box::new(complete)),
         }
     }
 
-    /// Runs the pending invalidation and reports whether it completed.
+    /// Completes pending invalidation before returning.
     ///
     /// Must be called after releasing every lock held around the mode change.
-    /// The result must not be treated as success when it is `false`.
-    pub fn complete(mut self) -> bool {
-        self.run()
+    pub fn complete(mut self) {
+        self.run();
     }
 
-    fn run(&mut self) -> bool {
-        match self.complete.take() {
-            Some(complete) => complete(),
-            None => true,
+    fn run(&mut self) {
+        if let Some(complete) = self.complete.take() {
+            complete();
         }
     }
 }
 
 impl Drop for DmaMappingCompletion {
     fn drop(&mut self) {
-        // Safety net: a caller that forgets to complete must still attempt the
-        // invalidation. A drop site cannot report the result.
-        let _ = self.run();
+        self.run();
     }
 }
 

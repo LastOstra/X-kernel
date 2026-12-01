@@ -861,7 +861,7 @@ fn move_pages_keeps_managed_storage_after_source_retirement() {
     let mut edit = aspace.pgtbl.modify();
     // The source PTE is the sole physical owner, as after cache/token detachment.
     edit.map(src, page, MappingFlags::READ).unwrap();
-    edit.try_finish().unwrap();
+    edit.finish();
     drop(edit);
 
     aspace.move_pages(src, dst, PAGE_SIZE_4K * 3, PageSize::Size4K).unwrap();
@@ -876,7 +876,7 @@ fn move_pages_keeps_managed_storage_after_source_retirement() {
     let mut edit = aspace.pgtbl.modify();
     edit.unmap(dst).unwrap();
     assert_eq!(global_allocator().usages().get(UsageKind::PageCache), before + PAGE_SIZE_4K);
-    edit.try_finish().unwrap();
+    edit.finish();
     assert_eq!(global_allocator().usages().get(UsageKind::PageCache), before);
 }
 
@@ -893,7 +893,7 @@ fn move_pages_conflict_retires_managed_destinations_without_consuming_sources() 
     for address in [src, src + offset, dst + offset] {
         edit.map(address, alloc_page_ref(UsageKind::PageCache).unwrap(), MappingFlags::READ).unwrap();
     }
-    edit.try_finish().unwrap();
+    edit.finish();
     drop(edit);
     let first = aspace.pgtbl.query_entry(src).unwrap();
     let last = aspace.pgtbl.query_entry(src + offset).unwrap();
@@ -914,7 +914,7 @@ fn move_pages_conflict_retires_managed_destinations_without_consuming_sources() 
     for address in [src, src + offset, dst + offset] {
         edit.unmap(address).unwrap();
     }
-    edit.try_finish().unwrap();
+    edit.finish();
     assert_eq!(global_allocator().usages().get(UsageKind::PageCache), before);
 }
 

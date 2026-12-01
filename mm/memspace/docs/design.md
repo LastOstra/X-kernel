@@ -311,8 +311,8 @@ It calls the page-table sparse range API while keeping original logical slots
 in the object. The sparse walk skips absent subtrees instead of probing every
 virtual page from the root and retains the runtime's uniform page size and
 address-space lock. A failed walk leaves slots intact. Successful PTE removal
-ends their object association: confirmed access retirement drops the removed
-logical shares; unconfirmed completion retains those guards permanently. PTE
+synchronously completes old-access retirement before ending their object
+association and dropping the removed logical shares. PTE
 physical holds retire independently in the page-table layer. The shared helper
 also serves private discard and address-space cleanup without changing VMA
 coordinate or intermediate page-table reclamation policy.
@@ -321,8 +321,8 @@ coordinate or intermediate page-table reclamation policy.
   `AnonPrivateObject`.
 - `MADV_DONTNEED` converts the VMA range into an object range through the runtime.
   The helper unmaps present PTEs and removes logical object slots in place.
-  Confirmed access retirement ends the removed shares; unconfirmed completion
-  retains their guards without exposing discarded contents through a refault.
+  Synchronous access retirement completes before the removed logical shares end;
+  a refault cannot restore their discarded object association.
   Physical pages return only after every object/observer/PTE hold ends.
 - A COW write fault uses an object slot comparison and the PTE snapshot comparison of `PageTableMut::replace_if_same()`.
   A change on either side returns a retry-class outcome.
@@ -422,8 +422,7 @@ dirty tracking.
 - `MmSpace::clear()` cleans up the present PTEs of all VMAs through runtime unmap.
 - Page-table retirement retains managed physical holds through TLB completion.
   Successful sparse unmap removes private object slots without a release list.
-  Their logical shares end only after old-access retirement; unconfirmed
-  completion retains removed shares rather than returning a new teardown error.
+  Their logical shares end only after synchronous old-access retirement.
 - After `VmAreaSet` is cleared, the VMA metadata and the runtime references are released together.
 - File/anon object view guards are released together with the runtime/object references, and the views are unregistered.
 
@@ -435,9 +434,13 @@ delivers `SIGBUS`; this conversion does not change write syscall errno mapping.
 
 `VmRuntimeOps::on_invalidate_complete(range)` is the generic runtime lifetime boundary: after an object
 invalidation request has been matched by backing identity/offset, or after invalidate_present has been called,
-memspace zaps the PTEs in batch under a single page-table guard and completes one TLB finalization, then
-notifies the runtime page by page for the pages that were processed successfully; on failure, the unprocessed part keeps its references and request for retry. The notification does not delete
-the VMA, and does not take on the concrete ownership of file pins or anonymous frames.
+memspace zaps the PTEs in batch under a single page-table guard and synchronously
+completes TLB finalization, then notifies the runtime page by page for the processed
+prefix. If PTE removal fails partway through, that cleared prefix still completes
+invalidation before notification, while the unprocessed suffix keeps its references
+and request for retry. A stalled TLB completion remains in the wait before any
+notification; it does not return an incomplete result. The notification does not
+delete the VMA or take ownership of file pins or anonymous frames.
 
 `PROT_NONE` protection also removes present PTEs. After the page-table guard
 finishes TLB invalidation, `MmSpace` invokes the same completion hook so backing
@@ -472,7 +475,7 @@ drop releases it. This keeps file-owned pages alive across `close(fd)` until
 memspace directly implements kiface-mm-api DmaMappingIf. The caller selects Coherent
 or Normal mode, not arbitrary flags. The provider serializes protection with
 the kernel address-space mutex. Its protection path confirms required invalidation
-through `try_finish` while retaining the kernel task mutex, then returns
+through synchronous `finish` while retaining the kernel task mutex, then returns
 `Ok(None)` through the existing optional completion interface.
 Coherent is READ|WRITE|UNCACHED|SHARED; Normal is READ|WRITE. The caller owns the
 allocation and quiesces device access before restoration. Allocation, platform
@@ -484,9 +487,10 @@ sharing, rollback and device-cache synchronization are outside this capability.
 `iounmap` drops the last reference and removes the mapping. The task-context
 kernel address-space mutex serializes VA selection, PTE edits, synchronous
 completion and registry publication/removal. Registry spinlocks cover only
-metadata accesses and end before mapping changes. `try_finish` checks the
-required invalidation before publication. A PTE or completion error retains its
-VA reservation and any retiring registry reference for retry.
+metadata accesses and end before mapping changes. `finish` completes required
+invalidation before publication or backing release. A PTE-edit error retains
+any reservation or retiring registry reference needed for safe cleanup; TLB
+completion itself has no failure return.
 Only raw linear VMAs enter this path; managed mappings keep their ordinary
 address-space ownership and invalidation protocol.
 
@@ -540,9 +544,10 @@ table access, or preserves a raw source's external ownership protocol. Failed
 destination preparation removes only the prepared prefix; source PTEs and their
 runtime owners remain intact. After all destinations exist, source PTE removal
 retires its holds while destination holds independently retain the same pages.
-Folio/content-token release has no TLB-completion dependency. Existing finish
-advances retirement; global synchronous return guarantees remain a separate
-TODO, with no new retry, pending-state or recovery engine introduced here.
+Folio/content-token release has no TLB-completion dependency. `PageTableMut::finish()`
+completes required invalidation before releasing retired PTE holds; destination
+holds independently retain the relocated pages. This completion boundary has no
+ordinary error return or failed-flush retention path.
 
 ## Kernel mapping execution context
 
@@ -585,16 +590,12 @@ and temporary observer handles do not contribute. The owning MM lock covers
 exclusive-reuse decisions through writable PTE publication and source fork
 reservation. Removing a physical hold and ending a private owner's access are
 different events. A replaced logical slot remains in its retirement guard
-through the existing `try_finish` boundary. Range unmap keeps slots in the
-object during the sparse walk, then transfers each removed logical share outside
-the map mutex. On confirmed completion each guard drops; otherwise the runtime
-forgets only those affected guards, as for committed single-page COW. It returns
-normal software cleanup rather than `WouldBlock` into infallible MM teardown.
-A subsequent fault therefore cannot restore old discarded object contents.
-No temporary release list, rollback insertion, recovery queue or new TLB failure
-state is introduced. Observer handles can end independently. These results do
-not prove remote revocation after a completion error; the synchronous TLB
-contract is separate work.
+through synchronous `finish`. Range unmap keeps slots in the object during the
+sparse walk, finishes required invalidation, then removes the affected logical
+shares. A subsequent fault cannot restore old discarded contents. No temporary
+release list, permanently forgotten logical guard or TLB-failure state is needed.
+Observer handles can end independently; the synchronous boundary establishes
+translation retirement before the old share can end.
 
 Fork prepares logical shares, write-protects the parent and installs managed
 child PTEs before committing the child slots. Child rollback has no published

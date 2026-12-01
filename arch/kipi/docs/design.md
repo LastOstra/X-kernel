@@ -259,18 +259,23 @@ create Callback / MulticastCallback
 Each initiating CPU owns one request slot, with the following lifecycle:
 
 ```text
-inactive
-   -> try_activate()
+available
+   -> acquire_current() (require IRQ-enabled task context; disable preemption)
    -> clear_targets / mark_target
    -> publish(request_seq, vaddr/flush_all)
    -> bump the target CPU pending epoch
    -> send IPI
-   -> wait for per-target ack (poll `handle_shootdown` while waiting, so it can ack the peer even with IRQs disabled)
-   -> deactivate()
+   -> wait for per-target ack (local IRQs remain enabled; the IPI handler receives requests)
+   -> release the guard (restore preemption; IRQ state was not changed)
 ```
 
-If the same CPU enters `flush_remote()` again while the slot is active, the slot is not immediately reentered or reused;
-instead `needs_retry_full_flush` is set, and the outer caller issues one global retry after the current request finishes.
+`ActiveShootdownSlot` holds `NoPreempt` throughout publication and waiting,
+preventing task migration or another task's reuse of the per-CPU slot. Initiation
+asserts IRQ-enabled task context: IRQ, softirq, BH-excluded and NMI paths must not
+initiate synchronous requests. The wait leaves local IRQs enabled; peer requests
+and ordinary callbacks run through the shared IPI handler. There is no inbound
+poll in the wait loop. This remains a non-preemptible spin-wait, not a sleeping
+or migratable wait.
 
 ## Algorithm Flow
 
@@ -298,16 +303,18 @@ This order is deliberate: TLB shootdown is a page-table consistency protocol and
 
 ### `tlb::flush_remote`
 
-1. Obtain the current CPU's active request slot and disable preemption.
+1. Assert IRQ-enabled task context, then disable preemption before borrowing the current CPU's request slot.
 2. Generate, from the target `KCpuMask`, a target array that excludes the current CPU.
 3. Allocate a new `request_seq`.
 4. Mark the target CPUs and publish `(request_seq, vaddr | flush_all)`.
 5. Bump the `pending epoch` for each target CPU.
 6. Send the IPI.
 7. Wait for each target CPU to advance `acked_seq_by_cpu[target]` to that `request_seq`.
-   The wait loop polls `handle_shootdown()`: the page-table path often reaches
-   `flush_remote` with IRQs disabled, and if it only waited for the IPI handler, two CPUs waiting on each other could never ack.
-8. Release the active slot; if a nested request from the same CPU was detected in the meantime, issue a full retry flush.
+   There is no timeout return: a warning at 1 s, IPI re-delivery every 1 s and
+   repeated stall reports every 10 s support diagnosis while the wait continues.
+   Local IRQ delivery stays enabled, so the IPI handler can acknowledge peers
+   and dispatch ordinary callbacks while this task waits.
+8. Release the request-slot guard and restore preemption. The wait never changed the caller's IRQ state.
 
 ### `tlb::handle_shootdown`
 
@@ -369,8 +376,11 @@ would be misjudged as a hard lockup, causing a panic followed by platform power-
 - There is one slot per initiating CPU, which avoids multiple initiators sharing a single global pending bit.
 - Slot publication is completed through `published_seq: Release`, and the consumer reads the remaining fields through
   `PublishedShootdownRequest` after an `Acquire`.
-- `ActiveShootdownSlot` binds "preemption disabled + slot active" into a single guard type,
-  preventing callers from forgetting to maintain these two constraints as a pair.
+- `ActiveShootdownSlot` pins the initiating task with `NoPreempt`. The task cannot
+  migrate or be replaced while using its per-CPU slot. An initiation-context
+  assertion excludes IRQ, softirq, BH-excluded and NMI reentry; local IRQs remain
+  enabled throughout the wait. The handler's short `NoPreemptIrqSave` scope only
+  protects its local scan and performs no remote wait.
 
 ### Fast path gate
 
@@ -512,43 +522,38 @@ services must not be dismantled using their own callback transport.
 - The lifetime of generic callbacks is managed naturally by `Callback` / `MulticastCallback`;
 - Broadcast senders clone the Arc and wrap it in a single-use Callback without allocation;
 - Events in `IpiEventQueue` are consumed after `pop_one()`;
-- `ActiveShootdownSlot` automatically clears the active state through `Drop`, preventing exceptional paths from leaving a slot occupied;
+- `ActiveShootdownSlot` restores preemption after required acknowledgements; it never masks the initiator's IRQs;
 - `kipi` itself owns no cross-CPU long-lived memory pools or device resources; its main resources are
   per-CPU queues and atomic state.
 
 
 ## Shootdown completion status for managed data retirement
 
-The `TlbFlushIf` provider returns `TlbFlushResult` at the internal shootdown /
-retirement boundary. After `mark_all_cpus_started`, `Ok(())` confirms every
-requested remote target's exact published request, including any required full
-retry. Local hardware invalidation remains synchronous and returns `()`; the
-architecture metadata hook performs it before requesting remote completion.
+The `TlbFlushIf` provider and architecture metadata hooks return `()`: normal
+return establishes completion of the entire requested scope. The architecture
+hook orders prior PTE stores and completes local invalidation before requesting
+software remote acknowledgements where needed. There are no unavailable,
+deferred, timed-out or unsupported-scope success/failure results.
 
-Before `mark_all_cpus_started`, `flush_remote_ready` routes through the local-only
-branch of `flush_with_readiness` in `src/tlb.rs`: it calls `karch::flush_tlb`
-with the requested address (`None` means the whole local TLB), sends no remote
-request regardless of the target mask, and returns `Ok(())`. This boot behavior
-requires shared kernel mappings to remain frozen from `memspace::seal_boot_mapping`
-until CPU interrupt services are ready and runtime mapping updates are enabled.
-Each AP installs the stable kernel root and flushes its own TLB before publishing
-readiness; user residency does not yet exist. Local-only success is therefore
-not permission to modify shared mappings while AP interrupt services are starting.
+Before `mark_all_cpus_started`, shared mappings remain frozen throughout AP
+startup and user residency does not exist. Each AP locally invalidates when it
+installs the stable runtime root. Local-only boot completion relies on that
+startup protocol; it does not permit shared-map changes during AP bring-up.
 
-Same-CPU nesting marks the outer request for a full retry and returns `Deferred`;
-a future outer retry is not present completion proof. The bounded give-up path
-logs and returns `TimedOut`. Request publication, resend and acknowledgement
-ordering are unchanged. The page-table layer owns failed batches and retains or
-pins managed holds; managed object owners do not consume per-flush booleans.
-Synchronous revocation uses `PageTableMut::try_finish` and handles an error rather
-than claiming that stale access was revoked. Raw release still needs such a
-confirmed boundary until its owners are migrated.
+`NoPreempt` protects the initiating CPU's slot until every required target has
+acknowledged the exact request sequence. Initiation requires local IRQs enabled
+and task context outside IRQ, softirq, BH exclusion and NMI. The wait does not
+mask IRQs or poll the local handler; ordinary IPI delivery processes peer
+requests and callbacks. The handler's short IRQ-exclusion guard protects only
+its local scan. Preemption stays disabled during the wait; this is not a
+sleepable or migratable completion mechanism. Re-delivery every second recovers transient notification
+loss; warning at one second and stall reports every ten seconds retain target
+and acknowledgement snapshots for diagnosis. A permanently unresponsive target
+can prevent progress indefinitely. Elapsed time never authorizes memory reuse.
 
-`ut-tests/tlb_unittest.rs` exercises the same `flush_with_readiness` dispatcher
-as the production wrapper with a test-owned `AtomicBool` and local callbacks.
-Closed-gate cases require exactly one local invalidation with the original
-address, `Ok(())`, and no remote dispatch for empty, one-CPU and full masks.
-Open-gate cases require remote dispatch with the original address and mask and
-unchanged propagation of success or error. These tests never change the live
-`ALL_CPUS_STARTED`, CPU topology or shootdown slots. Existing tests separately
-cover runtime gate publication, nested slots and empty remote masks.
+`PageTableMut::finish`, automatic drains and Drop all synchronously finish
+invalidation before releasing retired holds. The page-table layer has no failed
+flush retry/pinning path. Raw backing owners release only after the same
+completion boundary. Tests cover preserved enabled IRQ state, rejection of IRQ-off/BH-excluded
+initiation, closed boot readiness, and ordinary local IPI callback delivery
+before a controlled remote ACK.

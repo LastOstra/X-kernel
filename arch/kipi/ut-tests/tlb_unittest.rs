@@ -46,7 +46,7 @@ fn test_handle_shootdown_no_pending() {
 #[def_test(serial)]
 fn remote_shootdown_is_enabled_before_the_tests_run() {
     assert!(ALL_CPUS_STARTED.load(Ordering::Acquire));
-    assert_eq!(TlbFlushIf::flush_all_cpus(None), Ok(()));
+    TlbFlushIf::flush_all_cpus(None);
 }
 
 #[def_test]
@@ -66,7 +66,7 @@ fn closed_shootdown_gate_flushes_locally_without_remote_dispatch() {
             let local_calls = Cell::new(0);
             let local_address = Cell::new(None);
             let remote_calls = Cell::new(0);
-            let result = flush_with_readiness(
+            flush_with_readiness(
                 &are_cpus_started,
                 vaddr,
                 target_mask,
@@ -76,10 +76,8 @@ fn closed_shootdown_gate_flushes_locally_without_remote_dispatch() {
                 },
                 |_, _| {
                     remote_calls.set(remote_calls.get() + 1);
-                    Err(TlbFlushError::NotReady)
                 },
             );
-            assert_eq!(result, Ok(()));
             assert_eq!(local_calls.get(), 1);
             assert_eq!(local_address.get(), Some(vaddr));
             assert_eq!(remote_calls.get(), 0);
@@ -89,37 +87,28 @@ fn closed_shootdown_gate_flushes_locally_without_remote_dispatch() {
 }
 
 #[def_test]
-fn open_shootdown_gate_preserves_remote_scope_and_result() {
+fn open_shootdown_gate_preserves_remote_scope_until_completion() {
     let are_cpus_started = AtomicBool::new(true);
     let mut target_mask = KCpuMask::new();
     target_mask.set(0, true);
-    for expected in [
-        Ok(()),
-        Err(TlbFlushError::NotReady),
-        Err(TlbFlushError::Deferred),
-        Err(TlbFlushError::TimedOut),
-    ] {
-        for vaddr in [None, Some(VirtAddr::from(0x8000))] {
-            let local_calls = Cell::new(0);
-            let remote_calls = Cell::new(0);
-            let remote_scope = Cell::new(None);
-            let result = flush_with_readiness(
-                &are_cpus_started,
-                vaddr,
-                target_mask,
-                |_| local_calls.set(local_calls.get() + 1),
-                |address, targets| {
-                    remote_calls.set(remote_calls.get() + 1);
-                    remote_scope.set(Some((address, targets)));
-                    expected
-                },
-            );
-            assert_eq!(result, expected);
-            assert_eq!(local_calls.get(), 0);
-            assert_eq!(remote_calls.get(), 1);
-            assert_eq!(remote_scope.get(), Some((vaddr, target_mask)));
-            assert!(are_cpus_started.load(Ordering::Acquire));
-        }
+    for vaddr in [None, Some(VirtAddr::from(0x8000))] {
+        let local_calls = Cell::new(0);
+        let remote_calls = Cell::new(0);
+        let remote_scope = Cell::new(None);
+        flush_with_readiness(
+            &are_cpus_started,
+            vaddr,
+            target_mask,
+            |_| local_calls.set(local_calls.get() + 1),
+            |address, targets| {
+                remote_calls.set(remote_calls.get() + 1);
+                remote_scope.set(Some((address, targets)));
+            },
+        );
+        assert_eq!(local_calls.get(), 0);
+        assert_eq!(remote_calls.get(), 1);
+        assert_eq!(remote_scope.get(), Some((vaddr, target_mask)));
+        assert!(are_cpus_started.load(Ordering::Acquire));
     }
 }
 
@@ -266,18 +255,97 @@ fn test_dual_initiator_requests_are_isolated() {
 }
 
 #[def_test(serial)]
-fn nested_shootdown_reports_incomplete_until_the_outer_retry_runs() {
-    let slot = ActiveShootdownSlot::try_acquire_current().expect("exclusive per-CPU request slot");
-    // A nested request must not publish over the outer slot or authorize page
-    // reuse. No targets are contacted: slot ownership alone drives this case.
-    assert_eq!(
-        flush_remote(None, KCpuMask::new()),
-        Err(TlbFlushError::Deferred)
-    );
-    assert!(slot.take_retry_full_flush());
+fn active_shootdown_slot_keeps_local_irqs_enabled() {
+    assert!(can_initiate_shootdown());
+    {
+        let slot = ActiveShootdownSlot::acquire_current();
+        assert!(karch::local_irq_enabled());
+        assert_eq!(slot.initiator(), this_cpu_id().as_usize());
+    }
+    assert!(karch::local_irq_enabled());
+}
+
+#[def_test(serial)]
+fn irq_off_and_bh_excluded_contexts_cannot_initiate_shootdown() {
+    assert!(can_initiate_shootdown());
+    {
+        let _irq_guard = NoPreemptIrqSave::new();
+        assert!(!can_initiate_shootdown());
+    }
+    assert!(can_initiate_shootdown());
+    {
+        let _bh_guard = kirq::context::local_bh_disable();
+        assert!(!can_initiate_shootdown());
+    }
+    assert!(can_initiate_shootdown());
 }
 
 #[def_test(serial)]
 fn shootdown_without_remote_targets_reports_completion() {
-    assert_eq!(flush_remote(None, KCpuMask::new()), Ok(()));
+    flush_remote(None, KCpuMask::new());
+}
+
+/// The target delays its ACK until an ordinary IPI callback runs on the sender.
+/// This handshake cannot finish if the sender masks IRQs throughout its wait.
+#[def_test(serial)]
+fn synchronous_wait_services_local_ipi_before_remote_ack() {
+    if kcpu_id_map::nr_cpus() < 2 {
+        return unittest::TestResult::Ok;
+    }
+    const TEST_ADDRESS: usize = 0x7fff_5000;
+    static INITIATOR: AtomicUsize = AtomicUsize::new(usize::MAX);
+    static TARGET: AtomicUsize = AtomicUsize::new(usize::MAX);
+    static CALLBACK_RAN: AtomicBool = AtomicBool::new(false);
+    kspin::static_lock! {
+        static CALLBACK: kspin::SpinNoIrq<Option<crate::Callback>> = kspin::SpinNoIrq::new(None);
+    }
+
+    struct ResetProbe;
+    impl Drop for ResetProbe {
+        fn drop(&mut self) {
+            INITIATOR.store(usize::MAX, Ordering::Release);
+            TARGET.store(usize::MAX, Ordering::Release);
+            let callback = CALLBACK.lock().take();
+            drop(callback);
+            CALLBACK_RAN.store(false, Ordering::Release);
+        }
+    }
+
+    fn before_ack() {
+        if this_cpu_id().as_usize() != TARGET.load(Ordering::Acquire) {
+            return;
+        }
+        let initiator = INITIATOR.load(Ordering::Acquire);
+        if initiator == usize::MAX {
+            return;
+        }
+        let Some(request) = REQUEST_SLOTS[initiator].load_published_request() else {
+            return;
+        };
+        if request.flush_vaddr() != Some(VirtAddr::from(TEST_ADDRESS)) {
+            return;
+        }
+        let callback = CALLBACK.lock().take();
+        let Some(callback) = callback else { return };
+        crate::enqueue_callback(LogicalCpuId::new(initiator), callback);
+        while !CALLBACK_RAN.load(Ordering::Acquire) {
+            core::hint::spin_loop();
+        }
+    }
+
+    let _pin = NoPreempt::new();
+    let _reset = ResetProbe;
+    let initiator = this_cpu_id().as_usize();
+    let target = if initiator == 0 { 1 } else { 0 };
+    INITIATOR.store(initiator, Ordering::Release);
+    TARGET.store(target, Ordering::Release);
+    *CALLBACK.lock() = Some(
+        crate::Callback::new_nowait(|| CALLBACK_RAN.store(true, Ordering::Release))
+            .expect("prepare an IRQ-safe callback before delaying the remote ACK"),
+    );
+    with_before_ack_hook_for_test(before_ack, || {
+        TlbFlushIf::flush_all_cpus(Some(VirtAddr::from(TEST_ADDRESS)));
+    });
+    assert!(CALLBACK_RAN.load(Ordering::Acquire));
+    assert!(karch::local_irq_enabled());
 }

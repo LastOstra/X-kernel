@@ -176,7 +176,10 @@ fixtures. Together with seven page-reference cases, there are 24 cases including
 ut-tests/time_epoch.rs and ut-tests/paging_page_refs.rs. The huge-leaf case is
 serial and retains no test-owned backing reference across unmap; allocation
 accounting verifies that both exact and compound backing survives until
-`try_finish()` succeeds.
+synchronous `finish()` returns. Page-table fixtures keep local IRQs enabled
+through both explicit completion and implicit destruction. Their `NoPreempt`
+guards pin current-CPU inventory checks without blocking shootdown IPIs; the
+raw handler-transfer fixture alone retains IRQ exclusion for its PCP-order check.
 `inactive_table_destruction_releases_its_live_data_hold` leaves a live managed
 leaf in a never-activated tree and checks that destruction returns its real
 PageRef to allocator inventory. The time fixtures contain no handwritten unsafe
@@ -240,8 +243,7 @@ do not own their source table pages and do not restore or release those holds.
 The table owner must end hardware use and complete required translation
 retirement before destroying owned storage. The existing AArch64 user-ASID
 invalidation path in `PageTable64::drop` remains the final reclamation gate:
-failed completion preserves table frames and all unrecovered managed data
-transfers. Reference counting retains storage; it does not replace address-space
+synchronous completion precedes table-frame and remaining managed-data release. Reference counting retains storage; it does not replace address-space
 exit, remote-CPU coordination or TLB shootdown. Managed data leaves use the
 separate provider below.
 
@@ -327,16 +329,15 @@ The page-table guard retains recovered holds until confirmed TLB completion,
 including full invalidation for huge leaves removed through interior addresses.
 Retirement remains bounded at 16 inline holds and at most 256 with fallible
 spill. Full capacity or spill OOM attempts an intermediate drain with the
-recovered hold still live. Unconfirmed completion retains holds and a full
-retry; an unstorable hold or unresolved guard Drop stays pinned. Repeated
-failure can exhaust RAM, and no asynchronous reaper is supplied.
+recovered hold still live. Synchronous completion precedes hold release in
+`finish`, automatic drains and Drop. There is no failed-flush pinning fallback;
+a permanently unresponsive target can instead prevent completion indefinitely.
 
-Automatic `finish()` / Drop needs no object-owner completion check to retain
-managed mapping holds. `TlbFlushReceipt::had_pending()` describes batching,
-without proving completion. Synchronous revocation still requires successful
-`try_finish()` and handling of `NotReady`, `Deferred`, `TimedOut` or
-`UnsupportedScope`; a live reference cannot substitute for permission
-revocation or remote translation retirement.
+`finish`, automatic drains and Drop synchronously establish translation
+retirement before releasing managed holds. `TlbFlushReceipt::had_pending()`
+describes batching after completion and excludes earlier automatic drains.
+Raw release and permission revocation use the same completion boundary; there
+is no separate fallible flush API or per-caller incomplete-result handling.
 
 Table destruction is separate from active-leaf retirement: the owner must stop
 hardware use and future reactivation, complete required retirement and end
@@ -352,8 +353,8 @@ invalidation and alias synchronization remain caller obligations.
 | ID | Threat or failure | Trigger | Control and residual risk |
 |----|-------------------|---------|---------------------------|
 | MP-01 | Invalid or double recovery corrupts lifetime counts. | Wrong byte/page conversion, copied PTE treated as another owner, or recovery of a raw leaf. | Exact-range provider inverse and private category authorize one recovery after old-leaf capture; raw/borrowed entries never supply another transfer. Provider and architecture encoding correctness remain trusted. |
-| MP-02 | Old data is reused under stale translations. | A cleared/replaced mapping loses its last hold before completion. | The recovered hold survives bounded spill/drain failure and unconfirmed completion; unresolved holds stay pinned. This prevents managed reuse but can leak RAM and does not revoke permissions. |
-| MP-03 | Raw backing is released after an unconfirmed shootdown. | An existing PA-only release path uses `finish()`. | Raw names expose the unchanged external lifetime contract. Migration must transfer a mapping hold or retain backing on `try_finish()` failure; that production migration is deferred. |
+| MP-02 | Old data is reused under stale translations. | A cleared/replaced mapping loses its last hold before completion. | The recovered hold survives until synchronous invalidation completes, including full batches, spill OOM and guard Drop. An unresponsive target blocks progress instead of releasing backing. |
+| MP-03 | Raw backing is released after an unconfirmed shootdown. | An owner releases raw backing before `finish`, Drop or detached completion. | Raw names expose external ownership; normal return from the synchronous boundary establishes revocation, and raw backing must remain live until then. |
 | MP-04 | Alias cloning refers to freed storage or consumes the source hold. | A forged/stale raw pair is borrowed, or the temporary reconstructed PageRef is dropped. | `map_existing` retains exclusive access to an actual managed source of the exact allocation incarnation; the HAL uses ManuallyDrop only as a borrowed view and returns a separate checked clone. Clone failure leaves the source transfer unchanged. |
 
 PA-only callers mechanically use `map_raw`, `map_region_raw`, `remap_raw` and

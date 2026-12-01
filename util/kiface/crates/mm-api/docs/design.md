@@ -11,7 +11,15 @@ provider completes its PTE changes and required TLB invalidation while holding
 the kernel task mutex, then returns `None`. Runtime calls require sleepable task
 context. kdma invokes the provider without holding its IRQ-safe allocator lock.
 
-A provider that returns a completion still requires the caller to run
-`complete()` outside its IRQ-safe locks and check its result before publishing
-or recycling the range. Errors can follow partial PTE changes; the caller
-retains the allocation. The completion interface remains unchanged.
+A provider that returns a completion requires the caller to run `complete()`
+outside its IRQ-safe locks and wait for it to return before publishing or
+recycling the range. `complete()` and the completion's destructor synchronously
+finish the owned invalidation and return `()`; there is no incomplete-invalidation
+result to inspect. A required target that never responds can prevent completion
+indefinitely, without permitting the range to be reused.
+
+`set_mode()` still returns `KResult<Option<DmaMappingCompletion>>`. Range
+validation and page-table protection errors can follow partial PTE changes, so
+the caller retains the allocation on those errors. These errors belong to the
+mapping transition, while a returned completion owns the remaining synchronous
+invalidation work.

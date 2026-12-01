@@ -612,9 +612,8 @@ fn restore_and_release(virt_raw: usize, num_pages: usize) {
 
 /// The allocation path may expose the bus address only on success.
 fn confirm_mapping(mapping: AllocResult<Option<DmaMappingCompletion>>) -> AllocResult<()> {
-    if mapping?.is_some_and(|flush| !flush.complete()) {
-        error!("DMA mapping change did not confirm remote TLB invalidation");
-        return Err(AllocError::NoMemory);
+    if let Some(flush) = mapping? {
+        flush.complete();
     }
     Ok(())
 }

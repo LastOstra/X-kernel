@@ -16,6 +16,10 @@ impl PagingMetaData for DummyMeta {
     const PA_MAX_BITS: usize = 36;
     const VA_MAX_BITS: usize = 39;
 
+    fn flush_tlb_all_cpus(vaddr: Option<Self::VirtAddr>) {
+        Self::flush_tlb(vaddr);
+    }
+
     fn flush_tlb(_vaddr: Option<Self::VirtAddr>) {}
 }
 
@@ -43,19 +47,27 @@ fn test_paging_metadata_bounds() {
 
 #[cfg(feature = "smp")]
 #[def_test]
-fn local_only_metadata_does_not_confirm_a_remote_scope() {
+fn default_user_invalidation_delegates_to_the_explicit_all_cpu_provider() {
+    struct ScopeMeta;
+    static FLUSHES: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
+    impl PagingMetaData for ScopeMeta {
+        type VirtAddr = VirtAddr;
+
+        const LEVELS: usize = 4;
+        const PA_MAX_BITS: usize = 36;
+        const VA_MAX_BITS: usize = 39;
+
+        fn flush_tlb(_vaddr: Option<VirtAddr>) {}
+
+        fn flush_tlb_all_cpus(_vaddr: Option<VirtAddr>) {
+            FLUSHES.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+        }
+    }
+    FLUSHES.store(0, core::sync::atomic::Ordering::Relaxed);
     let mut targets = kcpu_id_map::KCpuMask::new();
     targets.set(0, true);
-    assert_eq!(
-        DummyMeta::flush_tlb_process_mask(None, targets),
-        Err(super::TlbFlushError::UnsupportedScope)
-    );
-    assert_eq!(
-        DummyMeta::flush_tlb_process_mask(None, kcpu_id_map::KCpuMask::new()),
-        Ok(())
-    );
-    assert_eq!(
-        DummyMeta::flush_tlb_all_cpus(None),
-        Err(super::TlbFlushError::UnsupportedScope)
-    );
+    ScopeMeta::flush_tlb_process_mask(None, targets);
+    ScopeMeta::flush_tlb_process(None);
+    ScopeMeta::flush_tlb_process_asid(None, 1);
+    assert_eq!(FLUSHES.load(core::sync::atomic::Ordering::Relaxed), 3);
 }

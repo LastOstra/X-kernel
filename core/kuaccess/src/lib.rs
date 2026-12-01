@@ -28,8 +28,10 @@ use memaddr::{PAGE_SIZE_4K, VirtAddr};
 use memspace::PageFaultOutcome;
 use osvm::{MemError, MemResult, VirtMemIo};
 
-/// Enables scoped access into user memory, allowing page faults to occur inside
-/// kernel.
+/// Enables scoped user-memory fault resolution when the context can sleep.
+///
+/// IRQ-masked or otherwise non-sleepable faults still return through the
+/// architecture's exception-table fixup without entering address-space work.
 pub fn access_user_memory<R>(f: impl FnOnce() -> R) -> R {
     let curr = current();
     #[expect(
@@ -50,6 +52,12 @@ pub fn access_user_memory<R>(f: impl FnOnce() -> R) -> R {
 
 #[register_trap_handler(PAGE_FAULT)]
 fn handle_page_fault(vaddr: VirtAddr, access_flags: MappingFlags) -> bool {
+    // Exception entry can mask IRQs even when the interrupted task had them
+    // enabled. Return through the copy/atomic fixup before doing MM work that
+    // may need remote shootdown or IRQ-driven I/O completion.
+    if khal::context::in_exception_context() || !ktask::is_sleepable_context() {
+        return false;
+    }
     let Some(curr) = current_may_uninit() else {
         return false;
     };
@@ -125,8 +133,14 @@ fn copy_user_pages(
             return Err(MemError::NoAccess);
         }
         fault_attempts += 1;
+        if khal::context::in_exception_context() || !ktask::is_sleepable_context() {
+            return Err(MemError::NoAccess);
+        }
         let curr = current();
         let thread = curr.try_as_thread().ok_or(MemError::NoAccess)?;
+        if thread.pagefault_disabled() {
+            return Err(MemError::NoAccess);
+        }
         let address_space = thread
             .process()
             .address_space()
@@ -189,8 +203,28 @@ pub fn vm_load_string_with_len(ptr: *const c_char, len: usize) -> KResult<String
 }
 
 /// Atomically loads a 32-bit word from user memory.
+///
+/// A missing page is resolved after the exception-table fixup in sleepable task
+/// context. Non-sleepable callers can read resident memory but cannot fill it.
 pub fn atomic_load_u32(addr: usize) -> MemResult<u32> {
-    atomic_load_u32_inner(addr, true)
+    if !addr.is_multiple_of(core::mem::align_of::<u32>()) {
+        return Err(MemError::InvalidAddr);
+    }
+    let mut observed = 0;
+    copy_user_pages(
+        addr,
+        core::mem::size_of::<u32>(),
+        MappingFlags::READ,
+        false,
+        |_, _| match atomic_load_u32_nofault(addr) {
+            Ok(value) => {
+                observed = value;
+                0
+            }
+            Err(_) => 1,
+        },
+    )?;
+    Ok(observed)
 }
 
 /// Atomically loads a 32-bit user word without resolving page faults.
@@ -199,7 +233,7 @@ pub fn atomic_load_u32(addr: usize) -> MemResult<u32> {
 /// reported as [`MemError::NoAccess`]; the caller must drop its lock, fault the
 /// address in through [`atomic_load_u32`], and retry the whole operation.
 pub fn atomic_load_u32_nofault(addr: usize) -> MemResult<u32> {
-    atomic_load_u32_inner(addr, false)
+    atomic_load_u32_inner(addr)
 }
 
 /// Atomically tests whether `*addr == expected` without changing the word.
@@ -214,30 +248,24 @@ pub fn atomic_u32_eq_nofault(addr: usize, expected: u32) -> MemResult<bool> {
     Ok(atomic_load_u32_nofault(addr)? == expected)
 }
 
-fn atomic_load_u32_inner(addr: usize, resolve_faults: bool) -> MemResult<u32> {
+fn atomic_load_u32_inner(addr: usize) -> MemResult<u32> {
     if !addr.is_multiple_of(core::mem::align_of::<u32>()) {
         return Err(MemError::InvalidAddr);
     }
     check_access(addr, core::mem::size_of::<u32>())?;
 
     let mut observed = 0u32;
-    let mut operation = || {
-        // SAFETY: `check_access` validated the 4-byte user range, `addr` is
-        // naturally aligned, and `observed` is a live writable kernel stack
-        // slot. The assembly exception table converts a user-memory fault into
-        // a nonzero return.
-        unsafe { user_atomic_load_u32(addr as *const u32, core::ptr::addr_of_mut!(observed)) }
-    };
-    let failed = if resolve_faults {
-        access_user_memory(operation)
-    } else {
-        let curr = current_may_uninit();
-        let _nofault = curr
-            .as_ref()
-            .and_then(|task| task.try_as_thread())
-            .map(|thread| thread.pagefault_guard());
-        operation()
-    };
+    let curr = current_may_uninit();
+    let _nofault = curr
+        .as_ref()
+        .and_then(|task| task.try_as_thread())
+        .map(|thread| thread.pagefault_guard());
+    // SAFETY: `check_access` validated the 4-byte user range, `addr` is
+    // naturally aligned, and `observed` is a live writable kernel stack slot.
+    // The exception table reports faults without resolving them under the
+    // caller's locks; the faultable wrapper retries outside exception context.
+    let failed =
+        unsafe { user_atomic_load_u32(addr as *const u32, core::ptr::addr_of_mut!(observed)) };
     if unlikely(failed != 0) {
         Err(MemError::NoAccess)
     } else {
@@ -295,10 +323,16 @@ pub fn fault_in_user_writeable(addr: usize) -> MemResult<()> {
     }
     check_access(addr, core::mem::size_of::<u32>())?;
 
+    if khal::context::in_exception_context() || !ktask::is_sleepable_context() {
+        return Err(MemError::NoAccess);
+    }
     let curr = current();
     let Some(thread) = curr.try_as_thread() else {
         return Err(MemError::NoAccess);
     };
+    if thread.pagefault_disabled() {
+        return Err(MemError::NoAccess);
+    }
     let address_space = thread
         .process()
         .address_space()
