@@ -137,12 +137,15 @@ Default workflow:
 5. Run the relevant build, lint, and test commands from
    `docs/ai/skills/build-workflow/SKILL.md`.
 
-Documentation sync is usually required when a change affects:
+Update `docs/design.md` only when a design-layer fact changes:
+responsibility, data or state ownership, invariants, state machines or
+lifecycle, concurrency or execution-context assumptions, external
+contracts, or cross-crate dependencies. Implementation detail goes to
+rustdoc or the commit message; see `docs/ai/skills/module-docs/SKILL.md`.
 
-- public API behavior or contracts;
-- module architecture, file layout, or major type roles;
-- execution-context assumptions;
-- state machines, lifecycle, or cleanup behavior;
-- `unsafe` boundaries or invariants;
-- external inputs, trust boundaries, threat model, or failure handling;
+Other documentation sync is usually required when a change affects:
+
+- public API behavior or contracts (rustdoc);
+- `unsafe` boundaries or invariants, external inputs, trust boundaries,
+  threat model, or failure handling (`docs/security.md`);
 - project workflow, commands, or agent-facing guidance.
