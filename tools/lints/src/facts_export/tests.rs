@@ -160,6 +160,16 @@ fn closure_param() -> u32 {
     call(helper)
 }
 
+// Effective visibility: `Hidden` is public in a private module, so other
+// crates reach it only through the return type of `hidden`.
+mod inner {
+    pub struct Hidden;
+}
+
+pub fn hidden() -> inner::Hidden {
+    inner::Hidden
+}
+
 fn main() {
     caller();
     run_with(1, |x| x);
@@ -396,6 +406,21 @@ fn ui() {
         coroutine_call.is_some(),
         "call in the coroutine body:\n{text}"
     );
+
+    // Declared and effective visibility of items and fields.
+    let item = |name: &str| {
+        find(&|r| r.str("t") == Some("item") && r.str("name") == Some(name))
+            .unwrap_or_else(|| panic!("no item {name}:\n{text}"))
+    };
+    assert_eq!(item("Square").str("evis"), Some("exported"));
+    assert_eq!(item("Hidden").str("vis"), Some("pub"));
+    assert_eq!(item("Hidden").str("evis"), Some("reachable"));
+    assert_eq!(item("caller").str("vis"), Some("priv"));
+    assert_eq!(item("caller").str("evis"), None);
+    assert_eq!(fields[0]["vis"], "pub");
+    assert_eq!(fields[0]["evis"], "exported");
+    assert_eq!(fields[1]["vis"], "priv");
+    assert_eq!(fields[1].get("evis"), None);
 
     let counts = records.last().and_then(|r| r.0.get("counts")).unwrap();
     let count = |key: &str| counts.get(key).and_then(Value::as_u64).unwrap_or(0);

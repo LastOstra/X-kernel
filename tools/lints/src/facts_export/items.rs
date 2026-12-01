@@ -2,9 +2,10 @@
 // Copyright 2025 KylinSoft Co., Ltd. <https://www.kylinos.cn/>
 // See LICENSES for license details.
 
-//! `item` records: every definition of the crate with its span, visibility
-//! and the macro that produced it; structs, unions and enums carry their
-//! fields with resolved types, statics and consts their type.
+//! `item` records: every definition of the crate with its span, declared and
+//! effective visibility and the macro that produced it; structs, unions and
+//! enums carry their fields with resolved types, statics and consts their
+//! type.
 
 use rustc_hir::{
     def::DefKind,
@@ -81,16 +82,11 @@ impl<'tcx> Exporter<'tcx> {
             .source_map()
             .lookup_char_pos(full.source_callsite().hi())
             .line as u64;
-        let vis = if matches!(kind, DefKind::Impl { .. } | DefKind::Closure) {
-            None
+        // Impls and closures have no visibility of their own.
+        let (vis, evis) = if matches!(kind, DefKind::Impl { .. } | DefKind::Closure) {
+            (None, None)
         } else {
-            let module = tcx.parent_module_from_def_id(def).to_def_id();
-            Some(match tcx.visibility(def_id) {
-                ty::Visibility::Public => "pub",
-                ty::Visibility::Restricted(m) if m == module => "priv",
-                ty::Visibility::Restricted(m) if m == LOCAL_CRATE.as_def_id() => "crate",
-                ty::Visibility::Restricted(_) => "restricted",
-            })
+            (Some(self.vis(def)), self.evis(def))
         };
         let name = tcx.opt_item_name(def_id).map(|s| s.to_string());
         let mut record = Record::new(line, "item")
@@ -101,6 +97,7 @@ impl<'tcx> Exporter<'tcx> {
         record = Self::put_place(record, &place)
             .num("end_line", full_end.max(place.end_line))
             .opt("vis", vis)
+            .opt("evis", evis)
             .opt("defined_by", mac.as_deref())
             .flag("gen", generated);
         if let Some(parent) = tcx.opt_parent(def_id) {
@@ -172,9 +169,15 @@ impl<'tcx> Exporter<'tcx> {
             let ty = tcx.type_of(field.did).instantiate_identity();
             let line = self.def_line(field.did);
             let mut out = String::new();
-            let record = Record::object(&mut out)
+            let mut record = Record::object(&mut out)
                 .str("name", field.name.as_str())
                 .str("key", &self.key(field.did));
+            // Fields of the crate's own ADTs are always local.
+            if let Some(local) = field.did.as_local() {
+                record = record
+                    .str("vis", self.vis(local))
+                    .opt("evis", self.evis(local));
+            }
             self.typed(record, "ty", "adts", ty).num("line", line).end();
             out
         }))
@@ -193,6 +196,35 @@ impl<'tcx> Exporter<'tcx> {
                 .end();
             out
         }))
+    }
+
+    /// Declared visibility: `pub`, `crate`, `priv` (the defining module) or
+    /// `restricted` (`pub(in path)`, `pub(super)`).
+    fn vis(&self, def: LocalDefId) -> &'static str {
+        let tcx = self.tcx;
+        let module = tcx.parent_module_from_def_id(def).to_def_id();
+        match tcx.visibility(def.to_def_id()) {
+            ty::Visibility::Public => "pub",
+            ty::Visibility::Restricted(m) if m == module => "priv",
+            ty::Visibility::Restricted(m) if m == LOCAL_CRATE.as_def_id() => "crate",
+            ty::Visibility::Restricted(_) => "restricted",
+        }
+    }
+
+    /// Effective visibility from the compiler's privacy pass: `exported`
+    /// when another crate can name the definition (by its own path or
+    /// through `pub use`), `reachable` when another crate can only reach it
+    /// through a public interface (a field type, a return type), `None`
+    /// when no other crate can reach it.
+    fn evis(&self, def: LocalDefId) -> Option<&'static str> {
+        let visibilities = self.tcx.effective_visibilities(());
+        if visibilities.is_exported(def) {
+            Some("exported")
+        } else if visibilities.is_reachable(def) {
+            Some("reachable")
+        } else {
+            None
+        }
     }
 
     fn def_line(&self, def_id: DefId) -> u64 {
