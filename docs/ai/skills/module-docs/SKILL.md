@@ -236,12 +236,15 @@ about 700 lines or 45 KB; most crates need far less.
 Agents read the whole file before changing the crate,
 and follow a stale paragraph as if it were current.
 
+Each crate keeps one `design.md`; do not add extra design files.
 When a file approaches the budget,
-first remove implementation narration.
-If the design layer alone is still too large, split it by sub-component:
-keep `定位`, `架构`, and cross-component invariants in `design.md`,
-and move each part to a linked `docs/design/<part>.md`
-that stays under the same budget.
+first remove implementation narration,
+then tighten what remains:
+merge repeated statements and describe interfaces and states as groups.
+If the design layer alone is still over budget,
+the crate likely owns more than one domain;
+say so in the PR description so the owner can decide
+whether the crate should be split.
 
 ## `security.md` Structure
 
