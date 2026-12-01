@@ -467,10 +467,11 @@ terminating it.
 
 ## Formatting
 
-Use the repository-pinned formatter:
+Use the repository-pinned formatter; the Makefile `fmt` target owns the
+nightly pin:
 
 ```bash
-cargo +nightly-2026-03-08 fmt --all
+make fmt
 ```
 
 When formatting only host tools during development, avoid unrelated formatting

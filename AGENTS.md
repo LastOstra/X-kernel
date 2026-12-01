@@ -88,7 +88,7 @@ make clippy
 make run
 make UNITTEST=y run
 make unittest
-cargo +nightly-2026-03-08 fmt --all
+make fmt
 ```
 
 Do not use bare `cargo check -p <crate>` as the main validation path.
