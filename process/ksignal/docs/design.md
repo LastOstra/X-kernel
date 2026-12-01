@@ -884,9 +884,11 @@ blocked set from `uc_sigmask`, and re-arms the pending flag.
 
 Child-exit notification is split into `prepare_child_exit_signal` (decision)
 and `commit_child_exit_signal` (queueing) so `kprocess` can publish exit and
-autoreap state before `SIGCHLD` becomes observable; the default-ignored
-disposition of `SIGCHLD` does not suppress queuing, while explicit `SIG_IGN`
-and `SA_NOCLDWAIT` request autoreap.
+autoreap state before `SIGCHLD` becomes observable. Commit routes through the
+shared send admission: a default-ignored `SIGCHLD` is dropped unless a live
+thread blocks it (queued without an interrupt) or a handler catches it (queued
+and interrupts an unblocked target). Explicit `SIG_IGN` suppresses the signal;
+`SIG_IGN` and `SA_NOCLDWAIT` request autoreap.
 
 ## Execution context
 

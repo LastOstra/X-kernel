@@ -10,7 +10,10 @@
 use kerrno::{KError, KResult, LinuxError};
 use kprocess::current_user_thread;
 
-use crate::sync::{FutexWaitRestartBlock, resume_futex_wait};
+use crate::{
+    sync::{FutexWaitRestartBlock, resume_futex_wait},
+    time::NanosleepRestartBlock,
+};
 
 /// Restarts a syscall that returned `ERESTART_RESTARTBLOCK`.
 ///
@@ -31,6 +34,9 @@ pub(crate) fn sys_restart_syscall() -> KResult<isize> {
     let current = current_user_thread();
     if let Some(wait) = current.take_restart_block::<FutexWaitRestartBlock>() {
         return resume_futex_wait(wait);
+    }
+    if let Some(block) = current.take_restart_block::<NanosleepRestartBlock>() {
+        return block.sleep();
     }
     current.clear_restart_block();
     Err(KError::from(LinuxError::EINTR))

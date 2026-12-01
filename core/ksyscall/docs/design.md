@@ -229,7 +229,17 @@ successful exec, ordinary preparation errors, and VM-sharing peer isolation.
   sources, `ktime` realtime association (including `set_realtime`), and
   `kprocess` CPU-time queries.
 - `time/sleep.rs`: `nanosleep` / `clock_nanosleep`; owners in the `ktask`
-  sleep runtime and `khal` clock queries.
+  sleep runtime and `khal` clock queries. A relative sleep interrupted by a
+  signal returns `ERESTART_RESTARTBLOCK` and records the absolute deadline
+  (monotonic or boottime domain) and remaining-time pointer in a nanosleep
+  payload owned by this crate; `kprocess` only stores that payload in an
+  opaque current-thread slot. A delivered handler turns that code into
+  `EINTR` and drops the slot (`SA_RESTART` does not restart a timed sleep).
+  No handler, including default `SIGCONT`, rewrites the syscall to
+  `restart_syscall` and leaves the slot armed. An absolute-deadline sleep
+  returns `ERESTARTNOHAND` instead, replaying the original deadline without
+  a payload or a remaining-time report. Expiry wins over a pending
+  interrupt, so a completed sleep reports neither.
 - `time/itimer.rs`: `getitimer` / `setitimer` / `alarm` (x86_64 ABI); owner
   `ProcessTimerManager` legacy interval-timer state. `alarm` is a one-shot
   `ITIMER_REAL` adapter that reports the previous remaining seconds.
@@ -350,8 +360,8 @@ successful exec, ordinary preparation errors, and VM-sharing peer isolation.
   handler turns that code into `EINTR` and drops the slot (`SA_RESTART` does
   not restart timed futex wait). No handler, including default `SIGCONT`,
   rewrites the syscall to `restart_syscall` and leaves the slot armed.
-- `task/restart.rs`: `restart_syscall` takes the futex payload from the
-  current thread. An empty or unrecognized slot returns `EINTR`.
+- `task/restart.rs`: `restart_syscall` takes the futex or nanosleep payload
+  from the current thread. An empty or unrecognized slot returns `EINTR`.
 
 ## Container-related adapters
 

@@ -844,6 +844,11 @@ fn test_child_exit_commit_uses_source_current_at_publication() {
     let parent = new_thread_manager();
     let child =
         ThreadSignalManager::new(2, Arc::new(parent.process().fork_shared().unwrap())).unwrap();
+    // A default-ignored SIGCHLD publishes pending state (and wakes the source)
+    // only while a thread blocks it; block it so commit exercises the wake.
+    let mut blocked = SignalSet::default();
+    blocked.add(Signo::SIGCHLD);
+    child.set_blocked(blocked);
     let (old_observed, _old_registration) =
         observe_pending(&child.pending_source().unwrap(), &child, Signo::SIGCHLD);
     let prepared = child
@@ -1947,23 +1952,18 @@ fn test_process_signal_manager_child_exit_sigchld_uses_linux_default_semantics()
     );
     assert_eq!(
         proc.commit_child_exit_signal(prepared),
-        Some(1),
-        "commit must choose the currently unblocked target thread"
+        None,
+        "a default-ignored SIGCHLD is dropped while every thread leaves it unblocked"
     );
-    assert!(proc.pending().has(Signo::SIGCHLD));
-
-    let mut sigchld = SignalSet::default();
-    sigchld.add(Signo::SIGCHLD);
-    assert!(thread.dequeue_signal(&sigchld).is_some());
+    assert!(!proc.pending().has(Signo::SIGCHLD));
 
     let (result, target_tid) = proc
         .send_child_exit_signal(new_sigchld_child_exit_signal())
         .unwrap();
-    assert_eq!(target_tid, Some(1));
+    assert_eq!(target_tid, None);
     assert!(!result.should_autoreap());
-    assert!(proc.pending().has(Signo::SIGCHLD));
+    assert!(!proc.pending().has(Signo::SIGCHLD));
 
-    assert!(thread.dequeue_signal(&sigchld).is_some());
     proc.set_signal_action(
         Signo::SIGCHLD,
         SignalAction {
@@ -1990,9 +1990,28 @@ fn test_process_signal_manager_child_exit_sigchld_uses_linux_default_semantics()
     let (result, target_tid) = proc
         .send_child_exit_signal(new_sigchld_child_exit_signal())
         .unwrap();
-    assert_eq!(target_tid, Some(1));
+    assert_eq!(target_tid, None);
     assert!(result.should_autoreap());
+    assert!(!proc.pending().has(Signo::SIGCHLD));
+
+    extern "C" fn handler(_: i32) {}
+    proc.set_signal_action(
+        Signo::SIGCHLD,
+        SignalAction {
+            disposition: SignalDisposition::Handler(handler),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let (result, target_tid) = proc
+        .send_child_exit_signal(new_sigchld_child_exit_signal())
+        .unwrap();
+    assert_eq!(target_tid, Some(1));
+    assert!(!result.should_autoreap());
     assert!(proc.pending().has(Signo::SIGCHLD));
+    let mut sigchld = SignalSet::default();
+    sigchld.add(Signo::SIGCHLD);
+    assert!(thread.dequeue_signal(&sigchld).is_some());
 }
 
 #[def_test]

@@ -572,10 +572,13 @@ impl<'a> SigTxn<'a> {
         Ok(rejected)
     }
 
-    /// Queues a process-directed signal, returning coalesced ownership.
+    /// Queues a process-directed signal with the ordinary nowait allocator,
+    /// returning coalesced ownership.
     ///
-    /// Allocates on acceptance for the same reason as [`Self::put_thread`].
-    /// Release the returned notification outside signal and ownership locks.
+    /// Production admission goes through [`Self::put_shared_with_allocator`];
+    /// this nowait convenience is the unittest seam. Release the returned
+    /// notification outside signal and ownership locks.
+    #[cfg(unittest)]
     pub(crate) fn put_shared(
         &mut self,
         sig: impl Into<SignalNotification>,

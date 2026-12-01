@@ -549,11 +549,10 @@ pub(super) fn signal_ignored_by(actions: &SignalActions, signo: Signo) -> bool {
 impl ProcessSignalManager {
     /// Prepares a child-exit `SIGCHLD` notification decision.
     ///
-    /// Child-exit notification follows Linux `do_notify_parent()` semantics.
-    /// The default ignored disposition of `SIGCHLD` does not suppress queuing.
     /// Explicit `SIG_IGN` suppresses the signal and requests autoreap.
-    /// `SA_NOCLDWAIT` also requests autoreap, while Linux still queues
-    /// `SIGCHLD` unless the disposition is explicit `SIG_IGN`.
+    /// `SA_NOCLDWAIT` requests autoreap without suppressing the signal.
+    /// Queuing and the interrupt decision belong to the shared send admission
+    /// at commit time, not to this preparation.
     /// Returns `NoSuchProcess` after configuration ownership is released.
     pub fn prepare_child_exit_signal(
         &self,
@@ -578,25 +577,19 @@ impl ProcessSignalManager {
         })
     }
 
-    /// Commits a prepared child-exit `SIGCHLD` notification and returns the
-    /// current unblocked target thread, if one should be interrupted.
-    /// Drops the notification if configuration ownership has been released.
+    /// Commits a prepared child-exit `SIGCHLD` notification through the shared
+    /// send admission and returns the thread to interrupt, if any.
+    ///
+    /// A default-ignored disposition queues only while a live thread blocks the
+    /// signal and never interrupts; a caught disposition queues and selects an
+    /// unblocked target. A suppressed notification (explicit `SIG_IGN`) is not
+    /// sent. Drops the notification if configuration ownership is released.
     pub fn commit_child_exit_signal(&self, prepared: PreparedChildExitSignal) -> Option<u32> {
-        let owner = self.handlers.lock();
-        let handlers = owner.as_ref()?;
-        if prepared.queue_signal {
-            let (target_tid, rejected) = self.siglock.transact(|txn| {
-                let rejected = txn.put_shared(prepared.sig.into_signal_info());
-                (txn.view().find_target(Signo::SIGCHLD).0, rejected)
-            });
-            let source = handlers.pending_changed.clone();
-            drop(owner);
-            let _rejected = rejected;
-            source.wake();
-            target_tid
-        } else {
-            None
+        if !prepared.queue_signal {
+            return None;
         }
+        let outcome = self.send_signal_inner(prepared.sig.into_signal_info().into(), false);
+        outcome.wake_tid()
     }
 
     /// Sends child-exit `SIGCHLD` notification immediately.
