@@ -1,5 +1,9 @@
 # Process documentation audit
 
+> Archived one-off report from 2026-09-17. It records that audit and is not
+> current guidance; the current rules live in the module-docs skill and
+> `docs/ai/review/`.
+
 ## Scope and provenance
 
 This is a full documentation audit of the 15 crates listed below, based on
