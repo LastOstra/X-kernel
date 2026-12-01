@@ -8,8 +8,9 @@ use alloc::sync::Arc;
 
 use kcred::{CAP_SYS_PTRACE, Cred, PtraceAccessMode};
 use kerrno::{KError, KResult};
+use ktask::KtaskRef;
 
-use crate::Thread;
+use crate::{AsThread, Thread};
 
 /// Checks whether `caller` may inspect `target` using Linux
 /// `PTRACE_MODE_READ_REALCREDS` semantics.
@@ -107,6 +108,53 @@ fn check_cross_process_read_access(
     } else {
         Err(KError::OperationNotPermitted)
     }
+}
+
+/// Releases a traced thread parked in a ptrace-stop so it runs again.
+///
+/// `syscall` selects whether the released thread keeps raising syscall
+/// entry/exit stops; `signal` is the signal delivered on release (zero for
+/// none). The caller must already have established that it is the thread's
+/// tracer.
+///
+/// # Errors
+///
+/// Returns [`KError::NoSuchProcess`] when the thread is not traced or is not
+/// currently parked in a ptrace-stop, so there is nothing to release.
+pub fn resume(task: &KtaskRef, syscall: bool, signal: i32) -> KResult<()> {
+    let thread = task.as_thread();
+    if !thread.ptrace().is_ptraced() || !thread.ptrace().in_stop() {
+        return Err(KError::NoSuchProcess);
+    }
+    thread
+        .process()
+        .resume_ptrace_stop(task, thread, syscall, signal);
+    Ok(())
+}
+
+/// Detaches a tracer from a traced thread, clearing its tracing state and
+/// releasing any ptrace-stop it is parked in.
+///
+/// A running thread simply stops being traced; a parked one is released with
+/// `signal` delivered (zero for none) and without further syscall stops. The
+/// caller must already have established that it is the thread's tracer.
+///
+/// # Errors
+///
+/// Returns [`KError::NoSuchProcess`] when the thread is not traced.
+pub fn detach(task: &KtaskRef, signal: i32) -> KResult<()> {
+    let thread = task.as_thread();
+    if !thread.ptrace().is_ptraced() {
+        return Err(KError::NoSuchProcess);
+    }
+    thread.ptrace().set_ptraced(false);
+    thread.ptrace().set_syscall_trace(false);
+    if thread.ptrace().in_stop() {
+        thread
+            .process()
+            .resume_ptrace_stop(task, thread, false, signal);
+    }
+    Ok(())
 }
 
 unittest::path_mod_test!(tests, "../ut-tests/ptrace.rs");

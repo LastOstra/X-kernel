@@ -695,8 +695,38 @@ pub fn signal_task(task: &KtaskRef) {
     }
 }
 
-/// Spawns a PID-less kernel worker thread with the given parameters.
+/// Parks the current task in a special stop state until `stop()` reports ready.
 ///
+/// [`Stopped`](TaskState::Stopped) and [`Traced`](TaskState::Traced) park outside
+/// the ordinary event/signal wake path: only the releaser of that stop wakes them
+/// through [`wake_special`]. The `stop` predicate is rechecked before parking and
+/// again inside the scheduler after the blocked state is published, so a release
+/// that races this call is not lost. Must run in sleepable task context, holding
+/// no scheduler lock.
+pub fn park_special_until(state: TaskState, stop: impl Fn() -> bool) {
+    debug_assert!(state.is_special_park());
+    // Retain a reference across the switch-out so `blocked_resched` sees the
+    // required extra strong count and the latch stays alive.
+    let task = crate::current().clone();
+    while !stop() {
+        crate::park::park_task_unless(&task.stop_wake, state, &stop, || {});
+    }
+}
+
+/// Releases a task parked in a special stop state by [`park_special_until`].
+///
+/// The caller publishes its release decision before this call; recording the
+/// latch then requeueing closes the not-yet-parked race the same way the freezer
+/// release does.
+pub fn wake_special(task: &KtaskRef, state: TaskState) {
+    debug_assert!(state.is_special_park());
+    task.stop_wake.record();
+    select_wake_run_queue::<NoPreemptIrqSave>(task).unblock_task_in_state(
+        task.clone(),
+        state,
+        true,
+    );
+}
 /// The new thread carries an `Internal` identity and therefore allocates no
 /// root PID handle, mirroring FreeBSD's `kthread_add` (which attaches the
 /// thread to the kernel's PID-0 process). This keeps the ordinary PID number

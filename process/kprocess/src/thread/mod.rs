@@ -5,6 +5,7 @@
 mod core;
 mod cpu_time;
 mod current;
+mod ptrace;
 mod restart;
 mod seccomp;
 mod task_ext;
@@ -20,6 +21,7 @@ pub use current::{
     current_user_process_fs_context, current_user_thread, current_user_tid,
     try_current_user_process, with_current_user_thread,
 };
+pub use ptrace::PtraceContext;
 pub use seccomp::SeccompContext;
 pub use task_ext::AsThread;
 

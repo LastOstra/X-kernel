@@ -12,7 +12,7 @@ use kcred::Cred;
 use kerrno::{KError, KResult};
 use kidentity::TaskIdentityToken;
 use kspin::SpinNoIrq;
-use ktask::{KtaskRef, WeakKtaskRef};
+use ktask::{KtaskRef, TaskState, WeakKtaskRef};
 
 use super::Process;
 use crate::{AsThread, TaskCputime, Tid, process_domain, publication::process_publication};
@@ -653,5 +653,91 @@ impl Process {
     /// The exit code of the [`Process`].
     pub fn exit_code(&self) -> i32 {
         self.group_exit.lock().exit_code
+    }
+
+    /// Stops the thread group on `signo` and parks the calling thread until a
+    /// resume releases the group.
+    ///
+    /// The stop is recorded once group-wide; the first member to observe it
+    /// wakes a parent blocked in `wait`, so a `WUNTRACED` report sees a stable
+    /// stopped group. The caller blocks in the stop state and is reawakened by
+    /// [`Self::resume_group_stop`], not by signal delivery or an ordinary wake.
+    pub fn do_signal_stop(&self, signo: i32) {
+        if self.group_stop.begin(signo)
+            && let Some(parent) = self.parent()
+        {
+            parent.notify_child_exit();
+        }
+        ktask::park_special_until(TaskState::Stopped, || !self.group_stop.is_stopped());
+    }
+
+    /// Resumes a stopped thread group, reawakening every parked member.
+    ///
+    /// A no-op unless the group was actually stopped, so a stray resume signal
+    /// on a running group neither touches parked threads nor notifies the
+    /// parent. The stop is cleared before the wake so a member racing to park
+    /// sees the cleared state and skips parking instead of sleeping on a group
+    /// that is already running.
+    pub(crate) fn resume_group_stop(&self) {
+        if !self.group_stop.end() {
+            return;
+        }
+        for task in self.thread_tasks() {
+            if task.state() == TaskState::Stopped {
+                ktask::wake_special(&task, TaskState::Stopped);
+            }
+        }
+        if let Some(parent) = self.parent() {
+            parent.notify_child_exit();
+        }
+    }
+
+    /// Claims an as-yet-unreported group stop for a waiting parent, returning
+    /// the stopping signal number.
+    ///
+    /// A stop is reported once: after this returns `Some`, later waits on the
+    /// same still-stopped group return `None` until it resumes and stops again.
+    pub(crate) fn take_stop_report(&self) -> Option<i32> {
+        self.group_stop.take_stop_report()
+    }
+
+    /// Publishes the signal a parked ptrace-stop reports to the tracer's wait.
+    pub(crate) fn set_ptrace_stop_code(&self, code: i32) {
+        self.ptrace_stop_code.store(code, Ordering::Release);
+    }
+
+    /// Claims a pending ptrace-stop report for the tracer's wait, returning the
+    /// reported signal.
+    ///
+    /// A ptrace-stop is visible to the tracer without `WUNTRACED`; claiming it
+    /// clears the code so the same stop is not reported twice.
+    pub(crate) fn take_ptrace_report(&self) -> Option<i32> {
+        let code = self.ptrace_stop_code.swap(0, Ordering::AcqRel);
+        (code != 0).then_some(code)
+    }
+
+    /// Consumes the signal the tracer chose to deliver when it resumes a stop.
+    pub(crate) fn take_ptrace_resume(&self) -> i32 {
+        self.ptrace_stop_code.swap(0, Ordering::AcqRel)
+    }
+
+    /// Resumes a traced member parked in a ptrace-stop.
+    ///
+    /// `syscall` selects whether the released thread keeps raising syscall
+    /// entry/exit stops; `signal` is the signal to deliver on release (zero for
+    /// none). The in-stop flag is cleared before the wake so the parked thread's
+    /// predicate sees the release, and the delivery signal is published before
+    /// the wake so the thread reads it once it runs again.
+    pub(crate) fn resume_ptrace_stop(
+        &self,
+        task: &KtaskRef,
+        thread: &crate::Thread,
+        syscall: bool,
+        signal: i32,
+    ) {
+        thread.ptrace().set_syscall_trace(syscall);
+        self.ptrace_stop_code.store(signal, Ordering::Release);
+        thread.ptrace().leave_stop();
+        ktask::wake_special(task, TaskState::Traced);
     }
 }

@@ -6,6 +6,7 @@
 mod exec_fs;
 mod exec_gate;
 pub(crate) mod exit;
+mod jobctl;
 mod runtime_access;
 mod thread_membership;
 mod tree;
@@ -16,16 +17,17 @@ use alloc::{
 };
 use core::{
     fmt,
-    sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering},
+    sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicU64, Ordering},
 };
 
 pub use exec_fs::ExecFsGuard;
 use exit::{AtomicProcessExitState, ProcessExitState};
 pub use exit::{
     ProcessExitPublication, WaitChildKind, WaitChildScan, WaitChildSelector, WaitReapMode,
-    WaitedChild,
+    WaitedChild, WaitedKind,
 };
 use intrusive_collections::LinkedList;
+use jobctl::GroupStop;
 use kidentity::{PidHandle, PidNamespace};
 use ksignal::Signo;
 use kspin::{SpinNoIrq, SpinNoPreempt};
@@ -77,6 +79,14 @@ pub struct Process {
     group_prev_cputime: PrevCputime,
     cgroup_target: Mutex<Option<Arc<kcgroup::Cgroup>>>,
     group_exit: SpinNoIrq<ThreadGroupExitState>,
+    /// Thread-group job-control stop state, shared by every member. See
+    /// [`jobctl::GroupStop`].
+    group_stop: GroupStop,
+    /// Ptrace-stop code reused across the stop's two phases: while a traced
+    /// member is parked it holds the signal reported to the tracer's wait; the
+    /// tracer's resume overwrites it with the signal to deliver on release.
+    /// Zero when no ptrace-stop is pending.
+    ptrace_stop_code: AtomicI32,
     /// Process-wide `exec` serialization gate (Linux `cred_guard_mutex`).
     exec_gate: exec_gate::ExecGate,
     /// Readiness source for a user namespace whose ID maps a process may be
@@ -596,6 +606,8 @@ impl Process {
             group_prev_cputime: PrevCputime::new(),
             cgroup_target: Mutex::new(None),
             group_exit: SpinNoIrq::new(ThreadGroupExitState::default()),
+            group_stop: GroupStop::default(),
+            ptrace_stop_code: AtomicI32::new(0),
             exec_gate: exec_gate::ExecGate::new(),
             pdeath_signal: AtomicU32::new(0),
             saved_aux: SpinNoIrq::new(

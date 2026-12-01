@@ -111,6 +111,18 @@ pub fn handle_syscall(
         return seccomp_decision;
     }
 
+    // Syscall-entry tracer stop: a syscall-tracing thread parks here so its
+    // tracer can inspect or rewrite the call before it runs. The number is read
+    // again afterwards because the tracer may have changed it; a number that no
+    // longer names a syscall (the tracer wrote -1) cancels the call, which
+    // returns -ENOSYS without dispatch but still raises the matching exit stop.
+    thread.ptrace_syscall_notify();
+    let Some(sysno) = Sysno::new(uctx.sysno()) else {
+        uctx.set_retval(-LinuxError::ENOSYS.into_raw() as _);
+        thread.ptrace_syscall_notify();
+        return UserThreadRuntimeAction::Continue;
+    };
+
     let result = match sysno {
         // fs ctl
         Sysno::ioctl => {
@@ -723,6 +735,12 @@ pub fn handle_syscall(
             uctx.arg3() as _,
             uctx.arg4().into(),
         ),
+        Sysno::ptrace => sys_ptrace(
+            uctx.arg0() as u32,
+            uctx.arg1() as u32,
+            uctx.arg2(),
+            uctx.arg3(),
+        ),
         Sysno::getsid => sys_getsid(uctx.arg0() as i32),
         Sysno::setsid => sys_setsid(),
         Sysno::getpgid => sys_getpgid(uctx.arg0() as i32),
@@ -1016,6 +1034,15 @@ pub fn handle_syscall(
     debug!("Syscall {sysno} return {result:?}");
 
     uctx.set_retval(result.unwrap_or_else(|err| err.into_syscall_return()) as _);
+
+    // Syscall-exit tracer stop, raised once the return value is in place so the
+    // tracer observes the result the user program will see. A thread in its exit
+    // path never returns to user space, so it raises no exit stop; its tracer
+    // learns of the death from the exit report instead. A no-op unless this
+    // thread is syscall-tracing.
+    if !thread.is_exiting() {
+        thread.ptrace_syscall_notify();
+    }
 
     // The signal frame already recorded whether the interrupted syscall should
     // restart. Applying that decision again would roll back the restored context.

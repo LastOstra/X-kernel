@@ -100,6 +100,10 @@ pub enum TaskState {
     BlockedKillable      = 6,
     /// Held at a cooperative freezer checkpoint; only its owner may release it.
     Frozen               = 7,
+    /// Held by a job-control stop; resumed by `SIGCONT`.
+    Stopped              = 8,
+    /// Held at a tracing stop; resumed only by its tracer.
+    Traced               = 9,
 }
 
 impl TaskState {
@@ -107,8 +111,23 @@ impl TaskState {
     pub const fn is_blocked(self) -> bool {
         matches!(
             self,
-            Self::Blocked | Self::BlockedInterruptible | Self::BlockedKillable | Self::Frozen
+            Self::Blocked
+                | Self::BlockedInterruptible
+                | Self::BlockedKillable
+                | Self::Frozen
+                | Self::Stopped
+                | Self::Traced
         )
+    }
+
+    /// Returns whether only a designated releaser may wake the task.
+    ///
+    /// These park outside the ordinary event/signal wake path: the freezer
+    /// releases [`Frozen`](Self::Frozen), `SIGCONT` releases
+    /// [`Stopped`](Self::Stopped), and the tracer releases
+    /// [`Traced`](Self::Traced). A generic wakeup must leave them parked.
+    pub const fn is_special_park(self) -> bool {
+        matches!(self, Self::Frozen | Self::Stopped | Self::Traced)
     }
 }
 
@@ -500,6 +519,14 @@ pub struct TaskInner {
 
     exit_code: AtomicI32,
     wait_for_exit: Completion,
+    /// Wake latch shared by a special-park holder and its designated releaser.
+    ///
+    /// A task parked in [`Stopped`](TaskState::Stopped) or
+    /// [`Traced`](TaskState::Traced) is released only by the owner of that stop
+    /// (`SIGCONT` or the tracer), never by an ordinary event or signal wake. The
+    /// releaser publishes its decision, records this latch, and requeues the
+    /// task; a park that races the record consumes it and skips parking.
+    pub(crate) stop_wake: crate::park::ParkLatch,
 
     kstack: Option<TaskStack>,
     ctx: TaskContextCell,
@@ -522,6 +549,8 @@ impl From<u8> for TaskState {
             5 => Self::BlockedInterruptible,
             6 => Self::BlockedKillable,
             7 => Self::Frozen,
+            8 => Self::Stopped,
+            9 => Self::Traced,
             _ => unreachable!(),
         }
     }
@@ -911,13 +940,12 @@ impl TaskInner {
         if let Some(observer) = &self.schedule_observer {
             debug_assert!(!karch::local_irq_enabled());
             debug_assert!(core::ptr::eq(self, &***crate::current()));
-            let reason = match state {
-                TaskState::Running | TaskState::Ready => ScheduleOutReason::Runnable,
-                TaskState::Blocked
-                | TaskState::BlockedInterruptible
-                | TaskState::BlockedKillable
-                | TaskState::Frozen => ScheduleOutReason::Blocked,
-                TaskState::Exited => ScheduleOutReason::Exited,
+            let reason = if state.is_blocked() {
+                ScheduleOutReason::Blocked
+            } else if state == TaskState::Exited {
+                ScheduleOutReason::Exited
+            } else {
+                ScheduleOutReason::Runnable
             };
             // SAFETY: switch_to calls here only for an actual switch, while
             // self is current with IRQs masked and before transferring its
@@ -1237,6 +1265,7 @@ impl TaskInner {
             interrupt_waker: PollSet::new(),
             exit_code: AtomicI32::new(0),
             wait_for_exit: Completion::new(),
+            stop_wake: crate::park::ParkLatch::new(),
             kstack: None,
             ctx: TaskContextCell::new(),
             #[cfg(feature = "snapshot")]

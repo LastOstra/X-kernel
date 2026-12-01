@@ -225,6 +225,7 @@ pub struct Thread {
     pub(super) restart_block: Mutex<RestartSlot>,
     no_new_privileges: AtomicBool,
     seccomp: super::SeccompContext,
+    ptrace: super::PtraceContext,
     cgroup: TaskMembership,
     #[cfg(feature = "tee")]
     tee_session_ctx: Mutex<Option<KBox<dyn TeeSessionCtxTrait>>>,
@@ -338,6 +339,7 @@ impl Thread {
                 restart_block: Mutex::new(RestartSlot::empty()),
                 no_new_privileges: AtomicBool::new(no_new_privileges),
                 seccomp: super::SeccompContext::new(),
+                ptrace: super::PtraceContext::new(),
                 cgroup,
                 #[cfg(feature = "tee")]
                 tee_session_ctx: Mutex::new(None),
@@ -505,6 +507,52 @@ impl Thread {
     /// Returns the thread-local seccomp filter state.
     pub fn seccomp(&self) -> &super::SeccompContext {
         &self.seccomp
+    }
+
+    /// Returns the thread-local ptrace state.
+    pub fn ptrace(&self) -> &super::PtraceContext {
+        &self.ptrace
+    }
+
+    /// Parks the thread in a ptrace-stop reporting `code` to its tracer, until
+    /// the tracer resumes it.
+    ///
+    /// The stop payload is recorded for the tracer to read back, the report code
+    /// is published on the process so a waiting tracer observes the stop, and
+    /// the parent's wait event is nudged. The thread then parks in the traced
+    /// state, which only the tracer's resume releases. On resume the recorded
+    /// payload is cleared and the signal the tracer chose to deliver is returned
+    /// (zero when none).
+    pub fn ptrace_stop(&self, code: i32, info: ksignal::SignalInfo) -> i32 {
+        self.ptrace.set_last_siginfo(info);
+        self.ptrace.enter_stop();
+        let proc = self.process();
+        proc.set_ptrace_stop_code(code);
+        if let Some(parent) = proc.parent() {
+            parent.notify_child_exit();
+        }
+        ktask::park_special_until(ktask::TaskState::Traced, || !self.ptrace.in_stop());
+        self.ptrace.clear_last_siginfo();
+        proc.take_ptrace_resume()
+    }
+
+    /// Raises a syscall-entry/exit tracer stop when syscall tracing is enabled.
+    ///
+    /// The stop reports `SIGTRAP`, marked with `0x80` when the tracer asked for
+    /// distinguishable syscall stops. A no-op for an untraced thread or one not
+    /// currently syscall-tracing, so the dispatch hot path pays only a flag test.
+    pub fn ptrace_syscall_notify(&self) {
+        if !self.ptrace.is_ptraced() || !self.ptrace.syscall_tracing() {
+            return;
+        }
+        let mut code = ksignal::Signo::SIGTRAP as i32;
+        if self.ptrace.trace_sysgood() {
+            code |= 0x80;
+        }
+        let _ = self.ptrace_stop(
+            code,
+            ksignal::SignalInfo::new_kernel(ksignal::Signo::SIGTRAP),
+        );
     }
 
     /// Returns the `clear_child_tid` user pointer for this thread.

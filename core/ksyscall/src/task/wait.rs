@@ -134,12 +134,14 @@ fn scan_waitable_child(
     proc: &Arc<Process>,
     selector: WaitPid,
     options: WaitOptions,
+    report_stopped: bool,
 ) -> KResult<WaitScanResult> {
     match wait_reap::scan_waitable_child(
         proc,
         selector.to_selector(),
         wait_child_kind(options),
         wait_reap_mode(options),
+        report_stopped,
     ) {
         wait_reap::WaitChildScan::Ready(waited) => Ok(WaitScanResult::Ready(waited)),
         wait_reap::WaitChildScan::NoMatchingChild => Ok(WaitScanResult::NoMatchingChild),
@@ -174,11 +176,13 @@ fn wait_on_matching_children_with(
     proc: &Arc<Process>,
     selector: WaitPid,
     options: WaitOptions,
+    report_stopped: bool,
     mut on_ready: impl FnMut(&WaitedChild) -> KResult<()>,
 ) -> KResult<isize> {
     let current = current();
 
-    let mut check_children = || match scan_waitable_child(proc, selector, options)? {
+    let mut check_children = || match scan_waitable_child(proc, selector, options, report_stopped)?
+    {
         WaitScanResult::Ready(waited) => {
             on_ready(&waited)?;
             // Linux reports the reaped child's number in the caller's active
@@ -242,14 +246,17 @@ fn wait_on_matching_children(
     exit_code: *mut i32,
     options: WaitOptions,
     usage: UserPtr<rusage>,
+    report_stopped: bool,
 ) -> KResult<isize> {
-    wait_on_matching_children_with(proc, selector, options, |waited| {
+    wait_on_matching_children_with(proc, selector, options, report_stopped, |waited| {
         if let Some(exit_code) = exit_code.check_non_null() {
             exit_code.write_vm(waited.exit_code())?;
         }
-        // Linux copies status before rusage, after consuming the child. A
-        // copy-out fault must not make that child waitable again.
-        if !usage.is_null() {
+        // Status is copied before rusage, after consuming the child. A copy-out
+        // fault must not make that child waitable again. A stop report leaves
+        // the child running and carries no accounting delta, so rusage is only
+        // populated for an exited report.
+        if !usage.is_null() && waited.kind() == wait_reap::WaitedKind::Exited {
             let (utime, stime) = waited.total_cpu_time();
             usage.write_vm(rusage_from_cpu_time(utime, stime))?;
         }
@@ -323,7 +330,9 @@ pub(crate) fn sys_waitid(
     let options = WaitOptions::from_bits_truncate(options);
 
     let mut report: Option<posix_types::k_siginfo> = None;
-    wait_on_matching_children_with(proc, selector, options, |waited| {
+    // `waitid` reports stops through a distinct `CLD_STOPPED` siginfo that is
+    // not produced yet, so this scan reports exits only.
+    wait_on_matching_children_with(proc, selector, options, false, |waited| {
         // Linux reports the child-exit payload via a SIGCHLD-style `siginfo_t`.
         let cred = waited
             .process()
@@ -389,7 +398,14 @@ pub(crate) fn sys_wait4(
         WaitPid::Pgid(-pid as _)
     };
 
-    wait_on_matching_children(proc, selector, exit_code, options, usage)
+    wait_on_matching_children(
+        proc,
+        selector,
+        exit_code,
+        options,
+        usage,
+        options.contains(WaitOptions::WUNTRACED),
+    )
 }
 
 unittest::path_mod_test!(tests_wait, "../../ut-tests/task/wait/tests_wait.rs");

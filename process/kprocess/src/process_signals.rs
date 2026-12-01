@@ -204,11 +204,20 @@ pub(crate) fn send_notification_to_process_ref(
     let signal_manager = proc.signal_manager()?;
 
     if let Some(sig) = sig {
-        debug!("Send signal {:?} to process {}", sig.signo(), proc.pid());
+        let signo = sig.signo();
+        debug!("Send signal {signo:?} to process {}", proc.pid());
+        let resume = signo == Signo::SIGCONT;
         if let Some(tid) = signal_manager.send_signal(sig)?
             && let Ok(task) = lookup::task(tid)
         {
             ktask::signal_task(&task);
+        }
+        // A continue resumes a stopped group regardless of whether it was
+        // queued or disposition-handled: its defining effect is releasing
+        // threads parked in the stop state, which queued delivery alone does
+        // not reach.
+        if resume {
+            proc.resume_group_stop();
         }
     }
 

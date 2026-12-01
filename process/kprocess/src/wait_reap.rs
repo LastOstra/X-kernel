@@ -5,7 +5,7 @@
 use alloc::sync::Arc;
 
 pub use crate::process::{
-    WaitChildKind, WaitChildScan, WaitChildSelector, WaitReapMode, WaitedChild,
+    WaitChildKind, WaitChildScan, WaitChildSelector, WaitReapMode, WaitedChild, WaitedKind,
 };
 use crate::{Process, lookup};
 
@@ -91,8 +91,9 @@ pub fn scan_waitable_child(
     selector: WaitChildSelector,
     kind: WaitChildKind,
     mode: WaitReapMode,
+    report_stopped: bool,
 ) -> WaitChildScan {
-    let scan = parent.scan_waitable_child(selector, kind, mode);
+    let scan = parent.scan_waitable_child(selector, kind, mode, report_stopped);
     if let WaitChildScan::Ready(waited) = &scan
         && waited.was_consumed()
     {

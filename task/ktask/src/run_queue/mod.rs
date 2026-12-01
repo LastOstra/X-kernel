@@ -260,7 +260,7 @@ impl<G: BaseGuard> WakeRunQueueRef<G> {
     #[inline]
     pub(crate) fn unblock_task(self, task: KtaskRef, resched: bool) {
         let state = task.state();
-        if state.is_blocked() && state != TaskState::Frozen {
+        if state.is_blocked() && !state.is_special_park() {
             self.unblock_task_in_state(task, state, resched);
         }
     }

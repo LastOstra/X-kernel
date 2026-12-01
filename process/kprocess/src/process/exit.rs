@@ -225,10 +225,41 @@ pub enum WaitChildScan {
 pub struct WaitedChild {
     process: Arc<Process>,
     pid: Pid,
-    exit_code: i32,
+    status: i32,
     total_utime: TimeSpan,
     total_stime: TimeSpan,
     consumed: bool,
+    kind: WaitedKind,
+}
+
+/// Whether a wait result reports a termination or a job-control stop.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum WaitedKind {
+    /// The child exited and was reaped (or peeked under `WNOWAIT`).
+    Exited,
+    /// The child entered a group stop; it is reported but not consumed.
+    Stopped,
+}
+
+/// Low byte of a wait status encoding a stop; the stopping signal is the high
+/// byte. `0x7f` is the value `WIFSTOPPED` tests against.
+const STOP_WAIT_STATUS_TAG: i32 = 0x7f;
+
+/// A waitable child located during a scan, before its stable snapshot is built.
+enum WaitFound {
+    /// A zombie child that the exit branch may reap.
+    Exit { pid: Pid, child: Arc<Process> },
+    /// A live child reporting an unreported group stop.
+    Stopped {
+        pid: Pid,
+        child: Arc<Process>,
+        signo: i32,
+    },
+}
+
+/// Encodes a stopping signal number into a wait status word.
+pub(crate) fn stop_wait_status(signo: i32) -> i32 {
+    (signo << 8) | STOP_WAIT_STATUS_TAG
 }
 
 impl WaitedChild {
@@ -242,9 +273,14 @@ impl WaitedChild {
         self.pid
     }
 
-    /// Returns the process exit code.
+    /// Returns the wait status word to report to the caller.
     pub fn exit_code(&self) -> i32 {
-        self.exit_code
+        self.status
+    }
+
+    /// Returns the report class of this wait result.
+    pub fn kind(&self) -> WaitedKind {
+        self.kind
     }
 
     /// Returns the total user/kernel CPU time to charge to the parent.
@@ -631,12 +667,13 @@ impl Process {
         selector: WaitChildSelector,
         kind: WaitChildKind,
         mode: WaitReapMode,
+        report_stopped: bool,
     ) -> WaitChildScan {
         let domain = process_domain::write_lock();
-        let (matched, ready_child) = {
+        let (matched, found) = {
             let children = self.children.lock();
             let mut matched = false;
-            let mut ready_child = None;
+            let mut found = None;
 
             for slot in children.iter() {
                 let Some(child) = slot.snapshot() else {
@@ -646,15 +683,38 @@ impl Process {
                     continue;
                 }
                 matched = true;
+                // A ptrace-stop is visible to the tracer without `WUNTRACED` and
+                // is reported ahead of exit; claiming it consumes no reap.
+                if let Some(signo) = child.take_ptrace_report() {
+                    found = Some(WaitFound::Stopped {
+                        pid: slot.pid,
+                        child: child.clone(),
+                        signo,
+                    });
+                    break;
+                }
                 if child.exit_state_locked(&domain) == ProcessExitState::Zombie {
-                    ready_child = Some((slot.pid, child.clone()));
+                    found = Some(WaitFound::Exit {
+                        pid: slot.pid,
+                        child: child.clone(),
+                    });
+                    break;
+                }
+                // A live child in an unreported group stop is reported ahead of
+                // the (still-running) exit check; the stop consumes no reap.
+                if report_stopped && let Some(signo) = child.take_stop_report() {
+                    found = Some(WaitFound::Stopped {
+                        pid: slot.pid,
+                        child: child.clone(),
+                        signo,
+                    });
                     break;
                 }
             }
-            (matched, ready_child)
+            (matched, found)
         };
 
-        let Some((pid, child)) = ready_child else {
+        let Some(found) = found else {
             return if matched {
                 WaitChildScan::NoWaitableChild
             } else {
@@ -662,30 +722,49 @@ impl Process {
             };
         };
 
-        let exit_code = child.exit_code();
-        // Report the reaped child's adjusted thread-group user/system plus its
-        // own accumulated descendant totals. The group split is already
-        // adjusted; the descendant totals were accumulated adjusted at each reap.
-        let (own_utime, own_stime) = child.process_cpu_times();
-        let (child_utime, child_stime) = child.child_time();
-        let waited = WaitedChild {
-            process: child.clone(),
-            pid,
-            exit_code,
-            total_utime: own_utime.saturating_add(child_utime),
-            total_stime: own_stime.saturating_add(child_stime),
-            consumed: mode == WaitReapMode::Consume,
-        };
+        match found {
+            WaitFound::Stopped { pid, child, signo } => {
+                let (own_utime, own_stime) = child.process_cpu_times();
+                let (child_utime, child_stime) = child.child_time();
+                WaitChildScan::Ready(WaitedChild {
+                    process: child,
+                    pid,
+                    status: stop_wait_status(signo),
+                    total_utime: own_utime.saturating_add(child_utime),
+                    total_stime: own_stime.saturating_add(child_stime),
+                    consumed: false,
+                    kind: WaitedKind::Stopped,
+                })
+            }
+            WaitFound::Exit { pid, child } => {
+                let exit_code = child.exit_code();
+                // Report the reaped child's adjusted thread-group user/system
+                // plus its own accumulated descendant totals. The group split is
+                // already adjusted; the descendant totals were accumulated
+                // adjusted at each reap.
+                let (own_utime, own_stime) = child.process_cpu_times();
+                let (child_utime, child_stime) = child.child_time();
+                let waited = WaitedChild {
+                    process: child.clone(),
+                    pid,
+                    status: exit_code,
+                    total_utime: own_utime.saturating_add(child_utime),
+                    total_stime: own_stime.saturating_add(child_stime),
+                    consumed: mode == WaitReapMode::Consume,
+                    kind: WaitedKind::Exited,
+                };
 
-        if mode == WaitReapMode::Consume {
-            Self::remove_child_from_parent_locked(&domain, self, &child);
-            child
-                .exit_state
-                .store(ProcessExitState::Dead, Ordering::Release);
-            child.clear_published_identity_locked(&domain);
+                if mode == WaitReapMode::Consume {
+                    Self::remove_child_from_parent_locked(&domain, self, &child);
+                    child
+                        .exit_state
+                        .store(ProcessExitState::Dead, Ordering::Release);
+                    child.clear_published_identity_locked(&domain);
+                }
+
+                WaitChildScan::Ready(waited)
+            }
         }
-
-        WaitChildScan::Ready(waited)
     }
 
     fn wait_selector_matches_child(

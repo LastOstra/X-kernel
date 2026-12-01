@@ -225,6 +225,8 @@ impl TaskStat {
             | TaskState::BlockedInterruptible
             | TaskState::BlockedKillable
             | TaskState::Frozen => 'S',
+            TaskState::Stopped => 'T',
+            TaskState::Traced => 't',
             TaskState::Exited => 'Z',
         };
         let ppid = proc.parent().map_or(0, |p| p.pid());

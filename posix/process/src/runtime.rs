@@ -92,6 +92,13 @@ pub(crate) fn run_user_thread_loop(
 
     info!("Enter user space: ip={:#x}, sp={:#x}", uctx.ip(), uctx.sp());
 
+    // Publish the live register frame so a tracer can read this thread's user
+    // registers while it is parked in a stop. The frame lives at this stack slot
+    // for the whole loop and is stable whenever the thread is stopped, which is
+    // the only time a tracer reads it.
+    thr.ptrace()
+        .publish_regs(&mut uctx as *mut UserContext as usize);
+
     while !thr.is_exiting() {
         // Syscall and signal handling have released their scoped kernel guards.
         // Never block inside the IRQ-off architecture transfer callbacks.
@@ -221,6 +228,8 @@ pub(crate) fn run_user_thread_loop(
             ktask::check_preempt_pending();
         });
     }
+
+    thr.ptrace().clear_regs();
 }
 
 /// Returns whether the user-return tail has work beyond a plain re-entry.
@@ -751,11 +760,11 @@ pub fn raise_current_thread_fault(sig: SignalInfo) -> KResult<()> {
 ///
 /// `thr` and `uctx` must belong to the current user thread. `restore_blocked`
 /// supplies the optional mask restoration passed to its signal manager.
-/// Terminate/CoreDump/Stop actions perform group teardown; handlers and continue
-/// actions retain the signal manager's context changes. Only Handler resolves
-/// syscall restart state; Continue must not suppress the no-handler path.
-/// Stop currently exits with code 1, and CoreDump exits without generating a
-/// core file.
+/// Terminate/CoreDump actions perform group teardown; Stop parks the thread in
+/// the group-stop state; handlers and continue actions retain the signal
+/// manager's context changes. Only Handler resolves syscall restart state;
+/// Continue must not suppress the no-handler path.
+/// CoreDump exits without generating a core file.
 /// This may block and must not run in interrupt context.
 /// Exited threads do not dequeue signals or construct further user frames.
 ///
@@ -781,7 +790,7 @@ pub fn check_signals(
     match os_action {
         SignalOsAction::Terminate => do_exit_from_signal(signo as i32),
         SignalOsAction::CoreDump => do_exit_from_signal(128 + signo as i32),
-        SignalOsAction::Stop => do_exit_from_signal(1),
+        SignalOsAction::Stop => thr.process().do_signal_stop(signo as i32),
         SignalOsAction::Continue | SignalOsAction::Handler => {}
     }
     Some(os_action)

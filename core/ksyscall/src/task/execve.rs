@@ -532,6 +532,16 @@ fn exec_request(
     uctx.set_ip(entry_point.as_usize());
     uctx.set_sp(user_stack_base.as_usize());
     uctx.set_tls(0);
+
+    // A traced thread stops once more once the new image is in place, so its
+    // tracer observes the exec boundary against the replaced register frame
+    // before the new program runs. The stop reports a plain SIGTRAP.
+    if thread.ptrace().is_ptraced() {
+        let _ = thread.ptrace_stop(
+            ksignal::Signo::SIGTRAP as i32,
+            ksignal::SignalInfo::new_kernel(ksignal::Signo::SIGTRAP),
+        );
+    }
     Ok(0)
 }
 
