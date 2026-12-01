@@ -6,15 +6,14 @@ Tool-neutral shared skills live under `docs/ai/skills/`.
 Any AI agent used in this repository should prefer those shared skills
 over tool-specific copies when both exist.
 
-Do not edit `AGENTS.md` or a shared skill as a side effect of unrelated work;
-propose the change in the PR description instead. Ownership and change rules
-are in the skill index.
-
 The skill index is `docs/ai/skills/README.md`; read it and load the skill
 that matches the task.
 
 When these docs, a skill, or a `design.md` disagree with the code, trust the
-code and point out the stale doc in the PR description.
+code and point out the stale doc in the PR description. Do not edit
+`AGENTS.md` or a shared skill as a side effect of unrelated work; propose the
+change in the PR description instead. Ownership and change rules are in the
+skill index.
 
 ## Pull Request Review
 
