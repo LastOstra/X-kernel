@@ -236,7 +236,7 @@ impl kvfs::QuotaOperations for crate::vfs::Ext4SuperOperations {
         sb.private::<crate::vfs::Ext4Mount>()?
             .write(sb)
             .quota_record_operation(sb, id, |quota, io| {
-                quota.set(io, id, value, fields, ktime::realtime().unix_seconds())?;
+                quota.set(io, id, value, fields, ktime::realtime_coarse_seconds())?;
                 quota.sync_dquot(io, id)
             })
     }

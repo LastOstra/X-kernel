@@ -328,7 +328,7 @@ impl Ext4SbInfo<'_> {
                 (&from, &to),
                 allocated,
                 reserved,
-                ktime::realtime().unix_seconds(),
+                ktime::realtime_coarse_seconds(),
                 can_bypass_limits,
             )
             .map_err(quota_error)?;
@@ -580,7 +580,7 @@ impl Ext4SbInfo<'_> {
             crate::vfs::can_bypass_quota_limits(),
         );
         self.with_inode_quota(records, |quota, records| {
-            quota.reserve_space_refs(records, bytes, ktime::realtime().unix_seconds(), flags)
+            quota.reserve_space_refs(records, bytes, ktime::realtime_coarse_seconds(), flags)
         })
     }
 
@@ -620,7 +620,7 @@ impl Ext4SbInfo<'_> {
         );
         inode.update_allocated_blocks(sectors, |records| {
             self.with_inode_quota(records, |quota, records| {
-                quota.alloc_space_refs(records, bytes, ktime::realtime().unix_seconds(), flags)
+                quota.alloc_space_refs(records, bytes, ktime::realtime_coarse_seconds(), flags)
             })
         })
     }
@@ -702,7 +702,7 @@ impl Ext4SbInfo<'_> {
                     handle: Some(handle),
                 },
                 ids,
-                ktime::realtime().unix_seconds(),
+                ktime::realtime_coarse_seconds(),
                 can_bypass_limits,
             )
         })
@@ -1162,7 +1162,7 @@ impl Ext4SbInfo<'_> {
         let result = self.update_inode_flags_timestamps_metadata(
             inode,
             flags,
-            crate::Ext4Timestamp::new(ktime::realtime().unix_seconds(), 0),
+            crate::Ext4Timestamp::new(ktime::realtime_coarse_seconds(), 0),
             &mut handle,
         );
         self.complete_metadata_mutation(handle, result)

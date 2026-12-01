@@ -38,9 +38,8 @@ pub(crate) fn sys_clock_gettime(
         .time_ns()
         .clone();
     let value = match clock {
-        ClockId::Realtime | ClockId::RealtimeCoarse => {
-            timespec::from_system_time(ktime::realtime())
-        }
+        ClockId::Realtime => timespec::from_system_time(ktime::realtime()),
+        ClockId::RealtimeCoarse => timespec::from_system_time(ktime::realtime_coarse()),
         ClockId::Boottime => offset_clock(
             ktime::boottime().span_since_origin(),
             time_ns.boottime_offset(),
@@ -69,7 +68,7 @@ pub(crate) fn sys_gettimeofday(ts: UserPtr<timeval>) -> KResult<isize> {
 /// Returns the current wall-clock time in seconds since the Unix epoch.
 #[cfg(target_arch = "x86_64")]
 pub(crate) fn sys_time(tloc: UserPtr<linux_raw_sys::general::__kernel_time_t>) -> KResult<isize> {
-    let seconds = ktime::realtime().unix_seconds() as linux_raw_sys::general::__kernel_time_t;
+    let seconds = ktime::realtime_coarse_seconds() as linux_raw_sys::general::__kernel_time_t;
     if let Some(tloc) = tloc.check_non_null() {
         tloc.write_vm(seconds)?;
     }

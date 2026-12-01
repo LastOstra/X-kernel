@@ -217,7 +217,7 @@ pub(crate) fn add_root_entries(root: &mut DirMapping, fs: Arc<SimpleFs>) {
             let idle = uptime_ticks
                 .saturating_mul(nr_cpus() as u64)
                 .saturating_sub(user.saturating_add(system));
-            let btime = ktime::realtime().unix_seconds() - (uptime_ns / 1_000_000_000) as i64;
+            let btime = ktime::realtime_coarse_seconds() - (uptime_ns / 1_000_000_000) as i64;
             Ok(format!(
                 "cpu  {user} 0 {system} {idle} 0 0 0 0 0 0\nintr 0\nctxt 0\nbtime \
                  {btime}\nprocesses 0\nprocs_running {running}\nprocs_blocked 0\nsoftirq 0 0 0 0 \

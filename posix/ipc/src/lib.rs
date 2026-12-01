@@ -51,7 +51,7 @@ fn next_ipc_id() -> i32 {
 
 #[inline]
 fn current_unix_seconds() -> __kernel_time_t {
-    ktime::realtime().unix_seconds() as __kernel_time_t
+    ktime::realtime_coarse_seconds() as __kernel_time_t
 }
 
 // IPC command constants

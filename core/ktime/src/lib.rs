@@ -475,6 +475,38 @@ pub fn realtime_coarse() -> SystemTime {
     correlation.realtime_at(floored)
 }
 
+/// Returns the current wall-clock seconds at full precision.
+///
+/// Takes the whole-second part of [`realtime`]. Within the tick window after a
+/// second boundary it can read one second ahead of the coarse base, so
+/// whole-second values that must compare consistently with filesystem
+/// timestamps use [`realtime_coarse_seconds`] instead.
+///
+/// Returns: whole seconds since the Unix epoch.
+///
+/// Errors: none.
+///
+/// Locking: takes the timekeeper read lock; see [`realtime`].
+pub fn realtime_seconds() -> i64 {
+    realtime().unix_seconds()
+}
+
+/// Returns the current wall-clock seconds at tick granularity.
+///
+/// Takes the whole-second part of [`realtime_coarse`], so it advances on the
+/// same tick boundaries as filesystem timestamps and shares their coarse
+/// wall-clock base. A filesystem timestamp sampled no earlier than this read
+/// therefore never falls behind the returned seconds value.
+///
+/// Returns: whole seconds since the Unix epoch.
+///
+/// Errors: none.
+///
+/// Locking: lock-free and valid in interrupt context; see [`realtime_coarse`].
+pub fn realtime_coarse_seconds() -> i64 {
+    realtime_coarse().unix_seconds()
+}
+
 /// Returns the current boot-time instant, including injected sleep intervals.
 ///
 /// Uses a single monotonic sample under the timekeeper read lock. This does not
