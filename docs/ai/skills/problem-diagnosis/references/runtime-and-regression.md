@@ -59,8 +59,8 @@ For an initial pass, focus on rough localization:
 
 When locking is suspected and `KFEAT_LOCK_STAT` is available, continue with
 `docs/ai/skills/performance-analysis/SKILL.md` and its
-`references/lock-stat.md` sub-item for `/proc/lock_stat` workloads,
-snapshot comparison, and contention reporting.
+`docs/ai/skills/performance-analysis/references/lock-stat.md` sub-item for
+`/proc/lock_stat` workloads, snapshot comparison, and contention reporting.
 
 ## Stop Condition
 
