@@ -5433,3 +5433,128 @@ fn test_timer_dispatch_uses_captured_target_not_numeric_envelope() {
         process_publication().cleanup();
     }
 }
+
+#[def_test(serial)]
+fn ptrace_link_makes_tracer_the_wait_parent() {
+    let _init = ensure_init();
+    let (tracer, _tn, _pid, _thread) = build_test_thread();
+    let (tracee, _tn2, _pid2, _thread2) = build_test_thread();
+    let real_parent = tracee.parent().expect("test tracee has a parent");
+    assert!(!Arc::ptr_eq(&real_parent, &tracer));
+
+    {
+        let domain = crate::process_domain::write_lock();
+        tracee.ptrace_link_locked(&domain, &tracer);
+    }
+
+    assert!(tracee.ptrace_reparented());
+    assert_eq!(tracee.wait_parent().map(|p| p.pid()), Some(tracer.pid()));
+    // The natural parent (and therefore ppid) is untouched by tracing.
+    assert_eq!(tracee.parent().map(|p| p.pid()), Some(real_parent.pid()));
+    assert!(
+        tracer
+            .ptraced()
+            .iter()
+            .any(|p| Arc::ptr_eq(p, &tracee))
+    );
+}
+
+#[def_test(serial)]
+fn ptrace_unlink_restores_natural_wait_parent() {
+    let _init = ensure_init();
+    let (tracer, _tn, _pid, _thread) = build_test_thread();
+    let (tracee, _tn2, _pid2, _thread2) = build_test_thread();
+    let real_parent = tracee.parent().expect("test tracee has a parent");
+
+    {
+        let domain = crate::process_domain::write_lock();
+        tracee.ptrace_link_locked(&domain, &tracer);
+    }
+    assert!(tracee.ptrace_reparented());
+
+    {
+        let domain = crate::process_domain::write_lock();
+        let previous = tracee.ptrace_unlink_locked(&domain);
+        assert!(previous.is_some_and(|p| Arc::ptr_eq(&p, &tracer)));
+    }
+
+    assert!(!tracee.ptrace_reparented());
+    assert_eq!(tracee.wait_parent().map(|p| p.pid()), Some(real_parent.pid()));
+    assert!(
+        !tracer
+            .ptraced()
+            .iter()
+            .any(|p| Arc::ptr_eq(p, &tracee))
+    );
+    // Unlink leaves the natural parent's children list intact.
+    assert!(
+        real_parent
+            .children()
+            .iter()
+            .any(|p| Arc::ptr_eq(p, &tracee))
+    );
+}
+
+#[def_test(serial)]
+fn ptrace_link_is_idempotent_per_tracer() {
+    let _init = ensure_init();
+    let (tracer, _tn, _pid, _thread) = build_test_thread();
+    let (tracee, _tn2, _pid2, _thread2) = build_test_thread();
+
+    {
+        let domain = crate::process_domain::write_lock();
+        tracee.ptrace_link_locked(&domain, &tracer);
+        tracee.ptrace_link_locked(&domain, &tracer);
+    }
+
+    // A second link for the same tracer must not duplicate the ptraced entry.
+    assert_eq!(
+        tracer
+            .ptraced()
+            .iter()
+            .filter(|p| Arc::ptr_eq(p, &tracee))
+            .count(),
+        1
+    );
+}
+
+#[def_test(serial)]
+fn exit_ptrace_detaches_every_tracee() {
+    let _init = ensure_init();
+    let (tracer, _tn, _pid, _thread) = build_test_thread();
+    let (tracee_a, _tna, _pida, _threada) = build_test_thread();
+    let (tracee_b, _tnb, _pidb, _threadb) = build_test_thread();
+
+    {
+        let domain = crate::process_domain::write_lock();
+        tracee_a.ptrace_link_locked(&domain, &tracer);
+        tracee_b.ptrace_link_locked(&domain, &tracer);
+    }
+    assert_eq!(tracer.ptraced().len(), 2);
+
+    let detached = {
+        let domain = crate::process_domain::write_lock();
+        tracer.exit_ptrace_locked(&domain)
+    };
+    assert_eq!(detached.len(), 2);
+    assert!(tracer.ptraced().is_empty());
+    // A detached tracee reverts to waiting on its natural parent.
+    for tracee in [&tracee_a, &tracee_b] {
+        assert!(!tracee.ptrace_reparented());
+        assert_eq!(
+            tracee.wait_parent().map(|p| p.pid()),
+            tracee.parent().map(|p| p.pid())
+        );
+    }
+}
+
+#[def_test(serial)]
+fn untraced_process_waits_on_its_natural_parent() {
+    let _init = ensure_init();
+    let (child, _tn, _pid, _thread) = build_test_thread();
+    let parent = child.parent().expect("test child has a parent");
+
+    assert!(!child.ptrace_reparented());
+    assert!(child.ptracer().is_none());
+    assert_eq!(child.wait_parent().map(|p| p.pid()), Some(parent.pid()));
+}

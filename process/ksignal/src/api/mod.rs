@@ -5,6 +5,7 @@
 //! Signal APIs for processes and threads.
 mod dequeue_observer;
 mod process;
+mod ptrace_hook;
 mod thread;
 
 pub(crate) use dequeue_observer::notify_signal_dequeued;
@@ -12,4 +13,8 @@ pub use dequeue_observer::{
     SignalDequeueAction, register_signal_observer, unregister_signal_observer,
 };
 pub use process::*;
+pub(crate) use ptrace_hook::ptrace_signal;
+pub use ptrace_hook::{
+    PtraceSignalAction, register_ptrace_signal_hook, unregister_ptrace_signal_hook,
+};
 pub use thread::*;

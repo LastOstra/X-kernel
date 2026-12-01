@@ -39,6 +39,15 @@ pub(super) struct ParentRelation {
     wait_contract: SpinNoIrq<WaitParentContract>,
     current_child_slot: SpinNoIrq<Option<Arc<ChildRelationSlot>>>,
     init_reparent_slot: Option<Arc<ChildRelationSlot>>,
+    /// The process ptracing this one, if any. Distinct from the natural parent
+    /// (`wait_contract`): a tracee keeps its natural parent and children slot
+    /// while a tracer observes it through its own `ptraced` list. While set, it
+    /// is the notification and wait target (`wait_parent`). Mutate only under
+    /// `process_domain` write lock.
+    ptracer: SpinNoIrq<Option<Weak<Process>>>,
+    /// This process's link into its tracer's `ptraced` list, present while
+    /// ptraced. Mutate only under `process_domain` write lock.
+    ptrace_entry: SpinNoIrq<Option<Arc<ChildRelationSlot>>>,
 }
 
 impl ParentRelation {
@@ -66,6 +75,8 @@ impl ParentRelation {
             wait_contract: SpinNoIrq::new(WaitParentContract::new(parent, exit_signal)),
             current_child_slot: SpinNoIrq::new(current_child_slot),
             init_reparent_slot,
+            ptracer: SpinNoIrq::new(None),
+            ptrace_entry: SpinNoIrq::new(None),
         }
     }
 
@@ -91,6 +102,34 @@ impl ParentRelation {
 
     pub(super) fn current_slot(&self) -> Option<Arc<ChildRelationSlot>> {
         self.current_child_slot.lock().clone()
+    }
+
+    pub(super) fn ptracer(&self) -> Option<Arc<Process>> {
+        self.ptracer.lock().as_ref().and_then(Weak::upgrade)
+    }
+
+    /// Links this process to `tracer` as its wait parent, without touching the
+    /// natural parent or the children slot.
+    ///
+    /// The caller must hold the process-domain write lock.
+    pub(super) fn set_ptracer_locked(&self, tracer: &Arc<Process>) {
+        *self.ptracer.lock() = Some(Arc::downgrade(tracer));
+    }
+
+    pub(super) fn clear_ptracer_locked(&self) {
+        *self.ptracer.lock() = None;
+    }
+
+    pub(super) fn ptrace_entry(&self) -> Option<Arc<ChildRelationSlot>> {
+        self.ptrace_entry.lock().clone()
+    }
+
+    pub(super) fn set_ptrace_entry_locked(&self, slot: Arc<ChildRelationSlot>) {
+        *self.ptrace_entry.lock() = Some(slot);
+    }
+
+    pub(super) fn take_ptrace_entry_locked(&self) -> Option<Arc<ChildRelationSlot>> {
+        self.ptrace_entry.lock().take()
     }
 
     pub(super) fn slot_for_parent(&self, parent: &Arc<Process>) -> Option<Arc<ChildRelationSlot>> {
@@ -210,6 +249,44 @@ impl Process {
     pub fn parent(&self) -> Option<Arc<Process>> {
         let _domain = process_domain::read_lock();
         self.parent_relation.parent()
+    }
+
+    /// The [`Process`] ptracing this one, if any.
+    pub fn ptracer(&self) -> Option<Arc<Process>> {
+        let _domain = process_domain::read_lock();
+        self.parent_relation.ptracer()
+    }
+
+    /// The process this one reports stops, exits, and is waited on by.
+    ///
+    /// This is the ptracer while ptraced, otherwise the natural parent. An
+    /// untraced process always reports `parent()`.
+    pub fn wait_parent(&self) -> Option<Arc<Process>> {
+        let _domain = process_domain::read_lock();
+        self.wait_parent_locked()
+    }
+
+    pub(super) fn wait_parent_locked(&self) -> Option<Arc<Process>> {
+        self.parent_relation
+            .ptracer()
+            .or_else(|| self.parent_relation.parent())
+    }
+
+    /// Whether this process's wait parent diverges from its natural parent
+    /// because a tracer has taken over the wait relationship.
+    pub fn ptrace_reparented(&self) -> bool {
+        let _domain = process_domain::read_lock();
+        self.ptrace_reparented_locked()
+    }
+
+    pub(super) fn ptrace_reparented_locked(&self) -> bool {
+        match self.parent_relation.ptracer() {
+            Some(ptracer) => match self.parent_relation.parent() {
+                Some(parent) => !Arc::ptr_eq(&ptracer, &parent),
+                None => true,
+            },
+            None => false,
+        }
     }
 
     /// The child [`Process`]es.
@@ -391,6 +468,94 @@ impl Process {
         unsafe { children.cursor_mut_from_ptr(Arc::as_ptr(slot)) }
             .remove()
             .is_some()
+    }
+
+    /// Publishes this process in `tracer`'s ptraced list and records `tracer`
+    /// as its ptrace wait parent. Does not touch the natural parent, the
+    /// children slot, or the ppid cache. Idempotent: a second call for the
+    /// same tracer is a no-op.
+    ///
+    /// The caller must hold the process-domain write lock.
+    pub(crate) fn ptrace_link_locked(
+        self: &Arc<Self>,
+        _domain: &process_domain::ProcessDomainWriteGuard<'_>,
+        tracer: &Arc<Process>,
+    ) {
+        if self.parent_relation.ptrace_entry().is_some() {
+            return;
+        }
+        let entry = Arc::new(ChildRelationSlot::new(self.pid()));
+        entry.publish(self);
+        tracer.ptraced.lock().push_back(entry.clone());
+        self.parent_relation.set_ptrace_entry_locked(entry);
+        self.parent_relation.set_ptracer_locked(tracer);
+    }
+
+    /// Removes this process from its tracer's ptraced list and clears the
+    /// ptracer relationship. Returns the previous tracer, if any. Safe to
+    /// call on an unlinked process.
+    ///
+    /// The caller must hold the process-domain write lock.
+    pub(crate) fn ptrace_unlink_locked(
+        self: &Arc<Self>,
+        _domain: &process_domain::ProcessDomainWriteGuard<'_>,
+    ) -> Option<Arc<Process>> {
+        let tracer = self.parent_relation.ptracer();
+        self.parent_relation.clear_ptracer_locked();
+        let Some(entry) = self.parent_relation.take_ptrace_entry_locked() else {
+            return tracer;
+        };
+        if let Some(tracer) = tracer.as_ref() {
+            let mut list = tracer.ptraced.lock();
+            if list
+                .iter()
+                .any(|listed| core::ptr::eq(listed, entry.as_ref()))
+            {
+                // SAFETY: `process_domain` serializes ptraced-list mutations.
+                // The scan above confirms the exact slot is linked in this
+                // tracer's list; no concurrent mutation can unlink it before
+                // this removal.
+                unsafe { list.cursor_mut_from_ptr(Arc::as_ptr(&entry)) }.remove();
+            }
+        }
+        entry.clear();
+        tracer
+    }
+
+    /// Detaches every tracee still linked in this process's ptraced list so a
+    /// tracer exit does not orphan them. Returns the detached tracees; callers
+    /// send `SIGKILL` / wake / cascade notifications outside the domain lock.
+    ///
+    /// The caller must hold the process-domain write lock.
+    pub(crate) fn exit_ptrace_locked(
+        &self,
+        _domain: &process_domain::ProcessDomainWriteGuard<'_>,
+    ) -> alloc::vec::Vec<Arc<Process>> {
+        let mut detached = alloc::vec::Vec::new();
+        loop {
+            let entry = { self.ptraced.lock().pop_front() };
+            let Some(entry) = entry else { break };
+            let tracee = entry.snapshot();
+            if let Some(tracee) = tracee.as_ref() {
+                tracee.parent_relation.clear_ptracer_locked();
+                tracee.parent_relation.take_ptrace_entry_locked();
+            }
+            entry.clear();
+            if let Some(tracee) = tracee {
+                detached.push(tracee);
+            }
+        }
+        detached
+    }
+
+    /// The tracees currently linked under this process as their tracer.
+    pub fn ptraced(&self) -> alloc::vec::Vec<Arc<Process>> {
+        let _domain = process_domain::read_lock();
+        self.ptraced
+            .lock()
+            .iter()
+            .filter_map(|slot| slot.snapshot())
+            .collect()
     }
 
     pub(crate) fn discard_unpublished_locked(

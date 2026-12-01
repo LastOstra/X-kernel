@@ -8,9 +8,96 @@ use alloc::sync::Arc;
 
 use kcred::{CAP_SYS_PTRACE, Cred, PtraceAccessMode};
 use kerrno::{KError, KResult};
+use ksignal::{PtraceSignalAction, SignalInfo, Signo};
 use ktask::KtaskRef;
 
-use crate::{AsThread, Thread};
+use crate::{AsThread, Process, Thread, process_domain};
+
+/// Installs the signal-delivery ptrace hook. Idempotent; called when tracing is
+/// first established so a traced thread reports its pending signals before any
+/// disposition is applied.
+pub fn install_signal_hook() {
+    ksignal::register_ptrace_signal_hook(signal_deliver_stop);
+}
+
+/// Decides how the current traced thread treats a signal about to be delivered.
+///
+/// An untraced thread or a `SIGKILL` is passed through untouched. Otherwise the
+/// thread parks in a signal-delivery stop reporting `signo`; the signal number
+/// the tracer resumes with selects delivery (`signo`), suppression (`0`), or
+/// replacement (a different number).
+fn signal_deliver_stop(signo: Signo, info: &SignalInfo) -> PtraceSignalAction {
+    let thread = crate::current_user_thread();
+    if !thread.ptrace().is_ptraced() || signo == Signo::SIGKILL {
+        return PtraceSignalAction::Deliver;
+    }
+    let resumed = thread.ptrace_stop(signo as i32, info.clone());
+    if resumed == 0 || resumed == signo as i32 {
+        return if resumed == 0 {
+            PtraceSignalAction::Suppress
+        } else {
+            PtraceSignalAction::Deliver
+        };
+    }
+    Signo::from_raw(resumed)
+        .map(|signo| PtraceSignalAction::Inject { signo })
+        .unwrap_or(PtraceSignalAction::Suppress)
+}
+
+/// Establishes `tracer` as the ptrace wait parent of `target`, recording
+/// `target` in the tracer's tracee list. The natural parent, the children slot,
+/// and the `getppid` cache are left untouched, so `target` is still owned and
+/// reaped through its real parent; only stop and exit reporting move to `tracer`.
+pub fn link(tracer: &Arc<Process>, target: &Arc<Process>) {
+    let domain = process_domain::write_lock();
+    target.ptrace_link_locked(&domain, tracer);
+}
+
+/// Clears `target`'s ptrace relationship with its tracer and removes it from
+/// the tracer's tracee list. Returns the previous tracer, if any. The caller
+/// wakes a stopped tracee and cascades a zombie notification to the real parent
+/// outside this lock.
+pub fn unlink(target: &Arc<Process>) -> Option<Arc<Process>> {
+    let domain = process_domain::write_lock();
+    target.ptrace_unlink_locked(&domain)
+}
+
+/// Detaches every tracee still linked to `tracer`, so a tracer exit does not
+/// orphan them. Returns the detached tracees for the caller to signal and notify.
+pub fn exit_tracees(tracer: &Arc<Process>) -> alloc::vec::Vec<Arc<Process>> {
+    let domain = process_domain::write_lock();
+    tracer.exit_ptrace_locked(&domain)
+}
+
+/// Begins tracing `target` on behalf of `tracer`.
+///
+/// Marks every target thread traced and records `tracer` as the tracee's wait
+/// parent. `seize` selects whether an initial stop is requested: a plain attach
+/// queues a `SIGSTOP` so the tracee reports a first stop to the tracer, while a
+/// seize attaches without disturbing the tracee's running state (a later
+/// interrupt forces a stop).
+pub fn attach(tracer: &Arc<Process>, target: &Arc<Process>, seize: bool) {
+    install_signal_hook();
+    link(tracer, target);
+    for task in target.thread_tasks() {
+        task.as_thread().ptrace().set_ptraced(true);
+    }
+    if !seize {
+        let _ = crate::process_signals::send_to_process_ref(
+            target,
+            Some(SignalInfo::new_kernel(Signo::SIGSTOP)),
+        );
+    }
+}
+
+/// Forces a traced `target` to report a stop to its tracer without it being
+/// triggered by an external signal, used to interrupt a seized tracee.
+pub fn interrupt(target: &Arc<Process>) {
+    let _ = crate::process_signals::send_to_process_ref(
+        target,
+        Some(SignalInfo::new_kernel(Signo::SIGSTOP)),
+    );
+}
 
 /// Checks whether `caller` may inspect `target` using Linux
 /// `PTRACE_MODE_READ_REALCREDS` semantics.
@@ -154,6 +241,10 @@ pub fn detach(task: &KtaskRef, signal: i32) -> KResult<()> {
             .process()
             .resume_ptrace_stop(task, thread, false, signal);
     }
+    // Drop the process-level wait-parent relationship and the tracer's tracee
+    // link so the tracee returns to reporting stops and exits to its real
+    // parent. Resume above already released any parked tracer-stop.
+    unlink(thread.process());
     Ok(())
 }
 

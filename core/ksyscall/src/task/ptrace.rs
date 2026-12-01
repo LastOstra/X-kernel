@@ -28,6 +28,8 @@ const PTRACE_PEEKDATA: u32 = 2;
 const PTRACE_POKETEXT: u32 = 4;
 /// Write a word of the tracee's data space.
 const PTRACE_POKEDATA: u32 = 5;
+/// Attach to a running process and trace it as its own child.
+const PTRACE_ATTACH: u32 = 16;
 /// Release a stopped tracee without further syscall stops.
 const PTRACE_CONT: u32 = 7;
 /// Read the tracee's general-purpose register frame.
@@ -42,6 +44,10 @@ const PTRACE_SYSCALL: u32 = 24;
 const PTRACE_SETOPTIONS: u32 = 0x4200;
 /// Read the payload of the stop the tracee is parked in.
 const PTRACE_GETSIGINFO: u32 = 0x4202;
+/// Start tracing without sending a stop signal.
+const PTRACE_SEIZE: u32 = 0x4206;
+/// Force a seized tracee to report a stop.
+const PTRACE_INTERRUPT: u32 = 0x4207;
 
 /// Option: syscall stops report `SIGTRAP | 0x80` so a tracer can tell them apart
 /// from a genuine `SIGTRAP`.
@@ -61,6 +67,9 @@ const PTRACE_O_TRACESYSGOOD: u32 = 1;
 pub(crate) fn sys_ptrace(request: u32, pid: u32, addr: usize, data: usize) -> KResult<isize> {
     match request {
         PTRACE_TRACEME => traceme(),
+        PTRACE_ATTACH => attach_child(pid, false),
+        PTRACE_SEIZE => attach_child(pid, true),
+        PTRACE_INTERRUPT => interrupt_child(pid),
         PTRACE_SETOPTIONS => set_options(pid, data),
         PTRACE_GETSIGINFO => get_siginfo(pid, data),
         PTRACE_GETREGS => get_regs(pid, data),
@@ -80,7 +89,51 @@ fn traceme() -> KResult<isize> {
     if thread.ptrace().is_ptraced() {
         return Err(KError::OperationNotPermitted);
     }
+    kprocess::ptrace::install_signal_hook();
+    // A tracee reports stops and exits to its parent, which is also its tracer
+    // here, so link the process-level wait-parent relationship too.
+    if let Some(parent) = thread.process().parent() {
+        kprocess::ptrace::link(&parent, thread.process());
+    }
     thread.ptrace().set_ptraced(true);
+    Ok(0)
+}
+
+/// Starts tracing a running process.
+///
+/// `seize` distinguishes the two entry styles: a plain attach also requests an
+/// initial stop so the tracer sees the tracee parked, while a seize only takes
+/// over the relationship and leaves the tracee running until interrupted.
+fn attach_child(pid: u32, seize: bool) -> KResult<isize> {
+    let task = kprocess::scheduler::task_by_tid(pid)?;
+    let thread = task.as_thread();
+    let caller = kprocess::current_user_thread();
+    // A process cannot trace its own thread group, an exited one, or one
+    // already traced by someone else.
+    if Arc::ptr_eq(thread.process(), caller.process()) || thread.process().is_exited() {
+        return Err(KError::OperationNotPermitted);
+    }
+    if thread.ptrace().is_ptraced() {
+        return Err(KError::OperationNotPermitted);
+    }
+    kprocess::ptrace::check_attach_real_creds_access(&caller, thread)?;
+    kprocess::ptrace::attach(caller.process(), thread.process(), seize);
+    Ok(0)
+}
+
+/// Forces a seized tracee to report a stop to its tracer.
+fn interrupt_child(pid: u32) -> KResult<isize> {
+    let task = kprocess::scheduler::task_by_tid(pid)?;
+    let thread = task.as_thread();
+    let caller = kprocess::current_user_thread();
+    let wait_parent = thread
+        .process()
+        .wait_parent()
+        .ok_or(KError::NoSuchProcess)?;
+    if !Arc::ptr_eq(&wait_parent, caller.process()) || !thread.ptrace().is_ptraced() {
+        return Err(KError::NoSuchProcess);
+    }
+    kprocess::ptrace::interrupt(thread.process());
     Ok(0)
 }
 
@@ -99,8 +152,11 @@ fn traced_child(pid: u32, require_stop: bool) -> KResult<KtaskRef> {
         return Err(KError::NoSuchProcess);
     }
     let caller = kprocess::current_user_thread();
-    let parent = thread.process().parent().ok_or(KError::NoSuchProcess)?;
-    if !Arc::ptr_eq(&parent, caller.process()) {
+    let wait_parent = thread
+        .process()
+        .wait_parent()
+        .ok_or(KError::NoSuchProcess)?;
+    if !Arc::ptr_eq(&wait_parent, caller.process()) {
         return Err(KError::NoSuchProcess);
     }
     kprocess::ptrace::check_attach_real_creds_access(&caller, thread)?;

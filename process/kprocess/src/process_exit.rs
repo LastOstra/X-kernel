@@ -97,6 +97,15 @@ pub fn complete_process_exit(process: &Arc<Process>) -> bool {
         });
 
     notify_reparented_zombies(&transition.reparented_zombies);
+    // The tracer is gone: release each detached tracee's ptrace state (and any
+    // parked tracer-stop) and wake its real parent, which now owns the wait
+    // relationship again.
+    for tracee in &transition.detached_tracees {
+        tracee.abandon_ptrace();
+        if let Some(real_parent) = tracee.parent() {
+            notify_child_exit(&real_parent);
+        }
+    }
     if transition.autoreaped {
         wait_reap::reap_detached_process_identity(process);
     }

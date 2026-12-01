@@ -133,6 +133,10 @@ pub struct Process {
     /// Current children linked under this process. Mutate only under
     /// `process_domain` write lock.
     children: SpinNoIrq<LinkedList<ChildSlotAdapter>>,
+    /// Tracees this process is ptracing, linked by their `ptrace_entry` slot.
+    /// A tracer waits on this list alongside its natural children. Mutate only
+    /// under `process_domain` write lock.
+    ptraced: SpinNoIrq<LinkedList<ChildSlotAdapter>>,
     /// Wait parent contract and preallocated child-list relation slots. Mutate
     /// only under `process_domain` write lock.
     parent_relation: ParentRelation,
@@ -621,6 +625,7 @@ impl Process {
             lifecycle: ProcessLifecycleState::new(),
             child_subreaper: AtomicBool::new(false),
             children: SpinNoIrq::new(LinkedList::new(ChildSlotAdapter::NEW)),
+            ptraced: SpinNoIrq::new(LinkedList::new(ChildSlotAdapter::NEW)),
             parent_relation,
             visible_parent: AtomicU32::new(visible_parent),
             group_membership,

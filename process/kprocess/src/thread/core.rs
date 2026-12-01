@@ -519,7 +519,7 @@ impl Thread {
     ///
     /// The stop payload is recorded for the tracer to read back, the report code
     /// is published on the process so a waiting tracer observes the stop, and
-    /// the parent's wait event is nudged. The thread then parks in the traced
+    /// the wait parent's event is nudged. The thread then parks in the traced
     /// state, which only the tracer's resume releases. On resume the recorded
     /// payload is cleared and the signal the tracer chose to deliver is returned
     /// (zero when none).
@@ -528,8 +528,8 @@ impl Thread {
         self.ptrace.enter_stop();
         let proc = self.process();
         proc.set_ptrace_stop_code(code);
-        if let Some(parent) = proc.parent() {
-            parent.notify_child_exit();
+        if let Some(wait_parent) = proc.wait_parent() {
+            wait_parent.notify_child_exit();
         }
         ktask::park_special_until(ktask::TaskState::Traced, || !self.ptrace.in_stop());
         self.ptrace.clear_last_siginfo();

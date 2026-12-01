@@ -403,12 +403,24 @@ impl ThreadSignalManager {
             let restore_blocked = restore_blocked
                 .or_else(|| self.take_saved_sigmask())
                 .unwrap_or(dequeued.current_blocked);
-            let action = self.proc.signal_action(dequeued.sig.signo()).ok()?;
+            let mut sig = dequeued.sig;
+            let mut action = self.proc.signal_action(sig.signo()).ok()?;
 
-            if let Some(os_action) =
-                self.handle_signal(uctx, restore_blocked, &dequeued.sig, &action)
-            {
-                break Some((dequeued.sig, os_action));
+            // Report the pending signal to a tracer before its disposition is
+            // applied: the tracer may consume it or replace it with another.
+            // The hook runs outside the signal lock and parks the traced thread
+            // in a stop, so it must precede `handle_signal`.
+            match super::ptrace_signal(sig.signo(), &sig) {
+                super::PtraceSignalAction::Deliver => {}
+                super::PtraceSignalAction::Suppress => continue,
+                super::PtraceSignalAction::Inject { signo } => {
+                    sig.set_signo(signo);
+                    action = self.proc.signal_action(signo).ok()?;
+                }
+            }
+
+            if let Some(os_action) = self.handle_signal(uctx, restore_blocked, &sig, &action) {
+                break Some((sig, os_action));
             }
         }
     }

@@ -160,6 +160,10 @@ pub(crate) struct ProcessExitTransition<T> {
     /// `reparent_leader()`'s sense: each is reported to that new parent with
     /// `SIGCHLD` once the exit transaction has been published.
     pub(crate) reparented_zombies: Vec<ReparentedZombie>,
+    /// Tracees this process was ptracing, detached because the tracer is
+    /// exiting. Released outside the domain lock so none stays parked in a
+    /// tracer-stop with no tracer left to resume it.
+    pub(crate) detached_tracees: Vec<Arc<Process>>,
 }
 
 struct ExitParentSnapshot {
@@ -247,8 +251,14 @@ const STOP_WAIT_STATUS_TAG: i32 = 0x7f;
 
 /// A waitable child located during a scan, before its stable snapshot is built.
 enum WaitFound {
-    /// A zombie child that the exit branch may reap.
-    Exit { pid: Pid, child: Arc<Process> },
+    /// A zombie child that the exit branch may reap. `reap_parent` is the
+    /// process whose children list holds the zombie: the waiting process for a
+    /// natural child, or the real parent for a tracee reaped by its tracer.
+    Exit {
+        pid: Pid,
+        child: Arc<Process>,
+        reap_parent: Option<Arc<Process>>,
+    },
     /// A live child reporting an unreported group stop.
     Stopped {
         pid: Pid,
@@ -411,12 +421,13 @@ impl Process {
                             prepared_sigchld: None,
                             autoreaped: false,
                             reparented_zombies: Vec::new(),
+                            detached_tracees: Vec::new(),
                         },
                         false,
                         true,
                     )
                 } else {
-                    let (state_changed, reparented_zombies) =
+                    let (state_changed, reparented_zombies, detached_tracees) =
                         self.finish_exit_locked(&domain, autoreap, current.parent.as_ref());
                     let prepared_sigchld = if state_changed {
                         prepared_sigchld
@@ -431,6 +442,7 @@ impl Process {
                             prepared_sigchld,
                             autoreaped: autoreap && state_changed,
                             reparented_zombies,
+                            detached_tracees,
                         },
                         state_changed,
                         false,
@@ -453,7 +465,11 @@ impl Process {
     }
 
     fn exit_parent_snapshot_locked(&self) -> ExitParentSnapshot {
-        let (parent, exit_signal) = self.parent_relation.snapshot();
+        // The notification target is the wait parent: the tracer while a
+        // tracee is reparented to it, otherwise the real parent. `exit_signal`
+        // is a property of the real parent relation and is unchanged.
+        let parent = self.wait_parent_locked();
+        let exit_signal = self.parent_relation.exit_signal();
         ExitParentSnapshot {
             parent,
             exit_signal,
@@ -477,11 +493,17 @@ impl Process {
         domain: &process_domain::ProcessDomainWriteGuard<'_>,
         autoreap: bool,
         parent: Option<&Arc<Process>>,
-    ) -> (bool, Vec<ReparentedZombie>) {
+    ) -> (bool, Vec<ReparentedZombie>, Vec<Arc<Process>>) {
         let reaper = self.find_child_reaper_locked();
 
+        // A tracer's exit must detach every tracee still linked to it so none
+        // is orphaned to a dead wait parent. The tracees stay in their real
+        // parents' children lists; only the ptrace relationship is dropped.
+        // Collected here, released outside the domain lock by the caller.
+        let detached_tracees = self.exit_ptrace_locked(domain);
+
         if Arc::ptr_eq(self, &reaper) {
-            return (false, Vec::new());
+            return (false, Vec::new(), detached_tracees);
         }
 
         let exit_state = if autoreap {
@@ -499,12 +521,18 @@ impl Process {
             )
             .is_err()
         {
-            return (false, Vec::new());
+            return (false, Vec::new(), detached_tracees);
         }
 
         if autoreap {
-            if let Some(parent) = parent {
-                Self::remove_child_from_parent_locked(domain, parent, self);
+            // The children slot lives under the real parent even while a
+            // tracer is the notification target, so detach from there.
+            let real_parent = self.parent_relation.parent();
+            if real_parent.is_some() || parent.is_some() {
+                let reap_from = real_parent.as_ref().or(parent);
+                if let Some(reap_from) = reap_from {
+                    Self::remove_child_from_parent_locked(domain, reap_from, self);
+                }
             }
             self.clear_published_identity_locked(domain);
         }
@@ -530,7 +558,7 @@ impl Process {
             }
         }
 
-        (true, reparented_zombies)
+        (true, reparented_zombies, detached_tracees)
     }
 
     /// Selects the reaper that adopts this process's orphaned children.
@@ -662,6 +690,45 @@ impl Process {
         true
     }
 
+    /// Collects the processes a wait on this one may report, each paired with
+    /// the parent whose children list holds its slot (`None` for a natural
+    /// child, reaped from this process).
+    ///
+    /// Two views are merged: natural children (including a TRACEME child, whose
+    /// tracer is its real parent) and tracees attached from elsewhere. A
+    /// reparented tracee is visible to its tracer and hidden from its real
+    /// parent while traced, so each list is filtered on the reparenting relation
+    /// to avoid reporting a tracee twice.
+    fn wait_candidates(self: &Arc<Self>) -> Vec<(Arc<Process>, Option<Arc<Process>>)> {
+        let mut candidates = Vec::new();
+        {
+            let children = self.children.lock();
+            for slot in children.iter() {
+                let Some(child) = slot.snapshot() else {
+                    continue;
+                };
+                if child.ptrace_reparented_locked() {
+                    continue;
+                }
+                candidates.push((child, None));
+            }
+        }
+        {
+            let ptraced = self.ptraced.lock();
+            for slot in ptraced.iter() {
+                let Some(child) = slot.snapshot() else {
+                    continue;
+                };
+                if !child.ptrace_reparented_locked() {
+                    continue;
+                }
+                let reap_parent = child.parent_relation.parent();
+                candidates.push((child, reap_parent));
+            }
+        }
+        candidates
+    }
+
     pub(crate) fn scan_waitable_child(
         self: &Arc<Self>,
         selector: WaitChildSelector,
@@ -671,43 +738,34 @@ impl Process {
     ) -> WaitChildScan {
         let domain = process_domain::write_lock();
         let (matched, found) = {
-            let children = self.children.lock();
+            let candidates = self.wait_candidates();
+
             let mut matched = false;
             let mut found = None;
-
-            for slot in children.iter() {
-                let Some(child) = slot.snapshot() else {
-                    continue;
-                };
+            for (child, reap_parent) in candidates {
                 if !Self::wait_selector_matches_child(&child, selector, kind) {
                     continue;
                 }
+                let pid = child.pid();
                 matched = true;
                 // A ptrace-stop is visible to the tracer without `WUNTRACED` and
                 // is reported ahead of exit; claiming it consumes no reap.
                 if let Some(signo) = child.take_ptrace_report() {
-                    found = Some(WaitFound::Stopped {
-                        pid: slot.pid,
-                        child: child.clone(),
-                        signo,
-                    });
+                    found = Some(WaitFound::Stopped { pid, child, signo });
                     break;
                 }
                 if child.exit_state_locked(&domain) == ProcessExitState::Zombie {
                     found = Some(WaitFound::Exit {
-                        pid: slot.pid,
-                        child: child.clone(),
+                        pid,
+                        child,
+                        reap_parent,
                     });
                     break;
                 }
                 // A live child in an unreported group stop is reported ahead of
                 // the (still-running) exit check; the stop consumes no reap.
                 if report_stopped && let Some(signo) = child.take_stop_report() {
-                    found = Some(WaitFound::Stopped {
-                        pid: slot.pid,
-                        child: child.clone(),
-                        signo,
-                    });
+                    found = Some(WaitFound::Stopped { pid, child, signo });
                     break;
                 }
             }
@@ -736,7 +794,11 @@ impl Process {
                     kind: WaitedKind::Stopped,
                 })
             }
-            WaitFound::Exit { pid, child } => {
+            WaitFound::Exit {
+                pid,
+                child,
+                reap_parent,
+            } => {
                 let exit_code = child.exit_code();
                 // Report the reaped child's adjusted thread-group user/system
                 // plus its own accumulated descendant totals. The group split is
@@ -755,7 +817,16 @@ impl Process {
                 };
 
                 if mode == WaitReapMode::Consume {
-                    Self::remove_child_from_parent_locked(&domain, self, &child);
+                    // A natural child is removed from our own list; a tracee
+                    // reaped by its tracer is removed from its real parent,
+                    // whose children slot still links it.
+                    let reap_from = reap_parent.as_ref().unwrap_or(self);
+                    Self::remove_child_from_parent_locked(&domain, reap_from, &child);
+                    // A reparented tracee leaves both the children slot and the
+                    // tracer's tracee list once reaped.
+                    if reap_parent.is_some() {
+                        child.ptrace_unlink_locked(&domain);
+                    }
                     child
                         .exit_state
                         .store(ProcessExitState::Dead, Ordering::Release);

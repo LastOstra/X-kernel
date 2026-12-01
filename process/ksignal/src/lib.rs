@@ -32,7 +32,10 @@ extern crate alloc;
 unittest::path_mod_test!(signal_manager_tests, "../ut-tests/signal_manager.rs");
 
 pub mod api;
-pub use api::{SignalDequeueAction, register_signal_observer, unregister_signal_observer};
+pub use api::{
+    PtraceSignalAction, SignalDequeueAction, register_ptrace_signal_hook, register_signal_observer,
+    unregister_ptrace_signal_hook, unregister_signal_observer,
+};
 pub mod arch;
 
 mod action;

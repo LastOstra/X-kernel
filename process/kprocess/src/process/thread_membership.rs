@@ -740,4 +740,24 @@ impl Process {
         thread.ptrace().leave_stop();
         ktask::wake_special(task, TaskState::Traced);
     }
+
+    /// Clears tracing state on every member and releases any parked
+    /// tracer-stop, used when the tracer is gone (detach or tracer exit).
+    ///
+    /// A tracer-stop is a special park only a resume releases, so a tracee
+    /// left parked after its tracer exits would sleep forever; each parked
+    /// member is released with no signal delivered.
+    pub(crate) fn abandon_ptrace(self: &Arc<Self>) {
+        for task in self.thread_tasks() {
+            let thread = task.as_thread();
+            if !thread.ptrace().is_ptraced() {
+                continue;
+            }
+            thread.ptrace().set_ptraced(false);
+            thread.ptrace().set_syscall_trace(false);
+            if thread.ptrace().in_stop() {
+                self.resume_ptrace_stop(&task, thread, false, 0);
+            }
+        }
+    }
 }
