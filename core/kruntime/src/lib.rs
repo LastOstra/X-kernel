@@ -76,6 +76,8 @@ unittest::path_mod_test!(
     tests_irq_management_lifecycle,
     "../ut-tests/irq_management_lifecycle.rs"
 );
+#[cfg(target_arch = "aarch64")]
+unittest::path_mod_test!(its_domain_order, "../ut-tests/its_domain_order.rs");
 
 #[macro_use]
 extern crate klogger;
@@ -528,6 +530,21 @@ fn register_boot_console_runtime_region(boot_info: &boot_info::BootInfo) {
         .expect("failed to register boot console runtime region");
 }
 
+/// Set by the boot-orchestration path only after `register_domain()` succeeds.
+///
+/// The Release store publishes the completed ITS domain registration; the
+/// test-only `its_registered_in_boot` observer uses an Acquire load. Moving
+/// registration into kdriver removes this store, so the ordering/placement
+/// test can detect that regression.
+#[cfg(target_arch = "aarch64")]
+static ITS_REGISTERED_IN_BOOT: core::sync::atomic::AtomicBool =
+    core::sync::atomic::AtomicBool::new(false);
+
+#[cfg(all(target_arch = "aarch64", unittest))]
+pub(crate) fn its_registered_in_boot() -> bool {
+    ITS_REGISTERED_IN_BOOT.load(core::sync::atomic::Ordering::Acquire)
+}
+
 /// The main entry point of the runtime.
 ///
 /// It is called from the bootstrapping code in the specific platform crate (see
@@ -559,6 +576,19 @@ pub fn rust_main(arg: usize) -> ! {
     memspace::init_memory_management();
     kernel_boot::bootln!("memory space map ready");
     khal::early_driver_init();
+
+    // ITS domain lifecycle belongs to boot orchestration, not kdriver: GIC
+    // root registration happened in early_driver_init and the allocator is
+    // ready here. Register the ITS child before any PCI discovery so driver
+    // integration never owns controller-domain lifecycle.
+    #[cfg(target_arch = "aarch64")]
+    match irq_driver::gic::its::register_domain() {
+        Ok(()) => {
+            ITS_REGISTERED_IN_BOOT.store(true, core::sync::atomic::Ordering::Release);
+        }
+        Err(irq_driver::gic::its::ItsDomainError::Absent) => {}
+        Err(error) => warn!("ITS domain registration failed: {error:?}"),
+    }
 
     kprintln!("{}", LOGO);
     #[cfg(feature = "rtc")]

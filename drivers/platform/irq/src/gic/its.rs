@@ -10,6 +10,8 @@
 
 use arm_gic_driver::v3::{Its, VirtAddr as ItsVirtAddr};
 use fwnode::{FwError, FwNode, FwNodeId};
+use kirq::{IrqDomainXlate, IrqHwSpec, IrqTrigger, IrqXlateError};
+use lazyinit::LazyInit;
 use memaddr::PhysAddr;
 
 const ITS_COMPATIBLE: &str = "arm,gic-v3-its";
@@ -31,6 +33,7 @@ pub(super) struct ItsConsumer {
 /// Firmware facts for one supported ITS node.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(super) struct ItsDescriptor {
+    pub(super) node: FwNodeId,
     pub(super) base: u64,
     pub(super) size_bytes: u64,
     pub(super) gicd: FwNodeId,
@@ -270,6 +273,7 @@ pub(super) fn discover(root: FwNode<'_>) -> ItsDiscovery {
     };
 
     ItsDiscovery::Present(ItsDescriptor {
+        node: node.id(),
         base: registers.base,
         size_bytes: registers.size,
         gicd: gicd.id(),
@@ -318,22 +322,28 @@ pub(super) fn discover_and_report(root: FwNode<'_>) {
             khal::kprintln!("ITS: unsupported declaration: {error:?}")
         }
         ItsDiscovery::Present(descriptor) => match probe(&descriptor) {
-            Ok(capabilities) => khal::kprintln!(
-                "ITS: base={:#x} devbits={} evtbits={} nodes={} product={} variant={} revision={} \
-                 collections={} itt_entry={} physical_lpi={} pta={} stalled={}",
-                descriptor.base,
-                capabilities.device_id_bits,
-                capabilities.event_id_bits,
-                descriptor.consumer_count,
-                capabilities.product_id,
-                capabilities.variant,
-                capabilities.revision,
-                capabilities.collections,
-                capabilities.itt_entry_size,
-                capabilities.supports_physical_lpis,
-                capabilities.uses_physical_collection_target,
-                capabilities.command_queue_stalled,
-            ),
+            Ok(capabilities) => {
+                ITS_BOOT.init_once(ItsBoot {
+                    descriptor,
+                    capabilities,
+                });
+                khal::kprintln!(
+                    "ITS: base={:#x} devbits={} evtbits={} nodes={} product={} variant={} \
+                     revision={} collections={} itt_entry={} physical_lpi={} pta={} stalled={}",
+                    descriptor.base,
+                    capabilities.device_id_bits,
+                    capabilities.event_id_bits,
+                    descriptor.consumer_count,
+                    capabilities.product_id,
+                    capabilities.variant,
+                    capabilities.revision,
+                    capabilities.collections,
+                    capabilities.itt_entry_size,
+                    capabilities.supports_physical_lpis,
+                    capabilities.uses_physical_collection_target,
+                    capabilities.command_queue_stalled,
+                );
+            }
             Err(error) => khal::kprintln!(
                 "ITS: base={:#x} nodes={} probe failed: {error:?}",
                 descriptor.base,
@@ -341,6 +351,241 @@ pub(super) fn discover_and_report(root: FwNode<'_>) {
             ),
         },
     }
+}
+
+/// Boot-cached ITS facts. Discovery runs before the allocator; registration is
+/// deferred until the boot orchestration layer has an allocator.
+#[derive(Clone, Copy)]
+struct ItsBoot {
+    descriptor: ItsDescriptor,
+    capabilities: ItsCapabilities,
+}
+
+static ITS_BOOT: LazyInit<ItsBoot> = LazyInit::new();
+static ITS_XLATE: LazyInit<ItsXlate> = LazyInit::new();
+static ITS_DOMAIN: LazyInit<ItsDomain> = LazyInit::new();
+
+const LPI_BASE: usize = 8192;
+
+/// Failure while creating the ITS child domain.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ItsDomainError {
+    /// No usable ITS declaration was cached during GIC discovery.
+    Absent,
+    /// The GIC root domain was not registered before ITS registration.
+    MissingGicDomain,
+    /// The ITS firmware node is no longer reachable from the published root.
+    MissingItsNode,
+    /// The event-ID width cannot describe a non-empty LPI range above 8192.
+    UnsupportedLpiRange,
+    /// A physical LPI is required for the ITS domain.
+    UnsupportedPhysicalLpi,
+    /// The domain was already registered.
+    AlreadyRegistered,
+    /// The IRQ-domain registry rejected the child domain.
+    Registration(kirq::IrqDomainRegisterError),
+}
+
+/// Coarse B2b devid lifecycle shell.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) enum ItsDomainState {
+    Unbound,
+    Bound { devid: u32 },
+    Active,
+    Teardown,
+}
+
+/// Rejected lifecycle transition in the B2b state shell.
+#[cfg(unittest)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) enum ItsDomainStateError {
+    /// The requested transition is not valid from the current state.
+    InvalidTransition,
+}
+
+/// B2b ITS domain object. No command queue, ITT or LPI pool is owned here yet.
+pub(super) struct ItsDomain {
+    domain: kirq::IrqDomainId,
+    lpi_end: usize,
+    /// Packed lifecycle state (high 32 bits) and devid (low 32 bits).
+    ///
+    /// One atomic publishes both fields: `bind` transitions Unbound to
+    /// Bound{devid} with one compare-exchange, and `state` observes them with
+    /// one Acquire load. There is no window where Bound is visible before its
+    /// devid.
+    state: core::sync::atomic::AtomicU64,
+}
+
+impl ItsDomain {
+    #[cfg(unittest)]
+    pub(super) fn domain_id(&self) -> kirq::IrqDomainId {
+        self.domain
+    }
+
+    fn state_value(&self) -> (u8, u32) {
+        let packed = self.state.load(core::sync::atomic::Ordering::Acquire);
+        ((packed >> 32) as u8, packed as u32)
+    }
+
+    pub(super) fn state(&self) -> ItsDomainState {
+        let (state, devid) = self.state_value();
+        match state {
+            0 => ItsDomainState::Unbound,
+            1 => ItsDomainState::Bound { devid },
+            2 => ItsDomainState::Active,
+            _ => ItsDomainState::Teardown,
+        }
+    }
+
+    #[cfg(unittest)]
+    pub(super) fn bind(&self, devid: u32) -> Result<(), ItsDomainStateError> {
+        self.state
+            .compare_exchange(
+                0,
+                (1u64 << 32) | u64::from(devid),
+                core::sync::atomic::Ordering::AcqRel,
+                core::sync::atomic::Ordering::Acquire,
+            )
+            .map(|_| ())
+            .map_err(|_| ItsDomainStateError::InvalidTransition)
+    }
+
+    #[cfg(unittest)]
+    pub(super) fn activate(&self) -> Result<(), ItsDomainStateError> {
+        let (state, devid) = self.state_value();
+        if state != 1 {
+            return Err(ItsDomainStateError::InvalidTransition);
+        }
+        self.state
+            .compare_exchange(
+                (1u64 << 32) | u64::from(devid),
+                (2u64 << 32) | u64::from(devid),
+                core::sync::atomic::Ordering::AcqRel,
+                core::sync::atomic::Ordering::Acquire,
+            )
+            .map(|_| ())
+            .map_err(|_| ItsDomainStateError::InvalidTransition)
+    }
+
+    #[cfg(unittest)]
+    pub(super) fn teardown(&self) -> Result<(), ItsDomainStateError> {
+        let (state, devid) = self.state_value();
+        if state != 2 {
+            return Err(ItsDomainStateError::InvalidTransition);
+        }
+        self.state
+            .compare_exchange(
+                (2u64 << 32) | u64::from(devid),
+                (3u64 << 32) | u64::from(devid),
+                core::sync::atomic::Ordering::AcqRel,
+                core::sync::atomic::Ordering::Acquire,
+            )
+            .map(|_| ())
+            .map_err(|_| ItsDomainStateError::InvalidTransition)
+    }
+}
+
+/// Raw evtid translator for the ITS child domain.
+#[derive(Clone, Copy)]
+pub(super) struct ItsXlate {
+    lpi_end: usize,
+}
+
+impl ItsXlate {
+    #[cfg(unittest)]
+    pub(super) const fn for_test(lpi_end: usize) -> Self {
+        Self { lpi_end }
+    }
+}
+
+impl IrqDomainXlate for ItsXlate {
+    fn translate(&self, params: &[u32]) -> Result<IrqHwSpec, IrqXlateError> {
+        let &[event_id] = params else {
+            return Err(IrqXlateError::Malformed);
+        };
+        let hwirq = LPI_BASE
+            .checked_add(event_id as usize)
+            .filter(|hwirq| *hwirq < self.lpi_end)
+            .ok_or(IrqXlateError::InvalidHwirq)?;
+        Ok(IrqHwSpec {
+            hwirq,
+            trigger: IrqTrigger::Unknown(0),
+        })
+    }
+}
+
+fn lpi_end(event_id_bits: u8) -> Option<usize> {
+    let end = 1usize.checked_shl(event_id_bits as u32)?;
+    (end > LPI_BASE).then_some(end)
+}
+
+/// Registers the single ITS child domain after the allocator and GIC root exist.
+///
+/// Called by the boot orchestration sequence, not by kdriver. The parent is the
+/// already-registered GIC root; a missing GIC domain, unusable event width,
+/// multiple/absent ITS or any registry rejection leaves the system without an
+/// ITS domain (fail closed).
+pub fn register_domain() -> Result<(), ItsDomainError> {
+    if ITS_DOMAIN.get().is_some() {
+        return Err(ItsDomainError::AlreadyRegistered);
+    }
+    let boot = *ITS_BOOT.get().ok_or(ItsDomainError::Absent)?;
+    if !boot.capabilities.supports_physical_lpis {
+        return Err(ItsDomainError::UnsupportedPhysicalLpi);
+    }
+    let parent = super::GIC_DOMAIN
+        .get()
+        .copied()
+        .ok_or(ItsDomainError::MissingGicDomain)?;
+    let lpi_end =
+        lpi_end(boot.capabilities.event_id_bits).ok_or(ItsDomainError::UnsupportedLpiRange)?;
+    let root = khal::firmware::fwnode_root().ok_or(ItsDomainError::MissingItsNode)?;
+    let its_node = root
+        .descendants()
+        .find(|node| node.id() == boot.descriptor.node)
+        .ok_or(ItsDomainError::MissingItsNode)?;
+    ITS_XLATE.init_once(ItsXlate { lpi_end });
+    let xlate: &'static dyn IrqDomainXlate =
+        ITS_XLATE.get().ok_or(ItsDomainError::UnsupportedLpiRange)?;
+    let domain = kirq::register_irq_domain(
+        kirq::IrqDomainTarget::NewChild {
+            kind: kirq::IrqController::Msi,
+            parent,
+            space: kirq::HwirqSpace::new(LPI_BASE, lpi_end),
+        },
+        its_node,
+        xlate,
+    )
+    .map_err(ItsDomainError::Registration)?;
+    let its_domain = ItsDomain {
+        domain,
+        lpi_end,
+        state: core::sync::atomic::AtomicU64::new(0),
+    };
+    khal::kprintln!(
+        "ITS: domain={:?} lpi_range={:#x}..{:#x}",
+        its_domain.domain,
+        LPI_BASE,
+        its_domain.lpi_end
+    );
+    khal::kprintln!("ITS: initial state={:?}", its_domain.state());
+    ITS_DOMAIN.init_once(its_domain);
+    Ok(())
+}
+
+#[cfg(unittest)]
+pub fn declared() -> bool {
+    ITS_BOOT.get().is_some()
+}
+
+#[cfg(unittest)]
+pub fn registered() -> bool {
+    ITS_DOMAIN.get().is_some()
+}
+
+#[cfg(unittest)]
+pub(super) fn registered_domain() -> Option<&'static ItsDomain> {
+    ITS_DOMAIN.get()
 }
 
 unittest::path_mod_test!(tests, "../../ut-tests/gic_its.rs");

@@ -188,9 +188,10 @@ the failed SGI reservation, registration, classification or enablement step.
 Tests submit 193 self-freeing nodes per CPU under an IRQ mask, verify no inline
 execution, then hand a callback to a retained normal Work and actually sleep.
 
-The `entry/unittest` feature enables `kruntime/irq-work-test`; its optional
-AArch64 irq-driver and device-tree direct dependencies are disabled in ordinary
-runtime builds. The NMI-enabled, watchdog-disabled live fixture owns each CPU's
+The `entry/unittest` feature enables `kruntime/irq-work-test`. On AArch64,
+`irq-driver` is an unconditional boot dependency (used by ITS domain
+registration); it is not gated by the unittest feature. The NMI-enabled,
+watchdog-disabled live fixture owns each CPU's
 otherwise unused periodic PMU source. Before arming it, the fixture masks the local PMU line
 using its DT-resolved IRQ number: hardware NMI attributes cannot be changed on
 an enabled line. It re-enables delivery after successful configuration.

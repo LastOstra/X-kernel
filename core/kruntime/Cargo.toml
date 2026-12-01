@@ -17,11 +17,11 @@ description = "Runtime library of X-kernel"
 # kcompletion and kiface-task-wait-api supply IRQ lifecycle test handshakes.
 # kdma supplies concurrent DMA/TLB integration regression coverage.
 # kalloc-types supplies prepared owners in path-mounted RCU tests and benchmarks.
-ignored = ["kalloc-types", "kfinalize", "irq_driver", "krcu-core", "kiface-irq-context-api", "kmutex", "kiface-time-api", "kiface-task-api", "kcompletion", "kiface-task-wait-api"]
+ignored = ["kalloc-types", "kfinalize", "krcu-core", "kiface-irq-context-api", "kmutex", "kiface-time-api", "kiface-task-api", "kcompletion", "kiface-task-wait-api"]
 
 [features]
 default = []
-irq-work-test = ["dep:irq_driver"]
+irq-work-test = []
 workqueue-bench = ["kworkng/bench"]
 rcu-torture = []
 rcu-bench = []
@@ -111,4 +111,4 @@ kcpu_id_map = { workspace = true }
 workspace = true
 
 [target.'cfg(target_arch = "aarch64")'.dependencies]
-irq_driver = { workspace = true, optional = true }
+irq_driver = { workspace = true }

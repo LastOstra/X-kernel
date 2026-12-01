@@ -14,7 +14,7 @@ pub use xlate::{GicCellError, GicXlate, is_gic_compatible};
 
 mod gicv2;
 mod gicv3;
-mod its;
+pub mod its;
 mod spi;
 
 use kirq::TargetCpu;
@@ -53,6 +53,14 @@ fn select_gic_flow(
 
     if desc.domain.is_none() && desc.controller == IrqController::Unknown && desc.hwirq < 32 {
         return Ok(IrqFlow::PerCpu);
+    }
+
+    // B2b registers the ITS child domain and translates raw LPI numbers, but
+    // has no LPI property table, INV/SYNC path or per-line mask. Reject the
+    // descriptor before the GIC 1020 limit so an ITS LPI reaches this flow
+    // boundary as an explicit UnsupportedFlow, never as a GIC SPI.
+    if desc.controller == IrqController::Msi {
+        return Err(IrqDescError::UnsupportedFlow { hwirq: desc.hwirq });
     }
 
     // External sources require an explicit GIC identity: either a controller
@@ -522,8 +530,10 @@ pub fn init_from_fwnode(root: fwnode::FwNode<'static>) -> Result<(), GicInitErro
         })?
         .ok_or(GicInitError::NoController)?;
     init(config)?;
-    // Probe the firmware-declared ITS after the GIC is usable, but publish no
-    // domain, LPI or route. The declaration remains private to irq-driver.
+    // Probe and cache the firmware-declared ITS after the GIC is usable.
+    // This function publishes no domain, LPI or route; boot orchestration later
+    // registers the child domain from the cache, and the descriptor remains
+    // private to irq-driver.
     its::discover_and_report(root);
     // Boot wiring explicitly keeps the primary GIC on the legacy root. A future
     // second hardware instance must choose `IrqDomainTarget::New` on its own

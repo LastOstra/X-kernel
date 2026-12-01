@@ -1478,6 +1478,17 @@ GIC root owns `0..1020` (SGI/PPI plus SPI; the GIC driver still applies its
 standard SPI admission), PLIC owns `0..1024`, IO-APIC/MSI/test/dynamic roots
 remain `Unbounded` for compatibility.
 
+A real child instance is the B2b GIC ITS domain: `kind = Msi`, parent = the
+registered GIC root, `space = Range { 8192, lpi_end }`, controller node = the
+ITS firmware node. It is created with `NewChild`, so its role is `MsiChild` and
+`is_identity` is false. The GIC root keeps `0..1020`; the child owns the LPI
+numbers, and the two spaces do not overlap. Mapping an LPI is a domain-level
+acceptance, while the provider flow gate explicitly returns
+`UnsupportedFlow` for `IrqController::Msi` until an LPI flow exists. This is a
+deliberate instance example, not a second registration policy: the generic core
+still derives role, checks parent/space overlap and validates the domain's own
+space before publication.
+
 Mapping validation now checks the domain's own space before publication:
 a hwirq outside the domain returns `HwirqOutsideDomain`, and a hwirq that falls
 inside an ancestor's bounded space returns `CrossLayerHwirqConflict`. Parent

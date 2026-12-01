@@ -631,3 +631,36 @@ RISC-V transfers a PLIC claim or a local no-completion sentinel. Only the origin
 claiming CPU may consume the cookie, once, before entry exclusion ends. Safe
 generic claim construction is not exposed. Controller MMIO and hardware
 quiescence obligations remain independent of this Rust call boundary.
+
+
+## GICv3 ITS domain boundary (B2b)
+
+Discovery is fail-closed. The three outcomes are explicit:
+
+- `Absent`: no ITS node; no domain is registered;
+- `Malformed`: unreadable/short `reg`, missing or non-one `#msi-cells`,
+  malformed `msi-parent`/`its-node`, or an unreadable property; the declaration
+  is not cached and no domain is registered;
+- `Unsupported`: multiple ITS nodes, missing GICv3/GICv4 ancestor, or too many
+  consumers; no domain is registered.
+
+A discovered declaration is probed read-only and cached without allocation.
+Late registration additionally requires physical-LPI support, the GIC root
+domain, a reachable ITS node, and a non-empty `8192..2^evtbits` range. Any
+failure leaves no ITS domain; there is no root-domain or fabricated-range
+fallback. Only one ITS is admitted.
+
+The B2b flow contract is intentionally empty rather than best-effort:
+`select_gic_flow` rejects `IrqController::Msi` before the GIC 1020 check and
+returns `UnsupportedFlow`. No LPI handler is registered, and no mask, unmask or
+EOI callback is installed. In particular, this avoids a no-op mask that would
+admit an interrupt storm. The raw evtid translator accepts only a one-cell
+`#msi-cells` shape (`Malformed` otherwise) and rejects an overflowing or
+out-of-range `8192 + event_id` as `InvalidHwirq`; it only computes a bounded LPI
+number and has no hardware side effect.
+
+This is the B2c threat-model anchor: devid/stream-ID ownership, `msi-map`
+validation, MAPD/MAPTI, ITT and LPI property tables, command-queue progress and
+DISCARD/INV/SYNC are not covered by B2b. A future LPI flow must define
+per-line suppression, pending/active handling, teardown ordering and
+command-queue failure behaviour before it may admit handlers.

@@ -360,3 +360,38 @@ fn capability_fields_decode_from_read_only_registers() {
     assert!(capabilities.uses_physical_collection_target);
     assert!(capabilities.command_queue_stalled);
 }
+
+#[def_test]
+fn its_xlate_uses_the_evtid_range_and_unknown_trigger() {
+    use kirq::IrqDomainXlate;
+
+    let xlate = crate::gic::its::ItsXlate::for_test(65536);
+    assert_eq!(
+        xlate.translate(&[0]),
+        Ok(kirq::IrqHwSpec {
+            hwirq: 8192,
+            trigger: kirq::IrqTrigger::Unknown(0),
+        })
+    );
+    assert_eq!(xlate.translate(&[]), Err(kirq::IrqXlateError::Malformed));
+    assert_eq!(
+        xlate.translate(&[57344]),
+        Err(kirq::IrqXlateError::InvalidHwirq)
+    );
+}
+
+#[def_test]
+fn its_domain_state_shell_transitions_are_explicit() {
+    if let Some(domain) = crate::gic::its::registered_domain() {
+        assert_eq!(domain.state(), crate::gic::its::ItsDomainState::Unbound);
+        assert!(domain.bind(7).is_ok());
+        assert_eq!(
+            domain.state(),
+            crate::gic::its::ItsDomainState::Bound { devid: 7 }
+        );
+        assert!(domain.activate().is_ok());
+        assert_eq!(domain.state(), crate::gic::its::ItsDomainState::Active);
+        assert!(domain.teardown().is_ok());
+        assert_eq!(domain.state(), crate::gic::its::ItsDomainState::Teardown);
+    }
+}

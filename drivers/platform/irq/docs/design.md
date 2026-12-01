@@ -1070,10 +1070,11 @@ additional controller locks. Private GIC completion is not a driver-facing API.
 
 ## GICv3 ITS discovery (B0c)
 
-`gic::its` is a private discovery/probe module. It is not an MSI domain, does
-not register with KIRQ, does not allocate an LPI, and does not touch the
-standard INTID range or the `MsiBackendIf`. Its output is a boot-time
-declaration whose values still require hardware validation.
+`gic::its` starts as a discovery/probe module and, in B2b, gains one
+boot-time child-domain registration. It still does not allocate an LPI, build
+an ITT or command queue, touch the standard INTID range, or use
+`MsiBackendIf`. Its output is a validated declaration plus an empty child
+domain whose flow path is deliberately closed.
 
 Discovery walks the firmware root for the Linux GICv3 ITS compatible string
 `arm,gic-v3-its`; the GICv4 ITS binding uses the same compatible. A
@@ -1111,3 +1112,110 @@ ITS: base=0x8080000 devbits=... evtbits=... nodes=N product=... ... stalled=...
 exposes an ITS at `0x8080000` with a PCIe `msi-map`; the current kernel still
 uses legacy PCI INTx for virtio. B1 will consume this discovery and decide the
 parent/domain/devid model; B0c does not pre-empt that design.
+
+
+## GICv3 ITS domain skeleton (B2b)
+
+### Boot phase
+
+The controller-domain lifecycle is boot orchestration, not kdriver:
+
+```text
+GIC early init (before allocator)
+  discover + probe ITS; cache ItsDescriptor/ItsCapabilities in ITS_BOOT
+  register GIC root domain (Existing)
+
+allocator ready
+
+kruntime boot sequence
+  khal::early_driver_init() already returned
+  irq_driver::gic::its::register_domain()
+    NewChild { kind: Msi, parent: GIC_DOMAIN, space: 8192..2^evtbits }
+    controller node = ITS FwNode
+  (failure: log only, no ITS domain)
+
+kdriver::init_drivers()
+  PCI discovery begins
+```
+
+The move to `kruntime` is deliberate. `NewChild` needs an initialized
+allocator, and GIC's root domain must exist first; the GIC early-init hook has
+neither guarantee for a child allocation. `kdriver` is intentionally unaware
+of ITS: controller-domain ownership stays in the irqchip/boot layer.
+
+Only one ITS is supported. `Absent`, `Malformed`, `Unsupported(MultipleIts)`,
+probe failure, a missing GIC parent, a missing ITS node, or unusable event-ID
+width all leave the system without an ITS child domain. There is no fallback to
+the GIC root or to a fabricated LPI range.
+
+### ItsXlate
+
+The translation input is the single `#msi-cells` event-ID cell:
+
+```text
+[event_id] -> IrqHwSpec {
+    hwirq: 8192 + event_id,
+    trigger: Unknown(0),
+}
+```
+
+The range is `Range { 8192, lpi_end }`, where `lpi_end` is
+`1 << event_id_bits` with checked truncation. `lpi_end <= 8192` or an
+unrepresentable shift is rejected at registration. Translation errors are
+`Malformed` for a non-one-cell shape, `InvalidHwirq` for an out-of-range or
+overflowing LPI. An unusable range is rejected at registration as
+`ItsDomainError::UnsupportedLpiRange`, not returned by `translate`; the
+translator itself has only `Malformed` and `InvalidHwirq`. LPI has no per-line
+trigger cell, so the translator does not invent Level/Edge.
+
+### LPI flow shrink contract
+
+B2b registers the child domain and can translate an LPI descriptor, but does
+not register or enable a handler-bearing LPI Line. `select_gic_flow` rejects
+`IrqController::Msi` **before** the GIC 1020 check and before GIC domain
+admission:
+
+```rust
+if desc.controller == IrqController::Msi {
+    return Err(IrqDescError::UnsupportedFlow { hwirq: desc.hwirq });
+}
+```
+
+This is why an ITS LPI number reaches the flow gate and is explicitly rejected
+instead of being treated as a GIC SPI. The GIC root still owns `0..1020`; the
+ITS child owns `8192..lpi_end`; there is no global `hwirq < 1020` check for
+child domains.
+
+B2b deliberately does not choose a DISCARD/pending-table flow. The hardware has
+no per-line LPI mask register: masking an LPI needs the GICR LPI property table
+and `INVLPIR/INVALLR/SYNCR`, none of which this ticket builds. A no-op
+`Fasteoi` mask would permit an interrupt storm, so the only safe skeleton is a
+closed flow:
+
+- no `Fasteoi`/`PerCpu` result for an ITS LPI;
+- no mask, unmask or EOI call for an LPI;
+- no handler registration;
+- no property table, LPI bitmap, ITT or command queue;
+- no `MsiBackendIf` path.
+
+### Devid state shell
+
+`ItsDomain` carries `domain`, `lpi_end` and the coarse state shell:
+
+```text
+Unbound -> Bound { devid } -> Active -> Teardown
+```
+
+B2b only provides the state object and initial `Unbound` state. Devid claim,
+`msi-map` consumption, MAPD/MAPTI, ITT/LPI allocation, command-queue writes and
+DISCARD/INV/SYNC belong to B2c/d. No production transition caller exists yet;
+the fixture exercises the transitions.
+
+### Evidence boundary
+
+Guest tests exercise raw evtid translation, the child-domain state shell, the
+ITS LPI flow rejection, and the B2a 1020 dual checks. QEMU `gic-version=3`
+proves the real ITS topology registers `IrqDomainId(5)` with
+`8192..0x10000` for event ID bits 16 and that an LPI descriptor reaches
+`UnsupportedFlow`. B2b does not claim real LPI delivery or command-queue
+progress; that is B2c/d.

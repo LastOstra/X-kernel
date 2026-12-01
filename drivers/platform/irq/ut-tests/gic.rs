@@ -391,3 +391,16 @@ fn non_gic_firmware_node_is_not_admitted_by_the_gic_selector() {
     let foreign = fwnode::FwNode::new(&FOREIGN_BACKEND, fwnode::FwNodeId::new(1));
     assert!(!super::is_gic_compatible(foreign));
 }
+
+#[def_test]
+fn its_lpi_reaches_flow_and_is_explicitly_unsupported() {
+    if let Some(domain) = super::its::registered_domain() {
+        let desc = kirq::IrqDesc::new(8192, kirq::IrqTrigger::Unknown(0))
+            .with_controller(kirq::IrqController::Msi)
+            .with_domain(domain.domain_id());
+        assert_eq!(
+            super::select_gic_flow(desc, Some(1020)),
+            Err(kirq::IrqDescError::UnsupportedFlow { hwirq: 8192 })
+        );
+    }
+}
