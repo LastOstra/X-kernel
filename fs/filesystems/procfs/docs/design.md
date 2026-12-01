@@ -362,6 +362,11 @@ opening alone does not capture credentials. No procfs credential cache is added,
 and unrelated fields are not a globally atomic task snapshot. Stored credential IDs are in initial-user-namespace coordinates; the `status`
 formatter projects `Uid:`/`Gid:` through `Kuid::to_inside`/`Kgid::to_inside`
 into the reader's user namespace and renders unmapped IDs as 65534.
+The same record renders `CapInh`/`CapPrm`/`CapEff` from that credential,
+`CapBnd`/`CapAmb` from its bounding and ambient sets, and the thread's
+`NoNewPrivs` flag plus `Seccomp` mode (`SECCOMP_MODE_*` number) and the
+user filter-chain length (`Seccomp_filters`). These fields
+share the record's non-atomic sampling model.
 
 `status` uses the shared `kcpu_id_map::text` formatter for
 `Cpus_allowed`/`Cpus_allowed_list`, with a domain sampled once per status record;

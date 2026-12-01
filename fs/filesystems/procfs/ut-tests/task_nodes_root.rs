@@ -144,6 +144,9 @@ fn test_task_status_includes_process_name_and_snapshot_fields() {
         tgid: 12,
         reader_user_ns: kcred::initial_user_namespace(),
         cred: Arc::new(kcred::Cred::root()),
+        seccomp_mode: 0,
+        seccomp_filters: 0,
+        no_new_privs: false,
         shared_pending: 0x2000,
         cpumask,
     };
@@ -163,6 +166,26 @@ fn test_task_status_includes_process_name_and_snapshot_fields() {
     assert!(status.contains("SigBlk:\t0000000000000200\n"));
     assert!(status.contains("SigIgn:\t0000000000000400\n"));
     assert!(status.contains("SigCgt:\t0000000000000800\n"));
+    assert!(status.contains(&alloc::format!(
+        "CapInh:\t{:016x}\n",
+        kcred::CapSet::EMPTY.bits()
+    )));
+    assert!(status.contains(&alloc::format!(
+        "CapPrm:\t{:016x}\n",
+        kcred::CapSet::FULL.bits()
+    )));
+    assert!(status.contains(&alloc::format!(
+        "CapEff:\t{:016x}\n",
+        kcred::CapSet::FULL.bits()
+    )));
+    assert!(status.contains(&alloc::format!(
+        "CapBnd:\t{:016x}\n",
+        kcred::CapSet::FULL.bits()
+    )));
+    assert!(status.contains("CapAmb:\t0000000000000000\n"));
+    assert!(status.contains("NoNewPrivs:\t0\n"));
+    assert!(status.contains("Seccomp:\t0\n"));
+    assert!(status.contains("Seccomp_filters:\t0\n"));
     // The fixture's two low bits are representable on any runtime CPU count;
     // the high bit is only meaningful when at least three CPUs are online.
     let nr_cpus = kcpu_id_map::nr_cpu_ids();
@@ -188,6 +211,9 @@ fn test_task_status_escapes_name_like_linux() {
         tgid: 12,
         reader_user_ns: kcred::initial_user_namespace(),
         cred: Arc::new(kcred::Cred::root()),
+        seccomp_mode: 0,
+        seccomp_filters: 0,
+        no_new_privs: false,
         shared_pending: 0,
         cpumask: KCpuMask::new(),
     })
@@ -208,6 +234,9 @@ fn test_task_status_omits_vm_size_without_address_space() {
         tgid: 12,
         reader_user_ns: kcred::initial_user_namespace(),
         cred: Arc::new(kcred::Cred::root()),
+        seccomp_mode: 0,
+        seccomp_filters: 0,
+        no_new_privs: false,
         shared_pending: 0,
         cpumask: KCpuMask::new(),
     })
@@ -231,6 +260,9 @@ fn test_task_status_uses_linux_subset_field_order() {
         tgid: 12,
         reader_user_ns: kcred::initial_user_namespace(),
         cred: Arc::new(kcred::Cred::root()),
+        seccomp_mode: 0,
+        seccomp_filters: 0,
+        no_new_privs: false,
         shared_pending: 0,
         cpumask: KCpuMask::new(),
     })
@@ -256,6 +288,14 @@ fn test_task_status_uses_linux_subset_field_order() {
             "SigBlk",
             "SigIgn",
             "SigCgt",
+            "CapInh",
+            "CapPrm",
+            "CapEff",
+            "CapBnd",
+            "CapAmb",
+            "NoNewPrivs",
+            "Seccomp",
+            "Seccomp_filters",
             "Cpus_allowed",
             "Cpus_allowed_list",
             "Mems_allowed",
@@ -688,6 +728,112 @@ fn only_the_net_namespace_node_pins_a_namespace() {
             inode,
             task_namespace_inode(kind, &task).unwrap(),
             "{kind:?} reports the task-resolved identity"
+        );
+    }
+}
+
+#[def_test]
+fn test_task_status_reports_sandbox_state() {
+    let cred = Arc::new(kcred::Cred::root());
+    let status = format_task_status(&TaskStatus {
+        stat: TaskStat {
+            comm: "sandboxed".into(),
+            pid: 34,
+            ..Default::default()
+        },
+        tgid: 12,
+        reader_user_ns: kcred::initial_user_namespace(),
+        cred: cred.clone(),
+        seccomp_mode: 2,
+        seccomp_filters: 3,
+        no_new_privs: true,
+        shared_pending: 0,
+        cpumask: KCpuMask::new(),
+    })
+    .unwrap();
+
+    assert!(status.contains("Seccomp:\t2\n"));
+    assert!(status.contains("Seccomp_filters:\t3\n"));
+    assert!(status.contains("NoNewPrivs:\t1\n"));
+}
+
+fn render_status_with_cred(cred: Arc<kcred::Cred>) -> alloc::string::String {
+    format_task_status(&TaskStatus {
+        stat: TaskStat {
+            comm: "caps".into(),
+            pid: 34,
+            ..Default::default()
+        },
+        tgid: 12,
+        reader_user_ns: kcred::initial_user_namespace(),
+        cred,
+        seccomp_mode: 0,
+        seccomp_filters: 0,
+        no_new_privs: false,
+        shared_pending: 0,
+        cpumask: KCpuMask::new(),
+    })
+    .unwrap()
+}
+
+/// An unprivileged credential has full bounding and empty runtime sets, so the
+/// "all bits" and "no bits" renderings cannot be swapped silently.
+#[def_test]
+fn test_task_status_reports_unprivileged_capability_sets() {
+    let cred = kcred::Cred::new(1000, 1000);
+    let status = render_status_with_cred(Arc::new(cred.clone()));
+
+    assert!(status.contains("CapInh:\t0000000000000000\n"));
+    assert!(status.contains("CapPrm:\t0000000000000000\n"));
+    assert!(status.contains("CapEff:\t0000000000000000\n"));
+    assert!(status.contains(&alloc::format!(
+        "CapBnd:\t{:016x}\n",
+        cred.cap_bounding().bits()
+    )));
+    assert!(status.contains("CapAmb:\t0000000000000000\n"));
+}
+
+/// Each capability line must report its own set. The five sets are pairwise
+/// distinct, so swapping any two rendered values fails an assertion.
+#[def_test]
+fn test_task_status_distinguishes_capability_sets() {
+    let inheritable = kcred::CapSet::from_bits(0b1_1000);
+    let permitted = kcred::CapSet::from_bits(0b1_1111);
+    let effective = kcred::CapSet::from_bits(0b1_0101);
+    let mut cred = kcred::Cred::root();
+    // Drop two high bits so the bounding set differs from the other four.
+    cred.drop_bounding_cap(30).unwrap();
+    cred.drop_bounding_cap(31).unwrap();
+    cred.set_capabilities(kcred::CapSets::new(effective, permitted, inheritable))
+        .unwrap();
+    cred.raise_cap_ambient(3).unwrap();
+    let bounding = cred.cap_bounding();
+    let ambient = cred.cap_ambient();
+    let status = render_status_with_cred(Arc::new(cred));
+
+    let sets = [
+        inheritable.bits(),
+        permitted.bits(),
+        effective.bits(),
+        bounding.bits(),
+        ambient.bits(),
+    ];
+    for (index, left) in sets.iter().enumerate() {
+        for right in &sets[index + 1..] {
+            assert!(left != right, "capability sets must be pairwise distinct");
+        }
+    }
+
+    for (name, bits) in [
+        ("CapInh", inheritable.bits()),
+        ("CapPrm", permitted.bits()),
+        ("CapEff", effective.bits()),
+        ("CapBnd", bounding.bits()),
+        ("CapAmb", ambient.bits()),
+    ] {
+        assert!(
+            status.contains(&alloc::format!("{name}:\t{bits:016x}\n")),
+            "{name} must render its own capability set"
         );
     }
 }

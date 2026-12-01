@@ -51,6 +51,11 @@ fn disabled_mode_allows() {
 fn strict_allowlist_permits_the_four_syscalls() {
     let ctx = SeccompContext::new();
     ctx.set_strict().unwrap();
+    assert_eq!(
+        ctx.mode_and_filter_count(),
+        (1, 0),
+        "strict mode applies the fixed allowlist without installing a chain entry"
+    );
     for sysno in [Sysno::read, Sysno::write, Sysno::exit, Sysno::rt_sigreturn] {
         assert_eq!(
             ctx.evaluate(&snapshot(sysno.id())),
@@ -61,12 +66,30 @@ fn strict_allowlist_permits_the_four_syscalls() {
     assert_eq!(ctx.evaluate(&snapshot(getpid())), Decision::KillThread);
 }
 
+/// Linux `mode1_syscalls` also permits `uretprobe` on architectures that
+/// define it, so strict mode must let syscall 335 reach the syscall layer
+/// instead of terminating the thread. The number has no implementation here,
+/// so dispatch reports `ENOSYS` while the thread survives.
+#[cfg(target_arch = "x86_64")]
+#[def_test]
+fn strict_allowlist_permits_uretprobe() {
+    let ctx = SeccompContext::new();
+    ctx.set_strict().unwrap();
+    assert_eq!(
+        ctx.evaluate(&snapshot(Sysno::uretprobe.id())),
+        Decision::Allow,
+        "strict mode must allow uretprobe"
+    );
+    assert_eq!(ctx.mode_and_filter_count(), (1, 0));
+}
+
 /// A `SECCOMP_RET_TRAP` result (and any unrecognised action) must never be
 /// silently allowed: Linux terminates the thread with `SIGSYS`.
 #[def_test]
 fn unrecognised_action_fails_closed() {
     let ctx = SeccompContext::new();
     ctx.append_filter(ret_program(SECCOMP_RET_TRAP)).unwrap();
+    assert_eq!(ctx.mode_and_filter_count(), (2, 1));
     assert_eq!(
         ctx.evaluate(&snapshot(getpid())),
         Decision::Unsupported,
@@ -89,6 +112,7 @@ fn strict_mode_rejects_a_later_filter() {
     let ctx = SeccompContext::new();
     ctx.set_strict().unwrap();
     assert!(ctx.append_filter(ret_program(SECCOMP_RET_ALLOW)).is_err());
+    assert_eq!(ctx.mode_and_filter_count(), (1, 0));
     assert_eq!(
         ctx.evaluate(&snapshot(getpid())),
         Decision::KillThread,
@@ -104,6 +128,7 @@ fn filter_chain_rejects_strict_mode() {
     let ctx = SeccompContext::new();
     ctx.append_filter(ret_program(SECCOMP_RET_KILL_THREAD))
         .unwrap();
+    assert_eq!(ctx.mode_and_filter_count(), (2, 1));
     assert!(ctx.set_strict().is_err());
     assert_eq!(
         ctx.evaluate(&snapshot(Sysno::read.id())),

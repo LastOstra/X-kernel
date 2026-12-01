@@ -7,10 +7,7 @@
 use alloc::vec::Vec;
 
 use super::{BPF_MAXINSNS, SockFilter};
-use crate::{
-    decision::{SECCOMP_RET_ALLOW, SECCOMP_RET_KILL_THREAD},
-    opcode::*,
-};
+use crate::opcode::*;
 
 /// Error returned when a filter program is rejected.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -61,54 +58,6 @@ impl SeccompFilter {
     pub fn instructions(&self) -> &[SockFilter] {
         &self.instructions
     }
-
-    /// Builds the kernel's fixed `SECCOMP_MODE_STRICT` allowlist program.
-    ///
-    /// Linux's strict mode permits exactly the syscalls in `nrs` (the callers
-    /// pass `read`, `write`, `_exit`, `rt_sigreturn`). The program returns
-    /// `KILL_THREAD` for anything else; the syscall layer maps a strict-mode
-    /// denial to `SIGKILL` (Linux `__secure_computing_strict`), while a filter
-    /// returning `SECCOMP_RET_KILL_*` delivers `SIGSYS`.
-    ///
-    /// The program loads the syscall number and compares it against each entry;
-    /// a match jumps forward to the shared `ALLOW` return, otherwise control
-    /// falls through to `KILL_THREAD`. Classic-BPF jumps are forward-only, so
-    /// `ALLOW` sits past the deny return.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`SeccompFilterError::TooManyInstructions`] when `nrs` cannot be
-    /// encoded in the 8-bit jump offsets of a single program.
-    pub fn strict_allowlist(nrs: &[u32]) -> Result<Self, SeccompFilterError> {
-        // Each comparison needs a forward jump to the trailing `ALLOW`, whose
-        // distance must fit `jt`.
-        if nrs.len() > BPF_MAXINSNS || nrs.len() > u8::MAX as usize {
-            return Err(SeccompFilterError::TooManyInstructions);
-        }
-
-        let mut program = Vec::with_capacity(nrs.len() + 3);
-        program.push(insn(
-            BPF_LD | BPF_W | BPF_ABS,
-            0,
-            0,
-            super::NR_OFFSET as u32,
-        ));
-        for (i, nr) in nrs.iter().enumerate() {
-            // The `ALLOW` return is at index `nrs.len() + 2`; this comparison
-            // sits at `1 + i`, so the taken offset is `nrs.len() - i`.
-            let jt = (nrs.len() - i) as u8;
-            program.push(insn(BPF_JMP | BPF_JEQ | BPF_K, jt, 0, *nr));
-        }
-        program.push(insn(BPF_RET | BPF_K, 0, 0, SECCOMP_RET_KILL_THREAD));
-        program.push(insn(BPF_RET | BPF_K, 0, 0, SECCOMP_RET_ALLOW));
-        Ok(Self {
-            instructions: program,
-        })
-    }
-}
-
-const fn insn(code: u16, jt: u8, jf: u8, k: u32) -> SockFilter {
-    SockFilter { code, jt, jf, k }
 }
 
 /// Validates every instruction and every jump target.

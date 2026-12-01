@@ -14,8 +14,8 @@ ksyscall (sys_seccomp)  ->  decode the user sock_fprog field by field, call ksec
                           ->  store in kprocess::Thread.seccomp()
 kseccomp                 ->  pure interpreter run(SockFilter[], SeccompData) -> u32
                           ->  SeccompFilter validation (length / instruction encoding / jump range)
-                          ->  SeccompFilter::strict_allowlist() generates the strict allowlist
-kprocess::Thread         ->  holds SeccompContext (mode + filter chain)
+kprocess::Thread         ->  holds SeccompContext (mode + user filter chain)
+                          ->  strict mode is decided by `STRICT_ALLOWED_SYSCALLS` / `strict_decision()`, not by a filter
 handle_syscall           ->  syscall entry runs evaluate_seccomp first, then dispatches
 ```
 
@@ -27,9 +27,9 @@ User-space sock_fprog
    ▼
 SeccompFilter::new()  ── validates empty program/BPF_MAXINSNS/instruction encoding/jump range
    │
-   └─ SeccompFilter::strict_allowlist(&[nr])  ── strict-mode allowlist
    ▼
 Thread.seccomp()   (set_strict / append_filter / sync_from)
+   │                 strict mode applies the fixed allowlist list, never a chain entry
    ▼
 The syscall entry builds SeccompData{nr,arch,ip,args[6]}
    ▼
@@ -50,9 +50,11 @@ Action::from_ret ── highest_priority ── Decision{Allow,Errno,KillProcess
   `seccomp_check_filter`.
 - `Action::from_ret` / `highest_priority`: chained filters are merged by the priority of Linux
   `seccomp_run_filters`; an unrecognized action takes the strictest priority.
-- strict mode: `SeccompFilter::strict_allowlist()` takes architecture-correct syscall numbers via `linux_sysno::Sysno`
-  and generates an allowlist program for read/write/_exit/rt_sigreturn,
-  reusing the same `evaluate` engine.
+- strict mode: not built by this crate. `kprocess` keeps Linux `mode1_syscalls`
+  as `STRICT_ALLOWED_SYSCALLS` (architecture-correct `linux_sysno::Sysno`
+  numbers, `uretprobe` included where the architecture defines it) and decides
+  in `strict_decision()`, so strict mode installs no filter and
+  `Seccomp_filters` reports 0.
 - The `opcode` module centralizes the classic-BPF encoding constants and bit-field extraction functions, shared by the interpreter and the validator.
 
 ## Design decisions
@@ -68,8 +70,10 @@ Action::from_ret ── highest_priority ── Decision{Allow,Errno,KillProcess
 - **KILL_PROCESS uses a full-width comparison**: 0x80000000 exceeds the action mask, so `from_ret` matches all actions in one pass with
   `SECCOMP_RET_ACTION_FULL`; `TRAP` and unknown values are both classified as
   `Action::Unknown`, whose `precedence()` is the lowest (strictest), so they are never ignored.
-- **The strict allowlist is generated per arch**: this avoids hard-coding x86 numbers; the caller passes in the numbers of
-  `Sysno::read/write/exit/rt_sigreturn`, so aarch64/riscv64 and x86_64 are all correct.
+- **The strict allowlist is per arch and owned by kprocess**: `STRICT_ALLOWED_SYSCALLS` lists
+  `Sysno::read/write/exit/rt_sigreturn` (plus `uretprobe` on x86_64, as in Linux
+  `mode1_syscalls`), so aarch64/riscv64 and x86_64 are each correct and this
+  crate stays state-free.
 - **Evaluation does not allocate**: `SeccompContext::evaluate` uses a single fold to find the minimum priority,
   and allocates no memory on the syscall hot path while holding `SpinNoIrq`.
 

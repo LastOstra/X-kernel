@@ -45,7 +45,7 @@ The interpreter in this crate sits on the kernel side of that boundary, so it mu
 | An oversized `sock_fprog.len` or an overlong chain drags down the kernel | `SeccompFilter::new` and ksyscall both enforce `BPF_MAXINSNS`; the total chain length is bounded by Linux `MAX_INSNS_PER_PATH` |
 | An illegal program turns the kernel into an amplifier of "certainly kill the process" | Install-time validation rejects it first, and the caller sees `EINVAL` at the install point |
 | The syscall entry does nothing (misses evaluation) | `handle_syscall` uniformly calls `evaluate_seccomp` before dispatch, a single-point entry |
-| The strict allowlist is generated wrongly (lets a wrong syscall through) | `SeccompFilter::strict_allowlist` is pinned by unit tests to the semantics "allow only four numbers, kill the rest"; the numbers come from `linux_sysno::Sysno` |
+| The strict allowlist is wrong (lets a wrong syscall through or kills an allowed one) | Strict mode is not a filter: `kprocess` matches `STRICT_ALLOWED_SYSCALLS` in `strict_decision()`, and the kprocess strict-mode tests pin the list (`uretprobe` included on x86_64, matching Linux `mode1_syscalls`) |
 
 ## Audit points
 
@@ -56,8 +56,10 @@ The interpreter in this crate sits on the kernel side of that boundary, so it mu
 - `Action::from_ret` / `highest_priority`: the precedence table Unknown > KILL_PROCESS >
   KILL_THREAD > ERRNO > USER_NOTIF > TRACE > LOG > ALLOW is consistent with
   `seccomp_run_filters` (including the "unknown values are strictest" policy).
-- `SeccompFilter::strict_allowlist`: the layout must guarantee that the `jt` of each `JEQ` lands exactly on the
-  trailing `ALLOW`, and does not clobber the accumulator (a load instruction must not be used as a trampoline).
+- Strict mode policy lives in `kprocess` (`STRICT_ALLOWED_SYSCALLS` /
+  `strict_decision()`), not in this crate: it must stay a pure membership test
+  with per-architecture `linux_sysno::Sysno` numbers and must never install a
+  chain entry (strict threads report `Seccomp_filters: 0`).
 - The ksyscall installation gate: the `flags` allowlist (TSYNC/TSYNC_ESRCH/LOG/SPEC_ALLOW);
   any unknown flag yields `EINVAL`, avoiding silent ignoring.
 

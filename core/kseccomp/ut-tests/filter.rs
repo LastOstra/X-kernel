@@ -2,12 +2,12 @@
 // Copyright 2025 KylinSoft Co., Ltd. <https://www.kylinos.cn/>
 // See LICENSES for license details.
 
-//! Filter validation and the strict-mode allowlist builder.
+//! Filter validation.
 
 use alloc::vec;
 use alloc::vec::Vec;
 
-use unittest::{assert, assert_eq, def_test};
+use unittest::{assert, def_test};
 
 use super::*;
 use crate::opcode::*;
@@ -79,34 +79,4 @@ fn rejects_malformed_instructions() {
         ]),
         Err(SeccompFilterError::InvalidInstruction)
     ));
-}
-
-/// The strict allowlist must permit exactly its entries and deny everything
-/// else. This is the regression test for the previously malformed program.
-#[def_test]
-fn strict_allowlist_allows_only_its_entries() {
-    // aarch64 syscall numbers for read/write/exit/rt_sigreturn/getpid.
-    let allow = [63u32, 64, 93, 139];
-    let filter = SeccompFilter::strict_allowlist(&allow).unwrap();
-
-    for nr in allow {
-        assert_eq!(
-            crate::run(filter.instructions(), &nr_snapshot(nr)),
-            0x7fff_0000,
-            "allowlisted syscall {nr} must be allowed"
-        );
-    }
-    for nr in [0u32, 1, 172, 56, 999] {
-        assert_eq!(
-            crate::run(filter.instructions(), &nr_snapshot(nr)),
-            0x0000_0000,
-            "non-allowlisted syscall {nr} must be killed"
-        );
-    }
-}
-
-fn nr_snapshot(nr: u32) -> alloc::vec::Vec<u8> {
-    let mut data = vec![0u8; SECCOMP_DATA_SIZE];
-    data[..4].copy_from_slice(&nr.to_le_bytes());
-    data
 }

@@ -66,4 +66,11 @@ impl SeccompData {
     pub fn as_bytes(&self) -> &[u8] {
         &self.words
     }
+
+    /// Returns the `nr` syscall number recorded in the snapshot.
+    pub fn sysno(&self) -> i32 {
+        let mut nr = [0u8; 4];
+        nr.copy_from_slice(&self.words[NR_OFFSET..NR_OFFSET + 4]);
+        i32::from_le_bytes(nr)
+    }
 }

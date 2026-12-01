@@ -4,7 +4,7 @@
 
 //! Per-thread seccomp mode and classic-BPF filter chain.
 
-use alloc::{sync::Arc, vec, vec::Vec};
+use alloc::{sync::Arc, vec::Vec};
 use core::sync::atomic::{AtomicU8, Ordering};
 
 use kerrno::{KError, KResult};
@@ -27,8 +27,39 @@ pub(crate) enum SeccompMode {
     Filter,
 }
 
+impl SeccompMode {
+    /// Returns the Linux `SECCOMP_MODE_*` number for this mode.
+    fn linux_mode(self) -> u32 {
+        match self {
+            Self::Disabled => 0,
+            Self::Strict => 1,
+            Self::Filter => 2,
+        }
+    }
+}
+
+/// Syscalls Linux `SECCOMP_MODE_STRICT` permits; every other syscall terminates
+/// the thread. Linux keeps the same fixed list in `kernel/seccomp.c`
+/// (`mode1_syscalls`) and tests it directly instead of installing a program, so
+/// strict mode never occupies a slot in the per-thread chain.
+static STRICT_ALLOWED_SYSCALLS: &[Sysno] = &[
+    Sysno::read,
+    Sysno::write,
+    Sysno::exit,
+    Sysno::rt_sigreturn,
+    // Linux appends `__NR_uretprobe` to `mode1_syscalls` on architectures that
+    // define it. The call still reaches dispatch, so an unimplemented number
+    // reports `ENOSYS` instead of terminating a strict-mode thread.
+    #[cfg(target_arch = "x86_64")]
+    Sysno::uretprobe,
+];
+
 /// The mode and chain move as one value so a reader can never observe a mode
 /// that disagrees with the chain it describes.
+///
+/// `filters` holds the user-installed chain only: strict mode applies
+/// [`STRICT_ALLOWED_SYSCALLS`] from the evaluation path, so a strict thread's
+/// chain stays empty and its length is exactly what Linux reports.
 #[derive(Debug)]
 struct SeccompState {
     mode: SeccompMode,
@@ -90,11 +121,18 @@ impl SeccompContext {
     /// Returns the Linux `SECCOMP_MODE_*` number reported by
     /// `prctl(PR_GET_SECCOMP)`.
     pub fn linux_mode(&self) -> u32 {
-        match self.mode() {
-            SeccompMode::Disabled => 0,
-            SeccompMode::Strict => 1,
-            SeccompMode::Filter => 2,
-        }
+        self.mode().linux_mode()
+    }
+
+    /// Returns the `SECCOMP_MODE_*` number and the user filter-chain length
+    /// from one critical section.
+    ///
+    /// `/proc/<pid>/status` prints both values, and they belong to the same
+    /// `SeccompState`; sampling them separately could pair `Seccomp: 0` with a
+    /// chain length read after a concurrent install.
+    pub fn mode_and_filter_count(&self) -> (u32, usize) {
+        let state = self.state.lock();
+        (state.mode.linux_mode(), state.filters.len())
     }
 
     /// Returns whether the fixed strict allowlist is the active policy.
@@ -107,9 +145,10 @@ impl SeccompContext {
 
     /// Installs strict mode.
     ///
-    /// Strict mode is implemented as the kernel's fixed allowlist filter
-    /// (Linux `seccomp` strict allowlist: `read`, `write`, `_exit`,
-    /// `rt_sigreturn`), evaluated with the normal BPF engine.
+    /// Strict mode is the kernel's fixed allowlist (`read`, `write`, `_exit`,
+    /// `rt_sigreturn`), selected by mode in [`Self::evaluate`] rather than
+    /// installed as a chain entry, so no filter is allocated per thread and
+    /// the user chain stays empty.
     ///
     /// # Errors
     ///
@@ -123,11 +162,6 @@ impl SeccompContext {
             SeccompMode::Strict => Ok(()),
             SeccompMode::Filter => Err(KError::InvalidInput),
             SeccompMode::Disabled => {
-                let allow = [Sysno::read, Sysno::write, Sysno::exit, Sysno::rt_sigreturn];
-                let nrs = allow.map(|sysno| sysno.id() as u32);
-                let filter =
-                    SeccompFilter::strict_allowlist(&nrs).map_err(|_| KError::InvalidInput)?;
-                state.filters = vec![Arc::new(filter)];
                 state.mode = SeccompMode::Strict;
                 self.publish_mode(SeccompMode::Strict);
                 Ok(())
@@ -197,6 +231,9 @@ impl SeccompContext {
     /// a filter since the caller's pre-check), so a restriction can never be
     /// removed: an unsynchronisable sibling keeps its own stricter chain and
     /// this returns `false`. Mode and chain are updated together.
+    ///
+    /// A strict caller never reaches this path: `append_filter` refuses strict
+    /// mode, so the caller has a user chain before the group is walked.
     pub fn sync_from(&self, caller: &Self) -> bool {
         let caller_chain = caller.state.lock().filters.clone();
         let mut state = self.state.lock();
@@ -211,23 +248,44 @@ impl SeccompContext {
         true
     }
 
-    /// Evaluates the installed filters against a `seccomp_data` snapshot.
+    /// Evaluates the active policy against a `seccomp_data` snapshot.
     ///
-    /// With no filters installed the decision is always [`Decision::Allow`].
-    /// Otherwise every filter runs and the highest-precedence result wins.
-    /// A disabled context returns `Allow` from the lock-free mode cache without
-    /// taking the chain lock, so an unconfined process pays one atomic load per
-    /// syscall.
+    /// Strict mode checks [`STRICT_ALLOWED_SYSCALLS`]; filter mode runs the
+    /// user chain and the highest-precedence result wins. A disabled context
+    /// returns `Allow` from the lock-free mode cache without taking the chain
+    /// lock, so an unconfined process pays one atomic load per syscall.
     pub fn evaluate(&self, data: &SeccompData) -> Decision {
         if self.mode_cache.load(Ordering::Acquire) == SeccompMode::Disabled as u8 {
             return Decision::Allow;
         }
         let state = self.state.lock();
-        kseccomp::highest_priority(
-            state.filters.iter().map(|filter| {
+        match state.mode {
+            // The cache is the fast path; re-check the sampled state so a
+            // non-strict mode is never evaluated against a stale assumption.
+            SeccompMode::Disabled => Decision::Allow,
+            SeccompMode::Strict => strict_decision(data),
+            SeccompMode::Filter => kseccomp::highest_priority(state.filters.iter().map(|filter| {
                 Action::from_ret(kseccomp::run(filter.instructions(), data.as_bytes()))
-            }),
-        )
+            })),
+        }
+    }
+}
+
+/// Returns the strict-mode decision for `data`: the allowlisted syscalls are
+/// permitted and everything else terminates the thread.
+///
+/// The syscall layer maps this denial to `SIGKILL` (Linux
+/// `__secure_computing_strict`), while a filter returning
+/// `SECCOMP_RET_KILL_*` delivers `SIGSYS`.
+fn strict_decision(data: &SeccompData) -> Decision {
+    let nr = data.sysno() as u32;
+    if STRICT_ALLOWED_SYSCALLS
+        .iter()
+        .any(|sysno| sysno.id() as u32 == nr)
+    {
+        Decision::Allow
+    } else {
+        Decision::KillThread
     }
 }
 

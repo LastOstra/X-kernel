@@ -174,6 +174,9 @@ struct TaskStatus {
     tgid: u32,
     reader_user_ns: Arc<kcred::UserNamespace>,
     cred: Arc<Cred>,
+    seccomp_mode: u32,
+    seccomp_filters: usize,
+    no_new_privs: bool,
     shared_pending: u64,
     cpumask: KCpuMask,
 }
@@ -195,6 +198,8 @@ impl TaskStatus {
             process.pid()
         };
         let cred = thread.real_cred();
+        let (seccomp_mode, seccomp_filters) = thread.seccomp().mode_and_filter_count();
+        let no_new_privs = thread.no_new_privileges();
         let shared_pending = masks.shared_pending().bits();
         let cpumask = task.cpumask();
         Self {
@@ -202,6 +207,9 @@ impl TaskStatus {
             tgid,
             reader_user_ns: kprocess::current_cred().user_ns_arc().clone(),
             cred,
+            seccomp_mode,
+            seccomp_filters,
+            no_new_privs,
             shared_pending,
             cpumask,
         }
@@ -280,6 +288,40 @@ fn format_task_status(status: &TaskStatus) -> VfsResult<String> {
     push_status_line(&mut out, format_args!("SigBlk:\t{:016x}", stat.blocked));
     push_status_line(&mut out, format_args!("SigIgn:\t{:016x}", stat.sigignore));
     push_status_line(&mut out, format_args!("SigCgt:\t{:016x}", stat.sigcatch));
+    // Linux `task_cap()` / `task_seccomp()`: capability sets and the sandbox
+    // state of the target task, using the kernel's `%016llx` layout. The
+    // capability sets are read from the same immutable `cred` the `Uid:`/`Gid:`
+    // lines use, so they need no separate snapshot fields.
+    let capabilities = status.cred.capabilities();
+    push_status_line(
+        &mut out,
+        format_args!("CapInh:\t{:016x}", capabilities.inheritable().bits()),
+    );
+    push_status_line(
+        &mut out,
+        format_args!("CapPrm:\t{:016x}", capabilities.permitted().bits()),
+    );
+    push_status_line(
+        &mut out,
+        format_args!("CapEff:\t{:016x}", capabilities.effective().bits()),
+    );
+    push_status_line(
+        &mut out,
+        format_args!("CapBnd:\t{:016x}", status.cred.cap_bounding().bits()),
+    );
+    push_status_line(
+        &mut out,
+        format_args!("CapAmb:\t{:016x}", status.cred.cap_ambient().bits()),
+    );
+    push_status_line(
+        &mut out,
+        format_args!("NoNewPrivs:\t{}", u8::from(status.no_new_privs)),
+    );
+    push_status_line(&mut out, format_args!("Seccomp:\t{}", status.seccomp_mode));
+    push_status_line(
+        &mut out,
+        format_args!("Seccomp_filters:\t{}", status.seccomp_filters),
+    );
     // Linux renders these with `%*pb` / `cpumask_pr_args` over the runtime
     // `nr_cpu_ids`, not over the compile-time `NR_CPUS` capacity.
     push_cpu_line(&mut out, "Cpus_allowed:\t", status.cpumask, &domain, false)?;
