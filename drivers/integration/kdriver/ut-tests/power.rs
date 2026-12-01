@@ -93,13 +93,19 @@ fn failed_device_prefix_recovers_before_a_complete_retry() {
         suspended: 0,
         pci_suspended: 0,
     };
-    assert_eq!(power.suspend(), Err(DriverError::ResourceBusy));
+    assert!(matches!(
+        power.suspend_for_system_sleep(),
+        Err(DriverError::ResourceBusy)
+    ));
+    assert!(matches!(
+        power.suspend_for_system_sleep(),
+        Err(DriverError::ResourceBusy)
+    ));
     power.resume().unwrap();
     assert_eq!(&*visits.lock(), &[1, 2, 11]);
     visits.lock().clear();
     must_fail.store(false, Ordering::Relaxed);
-    power.suspend().unwrap();
-    power.resume().unwrap();
+    power.suspend_for_system_sleep().unwrap().resume().unwrap();
     power.resume().unwrap();
     assert_eq!(&*visits.lock(), &[1, 2, 3, 13, 12, 11]);
 }

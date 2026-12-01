@@ -30,8 +30,15 @@ pub enum CpuParkError {
     TimedOut,
 }
 
+#[derive(Clone, Copy, PartialEq)]
+enum ParkMode {
+    Software,
+    #[cfg(target_arch = "x86_64")]
+    Platform,
+}
+
 struct ParkState {
-    is_reset_aware: bool,
+    mode: ParkMode,
     // Release/acquire publishes successful event suspension (1) or failure (2).
     acknowledged: AtomicU8,
     // The coordinator publishes completion of shared hardware/time recovery.
@@ -45,15 +52,25 @@ struct Participant {
 }
 
 fn park_remote(argument: *mut ()) {
+    with_park_state(argument, park);
+}
+
+// Called only by stop-work callbacks queued with a pinned participant.
+fn with_park_state(argument: *mut (), callback: impl FnOnce(&ParkState)) {
     // SAFETY: ParkedCpus keeps this boxed state pinned until the stop work's
     // completion flag confirms the callback has returned and released its slot.
     let state = unsafe { &*argument.cast::<ParkState>() };
+    callback(state);
+}
+
+fn park(state: &ParkState) {
     let Ok(mut events) = suspend_local_timer() else {
         state.acknowledged.store(2, Ordering::Release);
         return;
     };
     #[cfg(target_arch = "x86_64")]
-    if state.is_reset_aware {
+    if state.mode == ParkMode::Platform {
+        let argument = core::ptr::from_ref(state).cast_mut().cast();
         // SAFETY: acquire_for_system_sleep requires the platform transaction;
         // our pinned state and callback stack survive until joined completion.
         unsafe { khal::power::SystemSleepIf::park_cpu(reset_wait, argument) };
@@ -62,7 +79,7 @@ fn park_remote(argument: *mut ()) {
     }
     #[cfg(not(target_arch = "x86_64"))]
     {
-        debug_assert!(!state.is_reset_aware);
+        debug_assert!(state.mode == ParkMode::Software);
         acknowledge_and_wait(state);
     }
     // Reset-aware entry returns after CPU context/controller restoration, before
@@ -115,7 +132,7 @@ impl ParkedCpus {
     /// Returns invalid context, unavailable Stop work, event-pause failure or
     /// an acknowledgment timeout after rolling back all queued participants.
     pub fn acquire(timeout: TimeSpan) -> Result<Self, CpuParkError> {
-        Self::acquire_inner(timeout, false)
+        Self::acquire_inner(timeout, ParkMode::Software)
     }
 
     /// Parks CPUs with platform-owned context preservation across hardware reset.
@@ -130,10 +147,18 @@ impl ParkedCpus {
     /// Returns the same admission and acknowledgment failures as acquire.
     #[cfg(target_arch = "x86_64")]
     pub unsafe fn acquire_for_system_sleep(timeout: TimeSpan) -> Result<Self, CpuParkError> {
-        Self::acquire_inner(timeout, true)
+        Self::acquire_inner(timeout, ParkMode::Platform)
     }
 
-    fn acquire_inner(timeout: TimeSpan, is_reset_aware: bool) -> Result<Self, CpuParkError> {
+    fn acquire_inner(timeout: TimeSpan, mode: ParkMode) -> Result<Self, CpuParkError> {
+        Self::acquire_inner_impl(timeout, mode, park_remote)
+    }
+
+    fn acquire_inner_impl(
+        timeout: TimeSpan,
+        mode: ParkMode,
+        callback: fn(*mut ()),
+    ) -> Result<Self, CpuParkError> {
         if !crate::is_sleepable_context() {
             return Err(CpuParkError::InvalidContext);
         }
@@ -142,7 +167,7 @@ impl ParkedCpus {
             participants.push(Participant {
                 cpu,
                 state: ParkState {
-                    is_reset_aware,
+                    mode,
                     acknowledged: AtomicU8::new(0),
                     release: AtomicBool::new(false),
                 },
@@ -160,12 +185,7 @@ impl ParkedCpus {
         let started = khal::time::monotonic_time();
         for participant in &mut parked.participants {
             let argument = (&participant.state as *const ParkState).cast_mut().cast();
-            if !stop_one_cpu_nowait(
-                participant.cpu,
-                park_remote,
-                argument,
-                &mut participant.work,
-            ) {
+            if !stop_one_cpu_nowait(participant.cpu, callback, argument, &mut participant.work) {
                 return Err(CpuParkError::StopperUnavailable);
             }
         }

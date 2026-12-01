@@ -41,6 +41,25 @@ pub struct PowerDevices {
     pci_suspended: usize,
 }
 
+/// Evidence that all devices and PCI functions in one prepared snapshot
+/// completed suspension. The exclusive borrow prevents safe code from
+/// resuming this snapshot while a sleep transaction still borrows the token.
+#[must_use = "retain through platform entry and explicitly resume the snapshot"]
+pub struct SuspendedDevices<'a> {
+    devices: &'a mut PowerDevices,
+}
+
+impl SuspendedDevices<'_> {
+    /// Restores the snapshot in dependency order. On failure the owner retains
+    /// the recovery progress in its original `PowerDevices`.
+    ///
+    /// # Errors
+    /// Propagates device and PCI restore errors.
+    pub fn resume(self) -> DriverResult<()> {
+        self.devices.resume()
+    }
+}
+
 impl PowerDevices {
     /// Captures bound identities and PCI state without powering anything down.
     /// Unknown driver PM contracts fail before any callback or hardware change.
@@ -143,6 +162,20 @@ impl PowerDevices {
             suspended: 0,
             pci_suspended: 0,
         })
+    }
+
+    /// Suspends a fresh snapshot and lends the coordinator proof of completion.
+    /// The coordinator must still exclude new producers and topology changes.
+    ///
+    /// # Errors
+    /// Rejects a partially suspended snapshot. On a driver or PCI failure
+    /// the owner must resume the completed prefix before thawing producers.
+    pub fn suspend_for_system_sleep(&mut self) -> DriverResult<SuspendedDevices<'_>> {
+        if self.suspended != 0 || self.pci_suspended != 0 {
+            return Err(DriverError::ResourceBusy);
+        }
+        self.suspend()?;
+        Ok(SuspendedDevices { devices: self })
     }
 
     /// Quiesces consumer devices before providers, then disables PCI bus DMA.

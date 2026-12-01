@@ -907,3 +907,10 @@ not release execution. Hotplug/bridge/MSI-X context recovery is not claimed.
 System-sleep preflight rejects discovered PCI display devices before callbacks,
 including unbound VGA devices, because firmware may still execute their option
 ROMs on wake. No driver binding does not establish a safe firmware PM contract.
+
+A successful `PowerDevices::suspend_for_system_sleep` lends a
+`SuspendedDevices` token for the captured participants. The exclusive borrow
+prevents resuming that snapshot while firmware entry still borrows the token.
+A failed suspend yields no token; the owner resumes the completed prefix before
+allowing producers to run again. Freezer admission and CPU parking are separate
+requirements and are established by the system coordinator.
