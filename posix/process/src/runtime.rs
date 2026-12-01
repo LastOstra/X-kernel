@@ -556,6 +556,24 @@ fn do_exit_inner(exit_code: i32, group_exit: bool, signal_death: bool, record_st
     let thr = current_user_thread();
     let process = thr.process();
 
+    // A `de_thread` sweep target dies of the execing thread's SIGKILL, not of
+    // its own status, and must not mark the group exited: the execing thread
+    // orchestrates that death and must survive the sweep. The exemption applies
+    // only to signal deaths, so a sweep target that instead calls `exit_group(2)`
+    // still records the genuine group exit and makes the exec abort.
+    let sweep_exempt = signal_death && thr.is_exec_sweep_target();
+    // A fatal signal's group exit code must be pinned atomically with the
+    // group-exited mark BEFORE the `clear_child_tid` wake below releases joiners.
+    // Otherwise a sibling that immediately `exit_group(2)`s records a clean exit
+    // over the terminating signal's status while `group_exited` is still unset,
+    // and the parent waits on exit(0) instead of the signal. Linux
+    // `do_group_exit()` fixes `group_exit_code` + `SIGNAL_GROUP_EXIT` under
+    // `siglock` before zapping siblings for the same reason.
+    let signal_group_exit = group_exit
+        && signal_death
+        && !sweep_exempt
+        && process_exit::initiate_group_exit(process, exit_code);
+
     info!("{} exit with code: {}", curr.id_name(), exit_code);
 
     let head = thr.robust_list_head() as *const RobustListHead;
@@ -644,14 +662,15 @@ fn do_exit_inner(exit_code: i32, group_exit: bool, signal_death: bool, record_st
         process_exit::complete_process_exit(process);
     }
 
-    // A `de_thread` sweep target killed by the sweep's fatal signal must not
-    // mark the group exited or broadcast a group kill: the execing thread
-    // orchestrates that death and must survive it. The exemption applies only to
-    // signal deaths, so a sweep target that instead calls `exit_group(2)` still
-    // records the genuine group exit and makes the exec abort.
-    let sweep_exempt = signal_death && thr.is_exec_sweep_target();
-    if group_exit && !sweep_exempt && !process.is_group_exited() {
-        process_exit::mark_group_exited(process);
+    // Broadcast the group kill to surviving siblings. A signal-death group exit
+    // was already marked and its status pinned up front (`signal_group_exit`); a
+    // normal `exit_group(2)` marks the group here. Either way only the initiating
+    // thread broadcasts, and a `de_thread` sweep target is exempt (the execing
+    // thread orchestrates that death and must survive it).
+    if group_exit && !sweep_exempt && (signal_group_exit || !process.is_group_exited()) {
+        if !signal_group_exit {
+            process_exit::mark_group_exited(process);
+        }
         let sig = SignalInfo::new_kernel(Signo::SIGKILL);
         // `finish_thread_exit()` removed the current thread from the process
         // member table before group-exit delivery, so this broadcast targets

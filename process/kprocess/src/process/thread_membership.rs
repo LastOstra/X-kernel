@@ -607,6 +607,24 @@ impl Process {
         self.group_exit.lock().group_exited = true;
     }
 
+    /// Atomically marks the thread group exited and pins its exit code.
+    ///
+    /// Returns `true` only for the call that initiates the group exit; later
+    /// calls observe `group_exited` and leave the first exit code untouched.
+    /// Mirrors Linux `do_group_exit()` fixing `group_exit_code` and
+    /// `SIGNAL_GROUP_EXIT` together under `siglock` before zapping siblings, so
+    /// a sibling that subsequently `exit_group()`s cannot overwrite the
+    /// terminating signal's status with a clean exit.
+    pub(crate) fn initiate_group_exit(&self, exit_code: i32) -> bool {
+        let mut group_exit = self.group_exit.lock();
+        if group_exit.group_exited {
+            return false;
+        }
+        group_exit.group_exited = true;
+        group_exit.exit_code = exit_code;
+        true
+    }
+
     /// The parent-death signal recorded by `prctl(PR_SET_PDEATHSIG)` — the
     /// signal this process should receive when its parent dies first. Zero
     /// when unset. Storage only: the parent-exit delivery path is not wired

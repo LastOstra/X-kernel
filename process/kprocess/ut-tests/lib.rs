@@ -2123,6 +2123,41 @@ fn test_group_exit_prevents_late_thread_exit_from_overwriting_exit_code() {
     proc.free();
 }
 
+#[def_test(serial)]
+fn test_initiate_group_exit_pins_signal_status_before_sibling_exit() {
+    let init = ensure_init();
+    let proc = init.fork(520);
+
+    let leader_task = publish_test_thread(&proc, 520);
+    let sibling_task = publish_test_thread(&proc, 521);
+
+    // A fatal signal initiates the group exit and pins its terminating-signal
+    // status (raw wait-status encoding: signal 6 -> WIFSIGNALED(6)) atomically
+    // with the group-exited mark, before the clear_child_tid wake releases
+    // joiners. See IKZ8YV.
+    let initiated = proc.initiate_group_exit(6);
+    assert!(initiated, "first fatal-signal group exit initiates the group exit");
+    assert!(proc.is_group_exited());
+    assert_eq!(proc.exit_code(), 6, "signal status is pinned at initiation");
+
+    // The dying thread's own exit and a sibling that immediately exit_group(0)s
+    // afterwards must not overwrite the pinned signal status with a clean exit.
+    let not_last = proc.exit_thread(&leader_task, 6, true);
+    assert!(!not_last, "first exiting thread should not be last");
+    let initiated_again = proc.initiate_group_exit(0);
+    assert!(!initiated_again, "a later exit_group cannot re-initiate the group exit");
+    let is_last = proc.exit_thread(&sibling_task, 0, true);
+    assert!(is_last, "second exiting thread should be the last thread");
+    assert_eq!(
+        proc.exit_code(),
+        6,
+        "a sibling's clean exit_group(0) must not mask the terminating signal"
+    );
+
+    proc.exit_with_publication(ProcessExitPublication::WaitableZombie);
+    proc.free();
+}
+
 #[def_test(user, serial)]
 fn test_process_scheduler_clock_retains_runtime_during_sibling_exit() {
     let pid = kidentity::allocate_root_pid_handle().unwrap().root_nr();

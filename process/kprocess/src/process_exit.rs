@@ -46,6 +46,16 @@ pub fn mark_group_exited(process: &Process) {
     process.group_exit();
 }
 
+/// Atomically marks the group exited and pins its exit code (first wins).
+///
+/// Returns `true` only for the initiating call. The fatal-signal group-exit
+/// path uses this to fix the terminating signal's status before the
+/// `clear_child_tid` wake releases joiners, so a sibling's immediate
+/// `exit_group(2)` cannot overwrite it with a clean exit.
+pub fn initiate_group_exit(process: &Process, exit_code: i32) -> bool {
+    process.initiate_group_exit(exit_code)
+}
+
 /// Transitions the process into waitable zombie state and reparents surviving children.
 pub fn finalize_process_exit(process: &Arc<Process>) {
     finalize_process_exit_with_publication(process, ProcessExitPublication::WaitableZombie);
