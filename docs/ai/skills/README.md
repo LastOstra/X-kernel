@@ -59,3 +59,23 @@ Current skills:
 - `pr-ci-review/`:
   Gitee PR lifecycle, Jenkins CI status, and AI review via xreview (status,
   requesting a review, responding to findings).
+
+## Ownership and changes
+
+Agent-facing docs are `AGENTS.md`, `docs/ai/`, and `docs/code-guidelines/`.
+Their owners are listed in `.gitee/CODEOWNERS`, and Gitee requests their
+review on pull requests that touch these paths.
+
+- When a change alters a command, path, or workflow, update the docs that
+  describe it in the same pull request.
+- When unrelated work shows that `AGENTS.md` or a shared skill is wrong,
+  stale, or missing a rule, do not edit it as a side effect. Propose the change
+  in the pull request description; an owner decides whether to adopt it.
+- Write commands through their `make` targets instead of repeating toolchain
+  versions or other pins that the Makefile and CI own.
+- `make check_agent_docs` checks that paths, links, skill frontmatter, and
+  documented `make` targets still resolve, and warns when a crate
+  `docs/design.md` exceeds the size budget in the module-docs skill. CI runs
+  the same check.
+- Keep one-off reports and audits outside `docs/ai/`; agents treat everything
+  under it as current guidance.

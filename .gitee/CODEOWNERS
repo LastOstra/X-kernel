@@ -1,0 +1,19 @@
+# Owners of agent-facing documentation.
+#
+# Gitee requests review from the owners of every path a pull request touches;
+# the last matching rule wins. Owners must be repository members with the
+# developer role or above; Gitee silently skips anyone else. Each rule is
+# `<path> @<gitee-username> [@<gitee-username> ...]`.
+#
+# TODO(maintainers): replace every <...> placeholder with Gitee usernames and
+# uncomment the rules. Until then this file assigns nobody.
+
+# [Agent docs]
+# AGENTS.md @<agent-docs-owner>
+# .agents/ @<agent-docs-owner>
+# .claude/ @<agent-docs-owner>
+# docs/ai/ @<agent-docs-owner>
+# scripts/check_agent_docs.py @<agent-docs-owner>
+
+# [Coding guidelines]
+# docs/code-guidelines/ @<coding-guidelines-owner>
