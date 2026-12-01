@@ -1,13 +1,14 @@
 ---
 name: pr-ci-review
-description: Use when creating or updating a Gitee Pull Request for X-Kernel, checking the latest CI status of a PR (Jenkins x-kernel-ci-test), checking a PR's xreview AI review, or when asked to request an AI review or respond to an AI finding. AI review state comes from xreview's status API; human opinions and CI reports from the Gitee PR comment area.
+description: Use when creating or updating a Gitee Pull Request for X-Kernel or writing its description, checking the latest CI status of a PR (Jenkins x-kernel-ci-test), checking a PR's xreview AI review, or when asked to request an AI review or respond to an AI finding. AI review state comes from xreview's status API; human opinions and CI reports from the Gitee PR comment area.
 ---
 
 # PR CI and Review Tracking
 
 Use this skill when an AI agent needs to:
 
-- create or update a Pull Request against `openkylin/x-kernel`;
+- create or update a Pull Request against `openkylin/x-kernel`, including
+  its description;
 - find the latest Jenkins CI build for a given PR number;
 - check whether the CI build is still running, what stage it is on, or why it failed;
 - check a PR's AI review (xreview), request an AI review, or respond to an
@@ -106,6 +107,7 @@ reference related issues with 'Fixes #IJSXXX' if any." \
    ge pr create --fill --head fix/your-topic --base main
    ```
 
+   Write the body as described in [PR Description](#pr-description).
    Verify creation with `ge pr view --repo openkylin/x-kernel` or the
    pull's `number` in the response. The raw API call behind `ge pr create`
    is in the reference ("Gitee API v5: create a PR").
@@ -119,7 +121,8 @@ reference related issues with 'Fixes #IJSXXX' if any." \
 
 4. Update the PR (new commits / `--amend`) pushes again; CI re-runs and
    xreview reviews the new head (a follow-up round against the previous one);
-   then work through section D.
+   then work through section D. If the new commits change what the PR does,
+   update the body so it no longer describes removed code.
 
 ### B. Get the latest CI status for a PR
 
@@ -170,6 +173,53 @@ For human opinions and CI reports, list and classify the PR comments
 
 The status call is authoritative for the AI review; human comments can
 override it, so check them before reporting a verdict.
+
+## PR Description
+
+xreview checks every PR body against the diff and rewrites it when it falls
+short. Its checklist is
+[`docs/ai/review/description.md`](../../review/description.md); write the
+body so it already passes. Derive every statement from the diff, the commits,
+and the code you read, not from the title.
+
+The body answers five questions:
+
+1. Why is the change needed?
+2. Which modules and core behaviour changed?
+3. How do the key control flow, data flow, or architecture relationships
+   change?
+4. Is there any compatibility, configuration, migration, or breaking impact?
+5. What was verified, and which risks remain uncovered?
+
+Format:
+
+- Write the prose in Chinese. Keep file paths, types, functions, crates,
+  configuration options, and error types in their original form, in
+  backticks.
+- Use plain Markdown that Gitee renders. Start with the body itself, with no
+  preamble.
+- Always include `## 概述`, `## 主要变更`, and `## Diagram Walkthrough`. The
+  diagram is Mermaid, drawn from the real code path, usually 5–15 nodes;
+  follow the syntax rules in `description.md`.
+- Add `## 新增功能`, `## Bug 修复`, or `## 破坏性变更` only when they have
+  content. `## 验证` lists only checks that were actually run.
+- In `主要变更`, group changes by subsystem and explain behaviour rather
+  than listing files. Do not paste code.
+- Scale the length to the PR: no empty sections for a small change, no
+  missing core design for a large one.
+- Never invent benchmarks, test results, motivation, or future plans. Claim a
+  performance gain only with measured data.
+
+Emphasis by PR type:
+
+- Bug fix: trigger, old behaviour, root cause, fix, and regression test.
+- Refactor: how responsibilities and dependency direction moved, and that
+  external behaviour is unchanged. Do not present moved code as a feature.
+- Feature: entry point, core flow, how it is enabled, boundary behaviour, and
+  impact on existing modules.
+- Performance: what work was removed; numbers only with data.
+- Documentation or workflow: the source of truth, who reads or runs it, and
+  whether an old way is retired.
 
 ## Validation Expectations
 

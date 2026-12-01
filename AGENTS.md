@@ -9,11 +9,15 @@ over tool-specific copies when both exist.
 The skill index is `docs/ai/skills/README.md`; read it and load the skill
 that matches the task.
 
+When these docs, a skill, or a `design.md` disagree with the code, trust the
+code and point out the stale doc in the PR description.
+
 ## Pull Request Review
 
 After opening or pushing to a PR, read and follow
 `https://review.x-kernel.com:57482/r/prs/<n>/agent.md`; the `pr-ci-review`
-skill covers the rest of the PR workflow. xreview reads its rules from
+skill covers the rest of the PR workflow, and its "PR Description" section
+says what the PR body must cover. xreview reads its rules from
 `docs/code-guidelines/CG-*.md` and `docs/ai/review/` on the PR head, so rule
 changes apply to the PR that makes them.
 
