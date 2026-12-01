@@ -20,7 +20,9 @@ Produce documentation that is:
 - derived from the current code and APIs,
   not from generic template filler;
 - aligned with the shared module-doc skill and existing module-doc style;
-- reviewable together with the code change that introduced the behavior.
+- reviewable together with the code change that introduced the behavior;
+- for `design.md`, limited to the design layer,
+  so it stays true across refactors that keep the design.
 
 ## Output Layout
 
@@ -63,16 +65,41 @@ without first extracting the actual design from the code.
 
 ### `docs/design.md`
 
-Use `design.md` for:
+Use `design.md` for the design layer only:
 
-- module purpose and scope;
-- architecture and component relationships;
-- execution-context and calling constraints;
-- state machines;
-- algorithms and critical flows;
-- concurrency model;
-- design decisions and tradeoffs;
-- resource lifecycle and drop behavior.
+- responsibility and boundaries of the module;
+- which component owns which data and state;
+- invariants;
+- lifecycle, state machines, and drop behavior;
+- concurrency and execution-context assumptions;
+- shape and contract of external interfaces;
+- alternatives considered and their tradeoffs;
+- what the module deliberately does not do.
+
+Keep implementation narration out of `design.md`:
+
+- per-function or per-field descriptions;
+- call-sequence walk-throughs that mirror the code;
+- change lists tied to one diff, such as "this change adds ...";
+- private symbol names and line numbers that rot on refactor;
+- test-fixture and test-layout notes.
+
+Put that material where it stays next to the code:
+
+| Content | Where it goes |
+|---------|---------------|
+| what a function, type, or field does | rustdoc |
+| what one change did and why | commit message |
+| what a test or fixture covers | comments in the test module |
+
+To decide which side a paragraph is on, ask:
+
+> 换一种实现而设计不变时，这段话还成立吗？
+
+If it still holds, it is design.
+If not, it is implementation narration: move it to rustdoc,
+the commit message, or the tests,
+or replace it with the one design statement it implies.
 
 ### `docs/security.md`
 
@@ -141,6 +168,8 @@ Use this structure unless a section is truly inapplicable:
 ## 算法流程
 ## 并发模型
 ## 设计决策
+### 考虑过的其它做法与取舍
+### 不做什么
 ## Drop / 资源释放
 ```
 
@@ -153,8 +182,10 @@ Section guidance:
   explain why the module exists
   and what environment or constraint it addresses.
 - `范围`:
-  list the relevant source files for the documented design.
+  name the main entry points and directories;
+  do not list every source file.
 - `架构`:
+  show components and how they relate, not the file layout;
   include an ASCII diagram when it helps.
 - `调用约束 / 执行上下文`:
   state where the module may run
@@ -162,17 +193,27 @@ Section guidance:
 - `状态机`:
   keep only when the module truly has state transitions.
 - `算法流程`:
-  describe core flows step by step.
+  describe only flows that are part of the design:
+  protocols between components, ordering and visibility guarantees,
+  and multi-step transactions whose order callers rely on.
+  Do not walk through the code call by call.
 - `并发模型`:
-  explain locks, atomics, reentrancy, and hot-path tradeoffs.
+  explain locks and lock order, atomics, reentrancy,
+  and hot-path tradeoffs.
 - `设计决策`:
-  record important choices and rejected alternatives.
+  record important choices,
+  the rejected options and why they lost (`考虑过的其它做法与取舍`),
+  and what the module deliberately does not do (`不做什么`).
 - `Drop / 资源释放`:
   explain resource lifetime and cleanup behavior
   when it is not obvious from the types alone.
 
 If a section does not apply,
 delete it instead of filling it with empty text.
+
+New crates, and changes to a module's responsibility, state machine,
+or external interface shape (such as a new public trait or syscall family),
+should include both `考虑过的其它做法与取舍` and `不做什么`.
 
 For kernel crates,
 the `调用约束 / 执行上下文` section should explicitly consider:
@@ -187,6 +228,20 @@ the `调用约束 / 执行上下文` section should explicitly consider:
   platform initialization,
   memory mappings,
   or scheduler availability.
+
+## `design.md` Size Budget
+
+Keep each `design.md` under roughly 10k tokens,
+about 700 lines or 45 KB; most crates need far less.
+Agents read the whole file before changing the crate,
+and follow a stale paragraph as if it were current.
+
+When a file approaches the budget,
+first remove implementation narration.
+If the design layer alone is still too large, split it by sub-component:
+keep `定位`, `架构`, and cross-component invariants in `design.md`,
+and move each part to a linked `docs/design/<part>.md`
+that stays under the same budget.
 
 ## `security.md` Structure
 
@@ -325,11 +380,12 @@ Severity guide:
 When generating module docs for an existing crate:
 
 1. Read the crate entry points in `src/lib.rs` or `src/mod.rs`.
-2. Identify the key exported types, state, and cross-file structure.
+2. Identify the key exported types, owned state, and component boundaries.
 3. Inspect the main implementation files,
    especially unsafe, concurrent, or stateful paths.
 4. Extract execution-context constraints from the code paths and callers.
-5. Draft `docs/design.md` from the actual architecture.
+5. Draft `docs/design.md` from the actual architecture,
+   keeping to the design layer.
 6. Identify external boundaries, unsafe paths,
    invariants, and failure modes.
 7. Draft `docs/security.md`
@@ -350,28 +406,40 @@ When generating docs for a new crate:
 When a code change touches an already documented crate,
 explicitly check whether the docs need to change.
 
-Documentation updates are usually required when the patch changes:
+Update `docs/design.md` only when a design-layer fact changes:
 
-- public API behavior, contracts, or error semantics;
-- crate architecture, file layout, or the role of major types;
-- execution-context or caller obligations;
-- state machines, lifecycle, cleanup, or drop behavior;
-- `unsafe` paths, safety invariants, or thread-safety conditions;
-- external input boundaries, trust assumptions, or threat analysis;
-- failure modes, recovery behavior, or known limitations.
+- the module's responsibility or boundaries;
+- ownership of data or state;
+- invariants;
+- lifecycle, state machines, cleanup, or drop behavior;
+- concurrency, lock order, or execution-context assumptions;
+- the shape or contract of an external interface;
+- cross-crate dependencies.
 
-Update targets:
+A change that only adds implementation detail leaves `design.md` as it is.
 
-- `docs/design.md` for architecture, execution context,
-  state, flow, concurrency, and lifecycle changes;
-- `docs/security.md` for trust boundaries, unsafe inventory,
-  invariants, threats, FMEA, or failure-management changes;
-- rustdoc for public API contract changes.
+Update `docs/security.md` for changes to `unsafe` paths,
+safety or thread-safety invariants, input boundaries, trust assumptions,
+threats, failure modes, recovery behavior, or known limitations.
+Update rustdoc for changes to public API behavior, contracts,
+error semantics, or caller obligations.
+
+### Where An Update Goes
+
+In both `design.md` and `security.md`,
+edit the section the fact belongs to:
+a new state goes into `状态机`, a new threat into `威胁分析`.
+Do not add a section per change at the top or bottom of the file;
+keep the template order and leave the history to git.
+Rewrite or delete statements the change makes untrue
+instead of appending corrections.
 
 ## Writing Rules
 
 - Write from code facts, not from guessed architecture.
-- Prefer concrete names from the module over generic placeholders.
+- Use the module's real terminology and public type names,
+  not placeholders; keep private helper names out of `design.md`.
+- Describe the current design, not how the code got there.
 - Replace every template placeholder before finishing.
 - Use ASCII diagrams when they materially improve comprehension.
 - Explain why a design exists, not just what files exist.
@@ -387,15 +455,17 @@ Update targets:
 
 Before considering the docs complete, verify:
 
-- `docs/design.md` matches the current file layout and major types.
+- design-layer claims in `docs/design.md` (invariants, states,
+  ownership, lock order, execution context, drop behavior)
+  are consistent with the code.
+- `docs/design.md` has no implementation narration or per-change
+  sections and stays within the size budget.
 - execution-context constraints match the actual callers and runtime model.
 - `docs/security.md` matches the current unsafe and failure behavior.
 - external boundaries and input sources are identified where relevant.
 - rustdoc covers the public APIs introduced or changed by the module.
 - no placeholder text such as `[模块名]` remains.
 - diagrams, tables, and section names use the crate's real terminology.
-- design claims are consistent with current code,
-  atomics, locks, state transitions, and drop behavior.
 - important unsafe paths are traceable from the doc back to code locations.
 
 ## When To Say "无"
