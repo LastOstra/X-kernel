@@ -118,12 +118,23 @@ pub(super) struct BlkLimits {
     pub(super) supports_flush: bool,
 }
 
-/// Upper bound on data segments per chain: the smallest supported ring
-/// depth (16) minus the header and status segments, so one maximal chain
-/// fits the ring even without indirect tables (vendor device/blk.rs:15
-/// shape, depth 16 -> 14). Independent of the device-advertised depth —
-/// deeper rings raise concurrency, not this chain ceiling.
-pub(super) const MAX_DATA_SEGMENTS: usize = 14;
+/// This driver's scatter-gather capacity: the maximum number of data
+/// segments one request chain can describe, bounded by the fixed stack SG
+/// arrays in the transfer path. Sized to the largest BIO the block layer
+/// hands us -- the daily workload's biggest block size is 128 KiB, which the
+/// 4 KiB page cache may present as up to 32 discontiguous segments
+/// (128 KiB / 4 KiB = 32). Larger transfers split via the sector-aligned
+/// prefix + re-dispatch path, as before.
+///
+/// This is NOT the per-chain ceiling the device imposes: the effective
+/// `max_segments` is `min(config.seg_max, MAX_DATA_SEGMENTS)` (blk.rs). The
+/// old value (14 = smallest ring depth 16 - 2) conflated the two, clamping a
+/// device that advertised far more (QEMU seg_max = 128) down to a ring-size
+/// artifact, and forcing a 128 KiB scatter write into ~3 chains when an
+/// indirect table (negotiated) carries the whole list in one slot. A deeper
+/// ring raises concurrency; it never raised this chain ceiling, and neither
+/// should the old cap have lowered it.
+pub(super) const MAX_DATA_SEGMENTS: usize = 32;
 
 // Layout and value pins (c3b ruling): sizes per spec, constants mirrored
 // from the vendor's current definitions as a sync tripwire (the c6 golden

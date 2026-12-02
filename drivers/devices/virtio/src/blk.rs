@@ -249,6 +249,9 @@ impl<D: VirtioDeviceOps> VirtIoBlkDev<D> {
             1
         };
         let limits = BlkLimits {
+            // Take the device-advertised seg_max (VIRTIO_BLK_F_SEG_MAX), capped
+            // only by this driver's own SG-list capacity; the old clamp to
+            // "ring depth - 2" silently discarded a device that advertised more.
             max_segments: (seg_max as usize).clamp(1, MAX_DATA_SEGMENTS),
             max_segment_size: size_max as usize,
             supports_flush: negotiated & (1 << 9) != 0,
