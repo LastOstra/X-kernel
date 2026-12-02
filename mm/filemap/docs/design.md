@@ -331,3 +331,18 @@ tokens outside the token-map mutex. It needs neither a whole-range offset array
 nor a TLB completion call: the PTE retirement layer owns physical protection.
 Fork rollback still records newly installed child PTEs because restoring mapping
 state and parent permissions remains necessary under independent references.
+
+## Protection updates and content ownership
+
+File runtimes implement `VmRuntimeOps::protect` and apply present-PTE permissions
+after admission. Shared mappings keep WRITE disabled for dirty tracking. Private
+mappings release tokens for cleared cache leaves, including partial failures;
+PTE retirement independently retains physical backing through synchronous TLB
+completion in the MM caller.
+
+Private protection shares `protect_private_object_range` with anonymous mappings.
+Its per-leaf policy matches the PTE's physical address and size to an anonymous
+slot before allowing exclusive backing to regain WRITE. Fork-shared anonymous
+copies and file-cache leaves stay read-only. The existing PTE walk handles mixed
+ranges without materializing holes or copying contents; permission downgrades
+skip the object lookup. Object offsets retain the runtime's anonymous origin.

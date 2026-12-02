@@ -351,8 +351,9 @@ and invalidate semantics are not represented yet.
 
 `MmSpace::protect_mapping_range()` separates VMA permission state from present
 PTE flags. The requested flags are recorded in `VmAreaSet::protect()`, while
-`VmRuntimeOps::on_protect()` returns the effective PTE flags to install for
-already-present mappings.
+`VmRuntimeOps::protect()` applies the backing's policy to present PTEs before
+VMA flags are published. Private runtimes use a per-leaf decision during the
+page-table traversal.
 
 This allows runtimes such as shared file mappings to keep writable VMAs backed
 by write-protected PTEs until the first write fault performs runtime-specific
@@ -612,3 +613,28 @@ pair. Test fixtures own PageRef values too; tests of externally owned linear
 mappings borrow physical addresses while retaining those owners. The separate
 page-table storage adapter names its PA transfers `alloc_frame_raw` and
 `dealloc_frame_raw`, keeping raw ownership explicit.
+
+## Private mprotect and COW
+
+`PrivateBackend::protect` and private-file protection share
+`protect_private_object_range`. When WRITE is requested, the existing page-table
+traversal checks each present leaf against the anonymous object slot at its
+backing offset. A matching physical address, leaf size and exclusive logical
+share allow immediate WRITE restoration without copying or another write fault.
+Fork-shared pages and file-cache pages remain write-protected for COW. Missing
+PTEs stay missing; requests without WRITE skip anonymous object lookups.
+
+The owning-MM mutex excludes source fork/share reservation from the exclusivity
+check through PTE publication. File-private pages use their retained anonymous
+origin across VMA splits and relocation. The caller finishes synchronous TLB
+invalidation before publishing requested VMA flags. The per-leaf policy runs
+inside `protect_region_with`, so it needs no second PTE query or range scan.
+
+## Backend protection updates
+
+`VmRuntimeOps::protect` owns updates to present PTEs instead of returning a
+uniform permission mask for a second caller-side operation. The owning-MM lock
+spans backend admission, PTE changes, synchronous `finish`, and VMA publication.
+Backend errors may leave an updated prefix; VMA flags change only after the
+backend succeeds. File runtimes release content tokens only for cleared leaves,
+including when a later leaf fails.

@@ -1141,13 +1141,13 @@ impl crate::VmRuntimeOps for MsyncTestRuntime {
         Ok(())
     }
 
-    fn on_protect(
+    fn protect(
         &self,
-        _: memaddr::VirtAddrRange,
+        range: memaddr::VirtAddrRange,
         flags: MappingFlags,
-        _: &mut khal::paging::PageTableMut,
-    ) -> KResult<MappingFlags> {
-        Ok(flags)
+        pgtbl: &mut khal::paging::PageTableMut,
+    ) -> KResult {
+        pgtbl.protect_region(range.start, range.size(), flags).map_err(map_paging_err)
     }
 
     fn msync(&self, range: core::ops::Range<u64>) -> KResult {
@@ -1600,4 +1600,48 @@ fn final_mm_user_release_clears_sparse_anonymous_pages_shared_with_a_child() {
         mm.clear();
     }
     assert_eq!(kalloc::global_allocator().usages().get(kalloc::UsageKind::VirtMem), initial);
+}
+
+#[def_test]
+fn mprotect_restores_only_exclusive_private_pages_without_populating_holes() {
+    let start = VirtAddr::from_usize(0x70_0000);
+    let second = start + PAGE_SIZE_4K;
+    let hole = second + PAGE_SIZE_4K;
+    let flags = MappingFlags::USER | MappingFlags::READ | MappingFlags::WRITE;
+    let len = 3 * PAGE_SIZE_4K;
+    let mut parent = MmSpace::new_empty_user(start, len).unwrap();
+    parent.map(start, len, flags, false, VmRuntimeRef::new_anon_private(start, PageSize::Size4K)).unwrap();
+    for (addr, byte) in [(start, 0x11), (second, 0x22)] {
+        assert!(parent.handle_page_fault(addr, PageFaultFlags::WRITE).is_resolved());
+        parent.write(addr, &[byte]).unwrap();
+    }
+    let child = parent.try_clone().unwrap();
+    assert!(parent.handle_page_fault(start, PageFaultFlags::WRITE).is_resolved());
+    let exclusive = parent.page_table().query(start).unwrap().0;
+    let shared = parent.page_table().query(second).unwrap().0;
+    parent.protect(start, PAGE_SIZE_4K, flags - MappingFlags::WRITE).unwrap();
+    parent.protect(start, len, flags - MappingFlags::WRITE).unwrap();
+    parent.protect(start, len, flags).unwrap();
+    assert_eq!(parent.page_table().query(start).unwrap().0, exclusive);
+    assert!(parent.page_table().query(start).unwrap().1.contains(MappingFlags::WRITE));
+    assert_eq!(parent.page_table().query(second).unwrap().0, shared);
+    assert!(!parent.page_table().query(second).unwrap().1.contains(MappingFlags::WRITE));
+    assert_eq!(parent.page_table().query(hole), Err(PagingError::NotMapped));
+    assert!(parent.find_vma(second).unwrap().flags().contains(MappingFlags::WRITE));
+    parent.write(start, &[0x33]).unwrap();
+    let mut byte = [0];
+    child.lock().read(start, &mut byte).unwrap();
+    assert_eq!(byte, [0x11]);
+    assert!(parent.handle_page_fault(second, PageFaultFlags::WRITE).is_resolved());
+    parent.write(second, &[0x44]).unwrap();
+    child.lock().read(second, &mut byte).unwrap();
+    assert_eq!(byte, [0x22]);
+    parent.unmap(start, len).unwrap();
+    let mut child = child.lock();
+    child.protect(start, len, flags - MappingFlags::WRITE).unwrap();
+    child.protect(start, len, flags).unwrap();
+    for addr in [start, second] {
+        assert!(child.page_table().query(addr).unwrap().1.contains(MappingFlags::WRITE));
+    }
+    child.unmap(start, len).unwrap();
 }

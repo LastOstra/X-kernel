@@ -22,7 +22,8 @@ use memspace::{
         private::{
             PrivateForkMaterialize, clone_private_object_pages_for_fork, cow_private_object_page,
             discard_private_object_range, map_existing_private_object_page,
-            private_anon_invalidate_notifier, unmap_private_object_range,
+            private_anon_invalidate_notifier, protect_private_object_range,
+            unmap_private_object_range,
         },
     },
 };
@@ -623,14 +624,21 @@ impl FilePrivateRuntime {
         Ok(())
     }
 
-    fn on_protect_impl(
+    fn protect_impl(
         &self,
-        _range: VirtAddrRange,
+        range: VirtAddrRange,
         new_flags: MappingFlags,
-        _pgtbl: &mut PageTableMut,
-    ) -> KResult<MappingFlags> {
-        // Cached file pages and fork-shared anonymous pages must fault for COW.
-        Ok(new_flags - MappingFlags::WRITE)
+        pgtbl: &mut PageTableMut,
+    ) -> KResult {
+        let object_start = self.anon_offset_for(range.start)?;
+        let result =
+            protect_private_object_range(&self.anon, object_start, range, new_flags, pgtbl);
+        if (new_flags - MappingFlags::WRITE).is_empty() || result.is_err() {
+            // PTE retirement retains physical backing. Release content tokens
+            // only for cleared leaves, including a partially failed walk.
+            self.release_unmapped_file_pages(range, pgtbl);
+        }
+        result
     }
 
     fn handle_fault_impl(
@@ -675,13 +683,13 @@ impl VmRuntimeOps for FilePrivateRuntime {
         self.unmap_impl(range, pgtbl)
     }
 
-    fn on_protect(
+    fn protect(
         &self,
         range: VirtAddrRange,
         flags: MappingFlags,
         pgtbl: &mut PageTableMut,
-    ) -> KResult<MappingFlags> {
-        self.on_protect_impl(range, flags, pgtbl)
+    ) -> KResult {
+        self.protect_impl(range, flags, pgtbl)
     }
 
     fn madvise_dontneed(

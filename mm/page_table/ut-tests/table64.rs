@@ -1312,3 +1312,54 @@ fn fresh_map_invalidates_when_architecture_requires_it() {
     let receipt = guard.finish();
     assert!(receipt.had_pending());
 }
+
+#[def_test]
+fn protect_policy_visits_present_leaves_once_and_preserves_holes_and_huge_bounds() {
+    let mut table = TestPageTable::try_new().unwrap();
+    let mut edit = table.modify();
+    let rw = PagingFlags::READ | PagingFlags::WRITE;
+    edit.map_raw(vaddr(0x4000), paddr(0x20_0000), PageSize::Size4K, rw).unwrap();
+    edit.map_raw(vaddr(0x6000), paddr(0x30_0000), PageSize::Size4K, rw).unwrap();
+    edit.map_raw(vaddr(0x20_0000), paddr(0x40_0000), PageSize::Size2M, rw).unwrap();
+    edit.finish();
+    let mut visited = [0; 2];
+    let mut count = 0;
+    edit.protect_region_with(vaddr(0x4000), 3 * PAGE_SIZE_4K, |addr, entry| {
+        visited[count] = usize::from(addr);
+        count += 1;
+        assert_eq!(entry.flags(), rw);
+        assert_eq!(entry.page_size(), PageSize::Size4K);
+        if addr == vaddr(0x4000) {
+            assert_eq!(entry.paddr(), paddr(0x20_0000));
+            PagingFlags::READ
+        } else {
+            assert_eq!(entry.paddr(), paddr(0x30_0000));
+            rw
+        }
+    }).unwrap();
+    assert_eq!(count, 2);
+    assert_eq!(visited, [0x4000, 0x6000]);
+    assert_eq!(edit.query(vaddr(0x4000)).unwrap().1, PagingFlags::READ);
+    assert_eq!(edit.query(vaddr(0x6000)).unwrap().1, rw);
+    assert_eq!(edit.query(vaddr(0x5000)), Err(crate::PtError::NotMapped));
+    let mut huge_count = 0;
+    edit.protect_region_with(vaddr(0x20_0000), 1 << 21, |_, entry| {
+        huge_count += 1;
+        assert_eq!(entry.paddr(), paddr(0x40_0000));
+        assert_eq!(entry.page_size(), PageSize::Size2M);
+        PagingFlags::READ
+    }).unwrap();
+    assert_eq!(huge_count, 1);
+    edit.finish();
+    assert_eq!(
+        edit.protect_region_with(vaddr(0x20_1000), PAGE_SIZE_4K, |_, _| {
+            panic!("partial huge leaf must be rejected before policy evaluation")
+        }),
+        Err(crate::PtError::MappedToHugePage)
+    );
+    assert!(!edit.finish().had_pending());
+    assert_eq!(edit.query(vaddr(0x20_0000)).unwrap().1, PagingFlags::READ);
+    edit.protect_region_with(vaddr(0x4000), PAGE_SIZE_4K, |_, _| PagingFlags::empty()).unwrap();
+    assert!(edit.finish().had_pending());
+    assert_eq!(edit.query(vaddr(0x4000)), Err(crate::PtError::NotMapped));
+}

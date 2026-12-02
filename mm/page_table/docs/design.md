@@ -702,3 +702,11 @@ Sv39 and Sv48 reserve W=1,R=0, so both new_page and set_flags must use this
 normalization, including first write-only file faults and later mprotect updates.
 This changes the hardware leaf only; VMA permission policy remains with memspace.
 The managed software bit is preserved independently during protection changes.
+
+## Per-leaf protection policy
+
+`PageTableMut::protect_region_with` invokes a caller policy once for each present
+leaf during the mutation walk. It supplies a `PteSnapshot` and virtual address;
+no second lookup of that leaf is needed to apply the chosen permissions. Holes
+are skipped. Empty flags retire managed backing through the normal flush batch.
+A range cutting through a leaf is rejected before its policy or update runs.

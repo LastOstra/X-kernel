@@ -1290,3 +1290,56 @@ fn non_aligned_file_end_view_rounds_to_page_boundary() {
         vec![(0, PAGE_SIZE_4K as u64)]
     );
 }
+
+#[def_test]
+fn mprotect_distinguishes_exclusive_shared_and_file_cache_pages() {
+    let (runtime, mm, file) = mapped_readonly_cache_pages("mprotect-mixed-private-file", 3);
+    let first = runtime.start;
+    let second = first + PAGE_SIZE_4K;
+    let cached = second + PAGE_SIZE_4K;
+    let flags = MappingFlags::USER | MappingFlags::READ | MappingFlags::WRITE;
+    let child = {
+        let mut parent = mm.lock();
+        for addr in [first, second] {
+            assert!(parent.handle_page_fault(addr, PageFaultFlags::WRITE).is_resolved());
+        }
+        parent.try_clone().unwrap()
+    };
+    let mut parent = mm.lock();
+    assert!(parent.handle_page_fault(first, PageFaultFlags::WRITE).is_resolved());
+    let before = [first, second, cached].map(|addr| parent.page_table().query(addr).unwrap().0);
+    assert!(runtime.anon.page_at(0).unwrap().is_exclusive());
+    assert!(!runtime.anon.page_at(PAGE_SIZE_4K as u64).unwrap().is_exclusive());
+    assert!(runtime.anon.page_at((2 * PAGE_SIZE_4K) as u64).is_none());
+    parent.protect(first, runtime.len, flags - MappingFlags::WRITE).unwrap();
+    parent.protect(first, runtime.len, flags).unwrap();
+    for (index, addr) in [first, second, cached].into_iter().enumerate() {
+        let (pa, actual, _) = parent.page_table().query(addr).unwrap();
+        assert_eq!(pa, before[index], "mprotect must not copy or replace backing");
+        assert_eq!(actual.contains(MappingFlags::WRITE), index == 0);
+    }
+    assert_eq!(runtime.file_pages.lock().len(), 1, "present cache leaf retains its token");
+    parent.protect(first, runtime.len, MappingFlags::WRITE).unwrap();
+    assert!(parent.page_table().query(first).unwrap().1.contains(MappingFlags::WRITE));
+    for addr in [second, cached] {
+        assert!(matches!(parent.page_table().query(addr), Err(khal::paging::PagingError::NotMapped)));
+    }
+    assert!(runtime.file_pages.lock().is_empty(), "cleared cache leaf releases its token");
+    assert!(runtime.anon.page_at(PAGE_SIZE_4K as u64).is_some(), "cleared shared leaf retains its COW slot");
+    parent.protect(first, runtime.len, flags).unwrap();
+    parent.write(first, &[0x91]).unwrap();
+    for (addr, byte) in [(second, 0x92), (cached, 0x93)] {
+        assert!(parent.handle_page_fault(addr, PageFaultFlags::WRITE).is_resolved());
+        parent.write(addr, &[byte]).unwrap();
+    }
+    assert!(runtime.file_pages.lock().is_empty());
+    let mut byte = [0];
+    for addr in [first, second, cached] {
+        child.lock().read(addr, &mut byte).unwrap();
+        assert_eq!(byte, [0x65], "parent writes must preserve the child snapshot");
+    }
+    file.read_from(&mut byte, &mut ((2 * PAGE_SIZE_4K) as u64)).unwrap();
+    assert_eq!(byte, [0x65], "private writes must preserve file contents");
+    parent.unmap(first, runtime.len).unwrap();
+    child.lock().unmap(first, runtime.len).unwrap();
+}

@@ -266,12 +266,12 @@ impl FileSharedRuntime {
         Ok(())
     }
 
-    fn on_protect_impl(
+    fn protect_impl(
         &self,
         range: VirtAddrRange,
         new_flags: MappingFlags,
-        _pgtbl: &mut PageTableMut,
-    ) -> KResult<MappingFlags> {
+        pgtbl: &mut PageTableMut,
+    ) -> KResult {
         self.check_flags(new_flags)?;
         self.check_shared_writable_mapping_allowed(new_flags)?;
         if new_flags.contains(MappingFlags::WRITE) {
@@ -279,7 +279,9 @@ impl FileSharedRuntime {
         } else {
             self.0.unregister_writable_shared_range(range);
         }
-        Ok(new_flags - MappingFlags::WRITE)
+        pgtbl
+            .protect_region(range.start, range.size(), new_flags - MappingFlags::WRITE)
+            .map_err(map_paging_err)
     }
 
     fn handle_fault_impl(
@@ -392,13 +394,13 @@ impl VmRuntimeOps for FileSharedRuntime {
         self.0.unregister_writable_shared_range(range);
     }
 
-    fn on_protect(
+    fn protect(
         &self,
         range: VirtAddrRange,
         flags: MappingFlags,
         pgtbl: &mut PageTableMut,
-    ) -> KResult<MappingFlags> {
-        self.on_protect_impl(range, flags, pgtbl)
+    ) -> KResult {
+        self.protect_impl(range, flags, pgtbl)
     }
 
     fn handle_fault(

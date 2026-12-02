@@ -142,13 +142,13 @@ impl VmRuntimeOps for LinearBackend {
         BackendOps::unmap(self, range, pgtbl)
     }
 
-    fn on_protect(
+    fn protect(
         &self,
         range: VirtAddrRange,
         flags: MappingFlags,
         pgtbl: &mut PageTableMut,
-    ) -> KResult<MappingFlags> {
-        BackendOps::on_protect(self, range, flags, pgtbl)
+    ) -> KResult {
+        BackendOps::protect(self, range, flags, pgtbl)
     }
 
     fn handle_fault(

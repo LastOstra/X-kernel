@@ -68,14 +68,22 @@ pub trait BackendOps {
     /// Unmap a memory region.
     fn unmap(&self, range: VirtAddrRange, pgtbl: &mut PageTableMut) -> KResult;
 
-    /// Called before a memory region is protected.
-    fn on_protect(
+    /// Applies backing-specific permissions to present leaves under the owning-MM lock.
+    ///
+    /// Unmapped pages remain unpopulated. The caller completes TLB invalidation
+    /// before publishing the requested VMA flags, including on partial failure.
+    ///
+    /// # Errors
+    /// Returns mapped page-table errors; earlier leaf changes may remain applied.
+    fn protect(
         &self,
-        _range: VirtAddrRange,
+        range: VirtAddrRange,
         new_flags: MappingFlags,
-        _pgtbl: &mut PageTableMut,
-    ) -> KResult<MappingFlags> {
-        Ok(new_flags)
+        pgtbl: &mut PageTableMut,
+    ) -> KResult {
+        pgtbl
+            .protect_region(range.start, range.size(), new_flags)
+            .map_err(map_paging_err)
     }
 
     /// Populate a memory region and return how many pages now satisfy

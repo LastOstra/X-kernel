@@ -215,6 +215,16 @@ impl BackendOps for PrivateBackend {
         Ok(())
     }
 
+    fn protect(
+        &self,
+        range: VirtAddrRange,
+        new_flags: MappingFlags,
+        pgtbl: &mut PageTableMut,
+    ) -> KResult {
+        let object_start = self.object_offset_for(range.start)?;
+        protect_private_object_range(&self.object, object_start, range, new_flags, pgtbl)
+    }
+
     fn unmap(&self, range: VirtAddrRange, pgtbl: &mut PageTableMut) -> KResult {
         let object_start = self.object_offset_for(range.start)?;
         unmap_private_object_range(&self.object, object_start, range, self.size, pgtbl)
@@ -291,13 +301,13 @@ impl VmRuntimeOps for PrivateBackend {
         BackendOps::unmap(self, range, pgtbl)
     }
 
-    fn on_protect(
+    fn protect(
         &self,
         range: VirtAddrRange,
         flags: MappingFlags,
         pgtbl: &mut PageTableMut,
-    ) -> KResult<MappingFlags> {
-        BackendOps::on_protect(self, range, flags, pgtbl)
+    ) -> KResult {
+        BackendOps::protect(self, range, flags, pgtbl)
     }
 
     fn madvise_dontneed(
@@ -379,6 +389,52 @@ impl ExistingPrivatePageResult {
     pub const fn is_retry(&self) -> bool {
         matches!(self, Self::Retry)
     }
+}
+
+/// Applies private COW permissions during one present-PTE traversal.
+///
+/// Only a leaf matching an exclusive anonymous object slot regains WRITE.
+/// Missing slots, file-cache backing and fork-shared pages remain write-protected.
+/// Read-only requests skip object lookups. Missing PTEs remain unpopulated.
+///
+/// Requires sleepable task context under the owning-MM lock, without IRQ or
+/// preemption-disable guards. That lock must exclude fork/share reservation from
+/// the exclusivity check through writable publication. The caller completes PTE retirement even
+/// on error; object slots are retained when empty permissions clear a leaf.
+///
+/// # Errors
+/// Returns `InvalidInput` on object-coordinate overflow and propagates mapped
+/// page-table errors.
+pub fn protect_private_object_range(
+    object: &AnonPrivateObject,
+    object_start: u64,
+    range: VirtAddrRange,
+    flags: MappingFlags,
+    pgtbl: &mut PageTableMut,
+) -> KResult {
+    object_start
+        .checked_add(range.size() as u64)
+        .ok_or(KError::InvalidInput)?;
+    if !flags.contains(MappingFlags::WRITE) {
+        return pgtbl
+            .protect_region(range.start, range.size(), flags)
+            .map_err(map_paging_err);
+    }
+    pgtbl
+        .protect_region_with(range.start, range.size(), |addr, entry| {
+            let offset = object_start + (addr - range.start) as u64;
+            let is_exclusive = object.page_at(offset).is_some_and(|page| {
+                page.phys_addr() == entry.paddr()
+                    && page.page_size() == entry.page_size()
+                    && page.is_exclusive()
+            });
+            if is_exclusive {
+                flags
+            } else {
+                flags - MappingFlags::WRITE
+            }
+        })
+        .map_err(map_paging_err)
 }
 
 /// Resolves a write fault on one existing private-anon object page.

@@ -1080,6 +1080,14 @@ impl<'a, M: PagingMetaData, PTE: PageTableEntry, H: PagingHandler> PageTableMut<
     /// - [`PtError::MappedToHugePage`] — an intermediate entry is a huge page.
     /// - [`PtError::InvalidAddress`] — `vaddr` is not a valid canonical address.
     pub fn protect(&mut self, vaddr: M::VirtAddr, flags: PagingFlags) -> PtResult<PageSize> {
+        self.protect_leaf_with(vaddr, |_| Ok(flags))
+    }
+
+    fn protect_leaf_with(
+        &mut self,
+        vaddr: M::VirtAddr,
+        flags_for: impl FnOnce(PteSnapshot) -> PtResult<PagingFlags>,
+    ) -> PtResult<PageSize> {
         if !M::vaddr_is_valid(vaddr.into()) {
             return Err(PtError::InvalidAddress);
         }
@@ -1088,6 +1096,7 @@ impl<'a, M: PagingMetaData, PTE: PageTableEntry, H: PagingHandler> PageTableMut<
             return Err(PtError::NotMapped);
         }
         let old_entry = *entry;
+        let flags = flags_for(PteSnapshot::from_entry(&old_entry, size))?;
         if flags.is_empty() {
             entry.clear();
         } else {
@@ -1329,19 +1338,52 @@ impl<'a, M: PagingMetaData, PTE: PageTableEntry, H: PagingHandler> PageTableMut<
     ///
     /// # Errors
     ///
-    /// Returns an error only if `protect()` returns an error other than
-    /// [`PtError::NotMapped`].
+    /// Returns address/walk errors or [`PtError::MappedToHugePage`] if the
+    /// requested range covers only part of a leaf.
     pub fn protect_region(
         &mut self,
         vaddr: M::VirtAddr,
         size: usize,
         flags: PagingFlags,
     ) -> PtResult {
+        self.protect_region_with(vaddr, size, |_, _| flags)
+    }
+
+    /// Changes each present leaf's permissions using its current mapping snapshot.
+    ///
+    /// Calls `flags_for` once per present leaf during the updating walk, skipping
+    /// holes without calling it. Empty flags clear the leaf and retire managed
+    /// backing through the same TLB boundary as [`Self::protect`].
+    ///
+    /// The caller must serialize backing-state checks through writable publication.
+    /// The callback must not re-enter this table or invalidate the borrowed leaf.
+    ///
+    /// # Errors
+    /// Returns [`PtError::InvalidAddress`] for unaligned or overflowing ranges,
+    /// walk errors, or [`PtError::MappedToHugePage`] when the requested range
+    /// covers only part of a leaf. Earlier leaf changes remain
+    /// pending for synchronous completion on error.
+    pub fn protect_region_with(
+        &mut self,
+        vaddr: M::VirtAddr,
+        size: usize,
+        mut flags_for: impl FnMut(M::VirtAddr, PteSnapshot) -> PagingFlags,
+    ) -> PtResult {
         let mut vaddr_val: usize = vaddr.into();
+        if !vaddr_val.is_multiple_of(PAGE_SIZE_4K) || !size.is_multiple_of(PAGE_SIZE_4K) {
+            return Err(PtError::InvalidAddress);
+        }
+        vaddr_val.checked_add(size).ok_or(PtError::InvalidAddress)?;
         let mut rem_size = size;
         while rem_size > 0 {
             let v_addr = vaddr_val.into();
-            let p_size = match self.protect(v_addr, flags) {
+            let p_size = match self.protect_leaf_with(v_addr, |entry| {
+                let leaf_bytes = entry.page_size() as usize;
+                if !vaddr_val.is_multiple_of(leaf_bytes) || leaf_bytes > rem_size {
+                    return Err(PtError::MappedToHugePage);
+                }
+                Ok(flags_for(v_addr, entry))
+            }) {
                 Ok(s) => s,
                 Err(PtError::NotMapped) => PageSize::Size4K,
                 Err(e) => return Err(e),

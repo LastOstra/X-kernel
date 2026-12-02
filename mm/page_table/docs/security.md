@@ -617,3 +617,11 @@ publication and set_flags. The VMA still enforces requested software access
 policy. Direct PTE-bit regression checks cover base/huge leaves, USER-only and
 read-only to writable protection updates, and managed-bit preservation. These
 encoding fixtures do not claim to execute accesses through an active user table.
+
+## Per-leaf protection callbacks
+
+The callback in `protect_region_with` must keep backing authorization stable
+through PTE publication and must not re-enter the table or invalidate its leaf.
+The table retains exclusive access while the callback runs. Partial-leaf ranges
+are rejected before invoking it; an earlier updated prefix still requires the
+normal synchronous retirement boundary on failure.

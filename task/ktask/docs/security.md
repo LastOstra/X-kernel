@@ -1056,3 +1056,14 @@ firmware returns it restores monotonic time and local event hardware before
 allowing local scheduling. The coordinator keeps the guard through device
 recovery. Its destructor joins every callback before issuing the finish
 credential. A timeout during acquisition follows the same join rule.
+
+## Killable completion cancellation
+
+The host wrapper retains its task and kernel-stack owner throughout
+`Completion::wait_with_cancel` and uses only returning, non-sleeping cancellation
+checks. `Interrupted` means an unblockable termination request remains pending;
+a syscall caller must commit fatal exit before returning to user mode, even if
+a sibling dequeues shared pending state in the meantime. Ordinary
+signals must not cancel an operation whose dependent child still uses shared
+user memory. Both wake latching and the scheduler's post-publication fatal check
+are required to close the notification/park race.

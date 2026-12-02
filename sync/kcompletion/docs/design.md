@@ -105,9 +105,11 @@ Construction, enrollment, unlink, notification and repeated waiting allocate
 and deallocate nothing. Deferred dispatch clones an existing Arc without
 allocation; its final release may deallocate the completion. IRQ use of that
 release depends on the allocator's context contract. Broadcast holds IRQs off
-for work linear in the number of enrolled waiters. No timers, cancellation,
-signal interruption, fairness guarantee for token acquisition, or polling are
-implemented. Unwinding from host closures unregisters before stack reclamation;
+for work linear in the number of enrolled waiters. Cancellation uses a host
+predicate; the host publishes cancellation, wakes the parker and closes the
+check/park race. Timers, signal policy, fairness guarantees for token acquisition
+and polling are not implemented by the core. Unwinding from host closures
+unregisters before stack reclamation;
 nonlocal exit bypassing Rust cleanup requires the unsafe caller to retain all
 referenced storage. Such retention may leak the stack and registration forever;
 it preserves memory safety, not resource reclamation or liveness.
@@ -148,3 +150,13 @@ The intrusive-collections migration passed build and Clippy, 755 related
 AArch64 kernel tests, 13 host tests and 13 Miri tests. Existing allocation probes
 still report zero allocations/frees in their measured wait/notify intervals.
 Local logs: `/tmp/completion-intrusive-{build,clippy,ut,host,miri}.log`.
+
+## Cancellable completion waits
+
+`Completion::wait_with_cancel` extends the same private stack enrollment used by
+`wait_with`. An available token wins at each locked check. Otherwise the waiter
+enrolls, releases the source lock, checks the host cancellation predicate, and
+parks. Cancellation returns false after normal registration cleanup; it neither
+consumes a token nor leaves a callback pointing at retired stack storage. The
+host owns cancellation publication, notification and the final check/park race.
+`wait_with` delegates with a predicate that never cancels.

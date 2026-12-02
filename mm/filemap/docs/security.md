@@ -193,3 +193,17 @@ policy: a successful PTE walk removes anonymous object association even if TLB
 completion is unconfirmed, retaining the removed logical shares instead of
 returning a new teardown error. Missing-PTE content tokens remain independently
 removable. This does not prove remote revocation on a completion error.
+
+## Protection failure cleanup
+
+A private-file protection walk can clear a prefix before a later leaf fails.
+Content tokens are removed only where the PTE is absent, so a still-mapped suffix
+keeps its source identity. Managed PTE retirement retains physical backing even
+when a content token is released before the MM caller completes invalidation.
+
+An eager private WRITE upgrade requires both anonymous-slot identity and logical
+exclusivity under the owning-MM mutex. File-cache leaves have no matching private
+slot and cannot receive WRITE through this policy, even if the cached frame has
+few physical references. Fork-shared anonymous slots also remain write-protected.
+Mixed-page regression coverage checks unchanged frames at mprotect return and
+isolation of child snapshots and file contents after subsequent writes.

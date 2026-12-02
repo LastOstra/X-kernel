@@ -71,7 +71,8 @@ No user payloads are processed or logged. Host probes replace IRQ locking with
 a mutex and therefore cannot prove interrupt masking, preemption handling,
 scheduler lifetime, or host lock ordering. Allocation checks exclude test setup
 and final owner destruction; the final deferred release may legitimately free
-the source. Timeout/cancellation and forced task teardown are not implemented.
+the source. Cancellation requires the host predicate, wakeup and check/park
+protocol described below. Timeouts and forced task teardown are not implemented.
 
 ## Audit checklist
 
@@ -83,3 +84,11 @@ the source. Timeout/cancellation and forced task teardown are not implemented.
 - Predicate evaluation follows enrollment and runs outside the source lock.
 - Reinit cannot abandon old waiters; deferred wake does not republish state.
 - No future change exposes a forgettable registration or detached stack list.
+
+## Cancellation boundary
+
+Cancellation predicates run outside the source lock and must not sleep. The
+unsafe host lifetime contract covers both cancellation and park callbacks,
+including paths that bypass Rust cleanup. A cancellation return unlinks the
+private node under the same lock that serializes notification. Later completion
+therefore cannot call a notifier borrowed from the returned wait.

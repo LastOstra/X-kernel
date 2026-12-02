@@ -608,27 +608,17 @@ impl MmSpace {
             let protect_range =
                 VirtAddrRange::new(cursor.max(vma.start()), range.end.min(vma.end()));
             let runtime = vma.runtime().cloned().ok_or(KError::BadAddress)?;
-            let page_size = vma.backing().page_size();
             let needs_charge = !vma.is_accounted() && vma.needs_commitment(flags);
             let charge = if needs_charge {
                 CommitCharge::new(protect_range.size())?
             } else {
                 CommitCharge::default()
             };
-            let pte_flags = {
+            {
                 let mut modify = self.pgtbl.modify();
-                let result = runtime.on_protect(protect_range, flags, &mut modify);
+                let result = runtime.protect(protect_range, flags, &mut modify);
                 modify.finish();
-                result?
-            };
-            if pte_flags.is_empty() {
-                Self::zap_present_range(&mut self.pgtbl, protect_range, page_size, Some(&runtime))?;
-            } else {
-                let mut modify = self.pgtbl.modify();
-                let result =
-                    modify.protect_region(protect_range.start, protect_range.size(), pte_flags);
-                modify.finish();
-                result.map_err(crate::backend::map_paging_err)?;
+                result?;
             }
             self.vmas
                 .protect(protect_range.start, protect_range.size(), flags);

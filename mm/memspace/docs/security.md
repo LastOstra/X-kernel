@@ -102,8 +102,9 @@ validated private range with `copy_nonoverlapping` under MM/COW exclusion.
 - `page_offset()` and `FileMappingInfo.offset` must be adjusted in step with VMA split/trim.
 - `VmArea::max_flags()` must preserve the original maximum permission after split/protect/fork/mremap.
 - `VmArea::backing()` and `VmRuntimeRef::backing_info()` must be consistent.
-- When `mprotect` updates the VMA current permission, the present PTE flags must use
-  the return value of `VmRuntimeOps::on_protect()`; the requested flags must not be written into the page table unconditionally.
+- When `mprotect` updates VMA permissions, `VmRuntimeOps::protect()` must first
+  apply the backing's present-PTE policy. Private leaves regain WRITE only when
+  their matching anonymous object slot is exclusive under owning-MM exclusion.
 - `msync_range()` may only let the shared file runtime perform a file-range datasync (including filesystem persistence); anonymous,
   linear and private file mappings must not write back to the file source.
 - A `FilePrivate` backing must keep the file source object, the anon result object and the
@@ -380,3 +381,22 @@ runnable during rollback. Logical slot and physical backing destruction require
 owning-MM teardown/exclusion; dropping a runtime is not proof of remote access
 retirement for arbitrary live aliases. Tests check actual allocation lifetime,
 logical-slot sharing, managed source conflict, and final cleanup separately.
+
+## mprotect write restoration
+
+A writable private VMA alone does not authorize a writable PTE. During protection
+updates, a present private leaf regains WRITE only if its physical identity and
+size match an exclusive anonymous object slot. The owning-MM mutex excludes
+fork/share reservation from that check through publication. A missing or shared
+slot leaves WRITE disabled; private file-cache pages still require COW into
+anonymous backing. Protection updates never populate missing leaves or copy
+backing. Tests cover mixed exclusive/shared pages, holes, fork snapshots, and
+private-file cache pages in the same protection range.
+
+## Protection backend boundary
+
+Protection backends run under owning-MM exclusion and apply PTE permissions
+directly. The caller finalizes pending TLB invalidation even when the backend
+fails, before returning or publishing VMA changes. Cleared PTEs retain managed
+physical holds through retirement; file content-token cleanup checks which PTEs
+were actually cleared, preserving references for an unchanged suffix.

@@ -56,12 +56,22 @@ pub trait VmRuntimeOps: Send + Sync {
         Ok(())
     }
     fn unmap(&self, range: VirtAddrRange, pgtbl: &mut PageTableMut) -> KResult;
-    fn on_protect(
+    /// Updates present PTE permissions while the owning-MM lock excludes fork
+    /// and backing changes. Each backend decides whether a leaf can be writable.
+    ///
+    /// Does not populate missing pages. The caller finalizes PTE retirement even
+    /// on error, then publishes VMA permissions only on success. Implementations
+    /// release content references for leaves cleared before a partial failure.
+    ///
+    /// # Errors
+    /// Returns permission-admission or page-table errors; earlier leaf changes
+    /// may remain effective when a later leaf fails.
+    fn protect(
         &self,
         range: VirtAddrRange,
         flags: MappingFlags,
         pgtbl: &mut PageTableMut,
-    ) -> KResult<MappingFlags>;
+    ) -> KResult;
     /// Releases runtime references after the range's PTEs and TLB entries are gone.
     ///
     /// Called with MM serialization held. Implementations must release only
@@ -351,18 +361,18 @@ impl VmRuntimeRef {
         }
     }
 
-    pub(crate) fn on_protect(
+    pub(crate) fn protect(
         &self,
         range: VirtAddrRange,
         flags: MappingFlags,
         pgtbl: &mut PageTableMut,
-    ) -> KResult<MappingFlags> {
+    ) -> KResult {
         match self {
-            Self::Linear(inner) => VmRuntimeOps::on_protect(inner, range, flags, pgtbl),
-            Self::AnonShared(inner) => VmRuntimeOps::on_protect(inner, range, flags, pgtbl),
-            Self::AnonPrivate(inner) => VmRuntimeOps::on_protect(inner, range, flags, pgtbl),
-            Self::FileShared(inner) => inner.on_protect(range, flags, pgtbl),
-            Self::FilePrivate(inner) => inner.on_protect(range, flags, pgtbl),
+            Self::Linear(inner) => VmRuntimeOps::protect(inner, range, flags, pgtbl),
+            Self::AnonShared(inner) => VmRuntimeOps::protect(inner, range, flags, pgtbl),
+            Self::AnonPrivate(inner) => VmRuntimeOps::protect(inner, range, flags, pgtbl),
+            Self::FileShared(inner) => inner.protect(range, flags, pgtbl),
+            Self::FilePrivate(inner) => inner.protect(range, flags, pgtbl),
         }
     }
 

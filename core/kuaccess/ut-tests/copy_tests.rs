@@ -82,13 +82,13 @@ impl VmRuntimeOps for SleepableBacking {
         VmRuntimeOps::unmap(&self.pages, range, table)
     }
 
-    fn on_protect(
+    fn protect(
         &self,
         range: VirtAddrRange,
         flags: MappingFlags,
         table: &mut PageTableMut,
-    ) -> KResult<MappingFlags> {
-        VmRuntimeOps::on_protect(&self.pages, range, flags, table)
+    ) -> KResult {
+        VmRuntimeOps::protect(&self.pages, range, flags, table)
     }
 
     fn handle_fault(
