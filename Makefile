@@ -419,6 +419,8 @@ check_lints: check_hooks
 check_hooks:
 	@bash .githooks/tests/pre-commit.sh
 	@bash .githooks/tests/pre-push.sh
+	@bash .githooks/tests/commit-msg.sh
+	@bash .githooks/tests/post-checkout.sh
 
 check_test_layout:
 	@$(XKMAKE) hygiene test-layout
