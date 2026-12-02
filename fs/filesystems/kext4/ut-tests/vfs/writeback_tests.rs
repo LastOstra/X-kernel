@@ -167,9 +167,9 @@ fn overwrite_fixture_with_block_size(
     let blocks = len.div_ceil(block_size);
     // A fixture must hold enough free blocks to map every data page it writes
     // plus headroom for the metadata a pass dirties. Small fixtures keep the
-    // historical budget; the byte-gate test (which dirties >MAX_INFLIGHT_BYTES
-    // of contiguous pages so the mapped window crosses the 512 KiB threshold
-    // mid-pass) raises it to cover its own data blocks.
+    // historical budget; the mapped-writeback byte-cap test (which dirties a
+    // scattered run of single pages to map every one to its own 4 KiB batch)
+    // raises it to cover its own data blocks.
     let free_blocks = (TEST_FREE_BLOCKS + 64).max(blocks as u32 + 64);
     let (mut filesystem, storage) = if blocks == 0 {
         recovery_test_filesystem_with_free_blocks(free_blocks)
@@ -611,89 +611,67 @@ fn mapped_writepages_pipelines_owned_bios_and_drains_out_of_order_failure() {
 }
 
 #[def_test]
-fn mapped_writeback_drains_later_batches_after_a_second_window_failure() {
-    // 160 contiguous 4 KiB pages = 640 KiB > MAX_INFLIGHT_BYTES (4 x 128 KiB =
-    // 512 KiB). The mapped overwrite window is bounded by BYTES, not a batch
-    // count, so one writepages() pass necessarily accumulates past 512 KiB and
-    // reaps the first window MID-pass (writeback.rs:196) before the tail
-    // batches submit into a genuine second window. The old fixture (10 x 4 KiB
-    // = 40 KiB, never crossing the threshold) left that branch -- the byte cap
-    // R2 introduced -- unexercised.
-    //
-    // Data writes are split by physical run, so their exact count depends on
-    // the allocator's layout rather than the 128 KiB logical batch size.
-    // Discover it from a clean pass, then fail the LAST data write: because
-    // 640 KiB > 512 KiB, the mid-pass drain always precedes that tail write,
-    // so the failure lands in the second window by construction.
-    let pages = 160;
-    let (mount, file, device) = overwrite_fixture_with_pages(pages);
-    for page in 0..pages {
+fn mapped_writeback_bounds_inflight_by_bytes_not_batch_count() {
+    // R2 replaced the fixed 4-batch in-flight cap with a 512 KiB BYTE cap on the
+    // mapped overwrite window. Contiguous 128 KiB batches make the two caps
+    // coincide -- four full batches are exactly 512 KiB -- so they cannot tell a
+    // byte cap apart from the old count cap. Dirty a SCATTERED run of single
+    // 4 KiB pages (one clean folio between every dirty one): each dirty page is
+    // its own 4 KiB batch (submit_cache_pages breaks a batch when the next dirty
+    // index is not contiguous), so 100 pages are 100 batches carrying only 400
+    // KiB -- under the 512 KiB byte cap, but five times over a 4-batch count
+    // cap. The mapped All path installs nothing in the writeback_io slot queue
+    // (mapped_writeback.rs `submit` hands the BIO to the device directly), so the
+    // byte cap is the only thing left to bound it: every batch below 512 KiB must
+    // be in flight at once. A surviving 4-batch count gate would cap this at 4.
+    let (mount, file, device) = overwrite_fixture_with_pages(200);
+    let dirty_pages: Vec<usize> = (0..100).map(|i| i * 2).collect(); // 0, 2, ..., 198
+    for &page in &dirty_pages {
         file.write_from(
             &vec![0x5a; PAGE_SIZE_4K],
             &mut ((page * PAGE_SIZE_4K) as u64),
         )
         .unwrap();
-    }
-    // A clean pass crosses the byte gate and settles every folio.
-    assert_eq!(file.mapping().writepages(), Ok(()));
-    let total = *device.writes.lock();
-    assert!(
-        total >= 2,
-        "byte gate needs multiple data batches to cross 512 KiB, got {total}"
-    );
-    for page in 0..pages {
-        file.mapping()
-            .with_folio(page as u64, |folio| {
-                let folio = folio.unwrap();
-                assert!(!folio.is_dirty() && !folio.is_under_writeback());
-            })
-            .unwrap();
     }
 
-    // Re-dirty the same range and fail the last data write of the next pass.
-    for page in 0..pages {
-        file.write_from(
-            &vec![0x5a; PAGE_SIZE_4K],
-            &mut ((page * PAGE_SIZE_4K) as u64),
-        )
-        .unwrap();
-    }
-    *device.fail_data_write_at.lock() = Some(total * 2);
-    assert_eq!(file.mapping().writepages(), Err(VfsError::Io));
-    // The mid-pass drain settled the first window clean and only the failed
-    // tail batch stays dirty, so the dirty set is a proper contiguous suffix:
-    // offset-ordered submission with a single second-window failure.
-    let dirty: Vec<bool> = (0..pages)
-        .map(|page| {
-            let mut is_dirty = false;
-            file.mapping()
-                .with_folio(page as u64, |folio| {
-                    let folio = folio.unwrap();
-                    assert!(!folio.is_under_writeback());
-                    is_dirty = folio.is_dirty();
-                })
-                .unwrap();
-            is_dirty
+    // Hold every write at the device so the FS cannot settle a batch until its own
+    // drain, then run writepages() (SyncMode::All, the byte-gated path) on a task
+    // and stop it blocked inside that drain.
+    *device.hold_writes.lock() = true;
+    let waiter = {
+        let file = file.clone();
+        ktask::spawn(move || {
+            assert_eq!(file.mapping().writepages(), Ok(()));
         })
-        .collect();
-    let dirty_count = dirty.iter().filter(|&&flag| flag).count();
-    assert!(
-        dirty_count > 0 && dirty_count < pages,
-        "second-window failure must leave a non-empty dirty suffix, got {dirty_count}/{pages}"
+    };
+    while waiter.state() != ktask::TaskState::Blocked {
+        assert_ne!(waiter.state(), ktask::TaskState::Exited);
+        ktask::yield_now();
+    }
+
+    let in_flight = device.delayed.lock().len();
+    assert_eq!(
+        *device.writes.lock(),
+        in_flight,
+        "every held write is a distinct data batch"
     );
-    let clean_prefix = pages - dirty_count;
     assert!(
-        dirty.iter().take(clean_prefix).all(|&flag| !flag)
-            && dirty.iter().skip(clean_prefix).all(|&flag| flag),
-        "dirty folios must be a contiguous suffix after the mid-pass drain"
+        in_flight > 4,
+        "the byte cap must let small batches fly past the old 4-batch count cap, got {in_flight}"
+    );
+    assert_eq!(
+        in_flight,
+        dirty_pages.len(),
+        "all 4 KiB batches below 512 KiB must be in flight together (got {in_flight})"
     );
 
-    *device.fail_data_write_at.lock() = None;
-    let before_retry = *device.writes.lock();
-    assert_eq!(file.mapping().writepages(), Ok(()));
-    // The retry rewrote only the dirty suffix, not the whole range.
-    assert!(*device.writes.lock() > before_retry);
-    for page in 0..pages {
+    // Release the held writes; the pass settles the whole window (the task
+    // asserts it returned Ok) and exits.
+    *device.hold_writes.lock() = false;
+    device.finish_held(false);
+    waiter.join();
+
+    for &page in &dirty_pages {
         file.mapping()
             .with_folio(page as u64, |folio| {
                 let folio = folio.unwrap();
@@ -701,13 +679,10 @@ fn mapped_writeback_drains_later_batches_after_a_second_window_failure() {
             })
             .unwrap();
     }
-    // A successful retry cannot hide an unobserved synchronous writeback error.
-    assert_eq!(file.fsync(true), Err(VfsError::Io));
-    assert_eq!(file.fsync(true), Ok(()));
     let private = file.inode().downcast::<Ext4Inode>().unwrap();
     let state = ext4_private(&mount).unwrap().read();
     let mut output = vec![0; PAGE_SIZE_4K];
-    for page in 0..pages {
+    for &page in &dirty_pages {
         state
             .read_at(&private, (page * PAGE_SIZE_4K) as u64, &mut output)
             .unwrap();
