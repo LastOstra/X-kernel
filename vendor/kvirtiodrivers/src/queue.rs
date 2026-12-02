@@ -387,14 +387,24 @@ impl<H: Hal, B: DmaBackend> VirtQueue<H, B> {
             return Err(Error::InvalidParam);
         }
         let descriptors_needed = inputs.len() + outputs.len();
-        // Only consider indirect descriptors if the alloc feature is enabled, as they require
-        // allocation.
+        // Capacity is measured in RING SLOTS consumed, exactly Linux
+        // `virtqueue_add_split`'s `descs_used`: a chain that rides an indirect
+        // table occupies ONE slot however many descriptors it carries, while a
+        // direct chain spends one slot per descriptor. The former
+        // `descriptors_needed > num` clause conflated chain length with slot
+        // usage and rejected an indirect chain on a shallow ring, so a 1-2
+        // entry ring could never complete a data request. Indirect tables need
+        // allocation, so the no-`alloc` build always spends slots directly.
         #[cfg(feature = "alloc")]
-        if self.num_used as usize + 1 > usize::from(self.num)
-            || descriptors_needed > usize::from(self.num)
-            || (!self.indirect && self.num_used as usize + descriptors_needed > usize::from(self.num))
         {
-            return Err(Error::QueueFull);
+            let descs_used = if self.indirect && descriptors_needed > 1 {
+                1
+            } else {
+                descriptors_needed
+            };
+            if self.num_used as usize + descs_used > usize::from(self.num) {
+                return Err(Error::QueueFull);
+            }
         }
         #[cfg(not(feature = "alloc"))]
         if self.num_used as usize + descriptors_needed > usize::from(self.num) {

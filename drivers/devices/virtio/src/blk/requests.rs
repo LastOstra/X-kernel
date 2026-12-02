@@ -703,8 +703,7 @@ impl<D: VirtioDeviceOps> block::BlkMqOperations for VirtIoBlkDev<D> {
                     // violation, and force-retire every outstanding node
                     // with Io so the boot submitter's BIO never dangles;
                     // the ring stays leak-clean for the sentinel log.
-                    if requests.reclaim(queue, &limits, &mut completed).is_err()
-                    {
+                    if requests.reclaim(queue, &limits, &mut completed).is_err() {
                         log::error!(
                             "virtio block: boot polling hit a ring violation; retiring \
                              outstanding requests with Io"

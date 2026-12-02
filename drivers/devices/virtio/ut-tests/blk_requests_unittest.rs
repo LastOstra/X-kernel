@@ -594,6 +594,81 @@ fn polling_requests_reclaim_split_transfers_without_interrupts() {
     assert!(!hardware.lock().is_queue_live());
 }
 #[def_test(serial)]
+#[expect(
+    clippy::allow_attributes,
+    reason = "CG-024-lint-exceptions: Dylint lint is unknown to ordinary Clippy"
+)]
+#[allow(
+    unknown_lints,
+    std_box_in_kernel_tests,
+    reason = "CG-049-no-std-box-in-kernel-tests: BioVec uses the production Box<[u8]> constructor \
+              and BioMemory implementation"
+)]
+fn tiny_ring_refuses_direct_probe_but_serves_indirect() {
+    // A polled fake disk advertising `depth` with `features`; is_immediate
+    // completes each notify inline so the polling path reclaims without an IRQ.
+    fn ops_at(depth: u32, features: u64) -> (DiskOps, Arc<SpinNoIrq<Hardware>>) {
+        let mut base = MockTransport::new();
+        base.max_queue_size = depth;
+        base.features = features;
+        base.config_space.lock()[..8].copy_from_slice(&1024u64.to_le_bytes());
+        base.config_space.lock()[8..12].copy_from_slice(&1024u32.to_le_bytes());
+        base.config_space.lock()[12..16]
+            .copy_from_slice(&(MAX_DATA_SEGMENTS as u32).to_le_bytes());
+        let hardware = Arc::new(SpinNoIrq::new(Hardware {
+            is_immediate: true,
+            ..Default::default()
+        }));
+        let ops = DiskOps::new(
+            QueueTransport {
+                base,
+                hardware: hardware.clone(),
+            },
+            None,
+            StaticHal::default(),
+            &CAPTURE,
+        );
+        (ops, hardware)
+    }
+
+    // A direct (non-indirect) data request needs header + one data segment +
+    // status = 3 ring descriptors. A 1-2 entry ring cannot carry it: the vendor
+    // add returns QueueFull, dispatch requeues, and the boot poll never drains
+    // -- the forever-spin xreview integration-c1 confirmed. The probe must
+    // refuse cleanly instead, exactly Linux failing virtblk_probe when the
+    // derived tag-set queue_depth is zero.
+    for depth in [1u32, 2] {
+        let (ops, _hw) = ops_at(depth, (1 << 1) | (1 << 2)); // SIZE_MAX + SEG_MAX, no indirect
+        assert!(matches!(Disk::try_new(ops), Err(DriverError::Unsupported)));
+    }
+
+    // With an indirect table the whole chain rides ONE ring slot (vendor
+    // descs_used == Linux virtqueue_add_split), so even a 1-entry ring serves a
+    // data request end-to-end rather than spinning.
+    let (ops, hardware) = ops_at(1, (1 << 1) | (1 << 2) | (1 << 28)); // + RING_F_INDIRECT_DESC
+    let disk = Arc::new(Disk::try_new(ops).expect("indirect 1-entry ring probes"));
+    let device = view(&disk);
+    let result = Arc::new(SpinNoIrq::new(None));
+    let completed = result.clone();
+    device.submit_bio(block::Bio::new(
+        device.clone(),
+        7,
+        BioOperation::Read,
+        vec![block::BioVec::new(vec![0x3c; 1024].into_boxed_slice())],
+        move |status, vectors| *completed.lock() = Some((status, vectors)),
+    ));
+    let (status, vectors) = result
+        .lock()
+        .take()
+        .expect("1-slot indirect ring completes inline");
+    assert_eq!(status, Ok(()));
+    assert!(vectors[0].bytes().iter().all(|byte| *byte == 0xa5));
+    assert_eq!(hardware.lock().completed, 1);
+    assert!(disk.state.lock().requests.is_drained());
+    assert_eq!(disk.state.lock().active_requests, 0);
+}
+
+#[def_test(serial)]
 fn closing_a_suspended_disk_prevents_late_resume() {
     let (disk, hardware) = disk(0, false);
     disk.suspend().unwrap();

@@ -291,6 +291,16 @@ impl<D: VirtioDeviceOps> VirtIoBlkDev<D> {
         // fallible context, so an OOM retires the probe cleanly instead of
         // aborting; queue/ops drop (returning the vqs) on the `?` path.
         let queue_depth = queue.queue_depth();
+        let indirect = negotiated & crate::features::RING_F_INDIRECT_DESC != 0;
+        // A direct (non-indirect) data request needs header + one data segment +
+        // status = 3 ring descriptors. A ring too small to carry even one would
+        // requeue forever (the boot poll never drains), so refuse the probe
+        // cleanly -- Linux fails virtblk_probe the same way when the derived
+        // tag-set queue_depth is zero. With indirect negotiated the whole chain
+        // rides one slot, so any ring depth >= 1 can serve a request.
+        if !indirect && queue_depth < 3 {
+            return Err(DriverError::Unsupported);
+        }
         // Linux sizes the segment limit by the ring too (`sg_elems = min(seg_max,
         // vq->num_free)`): a chain without an indirect table needs one descriptor
         // per segment plus header and status, so at most queue_depth - 2 segments
