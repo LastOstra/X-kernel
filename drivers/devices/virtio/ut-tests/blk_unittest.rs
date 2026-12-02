@@ -12,7 +12,7 @@ use crate::ops_shell::OpsShell;
 
 const VIRTIO_BLK_F_RO: u64 = 1 << 5;
 
-type BlkOps = OpsShell<MockTransport, MockHal, StaticHal<MockHal>, 16>;
+type BlkOps = OpsShell<MockTransport, MockHal, StaticHal<MockHal>>;
 
 /// Polled-mode constructions never register an interrupt; the provider is
 /// still a required shell input.

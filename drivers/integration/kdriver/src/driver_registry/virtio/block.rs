@@ -23,10 +23,7 @@ use kdevice::ProbeContext;
 use kspin::SpinNoIrq;
 use virtio::{Transport, VirtIoBlkDev, ops::VirtioDeviceOps};
 
-use super::{
-    device_ops::{BLK_QUEUE_SIZE, dma_backend_from_view},
-    glue::VirtIoHalImpl,
-};
+use super::{device_ops::dma_backend_from_view, glue::VirtIoHalImpl};
 use crate::{block_completion, block_completion_dispatch::BlockIoReclaimer};
 
 /// Close operations needed after the transport type is erased.
@@ -128,10 +125,12 @@ fn take_disk_alloc_failure() -> bool {
 /// exists, hence the slot handoff — same shape as the rng knife).
 type WakeSlot = Arc<SpinNoIrq<Option<Weak<BlockIoReclaimer>>>>;
 
-/// One shell monomorph: build the depth-`SIZE` OpsShell over the
-/// transport, attach the wake-slot IRQ signal and run the shared
-/// type-erased activation tail (the rng knife's shape).
-fn activate_shell<T, B, const SIZE: usize>(
+/// One shell monomorph: build the OpsShell over the transport, attach the
+/// wake-slot IRQ signal and run the shared type-erased activation tail (the
+/// rng knife's shape). Ring depth is resolved at `find_vqs` from the driver's
+/// requested ceiling intersected with the device advertisement, so the shell
+/// is no longer monomorphized over a compile-time size.
+fn activate_shell<T, B>(
     ctx: &ProbeContext<'_>,
     transport: T,
     irq: IrqResource,
@@ -144,7 +143,7 @@ where
     let provider = crate::resource::resource_provider();
     let wake: WakeSlot = Arc::new(SpinNoIrq::new(None));
     let signal_wake = wake.clone();
-    let ops = virtio::ops_shell::OpsShell::<T, VirtIoHalImpl, B, SIZE>::new(
+    let ops = virtio::ops_shell::OpsShell::<T, VirtIoHalImpl, B>::new(
         transport,
         Some(irq),
         backend,
@@ -163,64 +162,30 @@ where
 
 pub(super) fn activate<T: Transport + Send + 'static>(
     ctx: &ProbeContext<'_>,
-    mut transport: T,
+    transport: T,
     irq: Option<IrqResource>,
     dma_view: Option<DmaInfo>,
 ) -> DriverResult<BlockActivation> {
     let irq = irq.ok_or(DriverError::InvalidInput)?;
-    // Device-advertised ring depth, the way Linux virtblk sizes its tag
-    // set from the established vring (virtqueue_get_vring_size). The
-    // vendor ring is a const parameter, so the advertised value selects
-    // the largest supported depth at or below it; at or under the floor
-    // the historical depth 16 stays (including the vendor's strict
-    // rejection of devices smaller than 16).
-    let advertised = transport.max_queue_size(0);
-    // Each backend is its own monomorph (distinct DMA backends); both
-    // flow into the same type-erased activation tail.
+    // Ring depth is a run-time property: `find_vqs` sizes each ring from the
+    // blk driver's requested ceiling (virtio::MAX_QUEUE_SIZE, passed as
+    // QueueSpec::depth) intersected with the device's advertised
+    // max_queue_size, exactly as Linux virtblk takes the vring size from the
+    // device rather than a compile-time set. One shell monomorph per DMA
+    // backend; both flow into the same type-erased activation tail.
     if let Ok(backend) = dma_backend_from_view(dma_view) {
-        if advertised >= BLK_QUEUE_SIZE as u32 {
-            activate_shell::<_, _, { BLK_QUEUE_SIZE }>(ctx, transport, irq, backend)
-        } else if advertised >= 128 {
-            activate_shell::<_, _, 128>(ctx, transport, irq, backend)
-        } else if advertised >= 64 {
-            activate_shell::<_, _, 64>(ctx, transport, irq, backend)
-        } else {
-            activate_shell::<_, _, 16>(ctx, transport, irq, backend)
-        }
+        activate_shell(ctx, transport, irq, backend)
     } else {
         // No firmware DMA view (today: the PCI path, whose description is
         // out of scope until the M4 confluence): the legacy static HAL
         // keeps the historical behavior (same fallback the rng knife
         // documents; equivalence-pinned by the activation tests).
-        if advertised >= BLK_QUEUE_SIZE as u32 {
-            activate_shell::<_, _, { BLK_QUEUE_SIZE }>(
-                ctx,
-                transport,
-                irq,
-                virtio::StaticHal::<VirtIoHalImpl>::default(),
-            )
-        } else if advertised >= 128 {
-            activate_shell::<_, _, 128>(
-                ctx,
-                transport,
-                irq,
-                virtio::StaticHal::<VirtIoHalImpl>::default(),
-            )
-        } else if advertised >= 64 {
-            activate_shell::<_, _, 64>(
-                ctx,
-                transport,
-                irq,
-                virtio::StaticHal::<VirtIoHalImpl>::default(),
-            )
-        } else {
-            activate_shell::<_, _, 16>(
-                ctx,
-                transport,
-                irq,
-                virtio::StaticHal::<VirtIoHalImpl>::default(),
-            )
-        }
+        activate_shell(
+            ctx,
+            transport,
+            irq,
+            virtio::StaticHal::<VirtIoHalImpl>::default(),
+        )
     }
 }
 

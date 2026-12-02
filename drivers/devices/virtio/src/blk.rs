@@ -39,12 +39,13 @@ pub use requests::requests_unittest::{
 use requests::{BlockRequests, RequestAdapter, RequestList};
 
 /// Ceiling for the single blk queue's ring depth. The effective depth is
-/// device-advertised: kdriver block activation reads `max_queue_size` and
-/// picks the shell's monomorphized depth at or below it (Linux virtblk
-/// sizes its tag set by the established vring, `virtqueue_get_vring_size`
-/// shape), and [`build`] sizes the in-flight table from the queue's own
-/// `queue_depth()`. Public for the platform shell's monomorphized depth
-/// parameter (kdriver block activation).
+/// device-advertised: `find_vqs` intersects this requested ceiling with the
+/// device's `max_queue_size` and rounds down to the split-ring power of two
+/// (Linux virtblk sizes its tag set by the established vring,
+/// `virtqueue_get_vring_size` shape), and [`build`] sizes the in-flight table
+/// from the queue's own `queue_depth()`. Public as the platform shell's
+/// requested queue ceiling (kdriver block activation passes it as
+/// `QueueSpec::depth`).
 pub const MAX_QUEUE_SIZE: usize = 256;
 
 /// Feature bits this adapter negotiates (virtio 1.x spec §5.2.3; the

@@ -86,9 +86,9 @@ pub struct VirtIOGpu<H: Hal, T: GpuChannel> {
     /// DMA area of cursor image buffer.
     cursor_buffer_dma: Option<Dma<H>>,
     /// Queue for sending control commands.
-    control_queue: VirtQueue<H, { QUEUE_SIZE as usize }>,
+    control_queue: VirtQueue<H>,
     /// Queue for sending cursor commands.
-    cursor_queue: VirtQueue<H, { QUEUE_SIZE as usize }>,
+    cursor_queue: VirtQueue<H>,
     /// Whether EDID feature was negotiated.
     has_edid: bool,
     /// Whether `VIRTIO_F_ACCESS_PLATFORM` was negotiated.
@@ -134,6 +134,7 @@ impl<H: Hal, T: GpuChannel> VirtIOGpu<H, T> {
         let control_queue = VirtQueue::new(
             &mut transport,
             QUEUE_TRANSMIT,
+            QUEUE_SIZE,
             negotiated_features.contains(Features::RING_INDIRECT_DESC),
             negotiated_features.contains(Features::RING_EVENT_IDX),
             access_platform,
@@ -141,6 +142,7 @@ impl<H: Hal, T: GpuChannel> VirtIOGpu<H, T> {
         let cursor_queue = VirtQueue::new(
             &mut transport,
             QUEUE_CURSOR,
+            QUEUE_SIZE,
             negotiated_features.contains(Features::RING_INDIRECT_DESC),
             negotiated_features.contains(Features::RING_EVENT_IDX),
             access_platform,

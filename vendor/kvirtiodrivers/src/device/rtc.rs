@@ -20,7 +20,7 @@ const SUPPORTED_FEATURES: Feature = Feature::RING_EVENT_IDX
 pub struct VirtIORtc<H: Hal, T: Transport> {
     transport: T,
     negotiated_features: Feature,
-    request_queue: VirtQueue<H, 8>,
+    request_queue: VirtQueue<H>,
 }
 
 impl<H: Hal, T: Transport> VirtIORtc<H, T> {
@@ -31,6 +31,7 @@ impl<H: Hal, T: Transport> VirtIORtc<H, T> {
         let request_queue = VirtQueue::new(
             &mut transport,
             QUEUE_REQUEST,
+            8,
             negotiated_features.contains(Feature::RING_INDIRECT_DESC),
             negotiated_features.contains(Feature::RING_EVENT_IDX),
             negotiated_features.contains(Feature::ACCESS_PLATFORM),

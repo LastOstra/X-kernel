@@ -51,8 +51,8 @@ const SUPPORTED_FEATURES: Features = Features::RING_EVENT_IDX
 pub struct VirtIOConsole<H: Hal, T: Transport> {
     transport: T,
     negotiated_features: Features,
-    receiveq: VirtQueue<H, QUEUE_SIZE>,
-    transmitq: VirtQueue<H, QUEUE_SIZE>,
+    receiveq: VirtQueue<H>,
+    transmitq: VirtQueue<H>,
     queue_buf_rx: Box<[u8; PAGE_SIZE]>,
     /// The index of the next byte in `queue_buf_rx` which `recv` should return.
     cursor: usize,
@@ -64,13 +64,13 @@ pub struct VirtIOConsole<H: Hal, T: Transport> {
 
 // SAFETY: The config space can be accessed from any thread.
 unsafe impl<H: Hal, T: Transport + Send> Send for VirtIOConsole<H, T> where
-    VirtQueue<H, QUEUE_SIZE>: Send
+    VirtQueue<H>: Send
 {
 }
 
 // SAFETY: A `&VirtIOConsole` only allows reading the config space.
 unsafe impl<H: Hal, T: Transport + Sync> Sync for VirtIOConsole<H, T> where
-    VirtQueue<H, QUEUE_SIZE>: Sync
+    VirtQueue<H>: Sync
 {
 }
 
@@ -96,6 +96,7 @@ impl<H: Hal, T: Transport> VirtIOConsole<H, T> {
         let receiveq = VirtQueue::new(
             &mut transport,
             QUEUE_RECEIVEQ_PORT_0,
+            QUEUE_SIZE as u16,
             negotiated_features.contains(Features::RING_INDIRECT_DESC),
             negotiated_features.contains(Features::RING_EVENT_IDX),
             negotiated_features.contains(Features::ACCESS_PLATFORM),
@@ -103,6 +104,7 @@ impl<H: Hal, T: Transport> VirtIOConsole<H, T> {
         let transmitq = VirtQueue::new(
             &mut transport,
             QUEUE_TRANSMITQ_PORT_0,
+            QUEUE_SIZE as u16,
             negotiated_features.contains(Features::RING_INDIRECT_DESC),
             negotiated_features.contains(Features::RING_EVENT_IDX),
             negotiated_features.contains(Features::ACCESS_PLATFORM),

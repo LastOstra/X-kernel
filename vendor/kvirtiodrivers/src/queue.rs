@@ -7,8 +7,7 @@
 #[cfg(feature = "alloc")]
 mod owning;
 
-#[cfg(feature = "alloc")]
-use alloc::boxed::Box;
+use alloc::{boxed::Box, vec};
 #[cfg(test)]
 use core::cmp::min;
 #[cfg(test)]
@@ -50,10 +49,12 @@ pub struct SyncError {
 ///
 /// Each device can have zero or more virtqueues.
 ///
-/// * `SIZE`: The size of the queue. This is both the number of descriptors, and the number of slots
-///   in the available and used rings. It must be a power of 2 and fit in a [`u16`].
+/// The queue size is chosen at run time from the device-advertised `num` (as in Linux's
+/// `vring_create_virtqueue`), so the rings and the driver-side bookkeeping are sized to that
+/// exact depth rather than a compile-time constant. This keeps a single monomorphisation per DMA
+/// backend instead of one per candidate queue size.
 #[derive(Debug)]
-pub struct VirtQueue<H: Hal, const SIZE: usize, B: DmaBackend = StaticHal<H>> {
+pub struct VirtQueue<H: Hal, B: DmaBackend = StaticHal<H>> {
     /// Per-device DMA backend retained for allocation and mapping release.
     backend: B,
     /// DMA guard
@@ -64,27 +65,35 @@ pub struct VirtQueue<H: Hal, const SIZE: usize, B: DmaBackend = StaticHal<H>> {
     /// trust values read back from it. Use `desc_shadow` instead to keep track of what we wrote to
     /// it.
     desc: NonNull<[Descriptor]>,
-    /// Available ring
+    /// Available ring header (`flags` and `idx`).
     ///
     /// The device may be able to modify this, even though it's not supposed to, so we shouldn't
     /// trust values read back from it. The only field we need to read currently is `idx`, so we
-    /// have `avail_idx` below to use instead.
-    avail: NonNull<AvailRing<SIZE>>,
-    /// Used ring
-    used: NonNull<UsedRing<SIZE>>,
+    /// have `avail_idx` below to use instead. The ring entries and the `used_event` field live
+    /// after the header at offsets derived from `num` (see [`Self::avail_ring`] and
+    /// [`Self::avail_used_event`]).
+    avail: NonNull<AvailRing>,
+    /// Used ring header (`flags` and `idx`).
+    ///
+    /// The ring entries and `avail_event` follow the header at offsets derived from `num` (see
+    /// [`Self::used_ring`] and [`Self::used_avail_event`]).
+    used: NonNull<UsedRing>,
 
     /// The index of queue
     queue_idx: u16,
+    /// The number of descriptors in the queue, and the number of slots in each ring. This is
+    /// `vring.num` in Linux: a run-time value that is a power of 2 and fits in a [`u16`].
+    num: u16,
     /// The number of descriptors currently in use.
     num_used: u16,
     /// The head desc index of the free list.
     free_head: u16,
     /// Per-head in-flight state. This is the single authority for whether a
     /// head's buffers are still owned by the device; `num_used` only counts
-    /// descriptors and cannot answer that.
-    in_use: [bool; SIZE],
-    /// Our trusted copy of `desc` that the device can't access.
-    desc_shadow: [Descriptor; SIZE],
+    /// descriptors and cannot answer that. Length `num`.
+    in_use: Box<[bool]>,
+    /// Our trusted copy of `desc` that the device can't access. Length `num`.
+    desc_shadow: Box<[Descriptor]>,
     /// Our trusted copy of `avail.idx`.
     avail_idx: u16,
     /// Successful additions since the last notification decision.
@@ -97,12 +106,14 @@ pub struct VirtQueue<H: Hal, const SIZE: usize, B: DmaBackend = StaticHal<H>> {
     #[cfg(feature = "alloc")]
     indirect: bool,
     #[cfg(feature = "alloc")]
-    indirect_lists: [Option<NonNull<[Descriptor]>>; SIZE],
+    indirect_lists: Box<[Option<NonNull<[Descriptor]>>]>,
 }
 
-impl<H: Hal, const SIZE: usize> VirtQueue<H, SIZE> {
+impl<H: Hal> VirtQueue<H> {
     /// Creates a new VirtQueue using the static HAL backend.
     ///
+    /// * `num`: The queue size (number of descriptors and ring slots). It must be a power of 2 and
+    ///   fit in a [`u16`], and must not exceed the transport's advertised maximum.
     /// * `indirect`: Whether to use indirect descriptors. This should be set if the
     ///   `VIRTIO_F_INDIRECT_DESC` feature has been negotiated with the device.
     /// * `event_idx`: Whether to use the `used_event` and `avail_event` fields for notification
@@ -111,6 +122,7 @@ impl<H: Hal, const SIZE: usize> VirtQueue<H, SIZE> {
     pub fn new<T: Transport>(
         transport: &mut T,
         idx: u16,
+        num: u16,
         indirect: bool,
         event_idx: bool,
         access_platform: bool,
@@ -118,6 +130,7 @@ impl<H: Hal, const SIZE: usize> VirtQueue<H, SIZE> {
         Self::new_with_dma(
             transport,
             idx,
+            num,
             indirect,
             event_idx,
             access_platform,
@@ -126,10 +139,11 @@ impl<H: Hal, const SIZE: usize> VirtQueue<H, SIZE> {
     }
 }
 
-impl<H: Hal, const SIZE: usize, B: DmaBackend> VirtQueue<H, SIZE, B> {
-    const SIZE_OK: () = assert!(SIZE.is_power_of_two() && SIZE <= u16::MAX as usize);
-
+impl<H: Hal, B: DmaBackend> VirtQueue<H, B> {
     /// Creates a queue whose rings and buffer mappings use the supplied device backend.
+    ///
+    /// The rings and the driver-side bookkeeping are allocated to the run-time `num`, mirroring
+    /// Linux's `vring_create_virtqueue`.
     ///
     /// Backend clones must retain the same device address space. Allocation
     /// failures release already acquired rings before returning without
@@ -137,24 +151,27 @@ impl<H: Hal, const SIZE: usize, B: DmaBackend> VirtQueue<H, SIZE, B> {
     pub fn new_with_dma<T: Transport>(
         transport: &mut T,
         idx: u16,
+        num: u16,
         indirect: bool,
         event_idx: bool,
         access_platform: bool,
         backend: B,
     ) -> Result<Self> {
-        #[allow(clippy::let_unit_value)]
-        let _ = Self::SIZE_OK;
         // Without `alloc` there are no indirect descriptor lists to enable.
         #[cfg(not(feature = "alloc"))]
         let _ = indirect;
 
+        if !num.is_power_of_two() || num == 0 || num > u16::MAX {
+            return Err(Error::InvalidParam);
+        }
         if transport.queue_used(idx) {
             return Err(Error::AlreadyUsed);
         }
-        if transport.max_queue_size(idx) < SIZE as u32 {
+        if transport.max_queue_size(idx) < u32::from(num) {
             return Err(Error::InvalidParam);
         }
-        let size = SIZE as u16;
+        let size = num;
+        let count = usize::from(num);
 
         let layout = if transport.requires_legacy_layout() {
             VirtQueueLayout::allocate_legacy(size, access_platform, backend.clone())?
@@ -171,11 +188,12 @@ impl<H: Hal, const SIZE: usize, B: DmaBackend> VirtQueue<H, SIZE, B> {
         );
 
         let desc =
-            NonNull::slice_from_raw_parts(layout.descriptors_vaddr().cast::<Descriptor>(), SIZE);
+            NonNull::slice_from_raw_parts(layout.descriptors_vaddr().cast::<Descriptor>(), count);
         let avail = layout.avail_vaddr().cast();
         let used = layout.used_vaddr().cast();
 
-        let mut desc_shadow: [Descriptor; SIZE] = FromZeros::new_zeroed();
+        let mut desc_shadow: Box<[Descriptor]> =
+            <[Descriptor]>::new_box_zeroed_with_elems(count).map_err(|_| Error::DmaError)?;
         // Link descriptors together.
         for i in 0..(size - 1) {
             desc_shadow[i as usize].next = i + 1;
@@ -186,8 +204,6 @@ impl<H: Hal, const SIZE: usize, B: DmaBackend> VirtQueue<H, SIZE, B> {
             }
         }
 
-        #[cfg(feature = "alloc")]
-        const NONE: Option<NonNull<[Descriptor]>> = None;
         Ok(VirtQueue {
             backend,
             layout,
@@ -195,9 +211,10 @@ impl<H: Hal, const SIZE: usize, B: DmaBackend> VirtQueue<H, SIZE, B> {
             avail,
             used,
             queue_idx: idx,
+            num,
             num_used: 0,
             free_head: 0,
-            in_use: [false; SIZE],
+            in_use: vec![false; count].into_boxed_slice(),
             desc_shadow,
             avail_idx: 0,
             num_added: 0,
@@ -207,8 +224,50 @@ impl<H: Hal, const SIZE: usize, B: DmaBackend> VirtQueue<H, SIZE, B> {
             #[cfg(feature = "alloc")]
             indirect,
             #[cfg(feature = "alloc")]
-            indirect_lists: [NONE; SIZE],
+            indirect_lists: vec![None; count].into_boxed_slice(),
         })
+    }
+
+    /// Pointer to the first entry of the available ring.
+    ///
+    /// The ring entries live immediately after the `flags`/`idx` header, matching the layout
+    /// `queue_part_sizes` allocated and the device expects (virtio 1.x §2.6).
+    fn avail_ring(&self) -> *mut u16 {
+        // SAFETY: the available ring region is `flags`+`idx`+`ring[num]`+`used_event`, so the
+        // entry array begins `2 * size_of::<u16>()` bytes past the header and is 2-byte aligned.
+        unsafe { (self.avail.as_ptr() as *mut u8).add(2 * size_of::<u16>()) as *mut u16 }
+    }
+
+    /// Pointer to the available ring's `used_event` field (present when `VIRTIO_F_EVENT_IDX`).
+    fn avail_used_event(&self) -> *mut AtomicU16 {
+        // SAFETY: `used_event` follows `ring[num]`, at byte offset `2 * (2 + num)`.
+        unsafe {
+            (self.avail.as_ptr() as *mut u8)
+                .add(2 * (size_of::<u16>() + usize::from(self.num)))
+                as *mut AtomicU16
+        }
+    }
+
+    /// Pointer to the first entry of the used ring.
+    fn used_ring(&self) -> *const UsedElem {
+        // SAFETY: the used ring entries begin after the `flags`/`idx` header, 4-byte aligned, as
+        // `UsedElem` requires.
+        unsafe { (self.used.as_ptr() as *mut u8).add(2 * size_of::<u16>()) as *const UsedElem }
+    }
+
+    /// Pointer to the used ring's `avail_event` field (present when `VIRTIO_F_EVENT_IDX`).
+    fn used_avail_event(&self) -> *mut AtomicU16 {
+        // SAFETY: `avail_event` follows `ring[num]`, at byte offset `2 * 2 + size_of::<UsedElem>() * num`.
+        unsafe {
+            (self.used.as_ptr() as *mut u8)
+                .add(2 * size_of::<u16>() + size_of::<UsedElem>() * usize::from(self.num))
+                as *mut AtomicU16
+        }
+    }
+
+    /// The run-time queue size (`vring.num`): the number of descriptors and ring slots.
+    pub fn num(&self) -> u16 {
+        self.num
     }
 
     /// Whether every submitted chain has been reclaimed by the driver.
@@ -226,22 +285,33 @@ impl<H: Hal, const SIZE: usize, B: DmaBackend> VirtQueue<H, SIZE, B> {
         if self.num_used != 0 || transport.queue_used(self.queue_idx) {
             return Err(Error::NotReady);
         }
-        if transport.max_queue_size(self.queue_idx) < SIZE as u32 {
+        if transport.max_queue_size(self.queue_idx) < u32::from(self.num) {
             return Err(Error::InvalidParam);
         }
-        self.desc_shadow = FromZeros::new_zeroed();
-        for index in 0..SIZE - 1 {
-            self.desc_shadow[index].next = (index + 1) as u16;
+        let count = usize::from(self.num);
+        self.desc_shadow =
+            <[Descriptor]>::new_box_zeroed_with_elems(count).map_err(|_| Error::DmaError)?;
+        for index in 0..(self.num - 1) {
+            self.desc_shadow[usize::from(index)].next = index + 1;
+        }
+        for slot in self.in_use.iter_mut() {
+            *slot = false;
         }
         // SAFETY: the caller guarantees completed reset and DMA exclusion;
         // these are our exclusively owned, correctly sized coherent ring areas.
         unsafe {
-            core::ptr::copy_nonoverlapping(self.desc_shadow.as_ptr(), self.desc.as_ptr().cast::<Descriptor>(), SIZE);
+            core::ptr::copy_nonoverlapping(
+                self.desc_shadow.as_ptr(),
+                self.desc.as_ptr().cast::<Descriptor>(),
+                count,
+            );
         }
-        // SAFETY: reset excludes DMA into the owned, initialized available ring.
-        unsafe { core::ptr::write_bytes(self.avail.as_ptr(), 0, 1) };
+        let (_, avail_size, used_size) = queue_part_sizes(self.num);
+        // SAFETY: reset excludes DMA into the owned, initialized available ring; the region
+        // spans `flags`+`idx`+`ring[num]`+`used_event`.
+        unsafe { core::ptr::write_bytes(self.avail.as_ptr().cast::<u8>(), 0, avail_size) };
         // SAFETY: the same exclusion covers the separately owned used ring.
-        unsafe { core::ptr::write_bytes(self.used.as_ptr(), 0, 1) };
+        unsafe { core::ptr::write_bytes(self.used.as_ptr().cast::<u8>(), 0, used_size) };
         self.free_head = 0;
         self.avail_idx = 0;
         self.last_used_idx = 0;
@@ -249,7 +319,7 @@ impl<H: Hal, const SIZE: usize, B: DmaBackend> VirtQueue<H, SIZE, B> {
         // queue registration makes these DMA addresses visible to the device.
         fence(Ordering::Release);
         transport.queue_set(
-            self.queue_idx, SIZE as u32,
+            self.queue_idx, u32::from(self.num),
             self.layout.descriptors_paddr(), self.layout.driver_area_paddr(),
             self.layout.device_area_paddr(),
         );
@@ -279,14 +349,14 @@ impl<H: Hal, const SIZE: usize, B: DmaBackend> VirtQueue<H, SIZE, B> {
         // Only consider indirect descriptors if the alloc feature is enabled, as they require
         // allocation.
         #[cfg(feature = "alloc")]
-        if self.num_used as usize + 1 > SIZE
-            || descriptors_needed > SIZE
-            || (!self.indirect && self.num_used as usize + descriptors_needed > SIZE)
+        if self.num_used as usize + 1 > usize::from(self.num)
+            || descriptors_needed > usize::from(self.num)
+            || (!self.indirect && self.num_used as usize + descriptors_needed > usize::from(self.num))
         {
             return Err(Error::QueueFull);
         }
         #[cfg(not(feature = "alloc"))]
-        if self.num_used as usize + descriptors_needed > SIZE {
+        if self.num_used as usize + descriptors_needed > usize::from(self.num) {
             return Err(Error::QueueFull);
         }
 
@@ -309,10 +379,11 @@ impl<H: Hal, const SIZE: usize, B: DmaBackend> VirtQueue<H, SIZE, B> {
         // failed pop in particular must not make these buffers look free.
         self.in_use[usize::from(head)] = true;
 
-        let avail_slot = self.avail_idx & (SIZE as u16 - 1);
-        // SAFETY: `self.avail` is properly aligned, dereferenceable and initialised.
+        let avail_slot = self.avail_idx & (self.num - 1);
+        // SAFETY: `avail_ring()` is a valid, aligned run-time-length `u16` array of `self.num`
+        // entries and `avail_slot` is masked into it.
         unsafe {
-            (*self.avail.as_ptr()).ring[avail_slot as usize] = head;
+            *self.avail_ring().add(usize::from(avail_slot)) = head;
         }
 
         // Write barrier so that device sees changes to descriptor table and available ring before
@@ -589,9 +660,8 @@ impl<H: Hal, const SIZE: usize, B: DmaBackend> VirtQueue<H, SIZE, B> {
             if added > u32::from(u16::MAX) {
                 return true;
             }
-            // SAFETY: `self.used` points to a valid, aligned, initialised, dereferenceable, readable
-            // instance of `UsedRing`.
-            let avail_event = unsafe { (*self.used.as_ptr()).avail_event.load(Ordering::Acquire) };
+            // SAFETY: `used_avail_event()` points to the initialised `avail_event` field.
+            let avail_event = unsafe { (*self.used_avail_event()).load(Ordering::Acquire) };
             let added = added as u16;
             self.avail_idx.wrapping_sub(avail_event).wrapping_sub(1) < added
         } else {
@@ -623,10 +693,10 @@ impl<H: Hal, const SIZE: usize, B: DmaBackend> VirtQueue<H, SIZE, B> {
     /// `None` if the used ring is empty.
     pub fn peek_used(&self) -> Option<u16> {
         if self.can_pop() {
-            let last_used_slot = self.last_used_idx & (SIZE as u16 - 1);
-            // SAFETY: `self.used` points to a valid, aligned, initialised, dereferenceable,
-            // readable instance of `UsedRing`.
-            Some(unsafe { (*self.used.as_ptr()).ring[last_used_slot as usize].id as u16 })
+            let last_used_slot = self.last_used_idx & (self.num - 1);
+            // SAFETY: `used_ring()` is a valid, aligned `UsedElem` array of `self.num` entries and
+            // `last_used_slot` is masked into it.
+            Some(unsafe { (*self.used_ring().add(usize::from(last_used_slot))).id as u16 })
         } else {
             None
         }
@@ -636,14 +706,14 @@ impl<H: Hal, const SIZE: usize, B: DmaBackend> VirtQueue<H, SIZE, B> {
     pub fn available_desc(&self) -> usize {
         #[cfg(feature = "alloc")]
         if self.indirect {
-            return if usize::from(self.num_used) == SIZE {
+            return if usize::from(self.num_used) == usize::from(self.num) {
                 0
             } else {
-                SIZE
+                usize::from(self.num)
             };
         }
 
-        SIZE - usize::from(self.num_used)
+        usize::from(self.num) - usize::from(self.num_used)
     }
 
     /// Unshares buffers in the list starting at descriptor index `head` and adds them to the free
@@ -775,7 +845,7 @@ impl<H: Hal, const SIZE: usize, B: DmaBackend> VirtQueue<H, SIZE, B> {
         outputs: &'a mut [&'a mut [u8]],
     ) -> bool {
         let index = usize::from(token);
-        if index >= SIZE || !self.in_use[index] {
+        if index >= usize::from(self.num) || !self.in_use[index] {
             return false;
         }
         // SAFETY: The caller stopped device access and supplied the matching buffers.
@@ -805,14 +875,15 @@ impl<H: Hal, const SIZE: usize, B: DmaBackend> VirtQueue<H, SIZE, B> {
         }
 
         // Get the index of the start of the descriptor chain for the next element in the used ring.
-        let last_used_slot = self.last_used_idx & (SIZE as u16 - 1);
+        let last_used_slot = self.last_used_idx & (self.num - 1);
         let index;
         let len;
-        // SAFETY: `self.used` points to a valid, aligned, initialised, dereferenceable, readable
-        // instance of `UsedRing`.
+        // SAFETY: `used_ring()` is a valid, aligned `UsedElem` array of `self.num` entries and
+        // `last_used_slot` is masked into it.
         unsafe {
-            index = (*self.used.as_ptr()).ring[last_used_slot as usize].id;
-            len = (*self.used.as_ptr()).ring[last_used_slot as usize].len;
+            let elem = &*self.used_ring().add(usize::from(last_used_slot));
+            index = elem.id;
+            len = elem.len;
         }
 
         if index != u32::from(token) {
@@ -827,12 +898,9 @@ impl<H: Hal, const SIZE: usize, B: DmaBackend> VirtQueue<H, SIZE, B> {
         self.last_used_idx = self.last_used_idx.wrapping_add(1);
 
         if self.event_idx {
-            // SAFETY: `self.avail` points to a valid, aligned, initialised, dereferenceable,
-            // readable instance of `AvailRing`.
+            // SAFETY: `avail_used_event()` points to the initialised `used_event` field.
             unsafe {
-                (*self.avail.as_ptr())
-                    .used_event
-                    .store(self.last_used_idx, Ordering::Release);
+                (*self.avail_used_event()).store(self.last_used_idx, Ordering::Release);
             }
         }
 
@@ -841,11 +909,11 @@ impl<H: Hal, const SIZE: usize, B: DmaBackend> VirtQueue<H, SIZE, B> {
 }
 
 // SAFETY: Ring memory and pointers may move between threads; the retained backend is Send.
-unsafe impl<H: Hal, const SIZE: usize, B: DmaBackend + Send> Send for VirtQueue<H, SIZE, B> {}
+unsafe impl<H: Hal, B: DmaBackend + Send> Send for VirtQueue<H, B> {}
 
 // SAFETY: A `&VirtQueue` only allows reading from the various pointers it contains, so there is no
 // data race. The retained backend is also Sync.
-unsafe impl<H: Hal, const SIZE: usize, B: DmaBackend + Sync> Sync for VirtQueue<H, SIZE, B> {}
+unsafe impl<H: Hal, B: DmaBackend + Sync> Sync for VirtQueue<H, B> {}
 
 /// The inner layout of a VirtQueue.
 ///
@@ -1082,25 +1150,52 @@ bitflags! {
     }
 }
 
-/// The driver uses the available ring to offer buffers to the device:
-/// each ring entry refers to the head of a descriptor chain.
-/// It is only written by the driver and read by the device.
+/// Fixed header of the available ring.
+///
+/// The driver uses the available ring to offer buffers to the device: each ring entry refers to
+/// the head of a descriptor chain. It is only written by the driver and read by the device.
+///
+/// The ring entries and the `used_event` field live after this header at run-time offsets derived
+/// from the queue `num` (see [`VirtQueue::avail_ring`] and [`VirtQueue::avail_used_event`]); only
+/// `flags`/`idx` are read back through this type, so it is deliberately header-only.
 #[repr(C)]
 #[derive(Debug)]
-struct AvailRing<const SIZE: usize> {
+struct AvailRing {
     flags: AtomicU16,
     /// A driver MUST NOT decrement the idx.
+    idx: AtomicU16,
+}
+
+/// Fixed header of the used ring.
+///
+/// The used ring is where the device returns buffers once it is done with them: it is only written
+/// to by the device, and read by the driver. The entries and `avail_event` follow at run-time
+/// offsets (see [`VirtQueue::used_ring`] and [`VirtQueue::used_avail_event`]).
+#[repr(C)]
+#[derive(Debug)]
+struct UsedRing {
+    flags: AtomicU16,
+    idx: AtomicU16,
+}
+
+/// Complete available-ring layout, used only by the test fake device to read the ring entries
+/// through a typed pointer. Identical byte layout to the run-time offsets the driver uses.
+#[cfg(test)]
+#[repr(C)]
+#[derive(Debug)]
+struct AvailRingLayout<const SIZE: usize> {
+    flags: AtomicU16,
     idx: AtomicU16,
     ring: [u16; SIZE],
     /// Only used if `VIRTIO_F_EVENT_IDX` is negotiated.
     used_event: AtomicU16,
 }
 
-/// The used ring is where the device returns buffers once it is done with them:
-/// it is only written to by the device, and read by the driver.
+/// Complete used-ring layout, used only by the test fake device.
+#[cfg(test)]
 #[repr(C)]
 #[derive(Debug)]
-struct UsedRing<const SIZE: usize> {
+struct UsedRingLayout<const SIZE: usize> {
     flags: AtomicU16,
     idx: AtomicU16,
     ring: [UsedElem; SIZE],
@@ -1164,7 +1259,7 @@ pub(crate) fn fake_corrupt_last_used_id<const QUEUE_SIZE: usize>(
     queue_device_area: *mut u8,
     id: impl Into<u32>,
 ) {
-    let used_ring = queue_device_area as *mut UsedRing<QUEUE_SIZE>;
+    let used_ring = queue_device_area as *mut UsedRingLayout<QUEUE_SIZE>;
     // SAFETY: The caller passes the device area of a configured fake queue and
     // at least one used entry has been published.
     unsafe {
@@ -1190,8 +1285,8 @@ pub(crate) fn fake_read_write_queue<const QUEUE_SIZE: usize>(
 ) -> bool {
     use core::{ops::Deref, slice};
 
-    let available_ring = queue_driver_area as *const AvailRing<QUEUE_SIZE>;
-    let used_ring = queue_device_area as *mut UsedRing<QUEUE_SIZE>;
+    let available_ring = queue_driver_area as *const AvailRingLayout<QUEUE_SIZE>;
+    let used_ring = queue_device_area as *mut UsedRingLayout<QUEUE_SIZE>;
 
     // Safe because the various pointers are properly aligned, dereferenceable, initialised, and
     // nothing else accesses them during this block.
@@ -1338,7 +1433,7 @@ mod tests {
             device_features: 0,
             state: state.clone(),
         };
-        let mut queue = VirtQueue::<FakeHal, 4>::new(&mut transport, 0, false, false, false).unwrap();
+        let mut queue = VirtQueue::<FakeHal>::new(&mut transport, 0, 4, false, false, false).unwrap();
         for value in 0..3u8 {
             let input = [value];
             let inputs = [&input[..]];
@@ -1362,7 +1457,7 @@ mod tests {
         )
         .unwrap();
         assert_eq!(
-            VirtQueue::<FakeHal, 8>::new(&mut transport, 0, false, false, false).unwrap_err(),
+            VirtQueue::<FakeHal>::new(&mut transport, 0, 8, false, false, false).unwrap_err(),
             Error::InvalidParam
         );
     }
@@ -1375,9 +1470,9 @@ mod tests {
             UniqueMmioPointer::from([].as_mut_slice()),
         )
         .unwrap();
-        VirtQueue::<FakeHal, 4>::new(&mut transport, 0, false, false, false).unwrap();
+        VirtQueue::<FakeHal>::new(&mut transport, 0, 4, false, false, false).unwrap();
         assert_eq!(
-            VirtQueue::<FakeHal, 4>::new(&mut transport, 0, false, false, false).unwrap_err(),
+            VirtQueue::<FakeHal>::new(&mut transport, 0, 4, false, false, false).unwrap_err(),
             Error::AlreadyUsed
         );
     }
@@ -1391,7 +1486,7 @@ mod tests {
         )
         .unwrap();
         let mut queue =
-            VirtQueue::<FakeHal, 4>::new(&mut transport, 0, false, false, false).unwrap();
+            VirtQueue::<FakeHal>::new(&mut transport, 0, 4, false, false, false).unwrap();
         assert_eq!(
             unsafe { queue.add(&[], &mut []) }.unwrap_err(),
             Error::InvalidParam
@@ -1407,7 +1502,7 @@ mod tests {
         )
         .unwrap();
         let mut queue =
-            VirtQueue::<FakeHal, 4>::new(&mut transport, 0, false, false, false).unwrap();
+            VirtQueue::<FakeHal>::new(&mut transport, 0, 4, false, false, false).unwrap();
         assert_eq!(queue.available_desc(), 4);
         assert_eq!(
             unsafe { queue.add(&[&[], &[], &[]], &mut [&mut [], &mut []]) }.unwrap_err(),
@@ -1424,7 +1519,7 @@ mod tests {
         )
         .unwrap();
         let mut queue =
-            VirtQueue::<FakeHal, 4>::new(&mut transport, 0, false, false, false).unwrap();
+            VirtQueue::<FakeHal>::new(&mut transport, 0, 4, false, false, false).unwrap();
         assert_eq!(queue.available_desc(), 4);
 
         // Add a buffer chain consisting of two device-readable parts followed by two
@@ -1437,7 +1532,7 @@ mod tests {
         // Safe because the various parts of the queue are properly aligned, dereferenceable and
         // initialised, and nothing else is accessing them at the same time.
         unsafe {
-            let first_descriptor_index = (*queue.avail.as_ptr()).ring[0];
+            let first_descriptor_index = *queue.avail_ring();
             assert_eq!(first_descriptor_index, token);
             assert_eq!(
                 (*queue.desc.as_ptr())[first_descriptor_index as usize].len,
@@ -1492,7 +1587,7 @@ mod tests {
         )
         .unwrap();
         let mut queue =
-            VirtQueue::<FakeHal, 4>::new(&mut transport, 0, true, false, false).unwrap();
+            VirtQueue::<FakeHal>::new(&mut transport, 0, 4, true, false, false).unwrap();
         assert_eq!(queue.available_desc(), 4);
 
         // Add a buffer chain consisting of two device-readable parts followed by two
@@ -1505,7 +1600,7 @@ mod tests {
         // Safe because the various parts of the queue are properly aligned, dereferenceable and
         // initialised, and nothing else is accessing them at the same time.
         unsafe {
-            let indirect_descriptor_index = (*queue.avail.as_ptr()).ring[0];
+            let indirect_descriptor_index = *queue.avail_ring();
             assert_eq!(indirect_descriptor_index, token);
             assert_eq!(
                 (*queue.desc.as_ptr())[indirect_descriptor_index as usize].len as usize,
@@ -1549,7 +1644,7 @@ mod tests {
             state: state.clone(),
         };
         let mut queue =
-            VirtQueue::<FakeHal, 4>::new(&mut transport, 0, false, false, false).unwrap();
+            VirtQueue::<FakeHal>::new(&mut transport, 0, 4, false, false, false).unwrap();
 
         // Check that the avail ring's flag is zero by default.
         assert_eq!(
@@ -1586,7 +1681,7 @@ mod tests {
             state: state.clone(),
         };
         let mut queue =
-            VirtQueue::<FakeHal, 4>::new(&mut transport, 0, false, false, false).unwrap();
+            VirtQueue::<FakeHal>::new(&mut transport, 0, 4, false, false, false).unwrap();
 
         // Add a buffer chain with a single device-readable part.
         unsafe { queue.add(&[&[42]], &mut []) }.unwrap();
@@ -1617,7 +1712,7 @@ mod tests {
             state: state.clone(),
         };
         let mut queue =
-            VirtQueue::<FakeHal, 4>::new(&mut transport, 0, false, true, false).unwrap();
+            VirtQueue::<FakeHal>::new(&mut transport, 0, 4, false, true, false).unwrap();
 
         // Add a buffer chain with a single device-readable part.
         assert_eq!(unsafe { queue.add(&[&[42]], &mut []) }.unwrap(), 0);
@@ -1629,9 +1724,7 @@ mod tests {
         // initialised, and nothing else is accessing them at the same time.
         unsafe {
             // Suppress notifications.
-            (*queue.used.as_ptr())
-                .avail_event
-                .store(1, Ordering::Release);
+            (*queue.used_avail_event()).store(1, Ordering::Release);
         }
 
         // Check that the transport would not be notified.
@@ -1653,7 +1746,7 @@ mod tests {
             state,
         };
         let mut queue =
-            VirtQueue::<FakeHal, 4>::new(&mut transport, 0, false, true, false).unwrap();
+            VirtQueue::<FakeHal>::new(&mut transport, 0, 4, false, true, false).unwrap();
         // SAFETY: the literals remain valid throughout the test; FakeHal retains no DMA alias.
         unsafe { queue.add(&[&[42]], &mut []) }.unwrap();
         assert!(queue.should_notify());
@@ -1673,13 +1766,11 @@ mod tests {
             state,
         };
         let mut queue =
-            VirtQueue::<FakeHal, 4>::new(&mut transport, 0, false, true, false).unwrap();
+            VirtQueue::<FakeHal>::new(&mut transport, 0, 4, false, true, false).unwrap();
         queue.avail_idx = u16::MAX - 1;
         // SAFETY: the test owns this valid fake ring, and no device concurrently reads it.
         unsafe {
-            (*queue.used.as_ptr())
-                .avail_event
-                .store(u16::MAX - 1, Ordering::Release);
+            (*queue.used_avail_event()).store(u16::MAX - 1, Ordering::Release);
         }
         for _ in 0..3 {
             // SAFETY: the literal is retained through destruction and fake device access is absent.
@@ -1700,12 +1791,10 @@ mod tests {
             state,
         };
         let mut queue =
-            VirtQueue::<FakeHal, 4>::new(&mut transport, 0, false, true, false).unwrap();
+            VirtQueue::<FakeHal>::new(&mut transport, 0, 4, false, true, false).unwrap();
         // SAFETY: the test owns this valid fake ring with no concurrent device access.
         unsafe {
-            (*queue.used.as_ptr())
-                .avail_event
-                .store(2, Ordering::Release);
+            (*queue.used_avail_event()).store(2, Ordering::Release);
         }
         for _ in 0..2 {
             // SAFETY: retained literal and no concurrent device access.

@@ -24,8 +24,8 @@ pub struct VirtIONetRaw<H: Hal, T: Transport, const QUEUE_SIZE: usize> {
     status: Status,
     has_status: bool,
     config_generation: u32,
-    recv_queue: VirtQueue<H, QUEUE_SIZE>,
-    send_queue: VirtQueue<H, QUEUE_SIZE>,
+    recv_queue: VirtQueue<H>,
+    send_queue: VirtQueue<H>,
     /// Whether `num_buffers` is missing in the `virtio_net_hdr` struct.
     pub(crate) legacy_header: bool,
 }
@@ -50,6 +50,7 @@ impl<H: Hal, T: Transport, const QUEUE_SIZE: usize> VirtIONetRaw<H, T, QUEUE_SIZ
         let send_queue = VirtQueue::new(
             &mut transport,
             QUEUE_TRANSMIT,
+            QUEUE_SIZE as u16,
             negotiated_features.contains(Features::RING_INDIRECT_DESC),
             negotiated_features.contains(Features::RING_EVENT_IDX),
             negotiated_features.contains(Features::ACCESS_PLATFORM),
@@ -57,6 +58,7 @@ impl<H: Hal, T: Transport, const QUEUE_SIZE: usize> VirtIONetRaw<H, T, QUEUE_SIZ
         let recv_queue = VirtQueue::new(
             &mut transport,
             QUEUE_RECEIVE,
+            QUEUE_SIZE as u16,
             negotiated_features.contains(Features::RING_INDIRECT_DESC),
             negotiated_features.contains(Features::RING_EVENT_IDX),
             negotiated_features.contains(Features::ACCESS_PLATFORM),

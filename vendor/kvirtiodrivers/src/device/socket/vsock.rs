@@ -305,10 +305,10 @@ pub struct VirtIOSocket<H: Hal, T: Transport, const RX_BUFFER_SIZE: usize = DEFA
 {
     /// Virtqueue to receive packets. Drops (detach/unshare/free) before the
     /// rings and transport.
-    rx: OwningQueue<H, QUEUE_SIZE, RX_BUFFER_SIZE>,
-    tx: VirtQueue<H, { QUEUE_SIZE }>,
+    rx: OwningQueue<H, RX_BUFFER_SIZE>,
+    tx: VirtQueue<H>,
     /// Virtqueue to receive events from the device.
-    event: VirtQueue<H, { QUEUE_SIZE }>,
+    event: VirtQueue<H>,
     /// The guest_cid field contains the guest’s context ID, which uniquely identifies
     /// the device for its lifetime. The upper 32 bits of the CID are reserved and zeroed.
     guest_cid: u64,
@@ -358,6 +358,7 @@ impl<H: Hal, T: Transport, const RX_BUFFER_SIZE: usize> VirtIOSocket<H, T, RX_BU
             VirtQueue::new(
                 &mut transport,
                 RX_QUEUE_IDX,
+                QUEUE_SIZE as u16,
                 negotiated_features.contains(Feature::RING_INDIRECT_DESC),
                 negotiated_features.contains(Feature::RING_EVENT_IDX),
                 negotiated_features.contains(Feature::ACCESS_PLATFORM),
@@ -368,6 +369,7 @@ impl<H: Hal, T: Transport, const RX_BUFFER_SIZE: usize> VirtIOSocket<H, T, RX_BU
             VirtQueue::new(
                 &mut transport,
                 TX_QUEUE_IDX,
+                QUEUE_SIZE as u16,
                 negotiated_features.contains(Feature::RING_INDIRECT_DESC),
                 negotiated_features.contains(Feature::RING_EVENT_IDX),
                 negotiated_features.contains(Feature::ACCESS_PLATFORM),
@@ -378,6 +380,7 @@ impl<H: Hal, T: Transport, const RX_BUFFER_SIZE: usize> VirtIOSocket<H, T, RX_BU
             VirtQueue::new(
                 &mut transport,
                 EVENT_QUEUE_IDX,
+                QUEUE_SIZE as u16,
                 negotiated_features.contains(Feature::RING_INDIRECT_DESC),
                 negotiated_features.contains(Feature::RING_EVENT_IDX),
                 negotiated_features.contains(Feature::ACCESS_PLATFORM),

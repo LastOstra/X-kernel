@@ -56,13 +56,19 @@ struct Pending {
 }
 
 /// Queue handle over the vring façade, sharing the shell's transport core.
-pub struct OpsQueue<V, H, B, const SIZE: usize>
+///
+/// The ring depth is a run-time property of the [`VirtQueue`] (established by
+/// `find_vqs` from the requested `QueueSpec::depth` intersected with the device
+/// advertisement), so the handle carries no `SIZE` type parameter — one
+/// monomorph per transport/HAL/DMA-backend triple, like Linux's single
+/// `virtqueue`.
+pub struct OpsQueue<V, H, B>
 where
     V: Transport + Send + 'static,
     H: Hal,
     B: DmaBackend,
 {
-    inner: ManuallyDrop<VirtQueue<H, SIZE, B>>,
+    inner: ManuallyDrop<VirtQueue<H, B>>,
     idx: u16,
     shim_slot: usize,
     core: Arc<SpinNoIrq<V>>,
@@ -120,7 +126,7 @@ fn snapshot_nowait<I: ExactSizeIterator<Item = (*const u8, usize)>>(
 // token or del_vqs tears the queue down.
 // SAFETY: mirrors the vendor `unsafe impl Send for VirtQueue` (queue.rs:844)
 // plus the caller contract above; no shared mutability escapes the handle.
-unsafe impl<V, H, B, const SIZE: usize> Send for OpsQueue<V, H, B, SIZE>
+unsafe impl<V, H, B> Send for OpsQueue<V, H, B>
 where
     V: Transport + Send + 'static,
     H: Hal,
@@ -128,7 +134,7 @@ where
 {
 }
 
-impl<V, H, B, const SIZE: usize> Drop for OpsQueue<V, H, B, SIZE>
+impl<V, H, B> Drop for OpsQueue<V, H, B>
 where
     V: Transport + Send + 'static,
     H: Hal,
@@ -150,7 +156,7 @@ where
     }
 }
 
-impl<V, H, B, const SIZE: usize> VirtqueueOps for OpsQueue<V, H, B, SIZE>
+impl<V, H, B> VirtqueueOps for OpsQueue<V, H, B>
 where
     V: Transport + Send + 'static,
     H: Hal + 'static,
@@ -161,7 +167,7 @@ where
     }
 
     fn queue_depth(&self) -> u16 {
-        SIZE as u16
+        self.inner.num()
     }
 
     fn notify(&mut self) {
@@ -255,7 +261,8 @@ where
 
     fn peek_used(&mut self) -> VirtioResult<Option<usize>> {
         // The used head references a chain by descriptor id; find the
-        // matching outstanding entry (bounded by SIZE). Out-of-order
+        // matching outstanding entry (bounded by the run-time ring depth).
+        // Out-of-order
         // device completions resolve here: the ring is in completion
         // order, the entry lookup maps it back to its submission
         // (vendor shape: queue.rs:624 peek_used yields the head id only).
@@ -410,7 +417,12 @@ where
 type Handlers = SpinNoIrq<Vec<Option<Arc<dyn Fn() + Send + Sync>>>>;
 
 /// The transport shell: register core + device interrupt + queue slots.
-pub struct OpsShell<V, H, B, const SIZE: usize>
+///
+/// Queue depth is resolved per-queue at `find_vqs` from each
+/// [`QueueSpec::depth`] intersected with the device advertisement, so the shell
+/// is not monomorphized over a depth: one shell type per transport/HAL/DMA
+/// triple, matching Linux's single `virtio_device`.
+pub struct OpsShell<V, H, B>
 where
     V: Transport + Send + 'static,
     H: Hal,
@@ -435,7 +447,7 @@ where
     _hal: core::marker::PhantomData<H>,
 }
 
-impl<V, H, B, const SIZE: usize> OpsShell<V, H, B, SIZE>
+impl<V, H, B> OpsShell<V, H, B>
 where
     V: Transport + Send + 'static,
     H: Hal + Send + 'static,
@@ -537,13 +549,13 @@ where
     }
 }
 
-impl<V, H, B, const SIZE: usize> VirtioDeviceOps for OpsShell<V, H, B, SIZE>
+impl<V, H, B> VirtioDeviceOps for OpsShell<V, H, B>
 where
     V: Transport + Send + 'static,
     H: Hal + Send + 'static,
     B: DmaBackend + Clone + Send + Sync + 'static,
 {
-    type Queue = OpsQueue<V, H, B, SIZE>;
+    type Queue = OpsQueue<V, H, B>;
 
     fn device_type(&self) -> DeviceType {
         self.core.lock().device_type()
@@ -641,7 +653,7 @@ where
         // order the retired try_new_irq used (build every queue, then
         // register the handler).
         let backend = self.backend.clone();
-        let mut inner_queues: Vec<(u16, usize, VirtQueue<H, SIZE, B>)> = Vec::new();
+        let mut inner_queues: Vec<(u16, usize, VirtQueue<H, B>)> = Vec::new();
         for spec in specs {
             let slot = {
                 let mut table = self.handlers.lock();
@@ -656,9 +668,25 @@ where
                 // restore_empty, reopen gets a fresh instance.
                 return Err(DriverError::Unsupported);
             };
+            let transport = core.get_mut();
+            // Run-time depth (Linux `vring_create_virtqueue` semantics): the
+            // driver requests `QueueSpec::depth` as a ceiling, the device
+            // caps it at its advertised `max_queue_size`, and a split ring
+            // must be a power of two (virtio 1.x §2.6, the wrap mask is
+            // `num - 1`), so the effective size is the largest power of two
+            // at or below that minimum. This replaces the former
+            // `{16,64,128,256}` compile-time ladder with a single runtime
+            // selection: one monomorph per backend, the exact depth the
+            // device offers (an advertised power-of-two size is used verbatim).
+            let want = u32::from(spec.depth).min(transport.max_queue_size(spec.index));
+            if want == 0 {
+                return Err(DriverError::Unsupported);
+            }
+            let num = (1u32 << want.ilog2()) as u16;
             let inner = VirtQueue::new_with_dma(
-                core.get_mut(),
+                transport,
                 spec.index,
+                num,
                 self.negotiated_indirect,
                 self.negotiated_event_idx,
                 self.negotiated_access_platform,

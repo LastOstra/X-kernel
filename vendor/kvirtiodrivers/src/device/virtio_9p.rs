@@ -18,7 +18,7 @@ const SUPPORTED_FEATURES: Feature = Feature::RING_INDIRECT_DESC
 /// Driver for a VirtIO 9p device.
 pub struct VirtIO9p<H: Hal, T: Transport> {
     transport: T,
-    queue: VirtQueue<H, QUEUE_SIZE>,
+    queue: VirtQueue<H>,
     mount_tag: String,
 }
 
@@ -30,6 +30,7 @@ impl<H: Hal, T: Transport> VirtIO9p<H, T> {
         let queue = VirtQueue::new(
             &mut transport,
             QUEUE,
+            QUEUE_SIZE as u16,
             features.contains(Feature::RING_INDIRECT_DESC),
             features.contains(Feature::RING_EVENT_IDX),
             features.contains(Feature::ACCESS_PLATFORM),

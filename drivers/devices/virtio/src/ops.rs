@@ -63,8 +63,11 @@ impl Debug for IrqMode {
 pub struct QueueSpec {
     /// Queue index in the device.
     pub index: u16,
-    /// Number of descriptors requested (rounded up by the implementation to
-    /// the device limit, exactly like Linux's per-vq `num`).
+    /// Number of descriptors requested — a ceiling the implementation caps to
+    /// the device-advertised `max_queue_size`, rounded down to the split-ring
+    /// power of two (exactly like Linux's per-vq `num`, which is established
+    /// from the device's queue size at `find_vqs`). This is authoritative: the
+    /// run-time ring depth, not a compile-time monomorphization.
     pub depth: u16,
     /// Completion contract for this queue.
     pub mode: IrqMode,

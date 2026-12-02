@@ -18,8 +18,8 @@ use zerocopy::{FromBytes, FromZeros, Immutable, IntoBytes, KnownLayout};
 /// making pass-through implementations on top of evdev easy.
 pub struct VirtIOInput<H: Hal, T: Transport> {
     transport: T,
-    event_queue: VirtQueue<H, QUEUE_SIZE>,
-    status_queue: VirtQueue<H, QUEUE_SIZE>,
+    event_queue: VirtQueue<H>,
+    status_queue: VirtQueue<H>,
     event_buf: Box<[InputEvent; 32]>,
 }
 
@@ -33,6 +33,7 @@ impl<H: Hal, T: Transport> VirtIOInput<H, T> {
         let mut event_queue = VirtQueue::new(
             &mut transport,
             QUEUE_EVENT,
+            QUEUE_SIZE as u16,
             negotiated_features.contains(Feature::RING_INDIRECT_DESC),
             negotiated_features.contains(Feature::RING_EVENT_IDX),
             negotiated_features.contains(Feature::ACCESS_PLATFORM),
@@ -40,6 +41,7 @@ impl<H: Hal, T: Transport> VirtIOInput<H, T> {
         let status_queue = VirtQueue::new(
             &mut transport,
             QUEUE_STATUS,
+            QUEUE_SIZE as u16,
             negotiated_features.contains(Feature::RING_INDIRECT_DESC),
             negotiated_features.contains(Feature::RING_EVENT_IDX),
             negotiated_features.contains(Feature::ACCESS_PLATFORM),
@@ -202,13 +204,13 @@ impl<H: Hal, T: Transport> VirtIOInput<H, T> {
 
 // SAFETY: The config space can be accessed from any thread.
 unsafe impl<H: Hal, T: Transport + Send> Send for VirtIOInput<H, T> where
-    VirtQueue<H, QUEUE_SIZE>: Send
+    VirtQueue<H>: Send
 {
 }
 
 // SAFETY: An '&VirtIOInput` can't do anything, all methods take `&mut self`.
 unsafe impl<H: Hal, T: Transport + Sync> Sync for VirtIOInput<H, T> where
-    VirtQueue<H, QUEUE_SIZE>: Sync
+    VirtQueue<H>: Sync
 {
 }
 

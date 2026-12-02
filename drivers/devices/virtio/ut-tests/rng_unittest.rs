@@ -85,10 +85,10 @@ unsafe impl Hal for TrackedHal {
     }
 }
 
-type Ops = OpsShell<MockTransport, TrackedHal, StaticHal<TrackedHal>, 8>;
-type Ops2 = OpsShell<MockTransport, MockHal, StaticHal<MockHal>, 8>;
+type Ops = OpsShell<MockTransport, TrackedHal, StaticHal<TrackedHal>>;
+type Ops2 = OpsShell<MockTransport, MockHal, StaticHal<MockHal>>;
 type GenericOps = Ops2;
-type Request = RngRequest<OpsQueue<MockTransport, TrackedHal, StaticHal<TrackedHal>, 8>>;
+type Request = RngRequest<OpsQueue<MockTransport, TrackedHal, StaticHal<TrackedHal>>>;
 
 /// Captures the shim handler the shell registers, so tests trigger the full
 /// ISR path (status acknowledge + dispatch) exactly like production.

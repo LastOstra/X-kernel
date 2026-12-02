@@ -315,20 +315,21 @@ impl Transport for QueueTransport {
     }
 }
 
-// Depth 16 is the backlog-shape device the shared fake disk advertises:
-// a 512-byte read is a 3-descriptor chain, so five requests sit on the
-// device and the rest stay driver-owned until descriptors are reclaimed.
-// The integration tests pin that ring-full shape.
-type DiskOps = OpsShell<QueueTransport, TrackedHal, StaticHal<TrackedHal>, 16>;
+// Ring depth is now a run-time property: `find_vqs` sizes the ring from the
+// device's advertised `max_queue_size` (the fake transport's `max_queue_size`
+// field), not a shell type parameter. The shared fake disk advertises depth 16
+// — the backlog shape: a 512-byte read is a 3-descriptor chain, so five
+// requests sit on the device and the rest stay driver-owned until descriptors
+// are reclaimed. The integration tests pin that ring-full shape.
+type DiskOps = OpsShell<QueueTransport, TrackedHal, StaticHal<TrackedHal>>;
 type Disk = VirtIoBlkDev<DiskOps>;
 // The completion-budget test submits 2×COMPLETION_BATCH_TRANSFERS indirect
-// requests that must all be dispatchable at once; it uses the production
-// ceiling (device-advertised, blk::MAX_QUEUE_SIZE) as its ring depth.
-type DeepDiskOps = OpsShell<QueueTransport, TrackedHal, StaticHal<TrackedHal>, 256>;
-type DeepDisk = VirtIoBlkDev<DeepDiskOps>;
-// Ring-depth-parameterized fake disk for the generic builder core.
-type SizedDisk<const SIZE: usize> =
-    VirtIoBlkDev<OpsShell<QueueTransport, TrackedHal, StaticHal<TrackedHal>, SIZE>>;
+// requests that must all be dispatchable at once; it advertises the production
+// ceiling (blk::MAX_QUEUE_SIZE) so the ring is 256 deep. Same shell type —
+// only the advertised depth differs (a run-time property now).
+type DeepDisk = Disk;
+/// The shared fake disk's advertised backlog depth.
+const FAKE_DISK_DEPTH: u32 = 16;
 
 /// Captures the shell's device-level ISR shim so tests can fire the full
 /// production IRQ path (ack + dispatch), replacing the retired direct
@@ -411,29 +412,40 @@ pub fn block_test_disk_try_with(
     provider: &'static dyn IrqOp,
     signal: Arc<dyn Fn() + Send + Sync>,
 ) -> DriverResult<(Arc<Disk>, Arc<SpinNoIrq<Hardware>>)> {
-    build_test_disk::<16>(features, is_immediate, irq, provider, signal)
+    build_test_disk(FAKE_DISK_DEPTH, features, is_immediate, irq, provider, signal)
 }
 
 /// Deep-ring fake disk for the completion-budget test: every one of the
 /// 2×budget indirect requests must reach the device before the first
 /// completion pass, which a depth-16 ring cannot hold.
 fn deep_disk(features: u64, is_immediate: bool) -> (Arc<DeepDisk>, Arc<SpinNoIrq<Hardware>>) {
-    build_test_disk::<256>(features, is_immediate, TEST_IRQ, &CAPTURE, test_signal())
-        .expect("deep disk establishment must succeed")
+    build_test_disk(
+        virtio_blk_max_queue_size(),
+        features,
+        is_immediate,
+        TEST_IRQ,
+        &CAPTURE,
+        test_signal(),
+    )
+    .expect("deep disk establishment must succeed")
 }
 
-/// Generic core: establish a fake block disk whose ring depth is `SIZE`.
-/// The public wrappers pin SIZE=16 (the ring-full backlog shape); the
-/// budget test uses SIZE=256. The fake transport advertises 256, so the
-/// vendor ring accepts any supported depth at or below that ceiling.
-fn build_test_disk<const SIZE: usize>(
+/// Generic core: establish a fake block disk whose ring depth is the
+/// transport's advertised `max_queue_size` (`advertised`). The public wrappers
+/// pin `FAKE_DISK_DEPTH` (the ring-full backlog shape); the budget test uses
+/// the production ceiling. `find_vqs` builds a power-of-two ring at or below
+/// this advertised value (intersected with the driver's requested ceiling),
+/// so a power-of-two `advertised` yields exactly that depth.
+fn build_test_disk(
+    advertised: u32,
     features: u64,
     is_immediate: bool,
     irq: IrqResource,
     provider: &'static dyn IrqOp,
     signal: Arc<dyn Fn() + Send + Sync>,
-) -> DriverResult<(Arc<SizedDisk<SIZE>>, Arc<SpinNoIrq<Hardware>>)> {
+) -> DriverResult<(Arc<Disk>, Arc<SpinNoIrq<Hardware>>)> {
     let mut base = MockTransport::new();
+    base.max_queue_size = advertised;
     base.features = features;
     base.config_space.lock()[..8].copy_from_slice(&1024u64.to_le_bytes());
     base.config_space.lock()[8..12].copy_from_slice(&1024u32.to_le_bytes());
@@ -442,7 +454,7 @@ fn build_test_disk<const SIZE: usize>(
         is_immediate,
         ..Default::default()
     }));
-    let ops = OpsShell::<QueueTransport, TrackedHal, StaticHal<TrackedHal>, SIZE>::new(
+    let ops = OpsShell::<QueueTransport, TrackedHal, StaticHal<TrackedHal>>::new(
         QueueTransport {
             base,
             hardware: hardware.clone(),
@@ -454,6 +466,12 @@ fn build_test_disk<const SIZE: usize>(
     let disk = VirtIoBlkDev::try_new_irq(ops, signal)?;
     disk.enable_interrupts();
     Ok((Arc::new(disk), hardware))
+}
+
+/// The blk driver's requested ring ceiling (`blk::MAX_QUEUE_SIZE`), which the
+/// deep-ring budget test advertises so the ring reaches the production depth.
+fn virtio_blk_max_queue_size() -> u32 {
+    crate::blk::MAX_QUEUE_SIZE as u32
 }
 
 /// Same as `block_test_disk_try_with` but hands back the hardware handle
@@ -474,6 +492,7 @@ pub fn block_test_disk_with_hw(
     signal: Arc<dyn Fn() + Send + Sync>,
 ) -> DiskTryWithHw {
     let mut base = MockTransport::new();
+    base.max_queue_size = FAKE_DISK_DEPTH;
     base.features = features;
     base.config_space.lock()[..8].copy_from_slice(&1024u64.to_le_bytes());
     base.config_space.lock()[8..12].copy_from_slice(&1024u32.to_le_bytes());
@@ -516,6 +535,7 @@ struct Signals {
 )]
 fn polling_requests_reclaim_split_transfers_without_interrupts() {
     let mut base = MockTransport::new();
+    base.max_queue_size = FAKE_DISK_DEPTH;
     base.features = (1 << 1) | (1 << 2); // SIZE_MAX and SEG_MAX.
     base.config_space.lock()[..8].copy_from_slice(&1024u64.to_le_bytes());
     base.config_space.lock()[8..12].copy_from_slice(&1024u32.to_le_bytes());

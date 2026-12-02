@@ -18,7 +18,7 @@ const SUPPORTED_FEATURES: Feature = Feature::RING_INDIRECT_DESC
 /// Driver for a VirtIO random number generator device.
 pub struct VirtIORng<H: Hal, T: Transport, B: DmaBackend = StaticHal<H>> {
     transport: T,
-    queue: VirtQueue<H, QUEUE_SIZE, B>,
+    queue: VirtQueue<H, B>,
 }
 
 impl<H: Hal, T: Transport> VirtIORng<H, T> {
@@ -38,6 +38,7 @@ impl<H: Hal, T: Transport, B: DmaBackend> VirtIORng<H, T, B> {
         let queue = VirtQueue::new_with_dma(
             &mut transport,
             QUEUE_IDX,
+            QUEUE_SIZE as u16,
             feat.contains(Feature::RING_INDIRECT_DESC),
             feat.contains(Feature::RING_EVENT_IDX),
             feat.contains(Feature::ACCESS_PLATFORM),

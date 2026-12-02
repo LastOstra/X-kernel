@@ -176,7 +176,6 @@ pub(super) fn dispatch_virtio_try_new<T: virtio::Transport + Send + 'static>(
                         _,
                         super::glue::VirtIoHalImpl,
                         virtio::DeviceDmaBackend,
-                        { super::device_ops::RNG_QUEUE_DEPTH },
                     >>::new(
                         transport,
                         irq,
@@ -191,7 +190,6 @@ pub(super) fn dispatch_virtio_try_new<T: virtio::Transport + Send + 'static>(
                         _,
                         super::glue::VirtIoHalImpl,
                         virtio::StaticHal<super::glue::VirtIoHalImpl>,
-                        { super::device_ops::RNG_QUEUE_DEPTH },
                     >>::new(
                         transport, irq, virtio::StaticHal::default(), provider
                     );

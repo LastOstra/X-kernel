@@ -1,4 +1,4 @@
-use alloc::boxed::Box;
+use alloc::{boxed::Box, vec};
 use core::{convert::TryInto, ptr::NonNull};
 
 use zerocopy::FromZeros;
@@ -12,22 +12,23 @@ use crate::{Error, Hal, Result, transport::Transport};
 /// unsafe publication point: after it has published any buffer, the device must
 /// be stopped before this value is dropped. Its `Drop` implementation relies on
 /// that obligation to unshare outstanding buffers safely.
+///
+/// The number of owned buffers follows the queue's run-time `num`; only the per-buffer
+/// [`BUFFER_SIZE`] (a fixed device request/response layout) stays a compile-time constant.
 #[derive(Debug)]
-pub struct OwningQueue<H: Hal, const SIZE: usize, const BUFFER_SIZE: usize> {
-    queue: VirtQueue<H, SIZE>,
+pub struct OwningQueue<H: Hal, const BUFFER_SIZE: usize> {
+    queue: VirtQueue<H>,
     /// Buffers indexed by the token their descriptor chain has.
-    buffers: [Option<NonNull<[u8; BUFFER_SIZE]>>; SIZE],
+    buffers: Box<[Option<NonNull<[u8; BUFFER_SIZE]>>]>,
 }
 
-impl<H: Hal, const SIZE: usize, const BUFFER_SIZE: usize> OwningQueue<H, SIZE, BUFFER_SIZE> {
+impl<H: Hal, const BUFFER_SIZE: usize> OwningQueue<H, BUFFER_SIZE> {
     /// Constructs an `OwningQueue` without allocating or publishing buffers.
     ///
     /// Use [`Self::fill`] to allocate and publish them.
-    pub fn empty(queue: VirtQueue<H, SIZE>) -> Self {
-        Self {
-            queue,
-            buffers: [None; SIZE],
-        }
+    pub fn empty(queue: VirtQueue<H>) -> Self {
+        let buffers = vec![None; usize::from(queue.num())].into_boxed_slice();
+        Self { queue, buffers }
     }
 
     /// Allocates and publishes one buffer per free slot.
@@ -44,7 +45,7 @@ impl<H: Hal, const SIZE: usize, const BUFFER_SIZE: usize> OwningQueue<H, SIZE, B
     /// here: earlier published buffers remain in the queue for the device owner
     /// to release after the stop.
     pub unsafe fn fill(&mut self) -> Result<()> {
-        for index in 0..SIZE {
+        for index in 0..self.buffers.len() {
             if self.buffers[index].is_some() {
                 continue;
             }
@@ -197,7 +198,7 @@ impl<H: Hal, const SIZE: usize, const BUFFER_SIZE: usize> OwningQueue<H, SIZE, B
     /// The device must not access this queue or its buffers during or after
     /// this call.
     unsafe fn detach_and_free_all(&mut self) {
-        for index in 0..SIZE {
+        for index in 0..self.buffers.len() {
             let Some(mut ptr) = self.buffers[index] else {
                 continue;
             };
@@ -220,23 +221,20 @@ impl<H: Hal, const SIZE: usize, const BUFFER_SIZE: usize> OwningQueue<H, SIZE, B
 }
 
 // SAFETY: The `buffers` can be accessed from any thread.
-unsafe impl<H: Hal, const SIZE: usize, const BUFFER_SIZE: usize> Send
-    for OwningQueue<H, SIZE, BUFFER_SIZE>
+unsafe impl<H: Hal, const BUFFER_SIZE: usize> Send for OwningQueue<H, BUFFER_SIZE>
 where
-    VirtQueue<H, SIZE>: Send,
+    VirtQueue<H>: Send,
 {
 }
 
 // SAFETY: An `&OwningQueue` only allows calling `should_notify`.
-unsafe impl<H: Hal, const SIZE: usize, const BUFFER_SIZE: usize> Sync
-    for OwningQueue<H, SIZE, BUFFER_SIZE>
+unsafe impl<H: Hal, const BUFFER_SIZE: usize> Sync for OwningQueue<H, BUFFER_SIZE>
 where
-    VirtQueue<H, SIZE>: Sync,
+    VirtQueue<H>: Sync,
 {
 }
 
-impl<H: Hal, const SIZE: usize, const BUFFER_SIZE: usize> Drop
-    for OwningQueue<H, SIZE, BUFFER_SIZE>
+impl<H: Hal, const BUFFER_SIZE: usize> Drop for OwningQueue<H, BUFFER_SIZE>
 {
     fn drop(&mut self) {
         // SAFETY: `fill` is unsafe and requires the owner to stop the device

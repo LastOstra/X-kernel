@@ -16,7 +16,7 @@ use super::*;
 use crate::mock_virtio::{MockHal, MockTransport};
 use crate::ops_shell::OpsShell;
 
-type P9Ops = OpsShell<MockTransport, MockHal, StaticHal<MockHal>, 16>;
+type P9Ops = OpsShell<MockTransport, MockHal, StaticHal<MockHal>>;
 
 /// The shell constructor still demands a provider reference; a Polled
 /// device never consults it (find_vqs skips registration).
@@ -215,7 +215,7 @@ fn test_virtio_9p_request_completes_via_polled_used_ring() {
     // finds the used entry -> complete_used retires -> header size must
     // equal used.len (vendor contract, IoError otherwise).
     let (transport, _ring) = P9ImmediateTransport::new_with_tag(b"hostshare");
-    let ops: OpsShell<P9ImmediateTransport, MockHal, StaticHal<MockHal>, 16> =
+    let ops: OpsShell<P9ImmediateTransport, MockHal, StaticHal<MockHal>> =
         OpsShell::new(transport, None, StaticHal::default(), &NOOP);
     let dev = VirtIo9pDev::<_>::try_new(ops).unwrap();
     let req = [8u8, 0, 0, 0, 19, 0, 0];

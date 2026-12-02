@@ -73,7 +73,6 @@ cfg_if! {
                             T,
                             VirtIoHalImpl,
                             virtio::DeviceDmaBackend,
-                            { super::device_ops::NET_QUEUE_DEPTH },
                         >::new(transport, irq, backend, provider)
                             .with_interrupt_delivery(delivery);
                         finish!(virtio::VirtIoNetDev::<
@@ -89,7 +88,6 @@ cfg_if! {
                             T,
                             VirtIoHalImpl,
                             virtio::StaticHal<VirtIoHalImpl>,
-                            { super::device_ops::NET_QUEUE_DEPTH },
                         >::new(
                             transport,
                             irq,
@@ -173,7 +171,6 @@ cfg_if! {
                         T,
                         VirtIoHalImpl,
                         virtio::DeviceDmaBackend,
-                        { virtio::P9_QUEUE_DEPTH },
                     >::new(transport, None, backend, provider);
                     Ok(Box::new(virtio::VirtIo9pDev::<_>::try_new(ops)?))
                 } else {
@@ -181,7 +178,6 @@ cfg_if! {
                         T,
                         VirtIoHalImpl,
                         virtio::StaticHal<VirtIoHalImpl>,
-                        { virtio::P9_QUEUE_DEPTH },
                     >::new(transport, None, virtio::StaticHal::default(), provider);
                     Ok(Box::new(virtio::VirtIo9pDev::<_>::try_new(ops)?))
                 }

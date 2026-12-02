@@ -29,10 +29,10 @@ use zerocopy::{FromBytes, FromZeros, Immutable, IntoBytes, KnownLayout};
 ///
 /// Currently, only audio playback functionality has been implemented.
 pub struct VirtIOSound<H: Hal, T: Transport> {
-    control_queue: VirtQueue<H, { QUEUE_SIZE as usize }>,
-    event_queue: OwningQueue<H, { QUEUE_SIZE as usize }, { size_of::<VirtIOSndEvent>() }>,
-    tx_queue: VirtQueue<H, { QUEUE_SIZE as usize }>,
-    rx_queue: VirtQueue<H, { QUEUE_SIZE as usize }>,
+    control_queue: VirtQueue<H>,
+    event_queue: OwningQueue<H, { size_of::<VirtIOSndEvent>() }>,
+    tx_queue: VirtQueue<H>,
+    rx_queue: VirtQueue<H>,
 
     negotiated_features: Feature,
 
@@ -106,6 +106,7 @@ impl<H: Hal, T: Transport> VirtIOSound<H, T> {
             VirtQueue::new(
                 &mut transport,
                 CONTROL_QUEUE_IDX,
+                QUEUE_SIZE,
                 negotiated_features.contains(Feature::RING_INDIRECT_DESC),
                 negotiated_features.contains(Feature::RING_EVENT_IDX),
                 negotiated_features.contains(Feature::ACCESS_PLATFORM),
@@ -116,6 +117,7 @@ impl<H: Hal, T: Transport> VirtIOSound<H, T> {
             VirtQueue::new(
                 &mut transport,
                 EVENT_QUEUE_IDX,
+                QUEUE_SIZE,
                 negotiated_features.contains(Feature::RING_INDIRECT_DESC),
                 negotiated_features.contains(Feature::RING_EVENT_IDX),
                 negotiated_features.contains(Feature::ACCESS_PLATFORM),
@@ -126,6 +128,7 @@ impl<H: Hal, T: Transport> VirtIOSound<H, T> {
             VirtQueue::new(
                 &mut transport,
                 TX_QUEUE_IDX,
+                QUEUE_SIZE,
                 negotiated_features.contains(Feature::RING_INDIRECT_DESC),
                 negotiated_features.contains(Feature::RING_EVENT_IDX),
                 negotiated_features.contains(Feature::ACCESS_PLATFORM),
@@ -136,6 +139,7 @@ impl<H: Hal, T: Transport> VirtIOSound<H, T> {
             VirtQueue::new(
                 &mut transport,
                 RX_QUEUE_IDX,
+                QUEUE_SIZE,
                 negotiated_features.contains(Feature::RING_INDIRECT_DESC),
                 negotiated_features.contains(Feature::RING_EVENT_IDX),
                 negotiated_features.contains(Feature::ACCESS_PLATFORM),

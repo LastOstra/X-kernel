@@ -20,7 +20,7 @@ use crate::ops_shell::OpsShell;
 // is the shell shim's job, pinned below through the real establishment
 // path (test_rx_irq_wakes_scheduler_via_shell_shim).
 
-type NetOps = OpsShell<MockTransport, MockHal, virtio_drivers::StaticHal<MockHal>, 32>;
+type NetOps = OpsShell<MockTransport, MockHal, virtio_drivers::StaticHal<MockHal>>;
 
 fn net_shell(transport: MockTransport, irq: Option<IrqResource>) -> NetOps {
     NetOps::new(transport, irq, virtio_drivers::StaticHal::default(), &CAPTURE)
