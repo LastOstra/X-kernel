@@ -105,10 +105,18 @@ pub(crate) struct Port {
     designware: bool,
 }
 
+// Only registers covered by the mapping contract in Port::new can be written.
+#[repr(usize)]
+enum WriteRegister {
+    Data            = 0,
+    InterruptEnable = 1,
+    FifoControl     = 2,
+    LineControl     = 3,
+    ModemControl    = 4,
+}
+
 impl Port {
     const DATA: usize = 0;
-    const FCR: usize = 2;
-    const IER: usize = 1;
     /// Interrupt Identification Register (read-only; FCR is the same offset on
     /// write).
     const IIR: usize = 2;
@@ -131,7 +139,6 @@ impl Port {
     const LSR: usize = 5;
     const LSR_DATA_READY: u8 = 0x01;
     const LSR_TX_EMPTY: u8 = 0x20;
-    const MCR: usize = 4;
     /// DesignWare UART Status Register, as a raw byte offset.
     ///
     /// Fixed by the DesignWare register map for every data-bus width, so it is
@@ -267,14 +274,8 @@ impl Port {
         }
     }
 
-    /// # Safety
-    ///
-    /// `off` must be one of this module's register constants, so the computed
-    /// `base + off * stride` address and the `reg_width`-byte access lie inside
-    /// the live mapping established by `Port::new` and are naturally aligned.
-    /// The caller must serialize the access with every other UART user.
-    unsafe fn write_reg(&self, off: usize, val: u8) {
-        let addr = self.reg_addr(off);
+    fn write_reg(&mut self, register: WriteRegister, val: u8) {
+        let addr = self.reg_addr(register as usize);
         match self.reg_width {
             SerialRegWidth::U8 => {
                 // SAFETY: `new` established a live exclusive mapping covering
@@ -303,12 +304,8 @@ impl Port {
         }
     }
 
-    /// # Safety
-    ///
-    /// The caller must still own the live, exclusively mapped port and must
-    /// exclude every other UART access while this runs; it changes the
-    /// divisor-latch selector, interrupt mask, FIFO and modem-control registers.
-    pub(crate) unsafe fn init_preserve_baud(&self) {
+    /// Initialize the exclusively owned port while preserving its baud divisor.
+    pub(crate) fn init_preserve_baud(&mut self) {
         // SAFETY: `new` established a live exclusive mapping covering LCR at
         // the configured stride and width; the caller's exclusive
         // initialization is what serializes this read against other UART users.
@@ -316,17 +313,17 @@ impl Port {
         // SAFETY: the mapping covers LCR at the configured width under `new`'s
         // contract, and the caller's exclusive initialization serializes the
         // write. It only clears DLAB, leaving the divisor and line format.
-        unsafe { self.write_reg(Self::LCR, lcr & !Self::LCR_DLAB) };
+        self.write_reg(WriteRegister::LineControl, lcr & !Self::LCR_DLAB);
         // SAFETY: the preceding write cleared DLAB, so register 1 now selects
         // IER rather than the divisor high byte. The address is inside the
         // mapping established by `new`, serialized by exclusive initialization.
-        unsafe { self.write_reg(Self::IER, 0) };
+        self.write_reg(WriteRegister::InterruptEnable, 0);
         // SAFETY: register 2 is inside the mapping established by `new` and is
         // FCR on write; exclusive initialization serializes the access.
-        unsafe { self.write_reg(Self::FCR, 0xC7) };
+        self.write_reg(WriteRegister::FifoControl, 0xC7);
         // SAFETY: register 4 is inside the mapping established by `new` and is
         // MCR on write; exclusive initialization serializes the access.
-        unsafe { self.write_reg(Self::MCR, 0x0B) };
+        self.write_reg(WriteRegister::ModemControl, 0x0B);
         // The `LCR` write above clears `DLAB`; on a DesignWare UART a write to
         // `LCR` while the transmitter is still draining raises the busy-detect
         // interrupt. Reading `USR` clears it. Skipping this leaves the line
@@ -349,7 +346,7 @@ impl Port {
     pub(crate) fn set_receive_interrupt(&mut self, enabled: bool) {
         // SAFETY: new established the live mapping and initialization cleared
         // DLAB, so register 1 remains IER. The owner serializes register writes.
-        unsafe { self.write_reg(Self::IER, u8::from(enabled)) };
+        self.write_reg(WriteRegister::InterruptEnable, u8::from(enabled));
     }
 
     pub(crate) fn send(&mut self, data: u8) {
@@ -377,7 +374,7 @@ impl Port {
             // SAFETY: the transmitter is empty and DATA (register 0) is inside
             // the mapping established by `new`; the mutable borrow excludes a
             // concurrent register user for this write.
-            unsafe { self.write_reg(Self::DATA, data) };
+            self.write_reg(WriteRegister::Data, data);
             Ok(())
         } else {
             Err(())

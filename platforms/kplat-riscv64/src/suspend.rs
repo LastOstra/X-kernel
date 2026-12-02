@@ -30,14 +30,9 @@ impl ktask::cpu_park::system_sleep::GuestWakeIf {
 
 #[kiface::provide]
 impl ktask::cpu_park::firmware::FirmwareEntryIf {
-    fn enter(_phase: &mut ktask::cpu_park::firmware::FirmwareEntry<'_>) -> KResult {
-        suspend_cpu(None)
+    fn enter(phase: &mut ktask::cpu_park::firmware::FirmwareEntry<'_>) -> KResult {
+        suspend_cpu(SleepOwner::System(phase))
     }
-}
-
-unsafe extern "C" {
-    fn rv_suspend(frame: usize, frame_phys: usize, entry_phys: usize, secondary: bool) -> isize;
-    fn rv_resume();
 }
 
 core::arch::global_asm!(include_str!("suspend.S"));
@@ -45,10 +40,33 @@ core::arch::global_asm!(include_str!("suspend.S"));
 use ktask::cpu_park::firmware::{FirmwareCpuIf, StoppedCpu, StoppingCpu};
 
 // A frame fits within one page even while firmware runs with the MMU off.
-#[repr(align(512))]
+#[repr(C, align(512))]
 struct SleepFrame([u64; FRAME_WORDS]);
 
-fn suspend_cpu(secondary: Option<&mut StoppingCpu<'_>>) -> KResult {
+enum SleepOwner<'a, 'transaction> {
+    System(&'a mut ktask::cpu_park::firmware::FirmwareEntry<'transaction>),
+    Secondary(&'a mut StoppingCpu<'transaction>),
+}
+
+// The ABI descriptor is private to the platform transition. Its exclusive borrow
+// keeps the aligned frame live through firmware return. The physical
+// alias, resume routine and stop mode are derived here under the owner.
+#[repr(C)]
+struct Request<'a> {
+    frame: &'a mut SleepFrame,
+    physical: usize,
+    entry: usize,
+    secondary: usize,
+}
+// SAFETY: the assembly consumes the repr(C) descriptor synchronously.
+// Only this module can construct it. Firmware receives the matching
+// frame and resumes on the owning CPU before that borrow expires.
+unsafe extern "C" {
+    safe fn rv_suspend(request: &mut Request<'_>) -> isize;
+    fn rv_resume();
+}
+
+fn suspend_cpu(owner: SleepOwner<'_, '_>) -> KResult {
     use khal::mem::{v2p, va};
 
     if karch::local_irq_enabled() {
@@ -57,18 +75,21 @@ fn suspend_cpu(secondary: Option<&mut StoppingCpu<'_>>) -> KResult {
     let mut frame = SleepFrame([0; FRAME_WORDS]);
     let address = frame.0.as_mut_ptr() as usize;
     let physical = v2p(va!(address)).as_usize();
-    let stop = secondary.is_some();
-    if let Some(phase) = secondary {
-        phase.publish_frame(physical);
-    }
+    let stop = match owner {
+        SleepOwner::System(_transaction) => false,
+        SleepOwner::Secondary(phase) => {
+            phase.publish_frame(physical);
+            true
+        }
+    };
     let entry = v2p(va!(rv_resume as *const () as usize)).as_usize();
-    // SAFETY: the aligned frame is on this pinned task's retained stack.
-    // The bootstrap runs with translation disabled until it reloads satp.
-    // On a secondary hart the owner starts this exact context only after
-    // SBI confirms STOPPED, and joins the callback before releasing its stack.
-    let result = irq_driver::riscv::with_retained_context(|| unsafe {
-        rv_suspend(address, physical, entry, stop)
-    });
+    let mut request = Request {
+        frame: &mut frame,
+        physical,
+        entry,
+        secondary: usize::from(stop),
+    };
+    let result = irq_driver::riscv::with_retained_context(|| rv_suspend(&mut request));
     match result {
         0 => Ok(()),
         -2 => Err(KError::OperationNotSupported),
@@ -79,7 +100,7 @@ fn suspend_cpu(secondary: Option<&mut StoppingCpu<'_>>) -> KResult {
 #[kiface::provide]
 impl FirmwareCpuIf {
     fn stop(phase: &mut StoppingCpu<'_>) -> KResult {
-        suspend_cpu(Some(phase))
+        suspend_cpu(SleepOwner::Secondary(phase))
     }
 
     fn stopped(cpu: kcpu_id_map::RawCpuId) -> KResult<bool> {

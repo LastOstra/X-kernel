@@ -14,6 +14,11 @@
 .global rv_suspend
 .type rv_suspend, @function
 rv_suspend:
+    // Unpack the borrowed Request before saving registers in its frame.
+    ld a3, 24(a0)
+    ld a2, 16(a0)
+    ld a1, 8(a0)
+    ld a0, 0(a0)
     sd sp, 0(a0)
     sd ra, 8(a0)
     sd gp, 16(a0)

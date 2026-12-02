@@ -331,7 +331,8 @@ impl SerialPort {
         // SAFETY: the port was constructed from the same exclusive MMIO window;
         // line/FIFO/interrupt setup is programmed without touching the baud
         // divisor configured by firmware.
-        unsafe { uart.init_preserve_baud() };
+        let mut uart = uart;
+        uart.init_preserve_baud();
         Self::new(
             Backend::Ns16550Mmio(uart),
             EmergencyTx::Ns16550Mmio {

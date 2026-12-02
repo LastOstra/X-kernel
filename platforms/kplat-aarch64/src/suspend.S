@@ -8,6 +8,10 @@
 .global arm_suspend
 .type arm_suspend, %function
 arm_suspend:
+    // Unpack the borrowed Request before saving registers in its frame.
+    ldp x4, x5, [x0, #32]
+    ldp x2, x3, [x0, #16]
+    ldp x0, x1, [x0]
     str x18, [x0, #0]
     str x19, [x0, #8]
     str x20, [x0, #16]
