@@ -46,8 +46,10 @@ pub enum ChecksumTarget {
 pub enum UnsupportedKind {
     /// The filesystem does not enable extent-based block mapping.
     NonExtentFilesystem,
-    /// The inode uses legacy block mapping on an extent-enabled filesystem.
+    /// The legacy inode requires unsupported indirect-tree mutation.
     NonExtentInode,
+    /// The requested mapping-format transition cannot fit the supported inline shape.
+    InodeMappingConversion,
     /// The inode stores data inline in metadata.
     InlineData,
     /// The inode uses encrypted-name semantics.
@@ -70,6 +72,8 @@ pub enum UnsupportedKind {
     ExtentMutation,
     /// The inode uses huge-file block accounting semantics.
     HugeFile,
+    /// The inode does not have room for a project identifier.
+    ProjectId,
     /// The inode owns an external xattr block that this mutation path cannot free yet.
     ExternalXattrBlock,
     /// The inode link count has reached the supported ext4 hard-link limit.
@@ -105,6 +109,8 @@ pub enum UnsupportedKind {
 /// Classifies malformed ext4 metadata.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum CorruptKind {
+    /// Quota storage contains an invalid record or tree structure.
+    InvalidQuota,
     /// The input does not contain the complete structure.
     Truncated,
     /// A required count or size is zero.
@@ -155,18 +161,24 @@ pub enum CorruptKind {
 /// Errors returned while decoding or mounting an ext4 filesystem.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Ext4Error {
+    /// Preparing an owned allocation failed before resource admission.
+    Allocation(kerrno::KError),
     /// The block driver rejected an I/O operation.
     Device(DriverError),
     /// The journal has aborted and no further metadata mutation is allowed.
     JournalAborted,
-    /// A transaction handle ran out of metadata credits.
+    /// A reservation exceeds journal capacity or a handle exhausted its credits.
     InsufficientJournalCredits,
     /// No free space is available for the requested allocation.
     NoSpace,
+    /// Quota accounting refused or could not complete the operation.
+    Quota(kerrno::LinuxError),
     /// The requested directory entry already exists.
     AlreadyExists,
     /// The requested directory entry does not exist.
     NotFound,
+    /// A directory requires a different project identity.
+    CrossProject,
     /// The requested directory removal target still contains children.
     DirectoryNotEmpty,
     /// A caller-provided ext4 name is not valid for this operation.
@@ -221,9 +233,17 @@ impl From<DriverError> for Ext4Error {
     }
 }
 
+impl From<kerrno::KError> for Ext4Error {
+    fn from(error: kerrno::KError) -> Self {
+        Self::Allocation(error)
+    }
+}
+
 impl fmt::Display for Ext4Error {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            Self::Allocation(error) => write!(formatter, "owner allocation error: {error:?}"),
+            Self::Quota(error) => write!(formatter, "quota error: {error:?}"),
             Self::Device(error) => write!(formatter, "block device error: {error}"),
             Self::JournalAborted => formatter.write_str("ext4 journal has aborted"),
             Self::InsufficientJournalCredits => {
@@ -232,6 +252,7 @@ impl fmt::Display for Ext4Error {
             Self::NoSpace => formatter.write_str("no free ext4 space is available"),
             Self::AlreadyExists => formatter.write_str("ext4 directory entry already exists"),
             Self::NotFound => formatter.write_str("ext4 directory entry was not found"),
+            Self::CrossProject => formatter.write_str("ext4 project identity mismatch"),
             Self::DirectoryNotEmpty => formatter.write_str("ext4 directory is not empty"),
             Self::InvalidName => formatter.write_str("invalid ext4 directory entry name"),
             Self::InvalidDelayedAllocationState => {

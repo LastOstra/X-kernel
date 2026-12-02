@@ -6,7 +6,8 @@
 //!
 //! This crate projects [`kdevice::DeviceNode`] registrations into dynamic
 //! `/sys/devices`, `/sys/class`, `/sys/dev/char`, and `/sys/bus` trees. It also
-//! exposes device attributes and accepts validated user-triggered kobject
+//! exposes registered whole disks at `/sys/block` with live I/O statistics.
+//! It exposes device attributes and accepts validated user-triggered kobject
 //! uevents for device-management clients.
 //! Mount the filesystem through the VFS using [`FILE_SYSTEM_TYPE`]; callers do
 //! not construct its singleton superblock directly.
@@ -27,20 +28,26 @@
 
 extern crate alloc;
 
+mod block_nodes;
+
 use alloc::{
     borrow::Cow,
-    boxed::Box,
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     format,
     string::{String, ToString},
     sync::Arc,
+    vec,
     vec::Vec,
 };
 
+use kalloc_types::KBox;
 use kdevice::{
-    DeviceLocation, DeviceNode, DeviceNodeEvent, DeviceNodeKind, subscribe_device_nodes,
+    DeviceLocation, DeviceNode, DeviceNodeEvent, DeviceNodeKind, SystemClass, SystemDeviceControl,
+    SystemDeviceDescriptor, SystemDeviceId, SystemDeviceState, install_system_device,
+    subscribe_device_nodes, system_device_snapshot, system_device_state,
 };
 use kdevice_uevent::{self, UeventAction, UeventScope};
+use kerrno::{KErrorKind, KResult};
 use klazy::Once;
 use ksync::{Mutex, RwLock};
 use kvfs::{
@@ -53,6 +60,16 @@ use lazyinit::LazyInit;
 const SYSFS_MAGIC: u32 = 0x6265_6572;
 const READ_ONLY_PERMISSION: NodePermission = NodePermission::from_bits_truncate(0o444);
 const UEVENT_PERMISSION: NodePermission = NodePermission::from_bits_truncate(0o644);
+const MEMORY_BLOCK_SIZE_BYTES: u64 = 128 * 1024 * 1024;
+
+#[derive(Clone, Copy)]
+struct StaticSystemControl;
+impl SystemDeviceControl for StaticSystemControl {
+    fn set_online(&self, _online: bool) -> KResult<()> {
+        Err(KErrorKind::OperationNotSupported.into())
+    }
+}
+static STATIC_SYSTEM_CONTROL: StaticSystemControl = StaticSystemControl;
 
 static SYSFS: Once<(Arc<SuperBlock>, Arc<Mount>)> = Once::new();
 static DEVICE_PROJECTION_INITIALIZATION: Once<()> = Once::new();
@@ -95,17 +112,58 @@ impl DirectoryEntry {
     }
 }
 
+/// Attribute projected from a system device rather than a `kdevice::DeviceNode`.
+///
+/// System devices have no major/minor number, so their attributes are
+/// synthesized from [`SystemDeviceState`] and written through the hotplug
+/// controller instead of a character device.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum SystemAttributeKind {
+    CpuOnline,
+    CpuPresent,
+    CpuPossible,
+    CpuGlobalOnline,
+    CpuGlobalPossible,
+    MemoryPhysIndex,
+    MemoryState,
+    MemoryOnline,
+    MemoryBlockSizeBytes,
+    MemoryGlobalOnline,
+    MemoryGlobalPossible,
+}
+
 #[derive(Clone)]
 enum TreeEntry {
     Directory(Arc<DirectoryEntry>),
+    CharacterAttribute(kvfs::CharacterDeviceRegistration, Vec<u8>),
+    BlockAttribute(Arc<block::BlockDevice>, block_nodes::Attribute),
     Attribute(Arc<ProjectedDevice>, Vec<u8>),
     Symlink(String),
     Uevent(Arc<ProjectedDevice>, UeventScope),
+    RawUevent {
+        path: String,
+        subsystem: String,
+        properties: Vec<(String, String)>,
+        contents: Vec<u8>,
+    },
+    SystemAttribute {
+        device: Option<SystemDeviceId>,
+        kind: SystemAttributeKind,
+        permission: NodePermission,
+    },
 }
 
 impl TreeEntry {
     fn has_same_identity(&self, other: &Self) -> bool {
         match (self, other) {
+            (
+                Self::BlockAttribute(left, left_attribute),
+                Self::BlockAttribute(right, right_attribute),
+            ) => Arc::ptr_eq(left, right) && left_attribute == right_attribute,
+            (
+                Self::CharacterAttribute(left, left_data),
+                Self::CharacterAttribute(right, right_data),
+            ) => left.same_registration(right) && left_data == right_data,
             (Self::Directory(left), Self::Directory(right)) => Arc::ptr_eq(left, right),
             (Self::Attribute(left, left_data), Self::Attribute(right, right_data)) => {
                 Arc::ptr_eq(left, right) && left_data == right_data
@@ -114,25 +172,73 @@ impl TreeEntry {
             (Self::Uevent(left, left_scope), Self::Uevent(right, right_scope)) => {
                 Arc::ptr_eq(left, right) && left_scope == right_scope
             }
+            (
+                Self::RawUevent {
+                    path: left_path,
+                    subsystem: left_subsystem,
+                    properties: left_properties,
+                    contents: left_contents,
+                },
+                Self::RawUevent {
+                    path: right_path,
+                    subsystem: right_subsystem,
+                    properties: right_properties,
+                    contents: right_contents,
+                },
+            ) => {
+                left_path == right_path
+                    && left_subsystem == right_subsystem
+                    && left_properties == right_properties
+                    && left_contents == right_contents
+            }
+            (
+                Self::SystemAttribute {
+                    device: left_device,
+                    kind: left_kind,
+                    permission: left_permission,
+                },
+                Self::SystemAttribute {
+                    device: right_device,
+                    kind: right_kind,
+                    permission: right_permission,
+                },
+            ) => {
+                left_device == right_device
+                    && left_kind == right_kind
+                    && left_permission.bits() == right_permission.bits()
+            }
             _ => false,
         }
     }
 }
 
 struct DeviceProjection {
-    nodes: BTreeMap<kdevice::DeviceId, Arc<ProjectedDevice>>,
+    nodes: BTreeMap<kdevice::DeviceNodeKey, Arc<ProjectedDevice>>,
+    characters: Vec<kvfs::CharacterDeviceRegistration>,
+    systems: Vec<SystemDeviceState>,
+    blocks: Vec<Arc<block::BlockDevice>>,
     tree: BTreeMap<String, TreeEntry>,
 }
 
 impl DeviceProjection {
     fn new() -> Self {
         let nodes = BTreeMap::new();
-        let tree = build_tree(&nodes);
-        Self { nodes, tree }
+        let characters = Vec::new();
+        let systems = Vec::new();
+        let blocks = Vec::new();
+        let tree = build_tree_with_systems(&nodes, &characters, &systems, &blocks);
+        Self {
+            nodes,
+            characters,
+            systems,
+            blocks,
+            tree,
+        }
     }
 
     fn rebuild_tree(&mut self) -> Vec<String> {
-        let mut tree = build_tree(&self.nodes);
+        let mut tree =
+            build_tree_with_systems(&self.nodes, &self.characters, &self.systems, &self.blocks);
         for (path, entry) in &mut tree {
             if let TreeEntry::Directory(directory) = entry
                 && let Some(TreeEntry::Directory(previous)) = self.tree.get(path)
@@ -146,6 +252,29 @@ impl DeviceProjection {
     }
 }
 
+/// Strips the one trailing newline or NUL `kobject_action_type` ignores.
+fn strip_action_terminator(data: &[u8]) -> &[u8] {
+    match data {
+        [rest @ .., b'\n' | 0] => rest,
+        _ => data,
+    }
+}
+
+/// Parses a `uevent` write the way `kobject_action_type` does.
+///
+/// One trailing newline or NUL is dropped, then the action is the first token
+/// up to a single space: `udevadm trigger` writes `add <uuid>` and userspace
+/// may append further `KEY=VALUE` words. Any other whitespace stays inside the
+/// token, so `add\t<uuid>`, an embedded newline or a leading tab does not name
+/// an action and the write is refused, matching the reference parser.
+fn parse_uevent_action(data: &[u8]) -> VfsResult<UeventAction> {
+    let text = strip_action_terminator(data);
+    let text = core::str::from_utf8(text).map_err(|_| VfsError::InvalidInput)?;
+    let action = text.split(' ').next().ok_or(VfsError::InvalidInput)?;
+    UeventAction::try_from(action).map_err(|_| VfsError::InvalidInput)
+}
+
+/// The device projection tree shared by every lookup.
 fn device_projection() -> &'static Mutex<DeviceProjection> {
     #[expect(
         clippy::expect_used,
@@ -168,6 +297,106 @@ fn device_projection_events() -> &'static Mutex<()> {
         .expect("sysfs device projection event serialization must initialize before callbacks")
 }
 
+fn format_cpulist(indices: impl IntoIterator<Item = u32>) -> alloc::string::String {
+    let mut indices: Vec<u32> = indices.into_iter().collect();
+    indices.sort_unstable();
+    indices.dedup();
+    let mut output = alloc::string::String::new();
+    let mut position = 0;
+    while position < indices.len() {
+        let start = indices[position];
+        let mut end = start;
+        while position + 1 < indices.len() && indices[position + 1] == end.saturating_add(1) {
+            position += 1;
+            end = indices[position];
+        }
+        if !output.is_empty() {
+            output.push(',');
+        }
+        if start == end {
+            output.push_str(&alloc::format!("{start}"));
+        } else {
+            output.push_str(&alloc::format!("{start}-{end}"));
+        }
+        position += 1;
+    }
+    output.push('\n');
+    output
+}
+
+fn format_block_bitmap(indices: impl IntoIterator<Item = u32>) -> alloc::string::String {
+    let mut indices: Vec<u32> = indices.into_iter().collect();
+    indices.sort_unstable();
+    let Some(highest) = indices.last().copied() else {
+        return alloc::string::String::from("0\n");
+    };
+    let words = (highest as usize / 32) + 1;
+    let mut bitmap = alloc::vec![0u32; words];
+    for index in indices {
+        bitmap[index as usize / 32] |= 1 << (index % 32);
+    }
+    let mut output = alloc::string::String::new();
+    for (position, word) in bitmap.iter().enumerate().rev() {
+        if position == bitmap.len() - 1 {
+            output.push_str(&alloc::format!("{word:x}"));
+        } else {
+            output.push_str(&alloc::format!("{word:08x}"));
+        }
+    }
+    output.push('\n');
+    output
+}
+
+fn install_boot_system_devices() {
+    kcpu_id_map::for_each_present_logical_cpu(|_, logical_cpu_id, _| {
+        let index = logical_cpu_id.as_usize() as u32;
+        let id = SystemDeviceId::new(SystemClass::Cpu, index);
+        if system_device_state(id).is_some() {
+            return;
+        }
+        let _ = install_system_device(SystemDeviceDescriptor::new(
+            id,
+            0,
+            0,
+            kcpu_id_map::is_cpu_online(logical_cpu_id),
+            Arc::new(STATIC_SYSTEM_CONTROL),
+        ));
+    });
+
+    let mut starts = BTreeSet::new();
+    for region in khal::mem::memory_regions() {
+        if !region.flags.contains(khal::mem::MemFlags::FREE) || region.size == 0 {
+            continue;
+        }
+        let start = region.paddr.as_usize() as u64;
+        let Some(end) = start.checked_add(region.size as u64) else {
+            continue;
+        };
+        let mut block = start / MEMORY_BLOCK_SIZE_BYTES * MEMORY_BLOCK_SIZE_BYTES;
+        while block < end {
+            starts.insert(block);
+            block = match block.checked_add(MEMORY_BLOCK_SIZE_BYTES) {
+                Some(next) => next,
+                None => break,
+            };
+        }
+    }
+    for start in starts {
+        let index = (start / MEMORY_BLOCK_SIZE_BYTES) as u32;
+        let id = SystemDeviceId::new(SystemClass::Memory, index);
+        if system_device_state(id).is_some() {
+            continue;
+        }
+        let _ = install_system_device(SystemDeviceDescriptor::new(
+            id,
+            start,
+            MEMORY_BLOCK_SIZE_BYTES,
+            true,
+            Arc::new(STATIC_SYSTEM_CONTROL),
+        ));
+    }
+}
+
 /// Initializes the device-node projection independently of mounting sysfs.
 ///
 /// Boot calls this before driver discovery so every lifecycle add event first
@@ -175,6 +404,7 @@ fn device_projection_events() -> &'static Mutex<()> {
 /// idempotent fallback for nonstandard callers.
 pub fn init_device_projection() {
     DEVICE_PROJECTION_INITIALIZATION.call_once(|| {
+        install_boot_system_devices();
         DEVICE_PROJECTION.init_once(Mutex::new(DeviceProjection::new()));
         DEVICE_PROJECTION_EVENTS.init_once(Mutex::new(()));
 
@@ -187,12 +417,33 @@ pub fn init_device_projection() {
         for node in nodes {
             projection
                 .nodes
-                .entry(node.core_id())
+                .entry(node.key())
                 .or_insert_with(|| Arc::new(ProjectedDevice::new(node)));
         }
+        projection.characters = kvfs::subscribe_character_devices(Arc::new(handle_character_event));
+        projection.systems = system_device_snapshot();
+        projection.blocks = block::subscribe_block_devices(Arc::new(handle_block_event));
         projection.rebuild_tree();
         drop(projection);
     });
+}
+
+fn handle_character_event() {
+    let _event = device_projection_events().lock();
+    let mut projection = device_projection().lock();
+    projection.characters = kvfs::registered_character_devices();
+    let changed = projection.rebuild_tree();
+    drop(projection);
+    invalidate_changed_paths(&changed);
+}
+
+fn handle_block_event() {
+    let _event = device_projection_events().lock();
+    let mut projection = device_projection().lock();
+    projection.blocks = block::block_devices();
+    let changed = projection.rebuild_tree();
+    drop(projection);
+    invalidate_changed_paths(&changed);
 }
 
 fn handle_device_event(event: DeviceNodeEvent) {
@@ -202,12 +453,12 @@ fn handle_device_event(event: DeviceNodeEvent) {
             let mut projection = device_projection().lock();
             let is_same_publication = projection
                 .nodes
-                .get(&node.core_id())
+                .get(&node.key())
                 .is_some_and(|projected| projected.node == node);
             if !is_same_publication {
                 projection
                     .nodes
-                    .insert(node.core_id(), Arc::new(ProjectedDevice::new(node)));
+                    .insert(node.key(), Arc::new(ProjectedDevice::new(node)));
             }
             let changed = projection.rebuild_tree();
             drop(projection);
@@ -217,7 +468,7 @@ fn handle_device_event(event: DeviceNodeEvent) {
             let projected = device_projection()
                 .lock()
                 .nodes
-                .get(&node.core_id())
+                .get(&node.key())
                 .filter(|projected| projected.node == node)
                 .cloned();
             if let Some(projected) = projected {
@@ -234,10 +485,10 @@ fn handle_device_event(event: DeviceNodeEvent) {
             // replacement projection.
             if projection
                 .nodes
-                .get(&node.core_id())
+                .get(&node.key())
                 .is_some_and(|projected| projected.node == node)
             {
-                projection.nodes.remove(&node.core_id());
+                projection.nodes.remove(&node.key());
                 let changed = projection.rebuild_tree();
                 drop(projection);
                 invalidate_changed_paths(&changed);
@@ -252,7 +503,7 @@ fn get_tree(
     _lookup_pwd: &kvfs::Path,
 ) -> VfsResult<Arc<SuperBlock>> {
     get_tree_nodev(context, |file_system_type, flags| {
-        Ok(new_sysfs_with_type(file_system_type, flags))
+        new_sysfs_with_type(file_system_type, flags)
     })
 }
 
@@ -264,7 +515,8 @@ fn init_fs_context(context: &mut FsContext<'_>) -> VfsResult<()> {
 }
 
 /// Registered sysfs filesystem type.
-pub static FILE_SYSTEM_TYPE: FileSystemType = FileSystemType::nodev("sysfs", init_fs_context);
+pub static FILE_SYSTEM_TYPE: FileSystemType =
+    FileSystemType::nodev_userns("sysfs", init_fs_context);
 
 #[macros::register_init]
 fn init_sysfs() {
@@ -279,13 +531,14 @@ fn init_sysfs() {
 fn new_sysfs_with_type(
     file_system_type: &'static FileSystemType,
     superblock_flags: SuperBlockFlags,
-) -> Arc<SuperBlock> {
+) -> VfsResult<Arc<SuperBlock>> {
     init_device_projection();
-    let (super_block, _internal_mount) = SYSFS.call_once(|| {
-        let super_block = SimpleFs::new_with_superblock_flags(
+    let (super_block, _internal_mount) = SYSFS.try_call_once(|| {
+        let super_block = SimpleFs::new_with_allocation_flags(
             file_system_type,
             SYSFS_MAGIC,
             superblock_flags,
+            kalloc_types::AllocFlags::NOWAIT,
             |fs| {
                 SimpleDir::new_maker(
                     fs.clone(),
@@ -295,11 +548,11 @@ fn new_sysfs_with_type(
                     }),
                 )
             },
-        );
+        )?;
         let internal_mount = Mount::new_root(&super_block);
-        (super_block, internal_mount)
-    });
-    super_block.clone()
+        Ok::<_, kvfs::VfsError>((super_block, internal_mount))
+    })?;
+    Ok(super_block.clone())
 }
 
 fn add_directory(tree: &mut BTreeMap<String, TreeEntry>, path: &str) {
@@ -431,6 +684,17 @@ fn append_line(value: &str) -> Vec<u8> {
     let mut bytes = value.as_bytes().to_vec();
     bytes.push(b'\n');
     bytes
+}
+
+fn render_uevent(properties: &[(String, String)]) -> Vec<u8> {
+    let mut contents = String::new();
+    for (key, value) in properties {
+        contents.push_str(key);
+        contents.push('=');
+        contents.push_str(value);
+        contents.push('\n');
+    }
+    contents.into_bytes()
 }
 
 fn bitmap_text(bytes: &[u8]) -> Vec<u8> {
@@ -590,17 +854,327 @@ fn add_drm_entries(tree: &mut BTreeMap<String, TreeEntry>, projected: &Arc<Proje
         class_link.clone(),
         TreeEntry::Symlink(relative_symlink(&class_link, &card)),
     );
+    // Linux publishes one class entry per connector, named after the card and
+    // the connector (`card0-Virtual-1`), and its attributes are the
+    // connector's state.
+    if let Some(connector) = node.drm_metadata() {
+        // The class entry links to the connector's *own* directory
+        // (`.../drm/card0-Virtual-1`), which is where its attributes live;
+        // linking to the card would hide every one of them.
+        let directory = format!("{card}-{}", connector.name());
+        let connector_leaf = format!("{class_link}-{}", connector.name());
+        add_entry(
+            tree,
+            connector_leaf.clone(),
+            TreeEntry::Symlink(relative_symlink(&connector_leaf, &directory)),
+        );
+        add_directory(tree, &directory);
+        for (attribute, contents) in [
+            ("status", String::from(connector.status())),
+            ("dpms", String::from(connector.dpms())),
+            ("modes", String::from(connector.modes())),
+            ("enabled", String::from("enabled")),
+        ] {
+            let mut contents = contents.into_bytes();
+            if !contents.ends_with(b"\n") {
+                contents.push(b'\n');
+            }
+            add_entry(
+                tree,
+                format!("{directory}/{attribute}"),
+                TreeEntry::Attribute(projected.clone(), contents),
+            );
+        }
+        // `edid` is raw binary, not a text attribute: Linux writes exactly the
+        // descriptor bytes, and `edid-decode` reads them back verbatim. A
+        // trailing newline would make the byte count one past the descriptor
+        // and shift every extension block.
+        add_entry(
+            tree,
+            format!("{directory}/edid"),
+            TreeEntry::Attribute(projected.clone(), connector.edid().to_vec()),
+        );
+    }
+
+    // The render node is a second minor of the same card, not a second device:
+    // its `dev`, `uevent`, char-device link and class link are projected from
+    // the primary node's identity.
+    let Some(render_minor) = node.render_device_number() else {
+        return;
+    };
+    let render = format!("devices/{physical}/drm/renderD{}", render_minor.minor());
+    add_drm_render_entries(tree, projected, &render, render_minor);
+    let render_device_link = format!("{render}/device");
+    add_entry(
+        tree,
+        render_device_link.clone(),
+        TreeEntry::Symlink(relative_symlink(&render_device_link, &physical_device)),
+    );
+    let render_class_link = format!("class/drm/renderD{}", render_minor.minor());
+    add_entry(
+        tree,
+        render_class_link.clone(),
+        TreeEntry::Symlink(relative_symlink(&render_class_link, &render)),
+    );
 }
 
+/// Projects one render-minor leaf: `dev`, `uevent`, `subsystem`, and `dev/char`.
+///
+/// `uevent` comes from `kdevice_uevent` so the sysfs attribute and the netlink
+/// ADD/REMOVE payload for the same node are generated from one description.
+fn add_drm_render_entries(
+    tree: &mut BTreeMap<String, TreeEntry>,
+    projected: &Arc<ProjectedDevice>,
+    leaf: &str,
+    number: kdevice::DeviceNumber,
+) {
+    let node = &projected.node;
+    add_directory(tree, leaf);
+    add_entry(
+        tree,
+        format!("{leaf}/dev"),
+        TreeEntry::Attribute(
+            projected.clone(),
+            append_line(&format!("{}:{}", number.major(), number.minor())),
+        ),
+    );
+    // `UeventScope::Render` makes the attribute writable (0644): a write
+    // publishes the render minor's uevent through the same pipeline the
+    // automatic events use.
+    add_entry(
+        tree,
+        format!("{leaf}/uevent"),
+        TreeEntry::Uevent(projected.clone(), UeventScope::Render),
+    );
+    let subsystem_link = format!("{leaf}/subsystem");
+    add_entry(
+        tree,
+        subsystem_link.clone(),
+        TreeEntry::Symlink(relative_symlink(
+            &subsystem_link,
+            &format!("class/{}", kdevice_uevent::subsystem_name(node)),
+        )),
+    );
+    let character_device_link = format!("dev/char/{}:{}", number.major(), number.minor());
+    add_entry(
+        tree,
+        character_device_link.clone(),
+        TreeEntry::Symlink(relative_symlink(&character_device_link, leaf)),
+    );
+}
+
+fn add_system_attribute(
+    tree: &mut BTreeMap<String, TreeEntry>,
+    device: Option<SystemDeviceId>,
+    kind: SystemAttributeKind,
+    permission: NodePermission,
+) {
+    let path = match kind {
+        SystemAttributeKind::CpuGlobalOnline => "devices/system/cpu/online".to_string(),
+        SystemAttributeKind::CpuGlobalPossible => "devices/system/cpu/possible".to_string(),
+        SystemAttributeKind::MemoryGlobalOnline => "devices/system/memory/online".to_string(),
+        SystemAttributeKind::MemoryGlobalPossible => "devices/system/memory/possible".to_string(),
+        SystemAttributeKind::MemoryBlockSizeBytes => {
+            "devices/system/memory/block_size_bytes".to_string()
+        }
+        kind => {
+            let Some(device) = device else {
+                return;
+            };
+            let class = device.class();
+            let path = format!(
+                "devices/system/{}/{}{}",
+                class.name(),
+                class.name(),
+                device.index()
+            );
+            let name = match kind {
+                SystemAttributeKind::CpuOnline | SystemAttributeKind::MemoryOnline => "online",
+                SystemAttributeKind::CpuPresent => "present",
+                SystemAttributeKind::CpuPossible => "possible",
+                SystemAttributeKind::MemoryPhysIndex => "phys_index",
+                SystemAttributeKind::MemoryState => "state",
+                SystemAttributeKind::MemoryBlockSizeBytes => "block_size_bytes",
+                SystemAttributeKind::CpuGlobalOnline
+                | SystemAttributeKind::CpuGlobalPossible
+                | SystemAttributeKind::MemoryGlobalOnline
+                | SystemAttributeKind::MemoryGlobalPossible => unreachable!(),
+            };
+            format!("{path}/{name}")
+        }
+    };
+    add_entry(
+        tree,
+        path,
+        TreeEntry::SystemAttribute {
+            device,
+            kind,
+            permission,
+        },
+    );
+}
+
+fn system_attribute_contents(
+    device: Option<SystemDeviceId>,
+    kind: SystemAttributeKind,
+) -> VfsResult<Vec<u8>> {
+    let global_systems = || -> VfsResult<Vec<SystemDeviceState>> { Ok(system_device_snapshot()) };
+    match kind {
+        SystemAttributeKind::CpuGlobalOnline => Ok(format_cpulist(
+            global_systems()?
+                .into_iter()
+                .filter(|state| state.id.class() == SystemClass::Cpu && state.is_online)
+                .map(|state| state.id.index()),
+        )
+        .into_bytes()),
+        SystemAttributeKind::CpuGlobalPossible => Ok(format_cpulist(
+            global_systems()?
+                .into_iter()
+                .filter(|state| state.id.class() == SystemClass::Cpu)
+                .map(|state| state.id.index()),
+        )
+        .into_bytes()),
+        SystemAttributeKind::MemoryGlobalOnline => Ok(format_block_bitmap(
+            global_systems()?
+                .into_iter()
+                .filter(|state| state.id.class() == SystemClass::Memory && state.is_online)
+                .map(|state| state.id.index()),
+        )
+        .into_bytes()),
+        SystemAttributeKind::MemoryGlobalPossible => Ok(format_block_bitmap(
+            global_systems()?
+                .into_iter()
+                .filter(|state| state.id.class() == SystemClass::Memory)
+                .map(|state| state.id.index()),
+        )
+        .into_bytes()),
+        SystemAttributeKind::MemoryBlockSizeBytes if device.is_none() => {
+            Ok(append_line(&alloc::format!("{MEMORY_BLOCK_SIZE_BYTES:x}")))
+        }
+        kind => {
+            let id = device.ok_or(VfsError::NoSuchDevice)?;
+            let state = system_device_state(id).ok_or(VfsError::NoSuchDevice)?;
+            let bytes = match kind {
+                SystemAttributeKind::CpuOnline | SystemAttributeKind::MemoryOnline => {
+                    if state.is_online { b"1\n" } else { b"0\n" }.to_vec()
+                }
+                SystemAttributeKind::CpuPresent | SystemAttributeKind::CpuPossible => {
+                    b"1\n".to_vec()
+                }
+                SystemAttributeKind::MemoryPhysIndex => append_line(&state.id.index().to_string()),
+                SystemAttributeKind::MemoryState => append_line(state.state_name()),
+                SystemAttributeKind::MemoryBlockSizeBytes => {
+                    append_line(&format!("{:x}", MEMORY_BLOCK_SIZE_BYTES))
+                }
+                SystemAttributeKind::CpuGlobalOnline
+                | SystemAttributeKind::CpuGlobalPossible
+                | SystemAttributeKind::MemoryGlobalOnline
+                | SystemAttributeKind::MemoryGlobalPossible => unreachable!(),
+            };
+            Ok(bytes)
+        }
+    }
+}
+
+fn add_system_entries(tree: &mut BTreeMap<String, TreeEntry>, systems: &[SystemDeviceState]) {
+    add_directory(tree, "devices/system/cpu");
+    add_directory(tree, "devices/system/memory");
+    add_system_attribute(
+        tree,
+        None,
+        SystemAttributeKind::CpuGlobalOnline,
+        READ_ONLY_PERMISSION,
+    );
+    add_system_attribute(
+        tree,
+        None,
+        SystemAttributeKind::CpuGlobalPossible,
+        READ_ONLY_PERMISSION,
+    );
+    add_system_attribute(
+        tree,
+        None,
+        SystemAttributeKind::MemoryGlobalOnline,
+        READ_ONLY_PERMISSION,
+    );
+    add_system_attribute(
+        tree,
+        None,
+        SystemAttributeKind::MemoryGlobalPossible,
+        READ_ONLY_PERMISSION,
+    );
+    add_system_attribute(
+        tree,
+        None,
+        SystemAttributeKind::MemoryBlockSizeBytes,
+        READ_ONLY_PERMISSION,
+    );
+
+    for state in systems {
+        let id = state.id;
+        match id.class() {
+            SystemClass::Cpu => {
+                let permission = READ_ONLY_PERMISSION;
+                for kind in [
+                    SystemAttributeKind::CpuOnline,
+                    SystemAttributeKind::CpuPresent,
+                    SystemAttributeKind::CpuPossible,
+                ] {
+                    let kind_permission = if kind == SystemAttributeKind::CpuOnline {
+                        permission
+                    } else {
+                        READ_ONLY_PERMISSION
+                    };
+                    add_system_attribute(tree, Some(id), kind, kind_permission);
+                }
+            }
+            SystemClass::Memory => {
+                for (kind, permission) in [
+                    (SystemAttributeKind::MemoryPhysIndex, READ_ONLY_PERMISSION),
+                    (SystemAttributeKind::MemoryState, READ_ONLY_PERMISSION),
+                    (SystemAttributeKind::MemoryOnline, READ_ONLY_PERMISSION),
+                    (
+                        SystemAttributeKind::MemoryBlockSizeBytes,
+                        READ_ONLY_PERMISSION,
+                    ),
+                ] {
+                    add_system_attribute(tree, Some(id), kind, permission);
+                }
+            }
+        }
+    }
+}
+
+#[cfg(unittest)]
 fn build_tree(
-    nodes: &BTreeMap<kdevice::DeviceId, Arc<ProjectedDevice>>,
+    nodes: &BTreeMap<kdevice::DeviceNodeKey, Arc<ProjectedDevice>>,
+    characters: &[kvfs::CharacterDeviceRegistration],
+    blocks: &[Arc<block::BlockDevice>],
+) -> BTreeMap<String, TreeEntry> {
+    build_tree_with_systems(nodes, characters, &[], blocks)
+}
+
+#[expect(
+    clippy::too_many_lines,
+    reason = "CG-028-focused-functions: sysfs projection walks devices, buses, classes and system \
+              attributes in one ordered pass so directory ownership stays single-pass"
+)]
+fn build_tree_with_systems(
+    nodes: &BTreeMap<kdevice::DeviceNodeKey, Arc<ProjectedDevice>>,
+    characters: &[kvfs::CharacterDeviceRegistration],
+    systems: &[SystemDeviceState],
+    blocks: &[Arc<block::BlockDevice>],
 ) -> BTreeMap<String, TreeEntry> {
     let mut tree = BTreeMap::new();
     for directory in [
         "devices",
+        "devices/system",
         "class/input",
         "class/drm",
         "dev/char",
+        "block",
+        "class/block",
+        "dev/block",
         "fs/cgroup",
         "fs/bpf",
         "bus/pci/drivers",
@@ -608,6 +1182,72 @@ fn build_tree(
     ] {
         add_directory(&mut tree, directory);
     }
+
+    block_nodes::add_entries(&mut tree, blocks);
+
+    for registration in characters {
+        if !registration.is_registered() {
+            continue;
+        }
+        let device = registration.device_id();
+        let class = format!("class/{}", registration.class());
+        let leaf = format!(
+            "devices/virtual/{}/{}",
+            registration.class(),
+            registration.name()
+        );
+        add_directory(&mut tree, &class);
+        add_directory(&mut tree, &leaf);
+        add_entry(
+            &mut tree,
+            format!("{leaf}/dev"),
+            TreeEntry::CharacterAttribute(
+                registration.clone(),
+                append_line(&format!("{}:{}", device.major(), device.minor())),
+            ),
+        );
+        add_entry(
+            &mut tree,
+            format!("{leaf}/uevent"),
+            TreeEntry::CharacterAttribute(
+                registration.clone(),
+                format!(
+                    "MAJOR={}\nMINOR={}\nDEVNAME={}\n",
+                    device.major(),
+                    device.minor(),
+                    registration.name()
+                )
+                .into_bytes(),
+            ),
+        );
+        for (source, target) in [
+            (format!("{class}/{}", registration.name()), leaf.clone()),
+            (
+                format!("dev/char/{}:{}", device.major(), device.minor()),
+                leaf.clone(),
+            ),
+            (format!("{leaf}/subsystem"), class),
+        ] {
+            add_entry(
+                &mut tree,
+                source.clone(),
+                TreeEntry::Symlink(relative_symlink(&source, &target)),
+            );
+        }
+        // logind opens /sys/class/tty/tty0/active to decide whether seat0 has
+        // VTs (seat_has_vts); without it CreateSession rejects VTNr. The fixed
+        // VT console is always VT 1 (ktty's VT_GETSTATE reports VT 1), so
+        // publish that alias as the active console.
+        if registration.class() == "tty" && registration.name() == "tty0" {
+            add_entry(
+                &mut tree,
+                format!("{leaf}/active"),
+                TreeEntry::CharacterAttribute(registration.clone(), append_line("tty1")),
+            );
+        }
+    }
+
+    add_system_entries(&mut tree, systems);
 
     for projected in nodes.values() {
         let node = &projected.node;
@@ -633,6 +1273,102 @@ fn build_tree(
                 &format!("bus/{bus}/drivers/{}", node.driver_name()),
             )),
         );
+        // Linux publishes the PCI identity on the device directory; libdrm's
+        // `drmProcessPciDevice` reads these four files to recognize a device,
+        // and refuses the node (`ENODEV`) when any is missing.
+        if let Some(pci) = node.pci_identity() {
+            for (name, value) in [
+                ("vendor", pci.vendor_id),
+                ("device", pci.device_id),
+                ("subsystem_vendor", pci.subsystem_vendor_id),
+                ("subsystem_device", pci.subsystem_device_id),
+            ] {
+                add_entry(
+                    &mut tree,
+                    format!("devices/{physical}/{name}"),
+                    TreeEntry::Attribute(projected.clone(), append_line(&format!("0x{value:04x}"))),
+                );
+            }
+            let class = (u32::from(pci.class) << 16) | (u32::from(pci.subclass) << 8);
+            add_entry(
+                &mut tree,
+                format!("devices/{physical}/class"),
+                TreeEntry::Attribute(projected.clone(), append_line(&format!("0x{class:06x}"))),
+            );
+            // Linux's PCI `uevent` carries `PCI_SLOT_NAME`; libdrm parses the
+            // BDF out of it when it builds a DRM device's bus info.
+            let mut properties = vec![
+                ("PCI_CLASS".to_string(), format!("{class:06X}")),
+                (
+                    "PCI_ID".to_string(),
+                    format!("{:04X}:{:04X}", pci.vendor_id, pci.device_id),
+                ),
+                (
+                    "PCI_SUBSYS_ID".to_string(),
+                    format!(
+                        "{:04X}:{:04X}",
+                        pci.subsystem_vendor_id, pci.subsystem_device_id
+                    ),
+                ),
+            ];
+            if let DeviceLocation::Pci {
+                segment,
+                bus: pci_bus,
+                device: pci_device,
+                function,
+            } = node.location()
+            {
+                properties.push((
+                    "PCI_SLOT_NAME".to_string(),
+                    format!("{segment:04x}:{pci_bus:02x}:{pci_device:02x}.{function}"),
+                ));
+            }
+            properties.push(("DRIVER".to_string(), node.driver_name().to_string()));
+            // `DEVPATH` names the device directory, never the `uevent`
+            // attribute inside it; Linux's `kobject_uevent_env` reports
+            // `/devices/pci0000:00/0000:00:04.0`, and udev derives its database
+            // entry (`data/+pci:0000:00:04.0`) from that path. Publishing the
+            // attribute path makes udev look for a device called "uevent" and
+            // drop the event.
+            let device_path = format!("devices/{physical}");
+            add_entry(
+                &mut tree,
+                format!("{device_path}/uevent"),
+                TreeEntry::RawUevent {
+                    path: device_path,
+                    subsystem: "pci".to_string(),
+                    contents: render_uevent(&properties),
+                    properties,
+                },
+            );
+        } else if bus_name(node.location()) == "platform" {
+            // Linux writes `MODALIAS=platform:<pdev->name>` for every platform
+            // device (`drivers/base/platform.c`), and the device name is the
+            // last component of its sysfs path. The projected MMIO and static
+            // devices are named after that path leaf (`a003e00.mmio`,
+            // `static9001`), so the leaf is the platform device name.
+            //
+            // libdrm's `drmParseOFBusInfo` falls back to this attribute when it
+            // builds a DRM platform bus info and returns `ENOENT` without it, so
+            // `drmGetDevices2` silently drops the node and clients such as
+            // `kmscube` report "no drm device found".
+            let leaf = physical.rsplit('/').next().unwrap_or(physical.as_str());
+            let properties = vec![
+                ("DRIVER".to_string(), node.driver_name().to_string()),
+                ("MODALIAS".to_string(), format!("platform:{leaf}")),
+            ];
+            let path = format!("devices/{physical}/uevent");
+            add_entry(
+                &mut tree,
+                path.clone(),
+                TreeEntry::RawUevent {
+                    path,
+                    subsystem: "platform".to_string(),
+                    contents: render_uevent(&properties),
+                    properties,
+                },
+            );
+        }
         match node.kind() {
             DeviceNodeKind::Input => add_input_entries(&mut tree, projected),
             DeviceNodeKind::Drm => add_drm_entries(&mut tree, projected),
@@ -673,7 +1409,7 @@ impl SysfsDirectory {
 }
 
 impl SimpleDirOps for SysfsDirectory {
-    fn child_names<'a>(&'a self) -> VfsResult<Box<dyn Iterator<Item = Cow<'a, str>> + 'a>> {
+    fn child_names<'a>(&'a self) -> VfsResult<KBox<dyn Iterator<Item = Cow<'a, str>> + 'a>> {
         let prefix = if self.path.is_empty() {
             String::new()
         } else {
@@ -692,9 +1428,14 @@ impl SimpleDirOps for SysfsDirectory {
         }
         drop(projection);
         let names: Vec<Cow<'a, str>> = names.into_keys().map(Cow::Owned).collect();
-        Ok(Box::new(names.into_iter()))
+        Ok(KBox::new(names.into_iter())?)
     }
 
+    #[expect(
+        clippy::too_many_lines,
+        reason = "CG-028-focused-functions: the sysfs leaf dispatch keeps all attribute kinds in \
+                  one match so permission and read/write policy stay comparable"
+    )]
     fn lookup_child(&self, lookup: SimpleDirLookup<'_>, name: &str) -> VfsResult<Dentry> {
         let path = self.child_path(name);
         let entry = device_projection()
@@ -704,6 +1445,24 @@ impl SimpleDirOps for SysfsDirectory {
             .cloned()
             .ok_or(VfsError::NotFound)?;
         match entry {
+            TreeEntry::BlockAttribute(device, attribute) => lookup.file(
+                name,
+                block_nodes::attribute_file(self.fs.clone(), device, attribute),
+            ),
+            TreeEntry::CharacterAttribute(registration, contents) => lookup.file(
+                name,
+                SimpleFile::new_regular_with_permission(
+                    self.fs.clone(),
+                    READ_ONLY_PERMISSION,
+                    move || {
+                        if registration.is_registered() {
+                            Ok(contents.clone())
+                        } else {
+                            Err(VfsError::NoSuchDevice)
+                        }
+                    },
+                ),
+            ),
             TreeEntry::Directory(directory) => {
                 Ok(lookup.dir_from_inode(name, directory.inode(self.fs.clone(), path)))
             }
@@ -729,18 +1488,18 @@ impl SimpleDirOps for SysfsDirectory {
                                 kdevice_uevent::uevent_file_contents(node, scope)
                             })
                             .map(Some),
-                        SimpleFileOperation::Write { data, .. } => projected
-                            .with_available(|node| -> VfsResult<()> {
-                                let action = core::str::from_utf8(data)
-                                    .map_err(|_| VfsError::InvalidInput)?
-                                    .trim_matches(['\0', '\n', '\r', ' ']);
-                                let action = UeventAction::try_from(action)
-                                    .map_err(|()| VfsError::InvalidInput)?;
-                                kdevice_uevent::publish(action, node, scope);
-                                Ok(())
-                            })
-                            .and_then(|result| result)
-                            .map(|()| None),
+                        SimpleFileOperation::Write { data, .. } => {
+                            projected
+                                .with_available(|node| -> VfsResult<()> {
+                                    // `kobject_uevent_store` parses the whole
+                                    // attribute text before it publishes.
+                                    let action = parse_uevent_action(data)?;
+                                    kdevice_uevent::publish(action, node, scope);
+                                    Ok(())
+                                })
+                                .and_then(|result| result)
+                                .map(|()| None)
+                        }
                     }
                 });
                 lookup.file(
@@ -752,97 +1511,53 @@ impl SimpleDirOps for SysfsDirectory {
                     ),
                 )
             }
+            TreeEntry::RawUevent {
+                path,
+                subsystem,
+                properties,
+                contents,
+            } => {
+                let file = CommandFile::new(move |operation| -> VfsResult<Option<Vec<u8>>> {
+                    match operation {
+                        SimpleFileOperation::Read => Ok(Some(contents.clone())),
+                        SimpleFileOperation::Write { data, .. } => {
+                            // The device-directory uevent parses its action
+                            // with the same rule as the device one.
+                            let action = parse_uevent_action(data)?;
+                            kdevice_uevent::publish_raw(action, &path, &subsystem, &properties);
+                            Ok(None)
+                        }
+                    }
+                });
+                lookup.file(
+                    name,
+                    SimpleFile::new_regular_with_permission(
+                        self.fs.clone(),
+                        UEVENT_PERMISSION,
+                        file,
+                    ),
+                )
+            }
+            TreeEntry::SystemAttribute {
+                device,
+                kind,
+                permission,
+            } => {
+                let file = CommandFile::new(move |operation| -> VfsResult<Option<Vec<u8>>> {
+                    match operation {
+                        SimpleFileOperation::Read => {
+                            system_attribute_contents(device, kind).map(Some)
+                        }
+                        SimpleFileOperation::Write { .. } => Err(VfsError::OperationNotPermitted),
+                    }
+                });
+                lookup.file(
+                    name,
+                    SimpleFile::new_regular_with_permission(self.fs.clone(), permission, file),
+                )
+            }
         }
     }
 }
 
-#[unittest::mod_test]
-mod tests {
-    use unittest::{assert_eq, assert_ne, def_test};
-
-    use super::*;
-
-    #[def_test]
-    fn pci_paths_are_derived_from_bus_location() {
-        let path = kdevice_uevent::physical_device_path(DeviceLocation::Pci {
-            segment: 0,
-            bus: 4,
-            device: 2,
-            function: 1,
-        });
-        assert_eq!(path, "pci0000:04/0000:04:02.1");
-        assert_ne!(path.as_str(), "platform/simpledrm");
-    }
-
-    #[def_test]
-    fn capability_bitmaps_use_linux_word_order() {
-        assert_eq!(bitmap_text(&[1, 0, 0, 0, 2]), b"200000001\n");
-        assert_eq!(bitmap_text(&[0]), b"0\n");
-        assert_eq!(bitmap_text(&[]), b"0\n");
-    }
-
-    #[def_test]
-    fn tree_changes_keep_static_mountpoint_ancestors_stable() {
-        let mut previous = BTreeMap::new();
-        previous.insert(
-            "devices".to_string(),
-            TreeEntry::Directory(Arc::new(DirectoryEntry::new())),
-        );
-        previous.insert(
-            "fs".to_string(),
-            TreeEntry::Directory(Arc::new(DirectoryEntry::new())),
-        );
-        previous.insert(
-            "fs/cgroup".to_string(),
-            TreeEntry::Directory(Arc::new(DirectoryEntry::new())),
-        );
-
-        let mut current = previous.clone();
-        current.insert(
-            "devices/platform".to_string(),
-            TreeEntry::Directory(Arc::new(DirectoryEntry::new())),
-        );
-        current.insert(
-            "devices/platform/device0".to_string(),
-            TreeEntry::Directory(Arc::new(DirectoryEntry::new())),
-        );
-
-        assert_eq!(
-            changed_paths(&previous, &current),
-            alloc::vec!["devices/platform".to_string()]
-        );
-    }
-
-    #[def_test]
-    fn rebuild_reuses_live_directory_inode_owner() {
-        let mut projection = DeviceProjection::new();
-        let TreeEntry::Directory(before) = projection.tree.get("fs/cgroup").unwrap() else {
-            panic!("cgroup mountpoint must be a directory");
-        };
-        let before = before.clone();
-
-        assert_eq!(projection.rebuild_tree(), Vec::<String>::new());
-        let TreeEntry::Directory(after) = projection.tree.get("fs/cgroup").unwrap() else {
-            panic!("cgroup mountpoint must remain a directory");
-        };
-        assert!(Arc::ptr_eq(&before, after));
-    }
-
-    #[def_test]
-    fn symlink_targets_are_relative_to_the_link_parent() {
-        assert_eq!(
-            relative_symlink(
-                "class/drm/card0",
-                "devices/pci0000:00/0000:00:03.0/drm/card0"
-            ),
-            "../../devices/pci0000:00/0000:00:03.0/drm/card0"
-        );
-        assert_eq!(
-            relative_symlink(
-                "devices/pci0000:00/0000:00:03.0/drm/card0/device",
-                "devices/pci0000:00/0000:00:03.0"
-            ),
-            "../.."
-        );
-    }
-}
+unittest::path_mod_test!(tests, "../ut-tests/lib.rs");

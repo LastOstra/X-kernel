@@ -7,15 +7,13 @@
 /// Kernel dispatch class for a scheduled task.
 ///
 /// Rank is Linux order: Stop, Deadline, RT, Fair, Idle. Smaller
-/// discriminant wins. Fair, RT, and Idle have class operations. Stop and
-/// Deadline keep their ranks so a later PR can plug them in without
-/// renumbering.
+/// discriminant wins.
 #[repr(u8)]
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
 pub enum SchedClass {
     /// Highest rank. Kernel-only; not a user `SCHED_*` policy.
     Stop     = 0,
-    /// `SCHED_DEADLINE`. Not admitted until a Deadline class exists.
+    /// `SCHED_DEADLINE`.
     Deadline = 1,
     /// `SCHED_FIFO` / `SCHED_RR`.
     Rt       = 2,
@@ -55,10 +53,9 @@ impl SchedClass {
 
 /// Linux `SCHED_*` values.
 ///
-/// FIFO and RR decode onto the RT class. Deadline decodes onto its rank,
-/// but [`SchedAttr::validate`] still rejects it until that class is wired.
+/// FIFO and RR decode onto the RT class. Deadline decodes onto its rank.
 #[repr(u32)]
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum SchedPolicy {
     /// `SCHED_NORMAL`.
     Normal   = 0,
@@ -109,7 +106,7 @@ impl SchedPolicy {
 }
 
 /// `SCHED_FIFO` / `SCHED_RR` priority. Larger wins. Non-RT is [`Self::NONE`].
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
 pub struct RtPrio(u8);
 
 impl RtPrio {
@@ -141,7 +138,7 @@ impl RtPrio {
 }
 
 /// Linux nice in `-20..=19`.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
 pub struct Nice(i8);
 
 impl Nice {
@@ -213,8 +210,79 @@ pub(crate) const NICE_0_WEIGHT: i64 = 1024;
 
 const _: () = assert!(NICE_TO_WEIGHT[20] as i64 == NICE_0_WEIGHT);
 
+/// `SCHED_DEADLINE` bandwidth parameters, all in nanoseconds.
+///
+/// The triple describes one sporadic task: it may run for `runtime_ns` in
+/// every `period_ns`, and each request must finish within `deadline_ns` of
+/// its activation. A period of zero is normalized to the deadline by the
+/// syscall boundary, so the stored period is always nonzero.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct DlParams {
+    /// Maximum runtime available in one period.
+    pub runtime_ns: u64,
+    /// Relative deadline of each request, measured from activation.
+    pub deadline_ns: u64,
+    /// Minimum inter-arrival time between two requests.
+    pub period_ns: u64,
+}
+
+impl DlParams {
+    /// No reservation. The neutral value carried by a non-Deadline
+    /// [`SchedAttr`]; [`SchedAttr::validate`] rejects it as a real triple.
+    pub const EMPTY: DlParams = DlParams {
+        runtime_ns: 0,
+        deadline_ns: 0,
+        period_ns: 0,
+    };
+
+    /// Validates a deadline parameter triple.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SchedError::InvalidPolicy`] when any field is zero, when
+    /// `runtime_ns > deadline_ns`, when `deadline_ns > period_ns`, or when
+    /// `runtime_ns` is below [`crate::config::MIN_DL_RUNTIME_NS`].
+    pub const fn new(
+        runtime_ns: u64,
+        deadline_ns: u64,
+        period_ns: u64,
+    ) -> Result<Self, SchedError> {
+        if runtime_ns == 0
+            || deadline_ns == 0
+            || period_ns == 0
+            || runtime_ns > deadline_ns
+            || deadline_ns > period_ns
+            || runtime_ns < crate::config::MIN_DL_RUNTIME_NS
+        {
+            return Err(SchedError::InvalidPolicy);
+        }
+        Ok(Self {
+            runtime_ns,
+            deadline_ns,
+            period_ns,
+        })
+    }
+
+    /// Bandwidth this task reserves, in parts per million of one CPU.
+    ///
+    /// Saturating so an extreme `runtime_ns`/`period_ns` pair cannot panic;
+    /// the value only feeds the per-RQ admission sum. Returns zero for the
+    /// neutral [`Self::EMPTY`] triple.
+    pub(crate) const fn load_ppm(self) -> u64 {
+        if self.period_ns == 0 {
+            return 0;
+        }
+        let scaled = self.runtime_ns as u128 * 1_000_000u128 / self.period_ns as u128;
+        if scaled > u64::MAX as u128 {
+            u64::MAX
+        } else {
+            scaled as u64
+        }
+    }
+}
+
 /// User-visible scheduling attributes. Unique fact on [`crate::SchedTask`].
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct SchedAttr {
     /// Linux `sched_policy`.
     pub policy: SchedPolicy,
@@ -222,6 +290,10 @@ pub struct SchedAttr {
     pub nice: Nice,
     /// [`RtPrio::NONE`] unless [`SchedPolicy::is_realtime`].
     pub rt_priority: RtPrio,
+    /// `Some` exactly when `policy` is [`SchedPolicy::Deadline`].
+    pub dl_params: Option<DlParams>,
+    /// Linux `SCHED_RESET_ON_FORK` / `SCHED_FLAG_RESET_ON_FORK`.
+    pub reset_on_fork: bool,
 }
 
 impl SchedAttr {
@@ -230,6 +302,8 @@ impl SchedAttr {
         policy: SchedPolicy::Normal,
         nice: Nice::DEFAULT,
         rt_priority: RtPrio::NONE,
+        dl_params: None,
+        reset_on_fork: false,
     };
 
     /// Dispatch class implied by [`Self::policy`].
@@ -237,21 +311,26 @@ impl SchedAttr {
         self.policy.class()
     }
 
-    /// Structural consistency for the policies this layer admits.
+    /// Structural consistency between `policy` and the per-class fields.
     ///
     /// FIFO and RR require an RT priority in `1..=99`. Fair policies must
-    /// carry [`RtPrio::NONE`]. Deadline is still rejected.
+    /// carry [`RtPrio::NONE`]. Deadline requires a valid [`DlParams`]. Any
+    /// policy other than Deadline must leave `dl_params` empty.
     ///
     /// # Errors
     ///
-    /// Returns [`SchedError::InvalidPolicy`] for [`SchedPolicy::Deadline`].
-    ///
     /// Returns [`SchedError::InvalidPriority`] when FIFO/RR is outside
     /// `1..=99`, or when a Fair policy carries a non-[`RtPrio::NONE`] priority.
+    ///
+    /// Returns [`SchedError::InvalidPolicy`] when a policy other than Deadline
+    /// carries `dl_params`, or when a Deadline policy does not carry a valid
+    /// triple.
     pub const fn validate(&self) -> Result<(), SchedError> {
         match self.policy {
             SchedPolicy::Fifo | SchedPolicy::Rr => {
-                if self.rt_priority.get() < RtPrio::MIN.get()
+                if self.dl_params.is_some() {
+                    Err(SchedError::InvalidPolicy)
+                } else if self.rt_priority.get() < RtPrio::MIN.get()
                     || self.rt_priority.get() > RtPrio::MAX.get()
                 {
                     Err(SchedError::InvalidPriority)
@@ -259,9 +338,19 @@ impl SchedAttr {
                     Ok(())
                 }
             }
-            SchedPolicy::Deadline => Err(SchedError::InvalidPolicy),
+            SchedPolicy::Deadline => match self.dl_params {
+                Some(params) => {
+                    match DlParams::new(params.runtime_ns, params.deadline_ns, params.period_ns) {
+                        Ok(_) => Ok(()),
+                        Err(error) => Err(error),
+                    }
+                }
+                None => Err(SchedError::InvalidPolicy),
+            },
             SchedPolicy::Normal | SchedPolicy::Batch | SchedPolicy::Idle => {
-                if self.rt_priority.get() != RtPrio::NONE.get() {
+                if self.dl_params.is_some() {
+                    Err(SchedError::InvalidPolicy)
+                } else if self.rt_priority.get() != RtPrio::NONE.get() {
                     Err(SchedError::InvalidPriority)
                 } else {
                     Ok(())
@@ -269,10 +358,40 @@ impl SchedAttr {
             }
         }
     }
+
+    /// Linux `sched_fork` child attributes.
+    ///
+    /// A Deadline parent without [`Self::reset_on_fork`] cannot be cloned.
+    /// Callers map [`SchedError::DeadlineFork`] to `EAGAIN`. The flag turns
+    /// an RT or Deadline policy into `SCHED_NORMAL` at nice 0. A Fair parent
+    /// drops only a negative nice back to 0. The flag is cleared on the child.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SchedError::DeadlineFork`] when `policy` is
+    /// [`SchedPolicy::Deadline`] and `reset_on_fork` is false.
+    pub const fn for_fork(&self) -> Result<SchedAttr, SchedError> {
+        if matches!(self.policy, SchedPolicy::Deadline) && !self.reset_on_fork {
+            return Err(SchedError::DeadlineFork);
+        }
+        let mut child = *self;
+        if self.reset_on_fork {
+            if self.policy.is_realtime() || matches!(self.policy, SchedPolicy::Deadline) {
+                child.policy = SchedPolicy::Normal;
+                child.rt_priority = RtPrio::NONE;
+                child.dl_params = None;
+                child.nice = Nice::DEFAULT;
+            } else if child.nice.as_i32() < 0 {
+                child.nice = Nice::DEFAULT;
+            }
+            child.reset_on_fork = false;
+        }
+        Ok(child)
+    }
 }
 
 /// Policy / placement errors returned to `ktask` and mapped to errno there.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum SchedError {
     /// Unknown or unsupported `SCHED_*` value.
     InvalidPolicy,
@@ -280,6 +399,11 @@ pub enum SchedError {
     InvalidPriority,
     /// Nice outside `-20..=19`.
     InvalidNice,
-    /// Idle tasks are not user-modifiable.
+    /// Per-RQ deadline bandwidth is exhausted; the caller maps this to
+    /// `EBUSY`, distinct from the `EINVAL` of an invalid attribute.
+    AdmissionFull,
+    /// Stop and Idle tasks are not user-modifiable.
     KernelClassImmutable,
+    /// Deadline parent without `SCHED_RESET_ON_FORK`. Callers map this to `EAGAIN`.
+    DeadlineFork,
 }

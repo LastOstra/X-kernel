@@ -24,11 +24,11 @@ pub const MAX_SIGNALS: usize = 64;
 /// The discriminants match the Linux signal ABI: standard signals `1..=31`
 /// and real-time signals `32..=64` (`SIGRTMIN` is 32).
 #[repr(u8)]
-#[derive(Debug, Copy, Clone, PartialEq, Eq, PartialOrd, Ord, FromRepr, EnumIter)]
 #[expect(
     clippy::upper_case_acronyms,
     reason = "CG-032-camel-case-types: signal variants use the Linux SIG* ABI names"
 )]
+#[derive(Debug, Copy, Clone, PartialEq, Eq, PartialOrd, Ord, FromRepr, EnumIter)]
 pub enum Signo {
     /// Hangup (`SIGHUP`, 1).
     SIGHUP    = 1,
@@ -161,6 +161,21 @@ pub enum Signo {
 }
 
 impl Signo {
+    /// Decodes a raw signal number through a checked numeric conversion.
+    ///
+    /// Accepts carriers implementing `TryInto<u8>`, including `i32`, `u32`
+    /// and `u64`. Primitive integer values outside the byte range fail the
+    /// conversion rather than wrapping into another signal.
+    ///
+    /// # Returns
+    ///
+    /// Returns `None` if conversion fails or the converted value is not a
+    /// supported signal (`1..=64`). Zero is not a signal; callers retain any
+    /// syscall-specific meaning such as a permission probe or no exit signal.
+    pub fn from_raw<T: TryInto<u8>>(raw: T) -> Option<Self> {
+        Self::from_repr(raw.try_into().ok()?)
+    }
+
     /// Returns `true` if this is a real-time signal.
     pub fn is_realtime(&self) -> bool {
         *self >= Signo::SIGRTMIN
@@ -207,8 +222,8 @@ impl Signo {
 }
 
 /// Signal set. Compatible with `struct sigset_t` in libc.
-#[derive(Default, Clone, Copy, Not, BitOr, BitOrAssign, BitAnd, BitAndAssign)]
 #[repr(transparent)]
+#[derive(Default, Clone, Copy, Not, BitOr, BitOrAssign, BitAnd, BitAndAssign)]
 pub struct SignalSet(u64);
 
 impl SignalSet {
@@ -244,6 +259,14 @@ impl SignalSet {
     /// Returns `true` if the set is empty.
     pub fn is_empty(&self) -> bool {
         self.0 == 0
+    }
+
+    /// Returns the raw signal bit mask.
+    ///
+    /// Bit `n - 1` represents signal number `n`, matching the Linux
+    /// `sigset_t` layout used by `/proc` signal-mask fields.
+    pub const fn bits(self) -> u64 {
+        self.0
     }
 
     /// Removes and returns the lowest-numbered signal that is both pending in
@@ -300,18 +323,18 @@ impl fmt::Debug for SignalSet {
 }
 
 /// Signal information. Compatible with `struct siginfo` in libc.
-#[derive(Clone)]
 #[repr(transparent)]
+#[derive(Clone)]
 pub struct SignalInfo(
     /// Raw Linux `siginfo_t` ABI payload.
     ///
     /// Accessing union arms directly is unsafe; use the decoding helpers on
     /// [`SignalInfo`], which select the arm implied by `si_code`.
-    pub siginfo_t,
+    siginfo_t,
 );
 
 /// Linux child-exit signal payload fields.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct ChildExitInfo {
     /// Child PID as observed by the receiving parent.
     pid: u32,
@@ -528,11 +551,29 @@ impl SignalInfo {
         &mut self.header_mut()._sifields
     }
 
+    /// Synthesizes zeroed SI_USER data for a pending bit without detailed storage.
+    pub(crate) fn without_sender(signo: Signo) -> Self {
+        Self::new_user(signo, linux_raw_sys::general::SI_USER as _, 0)
+    }
+
     /// Construct a kernel-originated signal.
     pub fn new_kernel(signo: Signo) -> Self {
         let mut result = Self::empty();
         result.set_signo(signo);
         result.set_code(SI_KERNEL as _);
+        result
+    }
+
+    /// Constructs a synchronous memory-fault signal.
+    ///
+    /// `code` is the positive Linux fault code selected by the fault cause
+    /// (`SEGV_MAPERR`, `SEGV_ACCERR` or `BUS_ADRERR`), and `address` is the
+    /// faulting virtual address exposed to user space through `si_addr`.
+    pub fn new_fault(signo: Signo, code: i32, address: usize) -> Self {
+        let mut result = Self::empty();
+        result.set_signo(signo);
+        result.set_code(code);
+        result.sifields_mut()._sigfault._addr = address as *mut _;
         result
     }
 
@@ -549,18 +590,32 @@ impl SignalInfo {
         result
     }
 
-    /// Construct a timer-originated signal.
+    /// Construct a timer-originated signal from complete, opaque `sigval` bits.
     pub fn new_timer(
         signo: Signo,
         timer_id: i32,
         overrun: i32,
-        value: k_sigval,
+        value_bits: usize,
         signal_seq: u32,
     ) -> Self {
         let mut result = Self::empty();
         result.set_signo(signo);
         result.set_code(SI_TIMER as _);
-        result.set_timer_fields(timer_id, overrun, value, signal_seq);
+        result.set_timer_fields(timer_id, overrun, value_bits, signal_seq);
+        result
+    }
+
+    /// Constructs a poll-notification signal for lease breaks and FASYNC events.
+    ///
+    /// Mirrors Linux `kill_fasync`/`send_sigio` population: `si_code` is
+    /// `SI_SIGIO` and the `_sigpoll` union arm records the `POLL_*` band in
+    /// `si_band` plus the notified descriptor in `si_fd`.
+    pub fn new_sigio(band: i32, fd: i32) -> Self {
+        let mut result = Self::empty();
+        result.set_signo(Signo::SIGIO);
+        result.set_code(linux_raw_sys::general::SI_SIGIO as _);
+        result.sifields_mut()._sigpoll._band = band as _;
+        result.sifields_mut()._sigpoll._fd = fd;
         result
     }
 
@@ -586,6 +641,33 @@ impl SignalInfo {
         self.header_mut().si_signo = signo as _;
     }
 
+    /// Records the UID a user-originated signal reports for its sender.
+    ///
+    /// Linux fills `si_uid` next to `si_pid` when it prepares a kill record
+    /// (`prepare_kill_siginfo()`), so a `sigwaitinfo(2)` reader can tell who
+    /// sent the signal. The field occupies the same offset in the `_kill` and
+    /// `_sigchld` union arms.
+    pub fn set_sender_uid(&mut self, uid: u32) {
+        self.sifields_mut()._sigchld._uid = uid;
+    }
+
+    /// Returns the UID a user-originated signal reports for its sender.
+    pub fn sender_uid(&self) -> u32 {
+        // SAFETY: user-originated records populate `_kill.si_uid` (shared with
+        // `_sigchld._uid`) when they are constructed or copied from userspace.
+        unsafe { self.sifields()._kill._uid }
+    }
+
+    /// Returns the raw `si_signo` field without validating it.
+    ///
+    /// [`Self::signo`] panics on a value outside `1..=64`, which is reachable
+    /// from a user-supplied `siginfo` record. ABI paths that must compare or
+    /// reject the raw field — `pidfd_send_signal(2)` matching it against its
+    /// own `sig` argument — read it here instead.
+    pub fn raw_signo(&self) -> i32 {
+        self.header().si_signo
+    }
+
     /// Returns the signal code.
     pub fn code(&self) -> i32 {
         self.header().si_code
@@ -599,6 +681,18 @@ impl SignalInfo {
     /// Returns the stored errno value.
     pub fn errno(&self) -> i32 {
         self.header().si_errno
+    }
+
+    /// Returns the faulting address carried by a synchronous fault signal.
+    ///
+    /// Only positive fault codes (`SEGV_*` / `BUS_*`) populate `si_addr`;
+    /// kernel-originated `SI_KERNEL` signals have no fault address.
+    pub fn fault_address(&self) -> Option<usize> {
+        (self.code() > 0).then(|| {
+            // SAFETY: positive fault codes select the `_sigfault` union arm
+            // populated by `new_fault`.
+            unsafe { self.sifields()._sigfault._addr as usize }
+        })
     }
 
     /// Returns the timer ID carried by a `SI_TIMER` signal.
@@ -657,10 +751,20 @@ impl SignalInfo {
         })
     }
 
-    fn set_timer_fields(&mut self, timer_id: i32, overrun: i32, value: k_sigval, signal_seq: u32) {
+    fn set_timer_fields(
+        &mut self,
+        timer_id: i32,
+        overrun: i32,
+        value_bits: usize,
+        signal_seq: u32,
+    ) {
         self.sifields_mut()._timer._tid = timer_id;
         self.sifields_mut()._timer._overrun = overrun;
-        self.sifields_mut()._timer._sigval = value;
+        // The pointer arm covers the whole union; no bytes are left unset by
+        // a shorter integer arm when siginfo is later copied to userspace.
+        self.sifields_mut()._timer._sigval = k_sigval {
+            sival_ptr: value_bits as *mut _,
+        };
         self.sifields_mut()._timer._sys_private = signal_seq as _;
     }
 }
@@ -686,13 +790,15 @@ impl fmt::Debug for SignalInfo {
 
 impl From<SignalInfo> for k_siginfo {
     fn from(value: SignalInfo) -> Self {
-        Self(value.0)
+        // SAFETY: SignalInfo's raw field is private. Its constructors start
+        // from a fully zeroed record or an initialized k_siginfo user copy.
+        unsafe { Self::from_initialized_raw(value.0) }
     }
 }
 
 impl From<k_siginfo> for SignalInfo {
     fn from(value: k_siginfo) -> Self {
-        Self(value.0)
+        Self(value.into_raw())
     }
 }
 
@@ -766,3 +872,5 @@ impl SignalStack {
         }
     }
 }
+
+unittest::path_mod_test!(tests_signal_number, "../ut-tests/signal_number.rs");

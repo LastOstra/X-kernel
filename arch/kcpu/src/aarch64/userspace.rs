@@ -21,14 +21,26 @@ use crate::aarch64::ExceptionContext;
 use crate::excp::PageFaultFlags;
 pub use crate::userspace_common::{ExceptionKind, ReturnReason};
 
+// SAFETY: AArch64 exception assembly calls this unique no-argument C ABI symbol before user
+// entry to prepare IRQ state.
 #[unsafe(no_mangle)]
 extern "C" fn kcpu_prepare_enter_user_irq() {
+    // Only an NMI build needs work at the final EL0 handoff. Pseudo-NMI masks
+    // normal IRQs through ICC_PMR_EL1 and hardware NMI masks delivery through
+    // ALLINT; `eret` restores neither, so both must be fixed up here before the
+    // user window opens.
+    //
+    // A DAIF-only build needs nothing: `disable_local_irq` already masked
+    // PSTATE.I and the following `eret` restores the user value from SPSR_EL1,
+    // so an extra `DAIF.I` write here is redundant. Skipping it keeps the
+    // syscall return path free of a cross-crate call and a register write.
+    #[cfg(feature = "nmi")]
     karch::prepare_enter_user_irq();
 }
 
 /// Context to enter user space.
 #[repr(C, align(16))]
-#[derive(Debug, Clone, Copy)]
+#[derive(Clone, Copy, Debug)]
 pub struct UserContext {
     tf: ExceptionContext,
     /// Stack Pointer (SP_EL0).
@@ -47,8 +59,8 @@ pub struct UserContext {
 }
 
 /// User-space state saved outside the ABI `mcontext_t` signal payload.
-#[derive(Debug, Clone, Copy)]
 #[repr(C)]
+#[derive(Clone, Copy, Debug)]
 pub struct UserRestorableContext {
     tpidr: u64,
 }
@@ -141,6 +153,8 @@ impl UserContext {
     /// `on_user_exit` after restoring kernel context, before IRQ dispatch.
     /// Both callbacks run with local IRQs masked and must return with them
     /// masked, without sleeping or scheduling.
+    /// Between callbacks, kernel transfer code accesses only live context and
+    /// register state: no scheduling or RCU-protected lookup is permitted.
     pub fn run(
         &mut self,
         on_user_enter: impl FnOnce(),
@@ -160,7 +174,14 @@ impl UserContext {
 
         let ret = match trap_kind {
             ArchTrap::Irq => {
-                handle_trap!(IRQ, 0);
+                // The EL0 entry returns to here instead of dispatch_exception,
+                // so publish the interrupted user frame as this CPU's active
+                // trap context for tick classification; the EL1 path already
+                // installs its own guard in dispatch_exception.
+                let _tf_guard = crate::ExceptionContextGuard::new(&self.tf);
+                // SAFETY: user return captured an IRQ, restored kernel CPU
+                // state and kept ordinary IRQs masked through on_user_exit.
+                unsafe { handle_trap!(IRQ, 0) };
                 ReturnReason::Interrupt
             }
             ArchTrap::Fiq | ArchTrap::SError => ReturnReason::Unknown,
@@ -270,7 +291,7 @@ impl UserContext {
 impl_user_context_deref!(ExceptionContext, tf);
 
 /// Information about an exception that occurred in user space.
-#[derive(Debug, Clone, Copy)]
+#[derive(Clone, Copy, Debug)]
 pub struct ExceptionInfo {
     /// Exception Syndrome Register
     pub esr: LocalRegisterCopy<u64, ESR_EL1::Register>,
@@ -319,40 +340,5 @@ fn exception_kind_from_ec(ec: Option<ESR_EL1::EC::Value>) -> ExceptionKind {
 }
 
 #[cfg(test)]
-mod tests {
-    use aarch64_cpu::registers::ESR_EL1;
-
-    use super::{ExceptionKind, exception_kind_from_ec};
-
-    #[test]
-    fn classifies_instruction_traps_as_illegal_instruction() {
-        assert_eq!(
-            exception_kind_from_ec(Some(ESR_EL1::EC::Value::TrappedFP)),
-            ExceptionKind::IllegalInstruction
-        );
-        assert_eq!(
-            exception_kind_from_ec(Some(ESR_EL1::EC::Value::TrappedMsrMrs)),
-            ExceptionKind::IllegalInstruction
-        );
-        assert_eq!(
-            exception_kind_from_ec(Some(ESR_EL1::EC::Value::TrappedSve)),
-            ExceptionKind::IllegalInstruction
-        );
-    }
-
-    #[test]
-    fn keeps_breakpoint_and_alignment_classes_distinct() {
-        assert_eq!(
-            exception_kind_from_ec(Some(ESR_EL1::EC::Value::Brk64)),
-            ExceptionKind::Breakpoint
-        );
-        assert_eq!(
-            exception_kind_from_ec(Some(ESR_EL1::EC::Value::PCAlignmentFault)),
-            ExceptionKind::Misaligned
-        );
-        assert_eq!(
-            exception_kind_from_ec(Some(ESR_EL1::EC::Value::TrappedWFIorWFE)),
-            ExceptionKind::Other
-        );
-    }
-}
+#[path = "../../tests/host/aarch64_userspace_host.rs"]
+mod userspace_host_tests;

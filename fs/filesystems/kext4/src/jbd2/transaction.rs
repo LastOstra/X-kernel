@@ -13,13 +13,21 @@ use alloc::{
     sync::Arc,
     vec::Vec,
 };
-use core::fmt;
+use core::{
+    fmt,
+    sync::atomic::{AtomicBool, Ordering},
+};
 
 use ksync::{Mutex, MutexGuard};
 use ktask::WaitQueue;
 
-use super::{JournalPersistedCommit, TransactionId};
+use super::{
+    JournalPersistedCommit, JournalSuperblock, TransactionId,
+    commit::{journal_checkpoint_target_blocks, journal_checkpoint_target_reached},
+};
 use crate::{Ext4Error, Ext4Result, FilesystemBlock};
+
+mod progress;
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock()
@@ -50,6 +58,7 @@ struct RunningTransactionState {
     active_handles: u32,
     reserved_credits: u32,
     used_credits: u32,
+    has_unflushed_ordered_data: bool,
     metadata_blocks: BTreeSet<FilesystemBlock>,
     revoked_blocks: BTreeSet<FilesystemBlock>,
 }
@@ -60,12 +69,13 @@ impl RunningTransactionState {
             active_handles: 0,
             reserved_credits: 0,
             used_credits: 0,
+            has_unflushed_ordered_data: false,
             metadata_blocks: BTreeSet::new(),
             revoked_blocks: BTreeSet::new(),
         }
     }
 
-    fn begin_handle(&mut self, credits: JournalCredits) -> Ext4Result<()> {
+    fn begin_handle(&mut self, credits: JournalCredits, limit: u32) -> Ext4Result<()> {
         let active_handles = self
             .active_handles
             .checked_add(1)
@@ -74,6 +84,9 @@ impl RunningTransactionState {
             .reserved_credits
             .checked_add(credits.get())
             .ok_or(Ext4Error::Overflow)?;
+        if reserved_credits > limit {
+            return Err(Ext4Error::InsufficientJournalCredits);
+        }
         self.active_handles = active_handles;
         self.reserved_credits = reserved_credits;
         Ok(())
@@ -107,18 +120,9 @@ impl RunningTransactionState {
         FrozenTransactionState {
             reserved_credits: self.reserved_credits,
             used_credits: self.used_credits,
-            metadata_blocks: Arc::from(
-                self.metadata_blocks
-                    .into_iter()
-                    .collect::<Vec<_>>()
-                    .into_boxed_slice(),
-            ),
-            revoked_blocks: Arc::from(
-                self.revoked_blocks
-                    .into_iter()
-                    .collect::<Vec<_>>()
-                    .into_boxed_slice(),
-            ),
+            has_unflushed_ordered_data: self.has_unflushed_ordered_data,
+            metadata_blocks: Arc::from(self.metadata_blocks.into_iter().collect::<Vec<_>>()),
+            revoked_blocks: Arc::from(self.revoked_blocks.into_iter().collect::<Vec<_>>()),
         }
     }
 
@@ -149,12 +153,14 @@ struct JournalInner {
     committing: Option<Arc<RuntimeTransaction>>,
     checkpoint_transactions: VecDeque<Arc<RuntimeTransaction>>,
     checkpointed_through: TransactionId,
+    closing: Option<TransactionId>,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 struct FrozenTransactionState {
     reserved_credits: u32,
     used_credits: u32,
+    has_unflushed_ordered_data: bool,
     metadata_blocks: Arc<[FilesystemBlock]>,
     revoked_blocks: Arc<[FilesystemBlock]>,
 }
@@ -182,6 +188,15 @@ pub(crate) struct RuntimeTransaction {
 }
 
 impl RuntimeTransaction {
+    /// Tests durable completion without comparing a potentially stale sequence id.
+    /// Resident inodes may retain this identity across arbitrary journal wraps.
+    pub(crate) fn is_committed(&self) -> bool {
+        matches!(
+            *lock(&self.phase),
+            TransactionPhase::Checkpoint { .. } | TransactionPhase::Finished
+        )
+    }
+
     fn new(id: TransactionId) -> Self {
         Self {
             id,
@@ -214,6 +229,35 @@ impl RuntimeTransaction {
     /// Returns filesystem blocks revoked by this transaction.
     pub(crate) fn revoked_blocks(&self) -> Ext4Result<Arc<[FilesystemBlock]>> {
         Ok(self.frozen_state()?.revoked_blocks)
+    }
+
+    /// Returns whether committing metadata still depends on volatile data writes.
+    pub(crate) fn has_unflushed_ordered_data(&self) -> Ext4Result<bool> {
+        let phase = lock(&self.phase);
+        let TransactionPhase::Committing(frozen) = &*phase else {
+            return Err(Ext4Error::InvalidJournalTransaction);
+        };
+        Ok(frozen.has_unflushed_ordered_data)
+    }
+
+    /// Flushes pending ordered data before acknowledging its durability.
+    ///
+    /// The mounted journal serializes persistence. This transaction is frozen,
+    /// so it accepts no new data dependencies. No phase lock is held during I/O.
+    pub(crate) fn flush_ordered_data(
+        &self,
+        barrier_fn: impl FnOnce() -> Ext4Result<()>,
+    ) -> Ext4Result<()> {
+        if !self.has_unflushed_ordered_data()? {
+            return Ok(());
+        }
+        barrier_fn()?;
+        let mut phase = lock(&self.phase);
+        let TransactionPhase::Committing(frozen) = &mut *phase else {
+            return Err(Ext4Error::InvalidJournalTransaction);
+        };
+        frozen.has_unflushed_ordered_data = false;
+        Ok(())
     }
 
     fn with_running<R>(
@@ -258,7 +302,7 @@ impl RuntimeTransaction {
         let mut phase = lock(&self.phase);
         let current = core::mem::replace(&mut *phase, TransactionPhase::Transitioning);
         match current {
-            TransactionPhase::Committing(frozen) => {
+            TransactionPhase::Committing(frozen) if !frozen.has_unflushed_ordered_data => {
                 *phase = TransactionPhase::Checkpoint { frozen, persisted };
                 Ok(())
             }
@@ -341,8 +385,14 @@ impl JournalCheckpoint {
 /// checkpoint ordering. `MountedJournal` drives persistence while the same
 /// runtime transaction moves through the phases represented here.
 pub(crate) struct JournalTransactions {
-    checkpoint_waiters: WaitQueue,
+    state_waiters: WaitQueue,
     max_reserved_credits: u32,
+    #[cfg(unittest)]
+    test_credit_limit: Mutex<Option<u32>>,
+    /// Read-only projection of `inner.aborted` for write admission checks.
+    /// Abort and replay reset publish it under `inner` before releasing the
+    /// lock. Transaction mutations still check the error under that lock.
+    has_abort_error: AtomicBool,
     inner: Mutex<JournalInner>,
 }
 
@@ -353,6 +403,15 @@ impl fmt::Debug for JournalTransactions {
             .field("inner", &*inner)
             .finish_non_exhaustive()
     }
+}
+
+/// Selected FIFO prefix and the persisted boundary that remains live.
+///
+/// The journal persistence coordinator excludes append/checkpoint until this
+/// selection has been written and retired. Merely selecting a prefix frees no log space.
+pub(crate) struct JournalCheckpointBatch {
+    pub(crate) transactions: Vec<(Arc<RuntimeTransaction>, JournalPersistedCommit)>,
+    pub(crate) next_oldest: Option<JournalPersistedCommit>,
 }
 
 impl JournalTransactions {
@@ -368,8 +427,11 @@ impl JournalTransactions {
         max_reserved_credits: u32,
     ) -> Self {
         Self {
-            checkpoint_waiters: WaitQueue::new(),
+            state_waiters: WaitQueue::new(),
             max_reserved_credits,
+            #[cfg(unittest)]
+            test_credit_limit: Mutex::new(None),
+            has_abort_error: AtomicBool::new(false),
             inner: Mutex::new(JournalInner {
                 aborted: None,
                 next_transaction: first_transaction,
@@ -377,6 +439,7 @@ impl JournalTransactions {
                 committing: None,
                 checkpoint_transactions: VecDeque::new(),
                 checkpointed_through: previous_transaction(first_transaction),
+                closing: None,
             }),
         }
     }
@@ -401,27 +464,80 @@ impl JournalTransactions {
             committing: None,
             checkpoint_transactions: VecDeque::new(),
             checkpointed_through: previous_transaction(first_transaction),
+            closing: None,
         };
+        // Publish the completed replay reset to lockless writability checks.
+        self.has_abort_error.store(false, Ordering::Release);
         Ok(())
     }
 
-    /// Starts or joins the running transaction.
-    pub(crate) fn begin(&self, credits: JournalCredits) -> Ext4Result<JournalHandle<'_>> {
-        if credits.get() > self.max_reserved_credits {
-            return Err(Ext4Error::InsufficientJournalCredits);
+    /// Whether one handle fits an empty transaction, independent of current use.
+    pub(crate) fn can_fit_handle(&self, credits: JournalCredits) -> bool {
+        credits.get() <= self.credit_limit()
+    }
+
+    fn credit_limit(&self) -> u32 {
+        #[cfg(unittest)]
+        if let Some(limit) = *lock(&self.test_credit_limit) {
+            return limit;
         }
-        let mut inner = lock(&self.inner);
-        check_not_aborted(&inner)?;
+        self.max_reserved_credits
+    }
+
+    /// Injects admission pressure without replacing a mounted journal's identity.
+    /// The fixture serializes injection with its handles and persistence.
+    #[cfg(unittest)]
+    pub(crate) fn set_credit_limit_for_test(&self, credits: u32) {
+        *lock(&self.test_credit_limit) = Some(credits);
+    }
+
+    /// Whether an issued transaction has passed durable commit. Its id must be
+    /// within the live half of the sequence space, as for checkpoint waits.
+    /// A later abort does not undo earlier commits. Read the existing ordered
+    /// checkpoint queue/frontier rather than keeping another completion cursor.
+    pub(crate) fn is_committed(&self, transaction: TransactionId) -> bool {
+        let inner = lock(&self.inner);
+        is_checkpointed(&inner, transaction)
+            || inner
+                .checkpoint_transactions
+                .back()
+                .is_some_and(|last| transaction_is_same_or_older(transaction, last.id()))
+    }
+
+    /// Starts or joins the running transaction, waiting if it has been sealed.
+    ///
+    /// Do not nest begin while retaining a handle or a lock needed to stop one.
+    /// Capacity preflight and begin require the caller's mutation exclusion.
+    pub(crate) fn begin(&self, credits: JournalCredits) -> Ext4Result<JournalHandle<'_>> {
+        self.ensure_writable()?;
+        if !self.can_fit_handle(credits) {
+            return Err(Ext4Error::NoSpace);
+        }
+        let mut inner = loop {
+            self.state_waiters.wait_until(|| {
+                let inner = lock(&self.inner);
+                inner.aborted.is_some() || inner.closing.is_none()
+            });
+            let inner = lock(&self.inner);
+            check_not_aborted(&inner)?;
+            if inner.closing.is_none() {
+                break inner;
+            }
+        };
 
         let id = match &mut inner.running {
             Some(transaction) => {
-                transaction.with_running(|running| running.begin_handle(credits))?;
+                transaction.with_running(|running| {
+                    running.begin_handle(credits, self.max_reserved_credits)
+                })?;
                 transaction.id()
             }
             None => {
                 let id = inner.next_transaction;
                 let transaction = Arc::new(RuntimeTransaction::new(id));
-                transaction.with_running(|running| running.begin_handle(credits))?;
+                transaction.with_running(|running| {
+                    running.begin_handle(credits, self.max_reserved_credits)
+                })?;
                 inner.next_transaction = TransactionId::new(id.get().wrapping_add(1));
                 inner.running = Some(transaction);
                 id
@@ -437,38 +553,6 @@ impl JournalTransactions {
         })
     }
 
-    /// Returns an idle transaction that must be committed before reserving
-    /// credits for another handle.
-    ///
-    /// Active handles may continue sharing a transaction while the projected
-    /// reservation remains below the limit. Once the limit is reached, the
-    /// caller must wait for those handles instead of freezing their
-    /// transaction underneath them.
-    pub(crate) fn transaction_to_commit_before_reservation(
-        &self,
-        incoming_credits: JournalCredits,
-    ) -> Ext4Result<Option<TransactionId>> {
-        if incoming_credits.get() > self.max_reserved_credits {
-            return Err(Ext4Error::InsufficientJournalCredits);
-        }
-        let inner = lock(&self.inner);
-        check_not_aborted(&inner)?;
-        let Some(running) = inner.running.as_ref() else {
-            return Ok(None);
-        };
-        let (active_handles, reserved_credits) = running.running_state()?;
-        let projected_credits = reserved_credits
-            .checked_add(incoming_credits.get())
-            .ok_or(Ext4Error::Overflow)?;
-        if projected_credits < self.max_reserved_credits {
-            return Ok(None);
-        }
-        if active_handles != 0 {
-            return Err(Ext4Error::JournalBusy);
-        }
-        Ok(Some(running.id()))
-    }
-
     /// Returns this transaction after its last handle closes and its retained
     /// credits reach the batching limit.
     pub(crate) fn transaction_to_commit_after_handle(
@@ -481,10 +565,16 @@ impl JournalTransactions {
             return Ok(None);
         };
         if running.id() != transaction {
-            return Err(Ext4Error::InvalidJournalTransaction);
+            // Another commit request may have advanced this closed handle's
+            // transaction before its completion callback acquired the lock.
+            return if transaction_is_same_or_older(transaction, running.id()) {
+                Ok(None)
+            } else {
+                Err(Ext4Error::InvalidJournalTransaction)
+            };
         }
         let (active_handles, reserved_credits) = running.running_state()?;
-        if active_handles != 0 || reserved_credits < self.max_reserved_credits {
+        if active_handles != 0 || reserved_credits < self.credit_limit() {
             return Ok(None);
         }
         Ok(Some(running.id()))
@@ -501,10 +591,25 @@ impl JournalTransactions {
             return Ok(None);
         };
         if running.id() != transaction {
-            return Err(Ext4Error::InvalidJournalTransaction);
+            // Another commit request may have advanced this closed handle's
+            // transaction before its completion callback acquired the lock.
+            return if transaction_is_same_or_older(transaction, running.id()) {
+                Ok(None)
+            } else {
+                Err(Ext4Error::InvalidJournalTransaction)
+            };
         }
         let (active_handles, _) = running.running_state()?;
         Ok((active_handles == 0).then_some(running.id()))
+    }
+
+    pub(crate) fn latest_metadata_owner(&self) -> Option<Arc<RuntimeTransaction>> {
+        let inner = lock(&self.inner);
+        inner
+            .running
+            .as_ref()
+            .or(inner.committing.as_ref())
+            .cloned()
     }
 
     /// Returns the current running transaction, if one exists.
@@ -515,9 +620,31 @@ impl JournalTransactions {
     }
 
     /// Returns whether this journal has been aborted.
-    #[cfg(unittest)]
     pub(crate) fn is_aborted(&self) -> bool {
-        lock(&self.inner).aborted.is_some()
+        // Pairs with abort/reset publication; this does not grant access to
+        // transaction state or replace its locked mutation checks.
+        self.has_abort_error.load(Ordering::Acquire)
+    }
+
+    /// Rejects writes after abort without serializing healthy buffered writers.
+    pub(crate) fn ensure_writable(&self) -> Ext4Result<()> {
+        if self.is_aborted() {
+            Err(Ext4Error::JournalAborted)
+        } else {
+            Ok(())
+        }
+    }
+
+    /// Validates admission by a caller that serializes complete mutations.
+    pub(crate) fn ensure_no_active_handles(&self) -> Ext4Result<()> {
+        let inner = lock(&self.inner);
+        check_not_aborted(&inner)?;
+        if let Some(running) = inner.running.as_ref()
+            && running.running_state()?.0 != 0
+        {
+            return Err(Ext4Error::InvalidJournalTransaction);
+        }
+        Ok(())
     }
 
     /// Aborts the journal. After this, new handles and metadata writes fail.
@@ -528,14 +655,21 @@ impl JournalTransactions {
     pub(crate) fn abort(&self, error: Ext4Error) {
         let mut inner = lock(&self.inner);
         inner.aborted.get_or_insert(error);
+        // Publish the first error before unlocking or waking waiters. A
+        // concurrent admission check may precede this store, just as it could
+        // precede abort's lock acquisition; metadata mutation rechecks under
+        // `inner` and cannot pass an already-published abort.
+        self.has_abort_error.store(true, Ordering::Release);
         drop(inner);
-        self.notify_checkpoint_waiters();
+        self.notify_state_waiters();
     }
 
     /// Freezes the running transaction into its committing phase.
     ///
     /// Persistence is performed separately while the same object remains in
     /// this phase. The transition refuses to run while callers hold handles.
+    /// Current running and committing transactions are resolved without
+    /// scanning the checkpoint FIFO; only retries for pending ids search it.
     pub(crate) fn force_commit(
         &self,
         transaction: TransactionId,
@@ -550,6 +684,33 @@ impl JournalTransactions {
         {
             return Ok(commit.clone());
         }
+        if inner
+            .running
+            .as_ref()
+            .is_some_and(|running| running.id() == transaction)
+        {
+            // The running slot already identifies this transaction. Searching
+            // older checkpoints first would charge each commit for the backlog.
+            if inner.committing.is_some() {
+                return Err(Ext4Error::JournalBusy);
+            }
+            let Some(running) = inner.running.as_ref() else {
+                return Err(Ext4Error::InvalidJournalTransaction);
+            };
+            running.freeze_for_commit()?;
+            let commit = inner
+                .running
+                .take()
+                .ok_or(Ext4Error::InvalidJournalTransaction)?;
+            inner.committing = Some(commit.clone());
+            inner.closing = None;
+            drop(inner);
+            self.notify_state_waiters();
+            return Ok(commit);
+        }
+
+        // A retry may refer to an older pending transaction even while another
+        // one is committing, so preserve that lookup before reporting busy.
         if let Some(checkpoint) = inner
             .checkpoint_transactions
             .iter()
@@ -560,26 +721,80 @@ impl JournalTransactions {
         if inner.committing.is_some() {
             return Err(Ext4Error::JournalBusy);
         }
+        Err(Ext4Error::InvalidJournalTransaction)
+    }
 
-        if inner
-            .running
+    /// Snapshots the pending FIFO under the transaction lock, without doing I/O.
+    ///
+    /// The journal persistence coordinator serializes checkpoint and append until this
+    /// batch has completed. Its size is bounded by the occupied journal ring.
+    /// Production entries carry persistence evidence before enqueueing; missing
+    /// evidence is an invalid transaction, not a commit still in progress.
+    pub(crate) fn checkpoint_batch(
+        &self,
+    ) -> Ext4Result<Vec<(Arc<RuntimeTransaction>, JournalPersistedCommit)>> {
+        let inner = lock(&self.inner);
+        check_not_aborted(&inner)?;
+        inner
+            .checkpoint_transactions
+            .iter()
+            .map(|checkpoint| {
+                let persisted = checkpoint
+                    .persisted_commit()?
+                    .ok_or(Ext4Error::InvalidJournalTransaction)?;
+                Ok((checkpoint.clone(), persisted))
+            })
+            .collect()
+    }
+
+    /// Selects enough FIFO work to admit this append and retain a transaction budget.
+    ///
+    /// Only the selected prefix, its successor and the newest evidence are read;
+    /// the unselected suffix is neither snapshotted nor scanned. No I/O runs under
+    /// the transaction lock. The journal persistence coordinator serializes selection through
+    /// retirement, just as for [`Self::checkpoint_batch`].
+    pub(crate) fn checkpoint_batch_for_append(
+        &self,
+        superblock: &JournalSuperblock,
+        commit: &Arc<RuntimeTransaction>,
+    ) -> Ext4Result<JournalCheckpointBatch> {
+        let inner = lock(&self.inner);
+        check_not_aborted(&inner)?;
+        if !inner
+            .committing
             .as_ref()
-            .is_some_and(|running| running.id() == transaction)
+            .is_some_and(|current| Arc::ptr_eq(current, commit))
         {
-            let Some(running) = inner.running.as_ref() else {
-                return Err(Ext4Error::InvalidJournalTransaction);
-            };
-            running.freeze_for_commit()?;
-            let commit = inner
-                .running
-                .take()
-                .ok_or(Ext4Error::InvalidJournalTransaction)?;
-            inner.committing = Some(commit.clone());
-            drop(inner);
-            self.notify_checkpoint_waiters();
-            return Ok(commit);
+            return Err(Ext4Error::InvalidJournalTransaction);
         }
-
+        let target = journal_checkpoint_target_blocks(superblock, commit, self.credit_limit())?;
+        let newest = inner
+            .checkpoint_transactions
+            .back()
+            .ok_or(Ext4Error::InvalidJournalTransaction)?
+            .persisted_commit()?
+            .ok_or(Ext4Error::InvalidJournalTransaction)?;
+        let mut pending = inner.checkpoint_transactions.iter();
+        let mut transactions = Vec::new();
+        while let Some(checkpoint) = pending.next() {
+            let persisted = checkpoint
+                .persisted_commit()?
+                .ok_or(Ext4Error::InvalidJournalTransaction)?;
+            transactions.push((checkpoint.clone(), persisted));
+            if journal_checkpoint_target_reached(superblock, &persisted, &newest, target)? {
+                let next_oldest = pending
+                    .next()
+                    .map(|next| {
+                        next.persisted_commit()?
+                            .ok_or(Ext4Error::InvalidJournalTransaction)
+                    })
+                    .transpose()?;
+                return Ok(JournalCheckpointBatch {
+                    transactions,
+                    next_oldest,
+                });
+            }
+        }
         Err(Ext4Error::InvalidJournalTransaction)
     }
 
@@ -600,6 +815,9 @@ impl JournalTransactions {
     }
 
     /// Moves the committing transaction into the checkpoint queue.
+    ///
+    /// The current owner is checked directly; pending retries retain their
+    /// object-identity check without imposing a FIFO scan on every enqueue.
     pub(crate) fn start_checkpoint(
         &self,
         commit: &Arc<RuntimeTransaction>,
@@ -607,65 +825,32 @@ impl JournalTransactions {
     ) -> Ext4Result<()> {
         let mut inner = lock(&self.inner);
         check_not_aborted(&inner)?;
-        if inner
-            .checkpoint_transactions
-            .iter()
-            .any(|checkpoint| Arc::ptr_eq(checkpoint, commit))
+        if !inner
+            .committing
+            .as_ref()
+            .is_some_and(|committing| Arc::ptr_eq(committing, commit))
         {
-            return Ok(());
+            return if inner
+                .checkpoint_transactions
+                .iter()
+                .any(|checkpoint| Arc::ptr_eq(checkpoint, commit))
+            {
+                Ok(())
+            } else {
+                Err(Ext4Error::InvalidJournalTransaction)
+            };
         }
         let committing = inner
             .committing
             .take()
             .ok_or(Ext4Error::InvalidJournalTransaction)?;
-        if !Arc::ptr_eq(&committing, commit) {
-            inner.committing = Some(committing);
-            return Err(Ext4Error::InvalidJournalTransaction);
-        }
         if let Err(error) = committing.start_checkpoint(Some(persisted)) {
             inner.committing = Some(committing);
             return Err(error);
         }
         inner.checkpoint_transactions.push_back(committing);
         drop(inner);
-        self.notify_checkpoint_waiters();
-        Ok(())
-    }
-
-    /// Returns the oldest transaction awaiting home-block checkpoint.
-    pub(crate) fn checkpoint_transaction(
-        &self,
-    ) -> Ext4Result<Option<(Arc<RuntimeTransaction>, JournalPersistedCommit)>> {
-        let inner = lock(&self.inner);
-        check_not_aborted(&inner)?;
-        inner
-            .checkpoint_transactions
-            .front()
-            .map(|checkpoint| {
-                checkpoint
-                    .persisted_commit()?
-                    .map(|persisted| (checkpoint.clone(), persisted))
-                    .ok_or(Ext4Error::InvalidJournalTransaction)
-            })
-            .transpose()
-    }
-
-    /// Confirms that this exact transaction and persistence evidence form the
-    /// oldest checkpoint owned by this journal.
-    pub(crate) fn validate_checkpoint(
-        &self,
-        commit: &Arc<RuntimeTransaction>,
-        persisted: &JournalPersistedCommit,
-    ) -> Ext4Result<()> {
-        let inner = lock(&self.inner);
-        check_not_aborted(&inner)?;
-        let checkpoint = inner
-            .checkpoint_transactions
-            .front()
-            .ok_or(Ext4Error::InvalidJournalTransaction)?;
-        if !Arc::ptr_eq(checkpoint, commit) || checkpoint.persisted_commit()? != Some(*persisted) {
-            return Err(Ext4Error::InvalidJournalTransaction);
-        }
+        self.notify_state_waiters();
         Ok(())
     }
 
@@ -679,18 +864,6 @@ impl JournalTransactions {
         lock(&self.inner)
             .checkpoint_transactions
             .back()
-            .map(|checkpoint| checkpoint.persisted_commit())
-            .transpose()
-            .map(Option::flatten)
-    }
-
-    /// Returns the persisted state that follows the active checkpoint.
-    pub(crate) fn next_checkpoint_persisted_commit(
-        &self,
-    ) -> Ext4Result<Option<JournalPersistedCommit>> {
-        lock(&self.inner)
-            .checkpoint_transactions
-            .get(1)
             .map(|checkpoint| checkpoint.persisted_commit())
             .transpose()
             .map(Option::flatten)
@@ -722,7 +895,7 @@ impl JournalTransactions {
         inner.checkpoint_transactions.pop_front();
         inner.checkpointed_through = commit.id();
         drop(inner);
-        self.notify_checkpoint_waiters();
+        self.notify_state_waiters();
         Ok(JournalCheckpoint {
             transaction: commit.id(),
         })
@@ -747,6 +920,8 @@ impl JournalTransactions {
             return Err(error);
         }
         inner.checkpoint_transactions.push_back(committing);
+        drop(inner);
+        self.notify_state_waiters();
         Ok(())
     }
 
@@ -775,7 +950,7 @@ impl JournalTransactions {
         &self,
         transaction: TransactionId,
     ) -> Ext4Result<JournalCheckpoint> {
-        self.checkpoint_waiters.wait_until(|| {
+        self.state_waiters.wait_until(|| {
             let inner = lock(&self.inner);
             inner.aborted.is_some()
                 || is_checkpointed(&inner, transaction)
@@ -799,7 +974,10 @@ impl JournalTransactions {
         if running.id() != transaction {
             return Err(Ext4Error::InvalidJournalTransaction);
         }
-        running.with_running(|running| running.finish_handle(unused_credits))
+        let result = running.with_running(|running| running.finish_handle(unused_credits));
+        drop(inner);
+        self.notify_state_waiters();
+        result
     }
 
     fn with_running<R>(
@@ -816,8 +994,8 @@ impl JournalTransactions {
         running.with_running(f)
     }
 
-    fn notify_checkpoint_waiters(&self) {
-        self.checkpoint_waiters.notify_all(false);
+    fn notify_state_waiters(&self) {
+        self.state_waiters.notify_all(false);
     }
 }
 
@@ -843,7 +1021,7 @@ fn is_checkpointed(inner: &JournalInner, transaction: TransactionId) -> bool {
 
 /// JBD2 transaction ids wrap at `u32::MAX`; live transactions are required to
 /// stay within half the sequence space, matching Linux's signed-delta rule.
-const fn transaction_is_same_or_older(
+pub(crate) const fn transaction_is_same_or_older(
     transaction: TransactionId,
     reference: TransactionId,
 ) -> bool {
@@ -876,6 +1054,18 @@ pub(crate) struct JournalHandle<'a> {
 }
 
 impl<'a> JournalHandle<'a> {
+    /// Retains the transaction identity while this live handle prevents freezing.
+    pub(crate) fn transaction(&self) -> Ext4Result<Arc<RuntimeTransaction>> {
+        let inner = lock(&self.journal.inner);
+        check_not_aborted(&inner)?;
+        inner
+            .running
+            .as_ref()
+            .filter(|transaction| transaction.id() == self.id)
+            .cloned()
+            .ok_or(Ext4Error::InvalidJournalTransaction)
+    }
+
     /// Returns the transaction id used by metadata buffers.
     pub(crate) const fn id(&self) -> TransactionId {
         self.id
@@ -884,6 +1074,17 @@ impl<'a> JournalHandle<'a> {
     /// Returns whether this handle has joined metadata or revoke state.
     pub(crate) const fn has_updates(&self) -> bool {
         self.has_updates
+    }
+
+    /// Records successful data I/O whose durability must precede journal commit.
+    ///
+    /// This does not publish metadata or revoke state. An ordinary error before
+    /// metadata access can leave the data dependency pending for a later commit.
+    pub(crate) fn require_ordered_data_flush(&mut self) -> Ext4Result<()> {
+        self.journal.with_running(self.id, |running| {
+            running.has_unflushed_ordered_data = true;
+            Ok(())
+        })
     }
 
     /// Returns remaining credits local to this handle.
@@ -904,7 +1105,7 @@ impl<'a> JournalHandle<'a> {
                 .reserved_credits
                 .checked_add(credits.get())
                 .ok_or(Ext4Error::Overflow)?;
-            if projected_credits > self.journal.max_reserved_credits {
+            if projected_credits > self.journal.credit_limit() {
                 return Err(Ext4Error::InsufficientJournalCredits);
             }
             running.reserve(credits)?;
@@ -1010,600 +1211,4 @@ impl Drop for JournalHandle<'_> {
     }
 }
 
-#[unittest::mod_test]
-mod tests {
-    use unittest::def_test;
-
-    use super::*;
-    use crate::FilesystemBlock;
-
-    #[def_test]
-    fn handles_share_running_transaction_and_consume_credits() {
-        let journal = JournalTransactions::new(TransactionId::new(3));
-        let mut first = journal.begin(JournalCredits::new(2)).unwrap();
-        let second = journal.begin(JournalCredits::new(1)).unwrap();
-
-        assert_eq!(first.id(), TransactionId::new(3));
-        assert_eq!(second.id(), TransactionId::new(3));
-        first
-            .consume_metadata_credit(FilesystemBlock::new(10))
-            .unwrap();
-        first
-            .consume_metadata_credit(FilesystemBlock::new(11))
-            .unwrap();
-        assert_eq!(first.remaining_credits(), 0);
-        assert_eq!(
-            first.consume_metadata_credit(FilesystemBlock::new(12)),
-            Err(Ext4Error::InsufficientJournalCredits)
-        );
-    }
-
-    #[def_test]
-    fn reserve_more_extends_handle_credit_budget() {
-        let journal = JournalTransactions::new_with_credit_limit(TransactionId::new(8), 3);
-        let mut handle = journal.begin(JournalCredits::new(1)).unwrap();
-
-        handle
-            .consume_metadata_credit(FilesystemBlock::new(1))
-            .unwrap();
-        handle.reserve_more(JournalCredits::new(2)).unwrap();
-        assert_eq!(handle.remaining_credits(), 2);
-        handle
-            .consume_metadata_credit(FilesystemBlock::new(2))
-            .unwrap();
-    }
-
-    #[def_test]
-    fn reserve_more_rejects_transaction_limit_overflow() {
-        let journal = JournalTransactions::new_with_credit_limit(TransactionId::new(8), 3);
-        let mut handle = journal.begin(JournalCredits::new(2)).unwrap();
-
-        assert_eq!(
-            handle.reserve_more(JournalCredits::new(2)),
-            Err(Ext4Error::InsufficientJournalCredits)
-        );
-        assert_eq!(handle.remaining_credits(), 2);
-    }
-
-    #[def_test]
-    fn repeated_metadata_block_consumes_one_credit() {
-        let journal = JournalTransactions::new(TransactionId::new(10));
-        let mut handle = journal.begin(JournalCredits::new(1)).unwrap();
-        let transaction = handle.id();
-
-        handle
-            .consume_metadata_credit(FilesystemBlock::new(5))
-            .unwrap();
-        handle
-            .consume_metadata_credit(FilesystemBlock::new(5))
-            .unwrap();
-        assert_eq!(handle.remaining_credits(), 0);
-        drop(handle);
-
-        let commit = journal.force_commit(transaction).unwrap();
-        assert_eq!(commit.used_credits().unwrap(), 1);
-        assert_eq!(
-            commit.metadata_blocks().unwrap().as_ref(),
-            &[FilesystemBlock::new(5)]
-        );
-    }
-
-    #[def_test]
-    fn shared_metadata_access_marks_each_handle_without_duplicate_membership() {
-        let journal = JournalTransactions::new(TransactionId::new(11));
-        let mut first = journal.begin(JournalCredits::new(1)).unwrap();
-        let transaction = first.id();
-        let block = FilesystemBlock::new(5);
-
-        first.consume_metadata_credit(block).unwrap();
-        let mut second = journal.begin(JournalCredits::new(1)).unwrap();
-        second.consume_metadata_credit(block).unwrap();
-        assert!(first.has_updates());
-        assert!(second.has_updates());
-        drop(first);
-        drop(second);
-
-        let commit = journal.force_commit(transaction).unwrap();
-        assert_eq!(commit.used_credits().unwrap(), 1);
-        assert_eq!(commit.metadata_blocks().unwrap().as_ref(), &[block]);
-    }
-
-    #[def_test]
-    fn revoke_metadata_block_consumes_one_credit_once() {
-        let journal = JournalTransactions::new(TransactionId::new(14));
-        let mut handle = journal.begin(JournalCredits::new(1)).unwrap();
-        let transaction = handle.id();
-        let block = FilesystemBlock::new(9);
-
-        handle.revoke_metadata_block(block).unwrap();
-        handle.revoke_metadata_block(block).unwrap();
-        assert_eq!(handle.remaining_credits(), 0);
-        drop(handle);
-
-        let commit = journal.force_commit(transaction).unwrap();
-        assert_eq!(commit.used_credits().unwrap(), 1);
-        assert!(commit.metadata_blocks().unwrap().as_ref().is_empty());
-        assert_eq!(commit.revoked_blocks().unwrap().as_ref(), &[block]);
-    }
-
-    #[def_test]
-    fn revoke_replaces_metadata_update_in_same_transaction() {
-        let journal = JournalTransactions::new(TransactionId::new(15));
-        let mut handle = journal.begin(JournalCredits::new(1)).unwrap();
-        let transaction = handle.id();
-        let block = FilesystemBlock::new(10);
-
-        handle.consume_metadata_credit(block).unwrap();
-        handle.revoke_metadata_block(block).unwrap();
-        assert_eq!(handle.remaining_credits(), 0);
-        drop(handle);
-
-        let commit = journal.force_commit(transaction).unwrap();
-        assert_eq!(commit.used_credits().unwrap(), 1);
-        assert!(commit.metadata_blocks().unwrap().as_ref().is_empty());
-        assert_eq!(commit.revoked_blocks().unwrap().as_ref(), &[block]);
-    }
-
-    #[def_test]
-    fn metadata_update_cancels_revoke_in_same_transaction() {
-        let journal = JournalTransactions::new(TransactionId::new(16));
-        let mut handle = journal.begin(JournalCredits::new(1)).unwrap();
-        let transaction = handle.id();
-        let block = FilesystemBlock::new(11);
-
-        handle.revoke_metadata_block(block).unwrap();
-        handle.consume_metadata_credit(block).unwrap();
-        assert_eq!(handle.remaining_credits(), 0);
-        drop(handle);
-
-        let commit = journal.force_commit(transaction).unwrap();
-        assert_eq!(commit.used_credits().unwrap(), 1);
-        assert_eq!(commit.metadata_blocks().unwrap().as_ref(), &[block]);
-        assert!(commit.revoked_blocks().unwrap().as_ref().is_empty());
-    }
-
-    #[def_test]
-    fn abort_blocks_new_and_existing_handles() {
-        let journal = JournalTransactions::new(TransactionId::new(1));
-        let mut handle = journal.begin(JournalCredits::new(1)).unwrap();
-
-        journal.abort(Ext4Error::Device(block::DriverError::Io));
-
-        assert!(journal.is_aborted());
-        assert_eq!(
-            journal.begin(JournalCredits::new(1)).map(|_| ()),
-            Err(Ext4Error::JournalAborted)
-        );
-        assert_eq!(
-            handle.consume_metadata_credit(FilesystemBlock::new(1)),
-            Err(Ext4Error::JournalAborted)
-        );
-    }
-
-    #[def_test]
-    fn commit_requires_all_handles_to_close() {
-        let journal = JournalTransactions::new(TransactionId::new(1));
-        let handle = journal.begin(JournalCredits::new(1)).unwrap();
-        let transaction = handle.id();
-
-        assert!(matches!(
-            journal.force_commit(transaction),
-            Err(Ext4Error::JournalBusy)
-        ));
-        drop(handle);
-
-        let commit = journal.force_commit(transaction).unwrap();
-        let checkpoint = journal.finish_checkpoint_for_test(&commit).unwrap();
-        assert_eq!(checkpoint.transaction(), transaction);
-    }
-
-    #[def_test]
-    fn wait_checkpoint_blocks_until_checkpoint_finishes() {
-        use core::sync::atomic::{AtomicBool, Ordering};
-        let journal = Arc::new(JournalTransactions::new(TransactionId::new(17)));
-        let handle = journal.begin(JournalCredits::new(1)).unwrap();
-        let transaction = handle.id();
-        drop(handle);
-        let commit = journal.force_commit(transaction).unwrap();
-        let ready = Arc::new(AtomicBool::new(false));
-        let done = Arc::new(Mutex::new(None));
-        let waiter = {
-            let journal = journal.clone();
-            let ready = ready.clone();
-            let done = done.clone();
-            ktask::spawn(move || {
-                ready.store(true, Ordering::Release);
-                *lock(&done) = Some(
-                    journal
-                        .wait_checkpoint(transaction)
-                        .map(|checkpoint| checkpoint.transaction()),
-                );
-            })
-        };
-        while !ready.load(Ordering::Acquire) {
-            ktask::yield_now();
-        }
-        ktask::sleep(ktime_types::TimeSpan::from_millis(20));
-        assert!(
-            lock(&done).is_none(),
-            "checkpoint wait returned before completion"
-        );
-        journal.finish_checkpoint_for_test(&commit).unwrap();
-        waiter.join();
-        assert_eq!(lock(&done).take().unwrap(), Ok(transaction));
-    }
-
-    #[def_test]
-    fn wait_checkpoint_wakes_when_journal_aborts() {
-        use core::sync::atomic::{AtomicBool, Ordering};
-        let journal = Arc::new(JournalTransactions::new(TransactionId::new(17)));
-        let handle = journal.begin(JournalCredits::new(1)).unwrap();
-        let transaction = handle.id();
-        drop(handle);
-        let _commit = journal.force_commit(transaction).unwrap();
-        let ready = Arc::new(AtomicBool::new(false));
-        let done = Arc::new(Mutex::new(None));
-        let waiter = {
-            let journal = journal.clone();
-            let ready = ready.clone();
-            let done = done.clone();
-            ktask::spawn(move || {
-                ready.store(true, Ordering::Release);
-                *lock(&done) = Some(
-                    journal
-                        .wait_checkpoint(transaction)
-                        .map(|checkpoint| checkpoint.transaction()),
-                );
-            })
-        };
-        while !ready.load(Ordering::Acquire) {
-            ktask::yield_now();
-        }
-        ktask::sleep(ktime_types::TimeSpan::from_millis(20));
-        assert!(
-            lock(&done).is_none(),
-            "checkpoint wait returned before completion"
-        );
-        journal.abort(Ext4Error::Device(block::DriverError::Io));
-        waiter.join();
-        assert_eq!(lock(&done).take().unwrap(), Err(Ext4Error::JournalAborted));
-    }
-
-    #[def_test]
-    fn handle_stop_returns_unused_credits() {
-        let journal = JournalTransactions::new(TransactionId::new(5));
-        let mut handle = journal.begin(JournalCredits::new(3)).unwrap();
-        let transaction = handle.id();
-        handle
-            .consume_metadata_credit(FilesystemBlock::new(12))
-            .unwrap();
-        handle.stop().unwrap();
-
-        let commit = journal.force_commit(transaction).unwrap();
-        assert_eq!(commit.reserved_credits().unwrap(), 1);
-        assert_eq!(commit.used_credits().unwrap(), 1);
-    }
-
-    #[def_test]
-    fn one_handle_can_finish_while_another_handle_is_open() {
-        let journal = JournalTransactions::new(TransactionId::new(6));
-        let mut first = journal.begin(JournalCredits::new(1)).unwrap();
-        let transaction = first.id();
-        first
-            .consume_metadata_credit(FilesystemBlock::new(1))
-            .unwrap();
-        let second = journal.begin(JournalCredits::new(1)).unwrap();
-
-        drop(first);
-        assert_eq!(
-            journal.force_commit(transaction).map(|_| ()),
-            Err(Ext4Error::JournalBusy)
-        );
-        drop(second);
-        assert_eq!(journal.force_commit(transaction).unwrap().id(), transaction);
-    }
-
-    #[def_test]
-    fn commit_records_metadata_blocks_and_used_credits() {
-        let journal = JournalTransactions::new(TransactionId::new(9));
-        let mut handle = journal.begin(JournalCredits::new(3)).unwrap();
-        let transaction = handle.id();
-
-        handle
-            .consume_metadata_credit(FilesystemBlock::new(7))
-            .unwrap();
-        handle
-            .consume_metadata_credit(FilesystemBlock::new(3))
-            .unwrap();
-        drop(handle);
-
-        let commit = journal.force_commit(transaction).unwrap();
-        assert_eq!(commit.id(), transaction);
-        assert_eq!(commit.reserved_credits().unwrap(), 2);
-        assert_eq!(commit.used_credits().unwrap(), 2);
-        assert_eq!(
-            commit.metadata_blocks().unwrap().as_ref(),
-            &[FilesystemBlock::new(3), FilesystemBlock::new(7)]
-        );
-    }
-
-    #[def_test]
-    fn force_commit_returns_the_same_committing_transaction() {
-        let journal = JournalTransactions::new(TransactionId::new(13));
-        let mut handle = journal.begin(JournalCredits::new(1)).unwrap();
-        let transaction = handle.id();
-        handle
-            .consume_metadata_credit(FilesystemBlock::new(1))
-            .unwrap();
-        drop(handle);
-
-        let first = journal.force_commit(transaction).unwrap();
-        let second = journal.force_commit(transaction).unwrap();
-
-        assert!(Arc::ptr_eq(&first, &second));
-    }
-
-    #[def_test]
-    fn runtime_transaction_is_one_object_across_all_phases() {
-        let journal = JournalTransactions::new(TransactionId::new(19));
-        let handle = journal.begin(JournalCredits::new(1)).unwrap();
-        let transaction = handle.id();
-        handle.stop().unwrap();
-
-        let commit = journal.force_commit(transaction).unwrap();
-        assert!(matches!(
-            &*lock(&commit.phase),
-            TransactionPhase::Committing(_)
-        ));
-
-        journal.start_checkpoint_for_test(&commit).unwrap();
-        {
-            let inner = lock(&journal.inner);
-            assert!(Arc::ptr_eq(
-                inner.checkpoint_transactions.front().unwrap(),
-                &commit
-            ));
-        }
-        assert!(matches!(
-            &*lock(&commit.phase),
-            TransactionPhase::Checkpoint { .. }
-        ));
-
-        journal.finish_checkpoint(&commit).unwrap();
-        assert!(matches!(&*lock(&commit.phase), TransactionPhase::Finished));
-    }
-
-    #[def_test]
-    fn committing_transaction_rejects_a_foreign_journal_object() {
-        let first = JournalTransactions::new(TransactionId::new(22));
-        let second = JournalTransactions::new(TransactionId::new(22));
-        let first_handle = first.begin(JournalCredits::new(1)).unwrap();
-        let second_handle = second.begin(JournalCredits::new(1)).unwrap();
-        let transaction = first_handle.id();
-        first_handle.stop().unwrap();
-        second_handle.stop().unwrap();
-        let first_commit = first.force_commit(transaction).unwrap();
-        let second_commit = second.force_commit(transaction).unwrap();
-
-        first.validate_committing(&first_commit).unwrap();
-        assert_eq!(
-            first.validate_committing(&second_commit),
-            Err(Ext4Error::InvalidJournalTransaction)
-        );
-    }
-
-    #[def_test]
-    fn abort_preserves_running_transaction_accounting_until_handles_stop() {
-        let journal = JournalTransactions::new(TransactionId::new(20));
-        let handle = journal.begin(JournalCredits::new(2)).unwrap();
-        let transaction = handle.id();
-
-        journal.abort(Ext4Error::Device(block::DriverError::Io));
-        assert!(matches!(
-            journal.force_commit(transaction),
-            Err(Ext4Error::JournalAborted)
-        ));
-        handle.stop().unwrap();
-        assert_eq!(
-            journal.begin(JournalCredits::new(1)).map(|_| ()),
-            Err(Ext4Error::JournalAborted)
-        );
-    }
-
-    #[def_test]
-    fn empty_handle_can_close_and_commit_without_metadata() {
-        let journal = JournalTransactions::new(TransactionId::new(21));
-        let handle = journal.begin(JournalCredits::new(1)).unwrap();
-        let transaction = handle.id();
-        drop(handle);
-
-        let commit = journal.force_commit(transaction).unwrap();
-        assert_eq!(commit.id(), transaction);
-        assert_eq!(commit.used_credits().unwrap(), 0);
-        assert!(commit.metadata_blocks().unwrap().as_ref().is_empty());
-    }
-
-    #[def_test]
-    fn running_transaction_trigger_accounts_for_outstanding_credits() {
-        let journal = JournalTransactions::new_with_credit_limit(TransactionId::new(32), 4);
-        let mut first = journal.begin(JournalCredits::new(2)).unwrap();
-        let transaction = first.id();
-        first
-            .consume_metadata_credit(FilesystemBlock::new(1))
-            .unwrap();
-        first
-            .consume_metadata_credit(FilesystemBlock::new(2))
-            .unwrap();
-        drop(first);
-
-        assert_eq!(journal.running_transaction().unwrap(), Some(transaction));
-        assert_eq!(
-            journal
-                .transaction_to_commit_before_reservation(JournalCredits::new(1))
-                .unwrap(),
-            None
-        );
-        assert_eq!(
-            journal
-                .transaction_to_commit_before_reservation(JournalCredits::new(2))
-                .unwrap(),
-            Some(transaction)
-        );
-    }
-
-    #[def_test]
-    fn admission_rejects_one_handle_that_exceeds_limit() {
-        let journal = JournalTransactions::new_with_credit_limit(TransactionId::new(33), 4);
-
-        assert_eq!(
-            journal
-                .transaction_to_commit_before_reservation(JournalCredits::new(4))
-                .unwrap(),
-            None
-        );
-        assert_eq!(
-            journal.transaction_to_commit_before_reservation(JournalCredits::new(5)),
-            Err(Ext4Error::InsufficientJournalCredits)
-        );
-        assert_eq!(
-            journal.begin(JournalCredits::new(5)).map(|_| ()),
-            Err(Ext4Error::InsufficientJournalCredits)
-        );
-        assert_eq!(journal.running_transaction().unwrap(), None);
-    }
-
-    #[def_test]
-    fn admission_allows_active_handles_below_limit_and_waits_at_limit() {
-        let journal = JournalTransactions::new_with_credit_limit(TransactionId::new(34), 4);
-        let mut handle = journal.begin(JournalCredits::new(2)).unwrap();
-        let transaction = handle.id();
-        handle
-            .consume_metadata_credit(FilesystemBlock::new(1))
-            .unwrap();
-        handle
-            .consume_metadata_credit(FilesystemBlock::new(2))
-            .unwrap();
-
-        assert_eq!(
-            journal
-                .transaction_to_commit_before_reservation(JournalCredits::new(1))
-                .unwrap(),
-            None
-        );
-        assert_eq!(
-            journal.transaction_to_commit_before_reservation(JournalCredits::new(2)),
-            Err(Ext4Error::JournalBusy)
-        );
-
-        drop(handle);
-        assert_eq!(
-            journal
-                .transaction_to_commit_before_reservation(JournalCredits::new(2))
-                .unwrap(),
-            Some(transaction)
-        );
-    }
-
-    #[def_test]
-    fn completion_requests_commit_only_after_the_last_handle_closes() {
-        let journal = JournalTransactions::new_with_credit_limit(TransactionId::new(35), 2);
-        let mut first = journal.begin(JournalCredits::new(2)).unwrap();
-        let transaction = first.id();
-        first
-            .consume_metadata_credit(FilesystemBlock::new(1))
-            .unwrap();
-        first
-            .consume_metadata_credit(FilesystemBlock::new(2))
-            .unwrap();
-        let second = journal.begin(JournalCredits::new(1)).unwrap();
-
-        drop(first);
-        assert_eq!(
-            journal
-                .transaction_to_commit_after_handle(transaction)
-                .unwrap(),
-            None
-        );
-        drop(second);
-        assert_eq!(
-            journal
-                .transaction_to_commit_after_handle(transaction)
-                .unwrap(),
-            Some(transaction)
-        );
-    }
-
-    #[def_test]
-    fn completed_checkpoints_release_committed_transactions() {
-        let journal = JournalTransactions::new(TransactionId::new(40));
-        let first_handle = journal.begin(JournalCredits::new(1)).unwrap();
-        let first_transaction = first_handle.id();
-        drop(first_handle);
-        let first = journal.force_commit(first_transaction).unwrap();
-        journal.start_checkpoint_for_test(&first).unwrap();
-        let second_handle = journal.begin(JournalCredits::new(1)).unwrap();
-        let second_transaction = second_handle.id();
-        drop(second_handle);
-        let second = journal.force_commit(second_transaction).unwrap();
-
-        journal.finish_checkpoint_for_test(&first).unwrap();
-        journal.finish_checkpoint_for_test(&second).unwrap();
-
-        let inner = lock(&journal.inner);
-        assert!(inner.committing.is_none());
-        assert!(inner.checkpoint_transactions.is_empty());
-        assert_eq!(inner.checkpointed_through, second_transaction);
-        drop(inner);
-        assert_eq!(
-            journal
-                .wait_checkpoint(first_transaction)
-                .unwrap()
-                .transaction(),
-            first_transaction
-        );
-    }
-
-    #[def_test]
-    fn checkpoint_rejects_out_of_order_transaction() {
-        let journal = JournalTransactions::new(TransactionId::new(50));
-        let first_handle = journal.begin(JournalCredits::new(1)).unwrap();
-        let first_transaction = first_handle.id();
-        drop(first_handle);
-        let first = journal.force_commit(first_transaction).unwrap();
-        journal.start_checkpoint_for_test(&first).unwrap();
-        let second_handle = journal.begin(JournalCredits::new(1)).unwrap();
-        let second_transaction = second_handle.id();
-        drop(second_handle);
-        let second = journal.force_commit(second_transaction).unwrap();
-
-        assert_eq!(
-            journal.finish_checkpoint_for_test(&second),
-            Err(Ext4Error::InvalidJournalTransaction)
-        );
-        journal.finish_checkpoint_for_test(&first).unwrap();
-        journal.finish_checkpoint_for_test(&second).unwrap();
-
-        let inner = lock(&journal.inner);
-        assert_eq!(inner.checkpointed_through, second_transaction);
-    }
-
-    #[def_test]
-    fn checkpoint_watermark_advances_across_transaction_wrap() {
-        let journal = JournalTransactions::new(TransactionId::new(u32::MAX));
-        let last_handle = journal.begin(JournalCredits::new(1)).unwrap();
-        let last_transaction = last_handle.id();
-        drop(last_handle);
-        let last = journal.force_commit(last_transaction).unwrap();
-        journal.start_checkpoint_for_test(&last).unwrap();
-        let wrapped_handle = journal.begin(JournalCredits::new(1)).unwrap();
-        let wrapped_transaction = wrapped_handle.id();
-        drop(wrapped_handle);
-        let wrapped = journal.force_commit(wrapped_transaction).unwrap();
-
-        journal.finish_checkpoint_for_test(&last).unwrap();
-        journal.finish_checkpoint_for_test(&wrapped).unwrap();
-
-        let inner = lock(&journal.inner);
-        assert_eq!(inner.checkpointed_through, TransactionId::new(0));
-    }
-}
+unittest::path_mod_test!(tests, "../../ut-tests/jbd2/transaction/tests.rs");

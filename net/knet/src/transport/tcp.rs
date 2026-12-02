@@ -3,13 +3,15 @@
 // See LICENSES for license details.
 
 //! TCP socket implementation.
-use alloc::{boxed::Box, sync::Arc, vec, vec::Vec};
+use alloc::{sync::Arc, vec, vec::Vec};
 use core::{
     net::{Ipv4Addr, SocketAddr},
-    sync::atomic::{AtomicBool, Ordering},
+    sync::atomic::{AtomicBool, AtomicU32, Ordering},
+    task::Waker,
 };
 
 use hashbrown::HashMap;
+use kalloc_types::KBox;
 use kerrno::{KError, KResult, k_bail, k_err_type};
 use kio::prelude::*;
 use klazy::lazy_static;
@@ -23,9 +25,12 @@ use smoltcp::{
 };
 
 use crate::{
-    AcceptOptions, ConnectOptions, LISTEN_TABLE, RecvFlags, RecvOptions, SERVICE, SOCKET_SET,
-    SendOptions, Shutdown, Socket, SocketAddrEx, SocketOps,
-    consts::{TCP_RX_BUF_LEN, TCP_TX_BUF_LEN},
+    AcceptOptions, ConnectOptions, LISTEN_TABLE, QueueLengths, RecvFlags, RecvOptions, SERVICE,
+    SOCKET_SET, SendOptions, Shutdown, Socket, SocketAddrEx, SocketOps,
+    consts::{
+        TCP_KEEPCNT_DEFAULT, TCP_KEEPCNT_MAX, TCP_KEEPIDLE_DEFAULT_SECS, TCP_KEEPIDLE_MAX_SECS,
+        TCP_KEEPINTVL_DEFAULT_SECS, TCP_KEEPINTVL_MAX_SECS, TCP_RX_BUF_LEN, TCP_TX_BUF_LEN,
+    },
     general::GeneralOptions,
     options::{Configurable, GetSocketOption, OptionHandled, SetSocketOption},
     poller::{PollReason, network_poller},
@@ -39,9 +44,58 @@ pub(crate) fn new_tcp_socket() -> smol::Socket<'static> {
     )
 }
 
+/// TCP keep-alive parameters recorded per socket.
+///
+/// This is deliberately an ABI-only layer: Linux defaults and ranges are
+/// enforced, and every accepted value is reported verbatim by `getsockopt`.
+/// smoltcp exposes a single keep-alive interval and no probe-count control, so
+/// the transport applies the idle value as that interval. `interval_secs` and
+/// `probe_count` are recorded configuration, not transport timing.
+///
+/// # Accepted ABI divergence
+///
+/// Accepting `TCP_KEEPINTVL` / `TCP_KEEPCNT` while smoltcp keeps using
+/// `idle_secs` is an explicit trade-off, not an implementation of Linux probe
+/// timing. Callers get a successful `setsockopt`, verbatim `getsockopt`, and
+/// Linux defaults/ranges, but probe spacing and the probe-count limit remain
+/// those of smoltcp's single interval. This divergence is accepted so the A14
+/// ABI surface is complete; returning `ENOPROTOOPT` would instead reject
+/// options Linux accepts. Programs that depend on Linux probe timing must not
+/// rely on these values until smoltcp exposes separate probe controls.
+struct KeepAliveConfig {
+    idle_secs: AtomicU32,
+    interval_secs: AtomicU32,
+    probe_count: AtomicU32,
+}
+
+impl Default for KeepAliveConfig {
+    fn default() -> Self {
+        Self {
+            idle_secs: AtomicU32::new(TCP_KEEPIDLE_DEFAULT_SECS),
+            interval_secs: AtomicU32::new(TCP_KEEPINTVL_DEFAULT_SECS),
+            probe_count: AtomicU32::new(TCP_KEEPCNT_DEFAULT),
+        }
+    }
+}
+
+/// Validates a Linux keep-alive knob; all three accept `1..=max` and reject
+/// other values with `EINVAL`.
+fn validate_keepalive_range(value: u32, max: u32) -> KResult<()> {
+    if value == 0 || value > max {
+        return Err(KError::InvalidInput);
+    }
+    Ok(())
+}
+
 /// A TCP socket that provides POSIX-like APIs.
+///
+/// Connection establishment succeeds even if the peer has already closed its
+/// send half; subsequent reads observe the queued data followed by EOF.
 pub struct TcpSocket {
     state: StateLock,
+    /// Network namespace captured when the socket was created; low-port bind
+    /// authorization is evaluated against its owner.
+    net_ns: Option<Arc<kns::NetNamespace>>,
     handle: SocketHandle,
     bound_endpoint: Mutex<IpListenEndpoint>,
     accepted_remote_endpoint: Option<IpEndpoint>,
@@ -50,15 +104,33 @@ pub struct TcpSocket {
     general: GeneralOptions,
     rx_closed: AtomicBool,
     tx_closed: AtomicBool,
-    poll_rx_closed: Arc<PollSet>,
+    poll_rx: Arc<PollSet>,
+    poll_tx: Arc<PollSet>,
+    keep_alive: KeepAliveConfig,
+    /// Whether a smoltcp keep-alive deadline may still be armed.
+    ///
+    /// smoltcp does not clear an armed deadline when keep-alive is disabled, so
+    /// this stays set for the lifetime of the socket after the first enable.
+    keep_alive_deadline_armed: AtomicBool,
+    is_abortive_close: AtomicBool,
 }
 
 impl TcpSocket {
-    /// Creates a new TCP socket.
+    /// Creates a new TCP socket without a recorded network namespace.
     pub fn new() -> Self {
+        Self::new_with_net_ns(None)
+    }
+
+    /// Creates a TCP socket fixed to `net_ns`.
+    pub fn new_in(net_ns: Arc<kns::NetNamespace>) -> Self {
+        Self::new_with_net_ns(Some(net_ns))
+    }
+
+    fn new_with_net_ns(net_ns: Option<Arc<kns::NetNamespace>>) -> Self {
         let handle = SOCKET_SET.add(new_tcp_socket());
         Self {
             state: StateLock::new(State::Idle),
+            net_ns,
             handle,
             bound_endpoint: Mutex::new(empty_endpoint()),
             accepted_remote_endpoint: None,
@@ -67,7 +139,11 @@ impl TcpSocket {
             general: GeneralOptions::new(),
             rx_closed: AtomicBool::new(false),
             tx_closed: AtomicBool::new(false),
-            poll_rx_closed: Arc::new(PollSet::new()),
+            poll_rx: Arc::new(PollSet::new()),
+            poll_tx: Arc::new(PollSet::new()),
+            keep_alive: KeepAliveConfig::default(),
+            keep_alive_deadline_armed: AtomicBool::new(false),
+            is_abortive_close: AtomicBool::new(false),
         }
     }
 
@@ -77,9 +153,11 @@ impl TcpSocket {
         handle: SocketHandle,
         local_endpoint: IpEndpoint,
         remote_endpoint: IpEndpoint,
+        net_ns: Option<Arc<kns::NetNamespace>>,
     ) -> Self {
         let result = Self {
             state: StateLock::new(State::Connected),
+            net_ns,
             handle,
             bound_endpoint: Mutex::new(empty_endpoint()),
             accepted_remote_endpoint: Some(remote_endpoint),
@@ -88,12 +166,23 @@ impl TcpSocket {
             general: GeneralOptions::new(),
             rx_closed: AtomicBool::new(false),
             tx_closed: AtomicBool::new(false),
-            poll_rx_closed: Arc::new(PollSet::new()),
+            poll_rx: Arc::new(PollSet::new()),
+            poll_tx: Arc::new(PollSet::new()),
+            keep_alive: KeepAliveConfig::default(),
+            keep_alive_deadline_armed: AtomicBool::new(false),
+            is_abortive_close: AtomicBool::new(false),
         };
         let bound_endpoint = endpoint_from_ip_endpoint(local_endpoint);
         *result.bound_endpoint.lock() = bound_endpoint;
 
         result
+    }
+}
+
+impl TcpSocket {
+    /// Returns the network namespace recorded at creation.
+    pub fn net_ns(&self) -> Option<&Arc<kns::NetNamespace>> {
+        self.net_ns.as_ref()
     }
 }
 
@@ -114,8 +203,66 @@ impl TcpSocket {
         self.state() == State::Listening
     }
 
+    /// Applies `SO_KEEPALIVE` using the recorded `TCP_KEEPIDLE`.
+    ///
+    /// smoltcp uses one interval for both the initial idle delay and probe
+    /// spacing, and cannot recalculate a deadline that is already pending.
+    /// Enabling keep-alive on an established socket also arms smoltcp's first
+    /// probe at `Instant::ZERO`, so that probe may be sent on the next poll
+    /// instead of after `TCP_KEEPIDLE`; later probes use the recorded idle
+    /// interval. Live `TCP_KEEPIDLE` updates are therefore rejected by
+    /// [`Self::set_keep_idle_secs`] instead of accepting a value that would not
+    /// take effect.
+    fn apply_keep_alive(&self, enabled: bool) {
+        self.with_smol_socket(|socket| {
+            if enabled {
+                self.keep_alive_deadline_armed
+                    .store(true, Ordering::Relaxed);
+                let idle_secs = u64::from(self.keep_alive.idle_secs.load(Ordering::Relaxed));
+                socket.set_keep_alive(Some(Duration::from_secs(idle_secs)));
+            } else {
+                // smoltcp clears the option but leaves an already armed
+                // deadline in place, so one stale probe may still be sent.
+                // Re-enabling before that deadline fires reuses it instead of
+                // restarting the idle period.
+                socket.set_keep_alive(None);
+            }
+        });
+    }
+
+    /// Stores `TCP_KEEPIDLE` before keep-alive is first enabled.
+    ///
+    /// smoltcp only arms its keep-alive deadline when none is pending and
+    /// exposes no way to recalculate an existing one. Accepting a live update
+    /// would therefore silently keep the old interval. The rejection also
+    /// covers a later disable, because smoltcp can keep the old deadline armed
+    /// and a subsequent enable would otherwise reuse it. Keeping the recorded
+    /// value unchanged is intentional: `getsockopt` then still describes the
+    /// interval that the pending deadline was armed with, instead of reporting
+    /// a new value that will not take effect.
+    fn set_keep_idle_secs(&self, idle_secs: u32) -> KResult {
+        self.with_smol_socket(|socket| {
+            if self.keep_alive_deadline_armed.load(Ordering::Relaxed)
+                || socket.keep_alive().is_some()
+            {
+                return Err(KError::OperationNotSupported);
+            }
+            self.keep_alive
+                .idle_secs
+                .store(idle_secs, Ordering::Relaxed);
+            Ok(())
+        })
+    }
+
     fn with_smol_socket<R>(&self, f: impl FnOnce(&mut smol::Socket) -> R) -> R {
         SOCKET_SET.with_socket_mut::<smol::Socket, _, _>(self.handle, f)
+    }
+
+    fn with_smol_socket_error<R>(
+        &self,
+        f: impl FnOnce(&mut smol::Socket, &mut Option<KError>) -> R,
+    ) -> R {
+        SOCKET_SET.inner.lock().with_tcp_socket_mut(self.handle, f)
     }
 
     // File close must inspect the receive queue before any protocol packet is
@@ -128,7 +275,7 @@ impl TcpSocket {
     ) -> KResult {
         if how.has_read() {
             self.rx_closed.store(true, Ordering::Release);
-            self.poll_rx_closed.wake();
+            self.poll_rx.wake();
         }
 
         // stream
@@ -205,9 +352,9 @@ impl TcpSocket {
 
     /// Copies queued data from the socket into `dst`, or peeks it when `peek`.
     ///
-    /// Sets `should_poll_rx_window` when a dequeue reopens enough receive
-    /// window to be worth advertising. Returns `Ok(0)` at end of stream and
-    /// `WouldBlock` while no data is queued.
+    /// Sets `should_poll_rx_window` after consuming data so protocol processing
+    /// can decide whether to advertise the enlarged window. Returns `Ok(0)` at
+    /// end of stream and `WouldBlock` while no data is queued.
     fn recv_from_socket(
         socket: &mut smol::Socket<'_>,
         dst: &mut (impl Write + IoBufMut),
@@ -228,8 +375,6 @@ impl TcpSocket {
                     .map_err(|_| k_err_type!(NotConnected, "not connected?"))?,
             );
         }
-        let receive_capacity_bytes = socket.recv_capacity();
-        let available_before_bytes = receive_capacity_bytes.saturating_sub(socket.recv_queue());
         let result = socket
             .recv(|buf| {
                 let result = dst.write(buf);
@@ -238,11 +383,9 @@ impl TcpSocket {
             })
             .map_err(|_| k_err_type!(NotConnected, "not connected?"))?;
         if let Ok(received) = result {
-            *should_poll_rx_window = should_poll_receive_window(
-                receive_capacity_bytes,
-                available_before_bytes,
-                received,
-            );
+            // A positive advertised window can still be too small for the peer
+            // to send. Reevaluate it after every read that frees buffer space.
+            *should_poll_rx_window = received > 0;
         }
         result
     }
@@ -266,7 +409,8 @@ impl TcpSocket {
         let mut events = IoEvents::empty();
         let writable = self.with_smol_socket(|socket| match socket.state() {
             smol::State::SynSent => false, // wait for connection
-            smol::State::Established => {
+            // The peer may send FIN before connect observes the completed handshake.
+            smol::State::Established | smol::State::CloseWait => {
                 self.state.set(State::Connected); // connected
                 if let Some(remote) = socket.remote_endpoint() {
                     debug!("TCP socket {}: connected to {}", self.handle, remote);
@@ -284,7 +428,7 @@ impl TcpSocket {
 
     fn poll_stream(&self) -> IoEvents {
         let mut events = IoEvents::empty();
-        self.with_smol_socket(|socket| {
+        self.with_smol_socket_error(|socket, error| {
             events.set(
                 IoEvents::IN,
                 !self.rx_closed.load(Ordering::Acquire)
@@ -294,6 +438,22 @@ impl TcpSocket {
                 IoEvents::OUT,
                 !self.tx_closed.load(Ordering::Acquire)
                     && (!socket.may_send() || socket.can_send()),
+            );
+            events.set(IoEvents::ERR, error.is_some());
+            events.set(
+                IoEvents::HUP,
+                self.state() == State::Connected && socket.state() == smol::State::Closed,
+            );
+            events.set(
+                IoEvents::RDHUP,
+                matches!(
+                    socket.state(),
+                    smol::State::CloseWait
+                        | smol::State::LastAck
+                        | smol::State::Closing
+                        | smol::State::TimeWait
+                        | smol::State::Closed
+                ) && self.state() == State::Connected,
             );
         });
         events
@@ -318,16 +478,46 @@ impl Configurable for TcpSocket {
     fn get_option_inner(&self, option: &mut GetSocketOption) -> KResult<OptionHandled> {
         use GetSocketOption as O;
 
+        if let O::Error(error) = option {
+            **error = self.with_smol_socket_error(|_, pending| {
+                pending
+                    .take()
+                    .map_or(0, |error| kerrno::LinuxError::from(error).into_raw())
+            });
+            return Ok(OptionHandled::Yes);
+        }
+        if let O::AcceptConn(listening) = option {
+            **listening = self.is_listening();
+            return Ok(OptionHandled::Yes);
+        }
         if self.general.get_option_inner(option)?.is_yes() {
             return Ok(OptionHandled::Yes);
         }
 
         match option {
+            O::Linger(linger) => {
+                **linger = self
+                    .is_abortive_close
+                    .load(Ordering::Relaxed)
+                    .then_some(ktime_types::TimeSpan::ZERO);
+            }
+            O::Ttl(ttl) => {
+                **ttl = self.with_smol_socket(|socket| socket.hop_limit().unwrap_or(64));
+            }
             O::NoDelay(no_delay) => {
                 **no_delay = self.with_smol_socket(|socket| !socket.nagle_enabled());
             }
             O::KeepAlive(keep_alive) => {
                 **keep_alive = self.with_smol_socket(|socket| socket.keep_alive().is_some());
+            }
+            O::KeepIdle(secs) => {
+                **secs = self.keep_alive.idle_secs.load(Ordering::Relaxed);
+            }
+            O::KeepInterval(secs) => {
+                **secs = self.keep_alive.interval_secs.load(Ordering::Relaxed);
+            }
+            O::KeepCount(count) => {
+                **count = self.keep_alive.probe_count.load(Ordering::Relaxed);
             }
             O::MaxSegment(max_segment) => {
                 // TODO(mivik): get actual MSS
@@ -340,7 +530,9 @@ impl Configurable for TcpSocket {
                 **size = TCP_RX_BUF_LEN;
             }
             O::TcpInfo(_) => {
-                // TODO(mivik): implement TCP diagnostics
+                // No diagnostic snapshot is available. Success would leave
+                // callers interpreting their unchanged output as TCP metrics.
+                return Err(KError::OperationNotSupported);
             }
             _ => return Ok(OptionHandled::No),
         }
@@ -355,6 +547,20 @@ impl Configurable for TcpSocket {
         }
 
         match option {
+            O::Linger(linger) => {
+                if linger.is_some_and(|duration| !duration.is_zero()) {
+                    return Err(KError::OperationNotSupported);
+                }
+                // This independent close policy does not publish other state.
+                self.is_abortive_close
+                    .store(linger.is_some(), Ordering::Relaxed);
+            }
+            O::Ttl(ttl) => {
+                if *ttl == 0 {
+                    return Err(KError::InvalidInput);
+                }
+                self.with_smol_socket(|socket| socket.set_hop_limit(Some(*ttl)));
+            }
             O::NoDelay(no_delay) => {
                 self.with_smol_socket(|socket| {
                     socket.set_nagle_enabled(!no_delay);
@@ -362,10 +568,35 @@ impl Configurable for TcpSocket {
                 network_poller().notify(PollReason::Tx);
             }
             O::KeepAlive(keep_alive) => {
-                self.with_smol_socket(|socket| {
-                    socket.set_keep_alive(keep_alive.then(|| Duration::from_secs(75)));
-                });
+                // TCP_KEEPIDLE is applied to smoltcp's single keep-alive
+                // interval when keep-alive is enabled. TCP_KEEPINTVL and
+                // TCP_KEEPCNT are recorded for readback, but the transport has
+                // no per-phase timing or probe-count controls.
+                self.apply_keep_alive(*keep_alive);
                 network_poller().notify(PollReason::Timer);
+            }
+            O::KeepIdle(secs) => {
+                // Linux (net/ipv4/tcp.c) rejects TCP_KEEPIDLE outside
+                // 1..=TCP_KEEPIDLE_MAX_SECS with EINVAL.
+                validate_keepalive_range(*secs, TCP_KEEPIDLE_MAX_SECS)?;
+                self.set_keep_idle_secs(*secs)?;
+            }
+            O::KeepInterval(secs) => {
+                // Linux rejects TCP_KEEPINTVL outside
+                // 1..=TCP_KEEPINTVL_MAX_SECS with EINVAL. Recording without
+                // changing smoltcp timing is the accepted ABI divergence
+                // documented on KeepAliveConfig.
+                validate_keepalive_range(*secs, TCP_KEEPINTVL_MAX_SECS)?;
+                self.keep_alive
+                    .interval_secs
+                    .store(*secs, Ordering::Relaxed);
+            }
+            O::KeepCount(count) => {
+                // Linux rejects TCP_KEEPCNT outside 1..=TCP_KEEPCNT_MAX with
+                // EINVAL. Recording without changing smoltcp timing is the
+                // accepted ABI divergence documented on KeepAliveConfig.
+                validate_keepalive_range(*count, TCP_KEEPCNT_MAX)?;
+                self.keep_alive.probe_count.store(*count, Ordering::Relaxed);
             }
             _ => return Ok(OptionHandled::No),
         }
@@ -373,6 +604,51 @@ impl Configurable for TcpSocket {
     }
 }
 impl SocketOps for TcpSocket {
+    /// Returns the `SO_TYPE` reported for this socket.
+    fn socket_type(&self) -> i32 {
+        linux_raw_sys::net::SOCK_STREAM as i32
+    }
+
+    fn socket_family(&self) -> i32 {
+        linux_raw_sys::net::AF_INET as i32
+    }
+
+    fn socket_protocol(&self) -> i32 {
+        linux_raw_sys::net::IPPROTO_TCP as i32
+    }
+
+    fn is_listening(&self) -> bool {
+        TcpSocket::is_listening(self)
+    }
+
+    fn queue_lengths(&self) -> KResult<Option<QueueLengths>> {
+        // `tcp_ioctl(SIOCINQ)` reports `tcp_inq()` -- the bytes queued for
+        // reading -- and answers EINVAL to a listening socket, which holds no
+        // data of its own. `SIOCOUTQ` reports `tp->write_seq - tp->snd_una`,
+        // the bytes handed to the peer but not yet acknowledged; smoltcp's
+        // `send_queue()` is the unsent transmit buffer instead, so it is the
+        // closest quantity this stack exposes and is reported as such.
+        if self.is_listening() {
+            return Err(KError::InvalidInput);
+        }
+        // A closed or time-wait socket still answers: `tcp_inq` reports its
+        // (usually empty) receive queue rather than an error, and only the
+        // listening state is refused. `recv_queue()`/`send_queue()` remain
+        // readable in those states, so no state check beyond listening is
+        // needed here.
+        //
+        // An ioctl can arrive after the transport was torn down (the caller
+        // still holds the descriptor while the peer-close path removed the
+        // smoltcp socket), and smoltcp's accessors panic for a dead handle.
+        // A missing socket reports an idle connection instead.
+        let Some((received, queued)) = SOCKET_SET.try_with_socket_mut(self.handle, |socket| {
+            (socket.recv_queue(), socket.send_queue())
+        }) else {
+            return Ok(Some(QueueLengths::default()));
+        };
+        Ok(Some(QueueLengths::from_bytes(queued, received)))
+    }
+
     fn bind(&self, local_addr: SocketAddrEx) -> KResult {
         let mut local_addr = local_addr.into_ip()?;
         self.state
@@ -418,14 +694,15 @@ impl SocketOps for TcpSocket {
                 }
             })?
             .transit(State::Connecting, || {
-                // TODO: check remote addr unreachable
-                // let (bound_endpoint, remote_endpoint) = self.get_endpoint_pair(remote_addr)?;
-                let remote_endpoint = IpEndpoint::from(remote_addr);
+                let mut remote_endpoint = IpEndpoint::from(remote_addr);
                 let mut bound_endpoint = *self.bound_endpoint.lock();
-                if bound_endpoint.addr.is_none() {
-                    bound_endpoint.addr =
-                        Some(SERVICE.get_smoltcp_source_address(&remote_endpoint.addr)?);
-                }
+                let (source, destination) = SERVICE.resolve_ip_output(
+                    crate::ip::from_smoltcp_ip_address(remote_endpoint.addr),
+                    bound_endpoint.addr.map(crate::ip::from_smoltcp_ip_address),
+                    self.general.bound_dev_if(),
+                )?;
+                remote_endpoint.addr = crate::ip::to_smoltcp_ip_address(destination);
+                bound_endpoint.addr = Some(crate::ip::to_smoltcp_ip_address(source));
                 if bound_endpoint.port == 0 {
                     let local_addr = bound_endpoint
                         .addr
@@ -449,8 +726,7 @@ impl SocketOps for TcpSocket {
                             smol::ConnectError::Unaddressable => {
                                 k_err_type!(ConnectionRefused, "unaddressable")
                             }
-                        })?;
-                    Ok::<(), KError>(())
+                        })
                 };
                 if let Err(err) = result {
                     if should_register {
@@ -513,7 +789,7 @@ impl SocketOps for TcpSocket {
                 if should_register {
                     register_tcp_bound(bound_endpoint)?;
                 }
-                if let Err(err) = LISTEN_TABLE.listen(bound_endpoint, backlog) {
+                if let Err(err) = LISTEN_TABLE.listen(bound_endpoint, backlog, self.handle) {
                     if should_register {
                         unregister_tcp_bound(bound_endpoint);
                     }
@@ -526,6 +802,9 @@ impl SocketOps for TcpSocket {
 
                 Ok(())
             })?;
+            // Existing interests must switch from stream to accept sources.
+            self.poll_rx.wake();
+            self.poll_tx.wake();
         } else {
             // ignore simultaneous `listen`s.
         }
@@ -538,21 +817,28 @@ impl SocketOps for TcpSocket {
         }
 
         let bound_endpoint = self.bound_endpoint()?;
-        self.general
-            .recv_poller_with_nonblocking(self, options.nonblocking, || {
-                network_poller().assist_once();
-                let accepted = {
-                    let mut sockets = SOCKET_SET.inner.lock();
-                    LISTEN_TABLE.accept(bound_endpoint, &mut sockets)?
-                };
-                Ok({
-                    Socket::Tcp(Box::new(TcpSocket::new_connected(
-                        accepted.handle,
-                        accepted.local_endpoint,
-                        accepted.remote_endpoint,
-                    )))
-                })
-            })
+        let storage = KBox::<Self>::new_uninit()?;
+        let accepted =
+            self.general
+                .recv_poller_with_nonblocking(self, options.nonblocking, || {
+                    network_poller().assist_once();
+                    let accepted = {
+                        let mut sockets = SOCKET_SET.inner.lock();
+                        LISTEN_TABLE.accept(bound_endpoint, &mut sockets)?
+                    };
+                    Ok(accepted)
+                })?;
+        let connected = TcpSocket::new_connected(
+            accepted.handle,
+            accepted.local_endpoint,
+            accepted.remote_endpoint,
+            self.net_ns.clone(),
+        );
+        connected.is_abortive_close.store(
+            self.is_abortive_close.load(Ordering::Relaxed),
+            Ordering::Relaxed,
+        );
+        Ok(Socket::Tcp(KBox::write(storage, connected)))
     }
 
     fn send(&self, mut src: impl Read + IoBuf, options: SendOptions) -> KResult<usize> {
@@ -563,7 +849,12 @@ impl SocketOps for TcpSocket {
             let result = self
                 .general
                 .send_poller_with_nonblocking(self, nonblocking, || {
-                    self.with_smol_socket(|socket| self.send_to_socket(socket, &mut src))
+                    self.with_smol_socket_error(|socket, error| {
+                        if let Some(error) = error.take() {
+                            return Err(error);
+                        }
+                        self.send_to_socket(socket, &mut src)
+                    })
                 });
 
             match result {
@@ -589,7 +880,15 @@ impl SocketOps for TcpSocket {
             self.general
                 .recv_poller_with_nonblocking(self, options.flags.nonblocking(), || {
                     network_poller().assist_once();
-                    self.with_smol_socket(|socket| {
+                    self.with_smol_socket_error(|socket, error| {
+                        // Deliver queued bytes before the pending reset; a
+                        // read, write or SO_ERROR consumes that error once.
+                        if !socket.can_recv()
+                            && !matches!(socket.peek(0), Err(smol::RecvError::Finished))
+                            && let Some(error) = error.take()
+                        {
+                            return Err(error);
+                        }
                         Self::recv_from_socket(
                             socket,
                             &mut dst,
@@ -633,23 +932,6 @@ impl SocketOps for TcpSocket {
     }
 }
 
-fn should_poll_receive_window(
-    receive_capacity_bytes: usize,
-    available_before_bytes: usize,
-    received_bytes: usize,
-) -> bool {
-    // Keep this calculation aligned with smoltcp Socket::new so dependency
-    // upgrades cannot silently narrow the zero-window range covered here.
-    let capacity_bit_len = usize::BITS as usize - receive_capacity_bytes.leading_zeros() as usize;
-    let max_window_scale_shift = capacity_bit_len.saturating_sub(16);
-    let max_window_scale_quantum_bytes = 1usize << max_window_scale_shift;
-
-    // A peer without window scaling needs the first notification after a full
-    // buffer is consumed. A scaled peer can still see a zero window until one
-    // complete scale quantum is free, so each read in that range must poll.
-    received_bytes > 0 && available_before_bytes < max_window_scale_quantum_bytes
-}
-
 impl Pollable for TcpSocket {
     fn poll(&self) -> IoEvents {
         network_poller().assist_once();
@@ -659,7 +941,9 @@ impl Pollable for TcpSocket {
             State::Listening => self.poll_listener(),
             State::Busy => IoEvents::empty(),
         };
-        events.set(IoEvents::RDHUP, self.rx_closed.load(Ordering::Acquire));
+        if self.rx_closed.load(Ordering::Acquire) {
+            events.insert(IoEvents::RDHUP);
+        }
         events
     }
 
@@ -668,21 +952,30 @@ impl Pollable for TcpSocket {
         context: &mut PollContext<'_>,
         events: IoEvents,
     ) -> Result<(), PollRegisterError> {
+        let read_events = IoEvents::IN | IoEvents::RDHUP | IoEvents::ERR | IoEvents::HUP;
+        if events.intersects(read_events) {
+            context.register(&self.poll_rx)?;
+        }
         if events.contains(IoEvents::OUT) {
-            let source_waker = self.general.register_tx_waker(context)?;
-            self.with_smol_socket(|socket| socket.register_send_waker(&source_waker));
-        } else if events.intersects(IoEvents::IN | IoEvents::RDHUP) {
-            self.general.register_rx_waker(context)?;
+            context.register(&self.poll_tx)?;
         }
-        if self.is_listening()
-            && events.contains(IoEvents::IN)
-            && let Ok(endpoint) = self.bound_endpoint()
-        {
-            let sockets = SOCKET_SET.inner.lock();
-            LISTEN_TABLE.register_accept_waker(endpoint, &sockets, context)?;
-        }
-        if events.contains(IoEvents::RDHUP) {
-            context.register(&self.poll_rx_closed)?;
+        if self.is_listening() {
+            if events.contains(IoEvents::IN)
+                && let Ok(endpoint) = self.bound_endpoint()
+            {
+                LISTEN_TABLE.register_accept_waker(endpoint, context)?;
+            }
+        } else {
+            // smoltcp has one waker slot per direction. Aggregate all waiters
+            // for this socket without subscribing them to unrelated traffic.
+            self.with_smol_socket(|socket| {
+                if events.intersects(read_events) {
+                    socket.register_recv_waker(&Waker::from(self.poll_rx.clone()));
+                }
+                if events.contains(IoEvents::OUT) {
+                    socket.register_send_waker(&Waker::from(self.poll_tx.clone()));
+                }
+            });
         }
         Ok(())
     }
@@ -701,7 +994,7 @@ impl Drop for TcpSocket {
         let is_protocol_closed = {
             // Linux aborts a TCP close with unread receive data. Keep the
             // handle until smoltcp dispatches the resulting reset packet.
-            if has_unread_data {
+            if has_unread_data || self.is_abortive_close.load(Ordering::Relaxed) {
                 socket.abort();
             } else {
                 socket.close();
@@ -834,230 +1127,4 @@ fn get_ephemeral_port(local_addr: smoltcp::wire::IpAddress) -> KResult<u16> {
     k_bail!(AddrInUse, "no available ports");
 }
 
-#[unittest::mod_test]
-mod tests {
-    use alloc::vec;
-    use core::net::Ipv4Addr;
-
-    use smoltcp::{time::Instant, wire::Ipv4Address};
-    use unittest::def_test;
-
-    use super::*;
-
-    const PORT_START: u16 = 0xc000;
-    const PORT_END: u16 = 0xffff;
-
-    struct BoundRegistryReset;
-
-    impl BoundRegistryReset {
-        fn new() -> Self {
-            clear_bound_registry();
-            Self
-        }
-    }
-
-    impl Drop for BoundRegistryReset {
-        fn drop(&mut self) {
-            clear_bound_registry();
-        }
-    }
-
-    fn clear_bound_registry() {
-        TCP_BOUND_ENDPOINTS.lock().clear();
-    }
-
-    fn next_ephemeral_port(port: u16) -> u16 {
-        if port == PORT_END {
-            PORT_START
-        } else {
-            port + 1
-        }
-    }
-
-    fn listen_endpoint(addr: Option<Ipv4Addr>, port: u16) -> IpListenEndpoint {
-        IpListenEndpoint {
-            addr: addr.map(IpAddress::Ipv4),
-            port,
-        }
-    }
-
-    #[def_test]
-    fn recv_window_poll_requires_consumed_data() {
-        assert!(!should_poll_receive_window(64 * 1024, 0, 0));
-        assert!(!should_poll_receive_window(64 * 1024, 1, 0));
-    }
-
-    #[def_test]
-    fn recv_window_poll_covers_the_scaled_zero_window_range() {
-        assert!(should_poll_receive_window(64 * 1024, 0, 1));
-        assert!(should_poll_receive_window(64 * 1024, 1, 1));
-        assert!(should_poll_receive_window(64 * 1024, 1, 4096));
-    }
-
-    #[def_test]
-    fn recv_window_poll_stops_after_the_scale_quantum() {
-        assert!(!should_poll_receive_window(64 * 1024, 2, 4096));
-        assert!(!should_poll_receive_window(64 * 1024, 4096, 4096));
-    }
-
-    #[def_test]
-    fn recv_window_poll_covers_unscaled_receive_buffers() {
-        assert!(should_poll_receive_window(64 * 1024 - 1, 0, 1));
-        assert!(!should_poll_receive_window(64 * 1024 - 1, 1, 1));
-    }
-
-    #[def_test]
-    fn test_send_state_error_maps_connection_and_shutdown_states() {
-        assert_eq!(
-            TcpSocket::send_state_error(smol::State::Listen),
-            KError::NotConnected
-        );
-        assert_eq!(
-            TcpSocket::send_state_error(smol::State::SynSent),
-            KError::NotConnected
-        );
-        assert_eq!(
-            TcpSocket::send_state_error(smol::State::SynReceived),
-            KError::NotConnected
-        );
-
-        assert_eq!(
-            TcpSocket::send_state_error(smol::State::Closed),
-            KError::BrokenPipe
-        );
-        assert_eq!(
-            TcpSocket::send_state_error(smol::State::FinWait1),
-            KError::BrokenPipe
-        );
-        assert_eq!(
-            TcpSocket::send_state_error(smol::State::FinWait2),
-            KError::BrokenPipe
-        );
-        assert_eq!(
-            TcpSocket::send_state_error(smol::State::Closing),
-            KError::BrokenPipe
-        );
-        assert_eq!(
-            TcpSocket::send_state_error(smol::State::LastAck),
-            KError::BrokenPipe
-        );
-        assert_eq!(
-            TcpSocket::send_state_error(smol::State::TimeWait),
-            KError::BrokenPipe
-        );
-    }
-
-    #[def_test]
-    fn deferred_close_reaps_protocol_closed_socket() {
-        let current = Instant::from_millis(10);
-        let mut sockets = crate::socket_set::SocketSetState::new();
-        let handle = sockets.add(new_tcp_socket());
-        sockets.defer_tcp_close(handle);
-
-        let next_deadline = sockets.reap_deferred_tcp_closes(current);
-
-        assert_eq!(next_deadline, None);
-        assert_eq!(sockets.iter().count(), 0);
-    }
-
-    #[def_test]
-    fn deferred_close_does_not_impose_deadline_on_live_socket() {
-        let current = Instant::from_millis(10);
-        let mut socket = new_tcp_socket();
-        socket.listen(49152).unwrap();
-        let mut sockets = crate::socket_set::SocketSetState::new();
-        let handle = sockets.add(socket);
-        sockets.defer_tcp_close(handle);
-
-        assert_eq!(sockets.reap_deferred_tcp_closes(current), None);
-        assert_eq!(sockets.iter().count(), 1);
-    }
-
-    #[def_test]
-    fn test_listen_addrs_conflict_handles_wildcards_and_exact_matches() {
-        let addr_a = Some(IpAddress::Ipv4(Ipv4Address::new(192, 0, 2, 1)));
-        let addr_b = Some(IpAddress::Ipv4(Ipv4Address::new(192, 0, 2, 2)));
-
-        assert!(listen_addrs_conflict(None, addr_a));
-        assert!(listen_addrs_conflict(addr_a, None));
-        assert!(listen_addrs_conflict(addr_a, addr_a));
-        assert!(!listen_addrs_conflict(addr_a, addr_b));
-    }
-
-    #[def_test(serial)]
-    fn test_register_tcp_bound_rejects_conflicts_but_keeps_distinct_specific_addrs() {
-        let _reset = BoundRegistryReset::new();
-        let addr_a = listen_endpoint(Some(Ipv4Addr::new(192, 0, 2, 1)), 40000);
-        let addr_b = listen_endpoint(Some(Ipv4Addr::new(192, 0, 2, 2)), 40000);
-        let wildcard = listen_endpoint(None, 40000);
-
-        assert!(register_tcp_bound(addr_a).is_ok());
-        assert!(register_tcp_bound(addr_b).is_ok());
-        assert_eq!(register_tcp_bound(addr_a), Err(KError::AddrInUse));
-        assert_eq!(register_tcp_bound(wildcard), Err(KError::AddrInUse));
-
-        let bound_addrs = TCP_BOUND_ENDPOINTS.lock().get(&40000).cloned().unwrap();
-        assert_eq!(bound_addrs.len(), 2);
-        assert!(bound_addrs.contains(&addr_a.addr));
-        assert!(bound_addrs.contains(&addr_b.addr));
-    }
-
-    #[def_test(serial)]
-    fn test_unregister_tcp_bound_removes_only_matching_address_and_cleans_empty_port() {
-        let _reset = BoundRegistryReset::new();
-        let addr_a = listen_endpoint(Some(Ipv4Addr::new(192, 0, 2, 10)), 40001);
-        let addr_b = listen_endpoint(Some(Ipv4Addr::new(192, 0, 2, 11)), 40001);
-
-        register_tcp_bound(addr_a).unwrap();
-        register_tcp_bound(addr_b).unwrap();
-
-        unregister_tcp_bound(addr_a);
-        {
-            let bound_addrs = TCP_BOUND_ENDPOINTS.lock().get(&40001).cloned().unwrap();
-            assert_eq!(bound_addrs, vec![addr_b.addr]);
-        }
-
-        unregister_tcp_bound(addr_a);
-        {
-            let bound_addrs = TCP_BOUND_ENDPOINTS.lock().get(&40001).cloned().unwrap();
-            assert_eq!(bound_addrs, vec![addr_b.addr]);
-        }
-
-        unregister_tcp_bound(addr_b);
-        assert!(TCP_BOUND_ENDPOINTS.lock().get(&40001).is_none());
-    }
-
-    #[def_test(serial)]
-    fn test_tcp_port_available_respects_specific_and_wildcard_conflicts() {
-        let _reset = BoundRegistryReset::new();
-        let addr_a = listen_endpoint(Some(Ipv4Addr::new(198, 51, 100, 1)), 40002);
-        let addr_b = listen_endpoint(Some(Ipv4Addr::new(198, 51, 100, 2)), 40002);
-        let wildcard = listen_endpoint(None, 40002);
-
-        assert!(tcp_port_available(addr_a));
-
-        register_tcp_bound(addr_a).unwrap();
-        assert!(!tcp_port_available(addr_a));
-        assert!(tcp_port_available(addr_b));
-        assert!(!tcp_port_available(wildcard));
-    }
-
-    #[def_test(serial)]
-    fn test_get_ephemeral_port_skips_conflicting_candidate_and_stays_in_range() {
-        let _reset = BoundRegistryReset::new();
-        let local_addr = IpAddress::Ipv4(Ipv4Address::new(203, 0, 113, 10));
-
-        let first = get_ephemeral_port(local_addr).unwrap();
-        assert!((PORT_START..=PORT_END).contains(&first));
-
-        let blocked = listen_endpoint(
-            Some(Ipv4Addr::new(203, 0, 113, 10)),
-            next_ephemeral_port(first),
-        );
-        register_tcp_bound(blocked).unwrap();
-
-        let second = get_ephemeral_port(local_addr).unwrap();
-        assert!((PORT_START..=PORT_END).contains(&second));
-        assert_ne!(second, blocked.port);
-    }
-}
+unittest::path_mod_test!(tests, "../../ut-tests/transport/tcp/tests.rs");

@@ -11,10 +11,7 @@
 use alloc::vec::Vec;
 
 use driver_base::DriverResult;
-use kdevice::{
-    BusId, DeviceDesc, DeviceDescId, DeviceId, DeviceIdentity, DeviceLocation, DiscoveryOrigin,
-    ProbeOutcome, ResourceSet, TransportInfo,
-};
+use kdevice::{DeviceDesc, DeviceDescId, DeviceDescSpec, ProbeOutcome};
 
 /// Context used while bus backends enumerate device descriptors.
 ///
@@ -43,41 +40,13 @@ impl EnumerationContext {
         self.unclaimed.push(desc);
     }
 
-    /// Add a newly enumerated descriptor to the shared device core.
-    pub fn register_device(
-        &mut self,
-        bus_id: BusId,
-        location: DeviceLocation,
-        origin: DiscoveryOrigin,
-        identity: DeviceIdentity,
-        transport: Option<TransportInfo>,
-        resources: ResourceSet,
-    ) -> DriverResult<DeviceDescId> {
-        self.register_device_with_parent(
-            bus_id, None, location, origin, identity, transport, resources,
-        )
-    }
-
-    /// Same as [`register_device`], but records a parent device the resulting
-    /// runtime object will be attached under once it is published.
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "CG-024-lint-exceptions: clippy::too_many_arguments: Enumeration supplies the \
-                  complete device descriptor and parent relationship in one registration"
-    )]
-    pub fn register_device_with_parent(
-        &mut self,
-        bus_id: BusId,
-        parent: Option<DeviceId>,
-        location: DeviceLocation,
-        origin: DiscoveryOrigin,
-        identity: DeviceIdentity,
-        transport: Option<TransportInfo>,
-        resources: ResourceSet,
-    ) -> DriverResult<DeviceDescId> {
-        let desc = kdevice::device_desc_add_with_parent(
-            bus_id, parent, location, origin, identity, transport, resources,
-        )?;
+    /// Add one finalized discovery result to the shared device core.
+    ///
+    /// The specification is consumed as-is. Registration stores the descriptor
+    /// copy that later probe attempts rebuild from, so a retried probe keeps
+    /// the same firmware-node association.
+    pub fn register_device(&mut self, spec: DeviceDescSpec) -> DriverResult<DeviceDescId> {
+        let desc = kdevice::device_desc_add(spec)?;
         let id = desc.id();
         self.registered_count += 1;
         self.pending.push(desc);
@@ -92,8 +61,18 @@ impl EnumerationContext {
         for desc in pending {
             match kdevice::probe_device_desc(desc.id()) {
                 Ok(ProbeOutcome::Activated) => activated += 1,
-                Ok(ProbeOutcome::Skipped) => {}
-                Ok(ProbeOutcome::Requeue | ProbeOutcome::Unclaimed) => self.add_unclaimed(desc),
+                Ok(ProbeOutcome::Skipped | ProbeOutcome::Deferred) => {}
+                Ok(ProbeOutcome::Unmatched | ProbeOutcome::Unclaimed) => self.add_unclaimed(desc),
+                Ok(ProbeOutcome::Busy) => {
+                    // Same-context re-entry means a probe path tried to bind
+                    // the descriptor it is already handling. The descriptor
+                    // remains Pending and a later pass can retry it.
+                    log::warn!(
+                        "descriptor {:?} is already being bound on this task",
+                        desc.id()
+                    );
+                    self.add_unclaimed(desc);
+                }
                 Err(err) => {
                     log::warn!(
                         "failed to probe descriptor {:?} ({:?} at {:?}): {:?}",
@@ -132,71 +111,12 @@ impl Default for EnumerationContext {
     }
 }
 
-#[unittest::mod_test]
-mod tests {
-    use kdevice::PlatformIdentity;
-    use unittest::{assert_eq, def_test};
-
-    use super::*;
-
-    fn reset_model() -> alloc::sync::Arc<kdevice::BusInstance> {
-        let (_bus_type, bus) =
-            kdevice::reset_and_setup_platform_bus_for_tests("enumeration-test-bus");
-        bus
-    }
-
-    #[def_test(serial)]
-    fn test_register_device_creates_descriptor_without_runtime_record() {
-        let bus = reset_model();
-
-        let mut context = EnumerationContext::new();
-        let id = context
-            .register_device(
-                bus.id(),
-                DeviceLocation::PlatformStatic { id: 1 },
-                DiscoveryOrigin::PlatformStatic,
-                DeviceIdentity::Platform(PlatformIdentity {
-                    alias: Some("test-device"),
-                    firmware_id: None,
-                }),
-                None,
-                ResourceSet::new(),
-            )
-            .unwrap();
-
-        let desc = kdevice::find_device_desc(id).unwrap();
-        assert_eq!(desc.id(), id);
-        assert_eq!(context.registered_count(), 1);
-        assert_eq!(kdevice::device_records_snapshot().len(), 0);
-    }
-
-    #[def_test(serial)]
-    fn test_probe_pending_requeues_unmatched_descriptor() {
-        let bus = reset_model();
-
-        let mut context = EnumerationContext::new();
-        context
-            .register_device(
-                bus.id(),
-                DeviceLocation::PlatformStatic { id: 2 },
-                DiscoveryOrigin::PlatformStatic,
-                DeviceIdentity::Platform(PlatformIdentity {
-                    alias: Some("test-device"),
-                    firmware_id: None,
-                }),
-                None,
-                ResourceSet::new(),
-            )
-            .unwrap();
-
-        assert_eq!(context.probe_pending(), 0);
-        assert_eq!(context.unclaimed_count(), 1);
-        assert_eq!(
-            context.unclaimed()[0].identity(),
-            DeviceIdentity::Platform(PlatformIdentity {
-                alias: Some("test-device"),
-                firmware_id: None,
-            })
-        );
-    }
-}
+unittest::path_mod_test!(enumeration_unittest, "../ut-tests/enumeration_unittest.rs");
+// These regressions spawn real kernel tasks and use `ksync` semaphores, so they
+// need the task-layer feature rather than whichever driver feature happens to
+// pull it in.
+unittest::path_mod_test!(
+    #[cfg(feature = "unittest-threads")]
+    mod descriptor_binding_unittest,
+    "../ut-tests/descriptor_binding_unittest.rs"
+);

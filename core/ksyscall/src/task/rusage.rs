@@ -18,7 +18,10 @@ struct Rusage {
 
 impl Rusage {
     fn from_thread(thread: &Thread) -> Self {
-        let (utime, stime) = thread.sample_cpu_time();
+        // RUSAGE_THREAD is always the calling thread: refresh its committed
+        // scheduler runtime first, then scale the raw tick split against it.
+        let rtime_ns = ktask::refresh_current_execution_runtime_ns();
+        let (utime, stime) = thread.cpu_time_adjusted(rtime_ns);
         Self { utime, stime }
     }
 
@@ -54,6 +57,13 @@ impl From<Rusage> for rusage {
     }
 }
 
+/// Encodes CPU accounting using the same supported fields as `getrusage`.
+///
+/// Non-CPU resource counters are not tracked here and remain zero.
+pub(super) fn rusage_from_cpu_time(utime: TimeSpan, stime: TimeSpan) -> rusage {
+    Rusage { utime, stime }.into()
+}
+
 fn self_rusage() -> Rusage {
     let process = kprocess::current_user_process();
     let (utime, stime) = process.process_cpu_times();
@@ -86,57 +96,4 @@ pub(crate) fn sys_getrusage(who: i32, usage: UserPtr<rusage>) -> KResult<isize> 
     Ok(0)
 }
 
-#[unittest::mod_test]
-mod tests {
-    use ktime_types::TimeSpan;
-    use unittest::def_test;
-
-    use super::Rusage;
-
-    #[def_test]
-    fn rusage_collate_adds_user_and_system_time() {
-        let a = Rusage {
-            utime: TimeSpan::new(1, 500_000_000),
-            stime: TimeSpan::new(2, 0),
-        };
-        let b = Rusage {
-            utime: TimeSpan::new(0, 500_000_000),
-            stime: TimeSpan::new(3, 0),
-        };
-
-        let c = a.collate(b);
-
-        assert_eq!(c.utime, TimeSpan::new(2, 0));
-        assert_eq!(c.stime, TimeSpan::new(5, 0));
-    }
-
-    #[def_test]
-    fn rusage_collate_default_is_identity() {
-        let a = Rusage {
-            utime: TimeSpan::new(7, 0),
-            stime: TimeSpan::new(8, 0),
-        };
-
-        let c = a.collate(Rusage::default());
-
-        assert_eq!(c.utime, TimeSpan::new(7, 0));
-        assert_eq!(c.stime, TimeSpan::new(8, 0));
-    }
-
-    #[def_test]
-    fn rusage_collate_normalizes_nanoseconds_into_seconds() {
-        let a = Rusage {
-            utime: TimeSpan::new(0, 600_000_000),
-            stime: TimeSpan::new(0, 0),
-        };
-        let b = Rusage {
-            utime: TimeSpan::new(0, 600_000_000),
-            stime: TimeSpan::new(0, 0),
-        };
-
-        let c = a.collate(b);
-
-        assert_eq!(c.utime, TimeSpan::new(1, 200_000_000));
-        assert_eq!(c.stime, TimeSpan::new(0, 0));
-    }
-}
+unittest::path_mod_test!(tests, "../../ut-tests/task/rusage/tests.rs");

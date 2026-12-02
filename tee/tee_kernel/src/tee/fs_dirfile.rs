@@ -2,9 +2,10 @@
 // Copyright 2025 KylinSoft Co., Ltd. <https://www.kylinos.cn/>
 // See LICENSES for license details.
 
-use alloc::{boxed::Box, format, string::ToString, vec::Vec};
+use alloc::{format, string::ToString, vec::Vec};
 
 use bytemuck::{Pod, Zeroable, bytes_of, bytes_of_mut};
+use kalloc_types::KBox;
 use tee_raw_sys::{
     TEE_ERROR_BAD_PARAMETERS, TEE_ERROR_ITEM_NOT_FOUND, TEE_ERROR_SHORT_BUFFER,
     TEE_OBJECT_ID_MAX_LEN, TEE_UUID,
@@ -15,7 +16,7 @@ use super::{
     bitstring::{BitStr, bit_clear, bit_ffc, bit_nclear, bit_set, bit_test, bitstr_size},
     fs_htree::TEE_FS_HTREE_HASH_SIZE,
     tee_fs::TeeFileHandle,
-    tee_ree_fs::{ReeDirfOps, TeeFsDirfileOperations},
+    tee_ree_fs::{ReeDirfOps, TeeFsDirfileOperations, new_fs_owner},
 };
 /// file handle for dirfile tee_fs_dirfile_fileh
 ///
@@ -23,7 +24,7 @@ use super::{
 /// - `file_number`: file number
 /// - `hash`: hash of the file, used to pass to `tee_fs_htree_open()`
 /// - `idx`: index of the file handle in dirfile
-#[derive(Debug, Copy, Clone, Default)]
+#[derive(Clone, Copy, Debug, Default)]
 pub(super) struct TeeFsDirfileFileh {
     pub file_number: u32,
     /// hash of the file, used to pass to `tee_fs_htree_open()`
@@ -228,66 +229,71 @@ pub(super) fn tee_fs_dirfile_open(
     create: bool,
     hash: Option<&mut [u8; TEE_FS_HTREE_HASH_SIZE]>,
     fops: &ReeDirfOps,
-) -> TeeResult<Box<TeeFsDirfileDirh>> {
-    let mut dirh = Box::new(TeeFsDirfileDirh::default());
-    dirh.fops = *fops;
+) -> TeeResult<KBox<TeeFsDirfileDirh>> {
+    new_fs_owner(|| {
+        let fd = fops.open(create, hash, None, None)?;
+        let mut dirh = TeeFsDirfileDirh {
+            fops: *fops,
+            fh: KBox::into_inner(fd),
+            nbits: 0,
+            files: Vec::new(),
+            ndents: 0,
+        };
 
-    let fd = fops.open(create, hash, None, None)?;
-    dirh.fh = *fd;
+        tee_debug!("tee_fs_dirfile_open: dirh.fh: {:?}", dirh.fh);
 
-    tee_debug!("tee_fs_dirfile_open: dirh.fh: {:?}", dirh.fh);
+        let mut n: usize = 0;
 
-    let mut n: usize = 0;
+        let res: TeeResult<()> = loop {
+            let mut dent = DirFileEntry::default();
 
-    let res: TeeResult<()> = loop {
-        let mut dent = DirFileEntry::default();
-
-        match read_dent(&mut dirh, n, &mut dent) {
-            Err(TEE_ERROR_ITEM_NOT_FOUND) => {
-                tee_debug!("read_dent: TEE_ERROR_ITEM_NOT_FOUND at idx {}", n);
-                break Ok(());
+            match read_dent(&mut dirh, n, &mut dent) {
+                Err(TEE_ERROR_ITEM_NOT_FOUND) => {
+                    tee_debug!("read_dent: TEE_ERROR_ITEM_NOT_FOUND at idx {}", n);
+                    break Ok(());
+                }
+                Err(e) => break Err(e),
+                Ok(()) => {}
             }
-            Err(e) => break Err(e),
-            Ok(()) => {}
-        }
 
-        // if (is_free(&dent))
-        if is_free(&dent) {
-            n += 1;
-            continue;
-        }
+            // if (is_free(&dent))
+            if is_free(&dent) {
+                n += 1;
+                continue;
+            }
 
-        // if (test_file(dirh, dent.file_number))
-        if test_file(&mut dirh, dent.file_number as usize) {
-            tee_debug!("clearing duplicate file number {}", dent.file_number);
-            let zero_dent = DirFileEntry::default();
-            if let Err(e) = write_dent(&mut dirh, n, &zero_dent) {
+            // if (test_file(dirh, dent.file_number))
+            if test_file(&mut dirh, dent.file_number as usize) {
+                tee_debug!("clearing duplicate file number {}", dent.file_number);
+                let zero_dent = DirFileEntry::default();
+                if let Err(e) = write_dent(&mut dirh, n, &zero_dent) {
+                    break Err(e);
+                }
+                n += 1;
+                continue;
+            }
+
+            // res = set_file(dirh, dent.file_number);
+            if let Err(e) = set_file(&mut dirh, dent.file_number as usize) {
                 break Err(e);
             }
+
             n += 1;
-            continue;
-        }
+        };
 
-        // res = set_file(dirh, dent.file_number);
-        if let Err(e) = set_file(&mut dirh, dent.file_number as usize) {
-            break Err(e);
+        match res {
+            Ok(()) => {
+                dirh.ndents = n;
+                tee_debug!("tee_fs_dirfile_open: dirh.ndents: {}", dirh.ndents);
+                Ok(dirh)
+            }
+            Err(e) => {
+                // cleanup path: best-effort close after open failure
+                let _ = tee_fs_dirfile_close(&mut dirh);
+                Err(e)
+            }
         }
-
-        n += 1;
-    };
-
-    match res {
-        Ok(()) => {
-            dirh.ndents = n;
-            tee_debug!("tee_fs_dirfile_open: dirh.ndents: {}", dirh.ndents);
-            Ok(dirh)
-        }
-        Err(e) => {
-            // cleanup path: best-effort close after open failure
-            let _ = tee_fs_dirfile_close(&mut dirh);
-            Err(e)
-        }
-    }
+    })
 }
 
 pub(super) fn tee_fs_dirfile_find(
@@ -377,8 +383,8 @@ pub(super) fn tee_fs_dirfile_remove(
     dent = DirFileEntry::default();
     write_dent(dirh, dfh.idx as usize, &dent)?;
     tee_debug!(
-        "tee_fs_dirfile_remove: after write_dent, dirh.fh.ht.data.dirty: {}, dfh.idx: {}",
-        dirh.fh.ht.data.dirty,
+        "tee_fs_dirfile_remove: after write_dent, dirh.fh.ht.data.dirty: {:?}, dfh.idx: {}",
+        dirh.fh.ht.as_ref().map(|tree| tree.data.dirty),
         dfh.idx
     );
     clear_file(dirh, file_number as usize);
@@ -419,9 +425,9 @@ pub(super) fn tee_fs_dirfile_commit_writes(
     hash: Option<&mut [u8; TEE_FS_HTREE_HASH_SIZE]>,
 ) -> TeeResult {
     tee_debug!(
-        "tee_fs_dirfile_commit_writes: dirh.fh.fd: {:?}, dirh.fh.ht.data.head.counter: {}",
+        "tee_fs_dirfile_commit_writes: dirh.fh.fd: {:?}, dirh.fh.ht.data.head.counter: {:?}",
         dirh.fh.fd,
-        dirh.fh.ht.data.head.counter
+        dirh.fh.ht.as_ref().map(|tree| tree.data.head.counter)
     );
     dirh.fops.commit_writes(&mut dirh.fh, hash)
 }
@@ -481,132 +487,4 @@ pub(super) fn tee_fs_dirfile_get_next(
     Ok(len)
 }
 
-#[unittest::mod_test]
-pub(super) mod tests_tee_fs_dirfile {
-    use unittest::{assert, assert_eq};
-
-    use super::*;
-
-    #[unittest::def_test]
-    fn test_fileh_some_zero_filenumber() {
-        let dfh = TeeFsDirfileFileh {
-            file_number: 0,
-            hash: [0; TEE_FS_HTREE_HASH_SIZE],
-            idx: 0,
-        };
-        let mut buffer = [0u8; 2];
-        let result = tee_fs_dirfile_fileh_to_fname(Some(&dfh), &mut buffer);
-
-        assert!(result.is_ok());
-        let written_len = result.unwrap();
-        assert_eq!(written_len, 1);
-        assert_eq!(str::from_utf8(&buffer[..1]).unwrap(), "0");
-    }
-
-    #[unittest::def_test]
-    fn test_fileh_some_small_filenumber() {
-        let dfh = TeeFsDirfileFileh {
-            file_number: 0xABCD,
-            hash: [0; TEE_FS_HTREE_HASH_SIZE],
-            idx: 0,
-        };
-        let mut buffer = [0u8; 4];
-        let result = tee_fs_dirfile_fileh_to_fname(Some(&dfh), &mut buffer);
-
-        assert!(result.is_ok());
-        let written_len = result.unwrap();
-        assert_eq!(written_len, 4);
-        assert_eq!(str::from_utf8(&buffer[..4]).unwrap(), "abcd");
-    }
-
-    #[unittest::def_test]
-    fn test_fileh_some_large_filenumber() {
-        let dfh = TeeFsDirfileFileh {
-            file_number: 0xFFFFFFFF,
-            hash: [0; TEE_FS_HTREE_HASH_SIZE],
-            idx: 0,
-        };
-        let mut buffer = [0u8; 8];
-        let result = tee_fs_dirfile_fileh_to_fname(Some(&dfh), &mut buffer);
-
-        assert!(result.is_ok());
-        let written_len = result.unwrap();
-        assert_eq!(written_len, 8);
-        assert_eq!(str::from_utf8(&buffer[..8]).unwrap(), "ffffffff");
-    }
-
-    #[unittest::def_test]
-    fn test_fileh_none_case() {
-        let mut buffer = [0u8; 7];
-        let result = tee_fs_dirfile_fileh_to_fname(None, &mut buffer);
-
-        assert!(result.is_ok());
-        let written_len = result.unwrap();
-        assert_eq!(written_len, 7);
-        assert_eq!(str::from_utf8(&buffer[..7]).unwrap(), "dirf.db");
-    }
-
-    #[unittest::def_test]
-    fn test_fileh_short_buffer_file_number() {
-        let dfh = TeeFsDirfileFileh {
-            file_number: 0x1234,
-            hash: [0; TEE_FS_HTREE_HASH_SIZE],
-            idx: 0,
-        };
-        let mut buffer = [0u8; 3];
-        let result = tee_fs_dirfile_fileh_to_fname(Some(&dfh), &mut buffer);
-
-        assert!(result.is_err());
-        assert_eq!(result.unwrap_err(), TEE_ERROR_SHORT_BUFFER);
-    }
-
-    #[unittest::def_test]
-    fn test_fileh_short_buffer_dirf_db() {
-        let mut buffer = [0u8; 6];
-        let result = tee_fs_dirfile_fileh_to_fname(None, &mut buffer);
-
-        assert!(result.is_err());
-        assert_eq!(result.unwrap_err(), TEE_ERROR_SHORT_BUFFER);
-    }
-
-    #[unittest::def_test]
-    fn test_fileh_empty_buffer() {
-        let dfh = TeeFsDirfileFileh {
-            file_number: 0x1234,
-            hash: [0; TEE_FS_HTREE_HASH_SIZE],
-            idx: 0,
-        };
-        let mut buffer = [0u8; 0];
-        let result = tee_fs_dirfile_fileh_to_fname(Some(&dfh), &mut buffer);
-
-        assert!(result.is_err());
-        assert_eq!(result.unwrap_err(), TEE_ERROR_SHORT_BUFFER);
-    }
-
-    #[unittest::def_test]
-    fn test_fileh_exact_buffer_file_number() {
-        let dfh = TeeFsDirfileFileh {
-            file_number: 0xABCDEF,
-            hash: [0; TEE_FS_HTREE_HASH_SIZE],
-            idx: 0,
-        };
-        let mut buffer = [0u8; 7];
-        let result = tee_fs_dirfile_fileh_to_fname(Some(&dfh), &mut buffer);
-
-        assert!(result.is_ok());
-        let written_len = result.unwrap();
-        assert_eq!(written_len, 6);
-        assert_eq!(str::from_utf8(&buffer[..6]).unwrap(), "abcdef");
-    }
-
-    #[unittest::def_test]
-    fn test_fileh_exact_buffer_dirf_db() {
-        let mut buffer = [0u8; 7];
-        let result = tee_fs_dirfile_fileh_to_fname(None, &mut buffer);
-
-        assert!(result.is_ok());
-        let written_len = result.unwrap();
-        assert_eq!(written_len, 7);
-        assert_eq!(str::from_utf8(&buffer[..7]).unwrap(), "dirf.db");
-    }
-}
+unittest::path_mod_test!(pub(super) mod tests_tee_fs_dirfile, "../../ut-tests/tee/fs_dirfile/tests_tee_fs_dirfile.rs");

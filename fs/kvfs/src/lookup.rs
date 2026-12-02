@@ -47,6 +47,19 @@ bitflags::bitflags! {
         const NO_XDEV = 1 << 3;
         /// Require the final path component to be a directory.
         const DIRECTORY = 1 << 4;
+        /// Reject any symlink during the walk (`openat2` `RESOLVE_NO_SYMLINKS`).
+        const NO_SYMLINKS = 1 << 5;
+        /// Reject an absolute pathname and keep the walk in the caller's
+        /// subtree (`openat2` `RESOLVE_BENEATH`). A ".." that would leave the
+        /// anchor is `EXDEV`, as is a link that resolves outside it.
+        const BENEATH = 1 << 6;
+        /// Treat the lookup base as a rooted subtree (`openat2`
+        /// `RESOLVE_IN_ROOT`): absolute pathnames are rebased there and ".."
+        /// is clamped instead of escaping.
+        const IN_ROOT = 1 << 7;
+        /// Only cached lookups are allowed (`openat2` `RESOLVE_CACHED`). A
+        /// lookup that would need the slow filesystem path returns `EAGAIN`.
+        const CACHED = 1 << 8;
     }
 }
 
@@ -69,6 +82,17 @@ impl LookupFlags {
     /// Returns whether magic-link following is forbidden.
     pub const fn rejects_magic_links(self) -> bool {
         self.contains(Self::NO_MAGIC_LINKS)
+    }
+
+    /// Returns whether the walk is anchored to a subtree (`BENEATH` or
+    /// `IN_ROOT`), so every resolved location must remain below the root.
+    pub fn is_anchored(self) -> bool {
+        self.intersects(Self::BENEATH | Self::IN_ROOT)
+    }
+
+    /// Returns whether only cached lookups are permitted.
+    pub const fn is_cached_only(self) -> bool {
+        self.contains(Self::CACHED)
     }
 }
 
@@ -127,22 +151,4 @@ pub trait MagicLinkOps: Send + Sync + 'static {
     fn follow(&self, intent: LookupIntent, flags: LookupFlags) -> VfsResult<ResolvedObject>;
 }
 
-#[unittest::mod_test]
-mod tests {
-    use unittest::def_test;
-
-    use super::LookupFlags;
-
-    #[def_test]
-    fn lookup_flags_encode_follow_policy() {
-        assert!(LookupFlags::follow().follows_final());
-        assert!(!LookupFlags::no_follow().follows_final());
-    }
-
-    #[def_test]
-    fn lookup_flags_encode_magic_link_rejection() {
-        let flags = LookupFlags::follow() | LookupFlags::NO_MAGIC_LINKS;
-        assert!(flags.follows_final());
-        assert!(flags.rejects_magic_links());
-    }
-}
+unittest::path_mod_test!(tests, "../ut-tests/lookup.rs");

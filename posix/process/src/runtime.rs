@@ -4,96 +4,137 @@
 
 //! User-thread runtime helpers used by process-related syscalls.
 
-use alloc::{boxed::Box, sync::Arc};
+use alloc::{sync::Arc, vec::Vec};
 use core::ffi::c_long;
 
 use bytemuck::AnyBitPattern;
+use kalloc_types::KBox;
 use kerrno::{KError, KResult, LinuxError};
 use khal::uspace::{ExceptionKind, ReturnReason, UserContext};
 use kidentity::PidHandle;
 use kprocess::{
-    AsThread, CpuTimeState, Pid, Thread, Tid, UserThreadRuntimeAction, current_user_process,
-    current_user_process_address_space, current_user_thread, poll_cpu_timers, process_exit,
-    process_signals,
+    AsThread, Pid, Thread, Tid, UserThreadRuntimeAction, current_user_process_address_space,
+    current_user_thread, poll_cpu_timers_for, process_exit, process_signals, scheduler,
 };
 use ksignal::{SignalInfo, SignalOsAction, SignalSet, Signo};
-use ktask::{TaskInner, current};
+use ktask::{PreparedTaskEntry, TaskInner, current};
 use kuaccess::{atomic_cmpxchg_u32, atomic_load_u32};
-use linux_raw_sys::general::{FUTEX_OWNER_DIED, FUTEX_TID_MASK, FUTEX_WAITERS, ROBUST_LIST_LIMIT};
+use linux_raw_sys::general::{
+    BUS_ADRERR, FUTEX_OWNER_DIED, FUTEX_TID_MASK, FUTEX_WAITERS, ROBUST_LIST_LIMIT, SEGV_ACCERR,
+    SEGV_MAPERR,
+};
 use linux_sysno::Sysno;
 use memspace::PageFaultOutcome;
-use osvm::{VirtMutPtr, VirtPtr};
+use osvm::VirtPtr;
 use posix_ipc::SHM_MANAGER;
 
-/// Constructs an unpublished user task whose entry loop dispatches traps.
+/// Prepares a consuming user entry before process/thread creation starts.
 ///
-/// `task_number` must identify the supplied `thread`; `uctx` must describe its
-/// prepared image. `set_child_tid`, when nonzero, is a userspace TID writeback
-/// address consumed on first execution. Publish and activate the returned task
+/// Requires sleepable task context without locks needed by reclaim, I/O or
+/// filesystem callbacks. KERNEL callback allocation may return NoMemory; no
+/// child identity, parent link or thread slot has to be published by this API.
+/// Captures are dropped on error without running the user loop.
+pub fn prepare_user_entry(
+    uctx: UserContext,
+    set_child_tid: usize,
+    dispatch_syscall: impl FnMut(&mut UserContext, &kprocess::Thread) -> UserThreadRuntimeAction
+    + Send
+    + 'static,
+) -> KResult<PreparedTaskEntry> {
+    #[cfg(target_arch = "x86_64")]
+    let inherited = uctx.save_user_restorable();
+    PreparedTaskEntry::new(move || {
+        #[cfg(target_arch = "x86_64")]
+        let uctx = {
+            let mut uctx = uctx;
+            uctx.restore_user_restorable(inherited);
+            uctx
+        };
+        run_user_thread_loop(uctx, set_child_tid, dispatch_syscall);
+    })
+}
+
+/// Constructs an unpublished user task with an already prepared entry.
+///
+/// `task_number` must identify the supplied `thread`; `entry` must describe its
+/// prepared image. A nonzero child-TID writeback address stored in the entry
+/// is consumed on first execution. Publish and activate the returned task
 /// through `kprocess::publish_user_task` after completing parent-side setup.
-/// `dispatch_syscall` runs in the task's process context after each syscall trap.
+/// The entry's syscall dispatcher runs in the task's process context.
+/// Both the prepared entry and thread owner pass to the task without reallocation.
+/// Requires task context; runtime destruction must be valid on cancellation.
+/// Other task-construction allocations retain their existing infallible behavior.
 ///
 /// See the complete identity, runtime and publication sequence in
 /// [`spawn_init_process`](crate::spawn_init_process).
 pub fn new_user_task(
     name: &str,
-    uctx: UserContext,
-    set_child_tid: usize,
+    entry: PreparedTaskEntry,
     task_number: Arc<PidHandle>,
-    thread: Box<Thread>,
-    dispatch_syscall: impl FnMut(&mut UserContext) -> UserThreadRuntimeAction + Send + 'static,
+    thread: KBox<Thread>,
 ) -> TaskInner {
-    TaskInner::new_user(
-        move || {
-            run_user_thread_loop(uctx, set_child_tid, dispatch_syscall);
-        },
-        name.into(),
-        task_number,
-        thread,
-    )
+    TaskInner::new_user(entry, name.into(), task_number, thread)
 }
 
 /// Runs the current task as a user thread until the process exits.
 pub(crate) fn run_user_thread_loop(
     mut uctx: UserContext,
     set_child_tid: usize,
-    mut dispatch_syscall: impl FnMut(&mut UserContext) -> UserThreadRuntimeAction,
+    mut dispatch_syscall: impl FnMut(&mut UserContext, &kprocess::Thread) -> UserThreadRuntimeAction,
 ) {
     let curr = current();
     let thr = current_user_thread();
 
     if let Some(tid) = (set_child_tid as *mut Pid).check_non_null() {
         // The child is already published; a failed TID writeback must not prevent it running.
-        let _ = tid.write_vm(thr.tid());
+        let _ = posix_types::UserPtr::from(tid).write_vm(thr.tid());
     }
 
     info!("Enter user space: ip={:#x}, sp={:#x}", uctx.ip(), uctx.sp());
 
     while !thr.is_exiting() {
+        // Syscall and signal handling have released their scoped kernel guards.
+        // Never block inside the IRQ-off architecture transfer callbacks.
+        let _ = ktask::freezer::checkpoint();
         let reason = uctx.run(
-            || thr.set_cpu_state(CpuTimeState::User),
-            || thr.set_cpu_state(CpuTimeState::Kernel),
+            || {
+                // SAFETY: UserContext masks IRQs and performs only audited
+                // RCU-free architecture transfer after this callback. The loop
+                // holds no RCU scope; task/thread references have independent ownership.
+                unsafe { krcu::enter_user_quiescent() };
+            },
+            || {
+                // SAFETY: UserContext restores kernel context on the same CPU
+                // with IRQs masked, before dispatching any returned trap. Restore
+                // watching before dispatching the trap.
+                unsafe { krcu::exit_user_quiescent() };
+            },
         );
         let mut runtime_action = UserThreadRuntimeAction::Continue;
 
         match reason {
             ReturnReason::Syscall => {
                 uctx.save_syscall_args();
-                runtime_action = dispatch_syscall(&mut uctx);
+                runtime_action = dispatch_syscall(&mut uctx, &thr);
             }
             ReturnReason::PageFault(addr, flags) => {
                 let address_space = thr
                     .process()
                     .address_space()
                     .expect("current user thread must still expose process address space");
-                let outcome = address_space.lock().handle_page_fault(addr, flags);
+                let outcome = address_space.resolve_page_fault(addr, flags);
                 if outcome.is_retryable() {
                     ktask::check_preempt_pending();
                     continue;
+                } else if outcome == PageFaultOutcome::OutOfMemory {
+                    kill_current_process_for_oom(addr.as_usize());
                 } else if !outcome.is_resolved() {
-                    let signo = match outcome {
-                        PageFaultOutcome::BusError => Signo::SIGBUS,
-                        _ => Signo::SIGSEGV,
+                    // Linux distinguishes backing-store rejection from a
+                    // protection or unmapped-address fault through si_code.
+                    let (signo, code) = match outcome {
+                        PageFaultOutcome::BusError => (Signo::SIGBUS, BUS_ADRERR as i32),
+                        PageFaultOutcome::AccessDenied => (Signo::SIGSEGV, SEGV_ACCERR as i32),
+                        _ => (Signo::SIGSEGV, SEGV_MAPERR as i32),
                     };
                     let exe_path = thr.process().exe_path().unwrap_or_default();
                     warn!(
@@ -106,7 +147,7 @@ pub(crate) fn run_user_thread_loop(
                         outcome,
                         flags,
                     );
-                    raise_signal_fatal(SignalInfo::new_kernel(signo))
+                    raise_signal_fatal(SignalInfo::new_fault(signo, code, addr.as_usize()))
                         .expect("Failed to send fatal fault signal");
                 }
             }
@@ -155,6 +196,14 @@ pub(crate) fn run_user_thread_loop(
         // following futex wait would not observe it.
         curr.clear_interrupt();
 
+        // One probe decides whether the return tail has any work at all. When
+        // it is clear, the loop goes straight back through `uctx.run`, whose
+        // `enter_user_quiescent` already finishes deferred RCU reader cleanup
+        // before the eret. This is the common syscall-return path.
+        if !syscall_return_has_work(&thr, &uctx, runtime_action) {
+            continue;
+        }
+
         // The handler path dequeues a signal before entering userspace, so this
         // check cannot see that same instance again. A signal queued while the
         // handler blocked it becomes deliverable once `rt_sigreturn` restores
@@ -168,22 +217,43 @@ pub(crate) fn run_user_thread_loop(
         // shot: a sender that keeps posting signals must not pin this thread in
         // the kernel before the handler runs.
         apply_syscall_restart(&thr, &mut uctx, runtime_action, || {
-            poll_cpu_timers();
+            poll_cpu_timers_for(&thr);
             ktask::check_preempt_pending();
         });
     }
 }
 
+/// Returns whether the user-return tail has work beyond a plain re-entry.
+///
+/// Packs the independent lock-free projections into one probe: a deliverable
+/// signal, an interrupted task, pending CPU-timer work, a pending reschedule, a
+/// signal-return restart decision, and a syscall restart errno. A `false`
+/// result lets the loop skip signal scanning, timer polling, the scheduling
+/// checkpoint and restart handling. Deferred RCU cleanup is not skipped: the
+/// next `enter_user_quiescent` runs it before returning to userspace.
+fn syscall_return_has_work(
+    thr: &Thread,
+    uctx: &UserContext,
+    runtime_action: UserThreadRuntimeAction,
+) -> bool {
+    runtime_action != UserThreadRuntimeAction::Continue
+        || thr.signal_manager().may_have_signal()
+        || current().is_interrupted()
+        || thr.has_pending_cpu_timer_work()
+        || ktask::needs_resched()
+        || uctx.syscall_restart_error().is_some()
+}
+
 /// Robust futex list node for robust mutexes.
 #[repr(C)]
-#[derive(Debug, Copy, Clone, AnyBitPattern)]
+#[derive(Debug, Copy, Clone, AnyBitPattern, posix_types::UserRead)]
 struct RobustList {
     next: *mut RobustList,
 }
 
 /// Head of a robust futex list with pending operation state.
 #[repr(C)]
-#[derive(Debug, Copy, Clone, AnyBitPattern)]
+#[derive(Debug, Copy, Clone, AnyBitPattern, posix_types::UserRead)]
 struct RobustListHead {
     list: RobustList,
     futex_offset: c_long,
@@ -204,8 +274,8 @@ fn decode_robust_pointer(pointer: *mut RobustList) -> (*mut RobustList, bool) {
 ///
 /// Layout matches the Linux robust-futex ABI: TID in the low bits, plus
 /// `FUTEX_OWNER_DIED` / `FUTEX_WAITERS` in the high bits.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
 #[repr(transparent)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
 struct RobustFutexWord(u32);
 
 impl RobustFutexWord {
@@ -250,6 +320,7 @@ fn handle_futex_death(
     offset: i64,
     tid: Tid,
     is_pending: bool,
+    is_pi: bool,
 ) -> KResult<()> {
     let address = (entry as u64)
         .checked_add_signed(offset)
@@ -258,7 +329,7 @@ fn handle_futex_death(
     let Some(has_waiters) = mark_futex_owner_died(address, tid, is_pending)? else {
         return Ok(());
     };
-    if !has_waiters {
+    if is_pi || !has_waiters {
         return Ok(());
     }
 
@@ -275,7 +346,7 @@ fn exit_robust_list(head: *const RobustListHead, tid: Tid) {
     // SAFETY: `head` comes from the task's registered robust-list head, and we
     // only take the address of its embedded sentinel field for list termination checks.
     let end_ptr = unsafe { &raw const (*head).list };
-    let Some(head) = head.read_vm().ok() else {
+    let Some(head) = posix_types::UserConstPtr::from(head).read_vm().ok() else {
         return;
     };
     let mut entry = head.list.next;
@@ -288,12 +359,15 @@ fn exit_robust_list(head: *const RobustListHead, tid: Tid) {
         if core::ptr::eq(entry_address, end_ptr.cast_mut()) {
             break;
         }
-        let Some(next_entry) = entry_address.read_vm().map(|node| node.next).ok() else {
+        let Some(next_entry) = posix_types::UserConstPtr::from(entry_address.cast_const())
+            .read_vm()
+            .map(|node| node.next)
+            .ok()
+        else {
             break;
         };
         if entry_address != pending_address
-            && !entry_is_pi
-            && handle_futex_death(entry_address, offset, tid, false).is_err()
+            && handle_futex_death(entry_address, offset, tid, false, entry_is_pi).is_err()
         {
             break;
         }
@@ -306,10 +380,130 @@ fn exit_robust_list(head: *const RobustListHead, tid: Tid) {
         ktask::yield_now();
     }
 
-    if !pending_address.is_null() && !pending_is_pi {
+    if !pending_address.is_null() {
         // Robust-list cleanup is best effort; a stale user pointer must not stop exit.
-        let _ = handle_futex_death(pending_address, offset, tid, true);
+        let _ = handle_futex_death(pending_address, offset, tid, true, pending_is_pi);
     }
+}
+
+/// Terminates every sibling thread before `execve` swaps the address space
+/// (Linux `de_thread()`).
+///
+/// Concurrent `exec` is serialized on the process `exec` gate, so only one
+/// thread ever sweeps. Every sibling receives a thread-directed `SIGKILL` and is
+/// waited out, so only the execing thread remains when the caller proceeds. The
+/// swept targets are marked so their fatal death leaves the group-exit
+/// bookkeeping alone; a genuine concurrent `exit_group()` still marks it and
+/// aborts this exec. The sweep also runs when the execing thread is not the group
+/// leader, including the sole-surviving-non-leader case, so the group number
+/// moves onto it.
+///
+/// Returns `true` when this thread was made to exit and the caller must not swap
+/// the address space. Call only in the current user thread's sleepable context;
+/// `join` blocks until every sibling has fully exited.
+pub fn exec_de_thread() -> bool {
+    let thr = current_user_thread();
+    let process = thr.process();
+    let tid = thr.tid();
+
+    // Serialize concurrent `exec` before touching the thread group, matching
+    // Linux `cred_guard_mutex`: a losing thread waits here and the winner's
+    // sweep kills it, instead of two threads joining each other in a deadlock.
+    let Some(_gate) = process.acquire_exec_gate(&current(), &thr) else {
+        // Interrupted while waiting for the winner's takeover: its sweep SIGKILL
+        // is pending, so terminate through the signal path (a sweep target is
+        // exempt from the group-exit marking) rather than resume the old image.
+        do_exit_from_signal(Signo::SIGKILL as i32);
+        return true;
+    };
+
+    // A group exit already in flight (a sibling in `exit_group(2)`) must win
+    // over `exec`; Linux `de_thread` returns `-EAGAIN` in this case.
+    if process.is_group_exited() {
+        do_exit(process.exit_code(), true);
+        return true;
+    }
+
+    // Snapshot the fatal-signal counter: a genuine fatal signal delivered to an
+    // already-marked sweep target must abort this exec instead of being absorbed
+    // by the sweep exemption.
+    let fatal_snapshot = process
+        .signal_manager()
+        .ok()
+        .map(|manager| manager.fatal_signal_snapshot());
+
+    // A sibling can publish between the snapshot and the joins, so sweep until
+    // only this thread remains. Linux `de_thread` likewise waits for every
+    // other thread to exit; a thread that publishes after the sweep makes the
+    // leader-takeover precondition below fail, and that is fatal rather than a
+    // silent stale-image survivor.
+    loop {
+        let siblings: Vec<_> = scheduler::process_tasks(process.as_ref())
+            .into_iter()
+            .filter(|task| task.as_thread().tid() != tid)
+            .collect();
+        if siblings.is_empty() {
+            break;
+        }
+
+        for task in &siblings {
+            // Mark the target so its fatal death does not mark the whole group
+            // exited or broadcast a group kill; this thread orchestrates the
+            // sweep and must survive it.
+            task.as_thread().mark_exec_sweep_target();
+        }
+        for task in &siblings {
+            // Delivers the uncatchable kill and interrupts the target, so a
+            // sibling in interruptible sleep wakes to take it. The delivery
+            // bypasses the fatal-signal epoch so it cannot abort this exec.
+            let _ = process_signals::send_sweep_kill(task);
+        }
+        // Wait for every sibling to fully exit before touching the shared
+        // address space, mirroring Linux waiting on each thread's exit.
+        for task in siblings {
+            let _ = task.join();
+        }
+    }
+
+    // A concurrent genuine termination must win over this exec: a delivered
+    // fatal signal bumps the epoch. Sweep kills are excluded from it, so they
+    // cannot abort the exec they belong to. Terminate with the racing signal so
+    // the parent observes the real `WIFSIGNALED` status instead of a clean exit
+    // or the sweep's own SIGKILL. The epoch and signal number come from one
+    // packed snapshot, so they cannot be mismatched.
+    let racing_signal = process.signal_manager().ok().and_then(|manager| {
+        let (epoch, signo) = manager.fatal_signal_snapshot();
+        (fatal_snapshot.map(|snapshot| snapshot.0) != Some(epoch)).then_some(signo)
+    });
+    if let Some(signo) = racing_signal {
+        do_exit_from_signal(signo as i32);
+        return true;
+    }
+    // A group exit already marked without an epoch bump is `exit_group(2)`; its
+    // own exit code is authoritative.
+    if process.is_group_exited() {
+        do_exit(process.exit_code(), true);
+        return true;
+    }
+
+    // If the surviving thread is not the group leader, move the thread-group
+    // identity onto it here, while this phase can still sleep. The number
+    // directory entry moves once and the thread adopts the group number;
+    // membership and cgroup key on the stable identity and need no change, so
+    // the address-space exchange below stays a pure pointer swap. Takeover also
+    // re-verifies the single-survivor invariant; failing it is fatal, otherwise
+    // a late sibling would keep running against the old image.
+    if !process.assume_leader_identity(&current()) {
+        error!("exec_de_thread: leader identity takeover failed after the sibling sweep");
+        do_exit(Signo::SIGSEGV as i32, true);
+        return true;
+    }
+    // Linux `de_thread()` replaces the surviving leader's parent contract with
+    // SIGCHLD before `begin_new_exec()` goes on to unshare files and install the
+    // image. From here the old group cannot be resumed, so every later failure
+    // is fatal and must still report the new contract.
+    process.commit_exec_parent_contract();
+    false
 }
 
 /// Tears down the current user thread and optionally terminates its siblings.
@@ -324,9 +518,61 @@ fn exit_robust_list(head: *const RobustListHead, tid: Tid) {
 ///
 /// The current-thread accessor panics if no user-thread runtime is installed.
 pub fn do_exit(exit_code: i32, group_exit: bool) {
+    do_exit_inner(exit_code, group_exit, false, true);
+}
+
+/// Tears down a kernel worker thread without publishing a process status.
+///
+/// A worker may be the last member after the ordinary threads exited; its
+/// teardown must still run the process tail, but it must not replace the
+/// status recorded by those threads.
+pub fn do_exit_worker() {
+    do_exit_inner(0, false, false, false);
+}
+
+/// Tears down the current thread after a fatal signal.
+///
+/// A `de_thread` sibling-sweep target is exempt from the group-exit marking:
+/// the execing thread kills it on purpose and must survive the sweep. A target
+/// that instead reaches `exit_group(2)` goes through [`do_exit`] and still
+/// records the genuine group exit, so the exec aborts.
+pub(crate) fn do_exit_from_signal(exit_code: i32) {
+    do_exit_inner(exit_code, true, true, true);
+}
+
+/// Releases process-owned TEE sessions while the runtime and filesystem remain.
+///
+/// Runs in the last exiting user thread's sleepable context after TID retirement,
+/// with no membership lock held. It uses no user memory or process descriptors.
+#[cfg(feature = "tee")]
+fn exit_tee() {
+    if let Err(err) = tee_kernel::tee::tee_ta_release_sessions() {
+        warn!("tee_ta_release_sessions on last-thread exit failed: {err:#010X?}");
+    }
+}
+
+fn do_exit_inner(exit_code: i32, group_exit: bool, signal_death: bool, record_status: bool) {
     let curr = current();
     let thr = current_user_thread();
     let process = thr.process();
+
+    // A `de_thread` sweep target dies of the execing thread's SIGKILL, not of
+    // its own status, and must not mark the group exited: the execing thread
+    // orchestrates that death and must survive the sweep. The exemption applies
+    // only to signal deaths, so a sweep target that instead calls `exit_group(2)`
+    // still records the genuine group exit and makes the exec abort.
+    let sweep_exempt = signal_death && thr.is_exec_sweep_target();
+    // A fatal signal's group exit code must be pinned atomically with the
+    // group-exited mark BEFORE the `clear_child_tid` wake below releases joiners.
+    // Otherwise a sibling that immediately `exit_group(2)`s records a clean exit
+    // over the terminating signal's status while `group_exited` is still unset,
+    // and the parent waits on exit(0) instead of the signal. Linux
+    // `do_group_exit()` fixes `group_exit_code` + `SIGNAL_GROUP_EXIT` under
+    // `siglock` before zapping siblings for the same reason.
+    let signal_group_exit = group_exit
+        && signal_death
+        && !sweep_exempt
+        && process_exit::initiate_group_exit(process, exit_code);
 
     info!("{} exit with code: {}", curr.id_name(), exit_code);
 
@@ -335,8 +581,16 @@ pub fn do_exit(exit_code: i32, group_exit: bool) {
         exit_robust_list(head, thr.tid());
     }
 
+    // Publish exit before the bucket sweep: a new user PI state rechecks this
+    // flag while holding its bucket lock, closing attachment-after-sweep races.
+    thr.set_exit();
+    kfutex::global_table().exit_pi(&curr.clone());
+
     let clear_child_tid = thr.clear_child_tid() as *mut u32;
-    if clear_child_tid.write_vm(0).is_ok() {
+    if posix_types::UserPtr::from(clear_child_tid)
+        .write_vm(0)
+        .is_ok()
+    {
         let key = process.address_space().and_then(|address_space| {
             let address_space = address_space.lock();
             kfutex::FutexKey::resolve(&address_space, clear_child_tid as usize, false)
@@ -354,20 +608,21 @@ pub fn do_exit(exit_code: i32, group_exit: bool) {
         error!("tee_session_release_state on thread exit: {e:#010X?}");
     }
 
+    // Release files before retiring membership so the last thread cannot
+    // publish process completion while a sibling still owns descriptors.
+    thr.files().exit_files();
     thr.detach_cgroup();
-    let is_last_thread = process_exit::finish_thread_exit(process, &current(), exit_code);
-
-    // `finish_thread_exit()` removes the current task from the process membership
-    // table and the global TID directory. External TID lookup/signal delivery
-    // already observes NoSuchProcess for this tid, but `thr` still holds the
-    // current thread object for local teardown. Close its CPU-accounting
-    // interval before any parent waiter can observe and reap the zombie.
-    thr.set_exit();
-    thr.set_cpu_state(CpuTimeState::Inactive);
-    let (thread_utime, thread_stime) = thr.sample_cpu_time();
-    process_exit::record_exited_thread_cpu_time(process, thread_utime, thread_stime);
+    // Membership removal hands this thread's raw user/system and scheduler
+    // runtime to the group totals under the membership lock, reserves the
+    // sole last-thread continuation and retires the global TID. The last
+    // thread's handoff completes in `complete_process_exit` after cleanup,
+    // before the parent can observe it.
+    let is_last_thread = process_exit::finish_thread_exit(process, &curr, exit_code, record_status);
 
     if is_last_thread {
+        #[cfg(feature = "tee")]
+        exit_tee();
+
         if let Err(err) = process.exit_signal_handlers() {
             error!("exit_signal_handlers on process exit failed: {err:?}");
         }
@@ -384,15 +639,21 @@ pub fn do_exit(exit_code: i32, group_exit: bool) {
             error!("clear_tee_runtime_private on process exit failed: {err:?}");
         }
 
-        if let Err(err) = process.exit_files() {
-            error!("exit_files on process exit failed: {err:?}");
-        }
         if let Err(err) = process.exit_fs() {
             error!("exit_fs on process exit failed: {err:?}");
         }
-        if let Err(err) = process.exit_namespaces() {
-            error!("exit_namespaces on process exit failed: {err:?}");
-        }
+        // Regression guard for the zombie-namespace contract: the socket etc.
+        // Checked by unit tests that drive `do_exit()`; re-adding
+        // `exit_namespaces()` here makes the still-unreaped identity lose the
+        // `/proc/<pid>/ns/*` view that container runtimes pin.
+        #[cfg(unittest)]
+        assert!(
+            process.mnt_ns().is_ok(),
+            "do_exit must retain namespaces until wait_reap::release_zombie_namespaces"
+        );
+        // Namespace release is deferred to reap, like Linux release_task():
+        // an unreaped zombie must keep serving /proc/<pid>/ns/* so runtimes
+        // can pin the container init's namespaces.
         #[cfg(feature = "tipc")]
         if let Err(err) = process.close_all_tipc_handles() {
             error!("close_all_tipc_handles on process exit failed: {err:?}");
@@ -401,8 +662,15 @@ pub fn do_exit(exit_code: i32, group_exit: bool) {
         process_exit::complete_process_exit(process);
     }
 
-    if group_exit && !process.is_group_exited() {
-        process_exit::mark_group_exited(process);
+    // Broadcast the group kill to surviving siblings. A signal-death group exit
+    // was already marked and its status pinned up front (`signal_group_exit`); a
+    // normal `exit_group(2)` marks the group here. Either way only the initiating
+    // thread broadcasts, and a `de_thread` sweep target is exempt (the execing
+    // thread orchestrates that death and must survive it).
+    if group_exit && !sweep_exempt && (signal_group_exit || !process.is_group_exited()) {
+        if !signal_group_exit {
+            process_exit::mark_group_exited(process);
+        }
         let sig = SignalInfo::new_kernel(Signo::SIGKILL);
         // `finish_thread_exit()` removed the current thread from the process
         // member table before group-exit delivery, so this broadcast targets
@@ -415,29 +683,67 @@ pub fn do_exit(exit_code: i32, group_exit: bool) {
     }
 }
 
-/// Queues a fatal signal for the current process or starts group exit.
+// Without reclaim or global victim selection, terminate the allocating
+// process so its MM can release backing. A valid exhausted mapping is not an
+// unmapped address, and retrying without reclaim cannot make progress.
+fn kill_current_process_for_oom(address: usize) {
+    warn!(
+        "page-fault OOM: killing pid={} at {address:#x}",
+        current_user_thread().pid()
+    );
+    // Ordinary SIGKILL has no receipt and PendingSignals queues only its bit,
+    // without allocating a node, so signal admission cannot return QueueFull.
+    // Released signal configuration instead makes raise_signal_fatal exit
+    // directly. This current-user-thread call therefore has no error result.
+    raise_signal_fatal(SignalInfo::new_kernel(Signo::SIGKILL))
+        .expect("ordinary SIGKILL admission requires no signal queue storage");
+}
+
+/// Queues a fatal signal for the current thread or exits the thread.
 ///
-/// Runs in current-user-thread context. If no thread accepts the signal or its
-/// target cannot be interrupted, calls [`do_exit`] with the signal number.
+/// Runs in current-user-thread context. Synchronous faults must be delivered to
+/// the faulting thread: user handlers such as Smithay's SIGBUS guard keep
+/// thread-local state, so queueing through the process-wide pending set could
+/// run the handler on a thread that cannot recover the fault. If the current
+/// thread does not accept the signal, calls [`do_exit`] with the signal number.
 ///
 /// # Errors
 ///
-/// Forwards `Process::signal_manager` errors when the process runtime is gone.
+/// Forwards thread signal-manager errors when the runtime is gone.
 ///
 /// # Panics
 ///
-/// The current-process accessor panics outside a user-thread runtime.
+/// The current-user-thread accessor panics outside a user-thread runtime.
 pub fn raise_signal_fatal(sig: SignalInfo) -> KResult<()> {
     let signo = sig.signo();
-    info!("Send fatal signal {signo:?} to the current process");
-    let process = current_user_process();
-    if let Some(tid) = process.signal_manager()?.send_signal(sig)
-        && process_signals::interrupt_thread(tid).is_ok()
+    info!("Send fatal signal {signo:?} to the current thread");
+    let thr = current_user_thread();
+    if thr
+        .signal_manager()
+        .send_signal(ksignal::SignalNotification::kernel_fallback(sig))?
     {
+        ktask::signal_task(&current());
     } else {
-        do_exit(signo as i32, true);
+        do_exit_from_signal(signo as i32);
     }
 
+    Ok(())
+}
+
+/// Queues a synchronous fault for the current thread on its user-return path.
+///
+/// Unlike process-directed delivery, another thread cannot consume this fault.
+/// If the fault is blocked or ignored, terminates the group with signal status.
+/// The caller must be the current user task, outside interrupt/locked context,
+/// and must pass kernel-generated fault information, never supplied siginfo.
+pub fn raise_current_thread_fault(sig: SignalInfo) -> KResult<()> {
+    let signo = sig.signo();
+    if !current_user_thread()
+        .signal_manager()
+        .send_signal(ksignal::SignalNotification::kernel_fallback(sig))?
+    {
+        do_exit_from_signal(128 + signo as i32);
+    }
     Ok(())
 }
 
@@ -473,9 +779,9 @@ pub fn check_signals(
 
     let signo = sig.signo();
     match os_action {
-        SignalOsAction::Terminate => do_exit(signo as i32, true),
-        SignalOsAction::CoreDump => do_exit(128 + signo as i32, true),
-        SignalOsAction::Stop => do_exit(1, true),
+        SignalOsAction::Terminate => do_exit_from_signal(signo as i32),
+        SignalOsAction::CoreDump => do_exit_from_signal(128 + signo as i32),
+        SignalOsAction::Stop => do_exit_from_signal(1),
         SignalOsAction::Continue | SignalOsAction::Handler => {}
     }
     Some(os_action)
@@ -616,56 +922,4 @@ fn restart_syscall_without_handler(
 // x86 exposes syscall-origin state through set_sysno; other architectures keep
 // it private to trap entry. Do not add an architecture API just for these tests.
 #[cfg(all(unittest, target_arch = "x86_64"))]
-mod tests {
-    use ksignal::{
-        SignalAction,
-        api::{ProcessSignalManager, SignalActions, ThreadSignalManager},
-    };
-    use unittest::{assert, assert_eq, def_test};
-
-    use super::*;
-
-    fn interrupted_context(error: LinuxError) -> UserContext {
-        let mut uctx = UserContext::new(0x1004, 0x2000usize.into(), 7);
-        uctx.save_syscall_args();
-        uctx.set_sysno(Sysno::read as usize);
-        uctx.set_retval((-(error.into_raw() as isize)) as usize);
-        uctx
-    }
-
-    #[def_test]
-    fn default_continue_does_not_suppress_syscall_restart() {
-        let process = Arc::new(ProcessSignalManager::new(SignalActions::default(), 0));
-        let signal = ThreadSignalManager::new(1, process);
-        let mut uctx = interrupted_context(LinuxError::ERESTARTSYS);
-        let action = signal.handle_signal(
-            &mut uctx,
-            SignalSet::default(),
-            &SignalInfo::new_kernel(Signo::SIGCONT),
-            &SignalAction::default(),
-        );
-        assert_eq!(action, Some(SignalOsAction::Continue));
-        let has_installed_handler = matches!(action, Some(SignalOsAction::Handler));
-        restart_syscall_without_handler(
-            &mut uctx,
-            UserThreadRuntimeAction::Continue,
-            has_installed_handler,
-        );
-        assert!(uctx.syscall_restart_error().is_none());
-        assert!(uctx.ip() < 0x1004);
-    }
-
-    #[def_test]
-    fn handler_and_sigreturn_contexts_are_not_restarted_again() {
-        for (runtime_action, has_installed_handler) in [
-            (UserThreadRuntimeAction::Continue, true),
-            (UserThreadRuntimeAction::SkipSyscallRestart, false),
-            (UserThreadRuntimeAction::SkipSyscallRestart, true),
-        ] {
-            let mut uctx = interrupted_context(LinuxError::ERESTARTSYS);
-            restart_syscall_without_handler(&mut uctx, runtime_action, has_installed_handler);
-            assert_eq!(uctx.ip(), 0x1004);
-            assert_eq!(uctx.syscall_restart_error(), Some(LinuxError::ERESTARTSYS));
-        }
-    }
-}
+unittest::path_mod_test!(tests, "../ut-tests/runtime/tests.rs");

@@ -4,14 +4,15 @@
 
 #[cfg(unittest)]
 use alloc::string::String;
-use alloc::{boxed::Box, vec, vec::Vec};
-use core::{any::Any, ffi::c_uint, fmt::Debug};
+use alloc::vec;
+use core::{any::Any, ffi::c_uint, fmt::Debug, mem::MaybeUninit};
 
+use kalloc_types::{AllocFlags, KBox};
 use ksync::{Mutex, static_lock};
 use tee_raw_sys::{TEE_STORAGE_PRIVATE, *};
 
 use super::{
-    TeeResult,
+    TeeError, TeeResult,
     common::file_ops::FileVariant,
     fs_dirfile::{
         TeeFsDirfileDirh, TeeFsDirfileFileh, tee_fs_dirfile_close, tee_fs_dirfile_commit_writes,
@@ -51,13 +52,62 @@ static_lock! {
 pub(super) const BLOCK_SHIFT: usize = 12;
 pub(super) const BLOCK_SIZE: usize = 1 << BLOCK_SHIFT;
 
+/// Reserves a REE metadata owner before opening resources or taking references.
+///
+/// Callers run in task context and may hold REE_FS_MUTEX, REE_FS_STATE or an
+/// enumeration lock. NOWAIT avoids entering reclaim from those serialized paths;
+/// it does not make the initializer, IO, nested allocations or destruction
+/// nonblocking. Allocator reentrancy and lock-order requirements still apply.
+/// Reservation failure returns TEE_ERROR_OUT_OF_MEMORY without invoking init.
+pub(super) fn new_fs_owner<T>(init: impl FnOnce() -> TeeResult<T>) -> TeeResult<KBox<T>> {
+    new_fs_owner_with(init, reserve_fs_owner)
+}
+
+fn reserve_fs_owner<T>(flags: AllocFlags) -> TeeResult<KBox<MaybeUninit<T>>> {
+    KBox::<T>::new_uninit_with_flags(flags).map_err(|error| TeeError::from(error).into())
+}
+
+fn new_fs_owner_with<T>(
+    init: impl FnOnce() -> TeeResult<T>,
+    reserve: impl FnOnce(AllocFlags) -> TeeResult<KBox<core::mem::MaybeUninit<T>>>,
+) -> TeeResult<KBox<T>> {
+    let storage = reserve(AllocFlags::NOWAIT)?;
+    Ok(KBox::write(storage, init()?))
+}
+
+struct HtreeOwners {
+    tree: KBox<MaybeUninit<TeeFsHtree>>,
+    storage: KBox<MaybeUninit<TeeFsFdAux>>,
+}
+
+/// Reserves all three file owners with NOWAIT before directory admission or RPC.
+/// This shares the task-context and nested-allocation limits of `new_fs_owner`.
+fn new_fs_file_owner(
+    init: impl FnOnce(HtreeOwners) -> TeeResult<TeeFsFd>,
+) -> TeeResult<KBox<TeeFsFd>> {
+    new_fs_owner(|| with_htree_owners(init, reserve_fs_owner, reserve_fs_owner))
+}
+
+fn with_htree_owners<T>(
+    init: impl FnOnce(HtreeOwners) -> TeeResult<T>,
+    reserve_tree: impl FnOnce(AllocFlags) -> TeeResult<KBox<MaybeUninit<TeeFsHtree>>>,
+    reserve_storage: impl FnOnce(AllocFlags) -> TeeResult<KBox<MaybeUninit<TeeFsFdAux>>>,
+) -> TeeResult<T> {
+    let tree = reserve_tree(AllocFlags::NOWAIT)?;
+    let storage = reserve_storage(AllocFlags::NOWAIT)?;
+    init(HtreeOwners { tree, storage })
+}
+
 /// REE filesystem file descriptor (htree + backing file).
+///
+/// The backing fd is an inline integer handle, not a stable-address owner.
+/// Its existing explicit close protocol is unchanged by moving this structure.
 ///
 /// GP: `struct tee_fs_fd` / `tee_file_handle`
 #[derive(Debug, Default)]
 pub(super) struct TeeFsFd {
-    pub ht: Box<TeeFsHtree>,
-    pub fd: Box<FileVariant>,
+    pub ht: Option<KBox<TeeFsHtree>>,
+    pub fd: FileVariant,
     pub dfh: TeeFsDirfileFileh,
     pub uuid: TEE_UUID,
 }
@@ -87,11 +137,10 @@ pub(super) struct TeeFsFdAux {
     pub fd: FileVariant,
 }
 
+#[cfg(unittest)]
 impl TeeFsFdAux {
     pub(super) fn new() -> Self {
-        Self {
-            fd: FileVariant::default(),
-        }
+        Self::default()
     }
 }
 
@@ -111,16 +160,18 @@ fn pos_to_block_num(position: usize) -> usize {
     position >> BLOCK_SHIFT
 }
 
-pub(super) fn get_tmp_block() -> Result<Box<[u8; BLOCK_SIZE]>, ()> {
-    let mut vec = Vec::new();
-    if vec.try_reserve_exact(BLOCK_SIZE).is_err() {
-        return Err(());
-    }
-    vec.resize(BLOCK_SIZE, 0);
-    vec.into_boxed_slice().try_into().map_err(|_| ())
+/// Reserves a zeroed block before REE block IO or metadata mutation.
+///
+/// Callers may hold REE serialization locks, so reservation uses NOWAIT and
+/// must not enter sleeping reclaim. This does not make subsequent IO nonblocking
+/// or grant reserve capacity, bounded latency or NMI safety.
+///
+/// # Errors
+/// Allocation errors use the shared TeeError conversion, including OUT_OF_MEMORY.
+pub(super) fn get_tmp_block() -> TeeResult<KBox<[u8]>> {
+    KBox::new_slice_with_flags(0, BLOCK_SIZE, AllocFlags::NOWAIT)
+        .map_err(|error| TeeError::from(error).into())
 }
-
-fn put_tmp_block(_block: Box<[u8; BLOCK_SIZE]>) {}
 
 pub(super) fn get_offs_size(
     typ: TeeFsHtreeType,
@@ -376,13 +427,23 @@ impl TeeFsHtreeStorageOps for TeeFsFdAux {
 /// * `dfh` - the dfh to open the file from
 ///
 /// # Returns
-/// * `TeeResult<Box<TeeFsFd>>` - the file descriptor
+/// * `TeeResult<KBox<TeeFsFd>>` - the file descriptor
 pub(super) fn ree_fs_open_primitive(
     uuid: Option<&TEE_UUID>,
     create: bool,
     hash: Option<&mut [u8; TEE_FS_HTREE_HASH_SIZE]>,
     dfh: Option<&TeeFsDirfileFileh>,
-) -> TeeResult<Box<TeeFsFd>> {
+) -> TeeResult<KBox<TeeFsFd>> {
+    new_fs_file_owner(|owners| ree_fs_open_primitive_inner(owners, uuid, create, hash, dfh))
+}
+
+fn ree_fs_open_primitive_inner(
+    owners: HtreeOwners,
+    uuid: Option<&TEE_UUID>,
+    create: bool,
+    hash: Option<&mut [u8; TEE_FS_HTREE_HASH_SIZE]>,
+    dfh: Option<&TeeFsDirfileFileh>,
+) -> TeeResult<TeeFsFd> {
     tee_debug!(
         "ree_fs_open_primitive: uuid: {:?}, create: {:?}, hash: {:?}, dfh: {:?}",
         uuid,
@@ -391,7 +452,7 @@ pub(super) fn ree_fs_open_primitive(
         dfh
     );
 
-    let mut fdp = Box::new(TeeFsFd::default());
+    let mut fdp = TeeFsFd::default();
     if let Some(uuid_val) = uuid {
         fdp.uuid = *uuid_val;
     }
@@ -406,10 +467,10 @@ pub(super) fn ree_fs_open_primitive(
 
     let fd = fd?;
 
-    fdp.fd = Box::new(fd);
+    fdp.fd = fd;
 
-    let fd_aux = TeeFsFdAux { fd: *fdp.fd };
-    let fs_tree = match tee_fs_htree_open(Box::new(fd_aux), create, hash, uuid) {
+    let fd_aux = KBox::write(owners.storage, TeeFsFdAux { fd: fdp.fd });
+    let fs_tree = match tee_fs_htree_open(owners.tree, fd_aux, create, hash, uuid) {
         Ok(fs_tree) => fs_tree,
         Err(e) => {
             error!("ree_fs_open_primitive: open htree error: {:X?}", e);
@@ -425,7 +486,7 @@ pub(super) fn ree_fs_open_primitive(
     if let Some(dfh_val) = dfh {
         fdp.dfh = *dfh_val;
     }
-    fdp.ht = fs_tree;
+    fdp.ht = Some(fs_tree);
 
     Ok(fdp)
 }
@@ -455,9 +516,9 @@ fn out_of_place_write(
     let start_block_num = pos_to_block_num(pos);
     let end_block_num = pos_to_block_num(pos + len - 1);
     let mut remain_bytes = len;
-    let meta = tee_fs_htree_get_meta(&mut fdp.ht);
+    let meta = tee_fs_htree_get_meta(fdp.ht.as_deref_mut().ok_or(TEE_ERROR_BAD_STATE)?);
 
-    let mut block = get_tmp_block().map_err(|_| TEE_ERROR_OUT_OF_MEMORY)?;
+    let mut block = get_tmp_block()?;
     let mut current_pos = pos;
     let mut current_start_block_num = start_block_num;
     let meta_length = meta.length;
@@ -472,7 +533,11 @@ fn out_of_place_write(
 
         // 如果块在现有文件范围内，先读取
         if current_start_block_num * BLOCK_SIZE < roundup_u(meta_length as usize, BLOCK_SIZE) {
-            tee_fs_htree_read_block(&mut fdp.ht, current_start_block_num, &mut *block)?;
+            tee_fs_htree_read_block(
+                fdp.ht.as_deref_mut().ok_or(TEE_ERROR_BAD_STATE)?,
+                current_start_block_num,
+                &mut block,
+            )?;
         } else {
             // 新块，初始化为0
             block.fill(0);
@@ -496,10 +561,10 @@ fn out_of_place_write(
 
         // 写入块
         tee_fs_htree_write_block(
-            &mut fdp.ht,
+            fdp.ht.as_deref_mut().ok_or(TEE_ERROR_BAD_STATE)?,
             // &mut fdp.fd,
             current_start_block_num,
-            &*block,
+            &block,
         )?;
 
         remain_bytes -= size_to_write;
@@ -508,13 +573,12 @@ fn out_of_place_write(
     }
 
     // 更新文件长度
-    let meta = tee_fs_htree_get_meta(&mut fdp.ht);
+    let meta = tee_fs_htree_get_meta(fdp.ht.as_deref_mut().ok_or(TEE_ERROR_BAD_STATE)?);
     if current_pos > meta.length as usize {
         meta.length = current_pos as u64;
-        tee_fs_htree_meta_set_dirty(fdp.ht.as_mut());
+        tee_fs_htree_meta_set_dirty(fdp.ht.as_deref_mut().ok_or(TEE_ERROR_BAD_STATE)?);
     }
 
-    put_tmp_block(block);
     Ok(())
 }
 
@@ -535,7 +599,7 @@ pub(super) fn ree_fs_read_primitive(
         len
     );
     let mut remain_bytes = *len;
-    let meta = tee_fs_htree_get_meta(&mut fh.ht);
+    let meta = tee_fs_htree_get_meta(fh.ht.as_deref_mut().ok_or(TEE_ERROR_BAD_STATE)?);
 
     // One of buf_core and buf_user must be NULL
     debug_assert!(!buf_core.is_empty() || !buf_user.is_empty());
@@ -565,10 +629,7 @@ pub(super) fn ree_fs_read_primitive(
         start_block_num,
         end_block_num
     );
-    let mut block = get_tmp_block().map_err(|e| {
-        error!("Failed to allocate temporary block: {:?}", e);
-        TEE_ERROR_OUT_OF_MEMORY
-    })?;
+    let mut block = get_tmp_block()?;
 
     let mut buf_offset = 0;
 
@@ -581,7 +642,11 @@ pub(super) fn ree_fs_read_primitive(
         }
 
         // 读取数据块
-        tee_fs_htree_read_block(&mut fh.ht, start_block_num, &mut *block)?;
+        tee_fs_htree_read_block(
+            fh.ht.as_deref_mut().ok_or(TEE_ERROR_BAD_STATE)?,
+            start_block_num,
+            &mut block,
+        )?;
 
         // 复制数据到目标缓冲区
         if !buf_core.is_empty() {
@@ -600,13 +665,12 @@ pub(super) fn ree_fs_read_primitive(
         start_block_num += 1;
     }
 
-    put_tmp_block(block);
     Ok(())
 }
 
 pub(super) fn ree_fs_ftruncate_internal(fdp: &mut TeeFsFd, new_file_len: usize) -> TeeResult {
     let meta_length = {
-        let meta = tee_fs_htree_get_meta(&mut fdp.ht);
+        let meta = tee_fs_htree_get_meta(fdp.ht.as_deref_mut().ok_or(TEE_ERROR_BAD_STATE)?);
         meta.length
     };
 
@@ -621,11 +685,14 @@ pub(super) fn ree_fs_ftruncate_internal(fdp: &mut TeeFsFd, new_file_len: usize) 
             roundup_u(new_file_len, BLOCK_SIZE) / BLOCK_SIZE,
             1,
         )?;
-        tee_fs_htree_truncate(&mut fdp.ht, new_file_len / BLOCK_SIZE)?;
+        tee_fs_htree_truncate(
+            fdp.ht.as_deref_mut().ok_or(TEE_ERROR_BAD_STATE)?,
+            new_file_len / BLOCK_SIZE,
+        )?;
         tee_fs_rpc_truncate(&mut fdp.fd, offs + sz)?;
-        let meta = tee_fs_htree_get_meta(&mut fdp.ht);
+        let meta = tee_fs_htree_get_meta(fdp.ht.as_deref_mut().ok_or(TEE_ERROR_BAD_STATE)?);
         meta.length = new_file_len as u64;
-        tee_fs_htree_meta_set_dirty(&mut fdp.ht);
+        tee_fs_htree_meta_set_dirty(fdp.ht.as_deref_mut().ok_or(TEE_ERROR_BAD_STATE)?);
     }
     Ok(())
 }
@@ -643,7 +710,7 @@ pub(super) fn ree_fs_write_primitive(
         return Ok(());
     }
 
-    let file_size = tee_fs_htree_get_meta(&mut fdp.ht).length;
+    let file_size = tee_fs_htree_get_meta(fdp.ht.as_deref_mut().ok_or(TEE_ERROR_BAD_STATE)?).length;
 
     if pos.checked_add(len).is_none() {
         return Err(TEE_ERROR_BAD_PARAMETERS);
@@ -664,8 +731,9 @@ pub(super) fn ree_fs_write_primitive(
 pub(super) fn ree_fs_close_primitive(fdp: &mut TeeFsFd) {
     // Align with GP ree_fs_close_primitive():
     // close htree context then close underlying file descriptor.
-    let ht = core::mem::take(&mut fdp.ht);
-    let _ = tee_fs_htree_close(ht);
+    if let Some(ht) = fdp.ht.take() {
+        let _ = tee_fs_htree_close(ht);
+    }
     let _ = tee_fs_rpc_close(&fdp.fd);
 }
 
@@ -673,7 +741,10 @@ pub(super) fn ree_dirf_commit_writes(
     fh: &mut TeeFsFd,
     hash: Option<&mut [u8; TEE_FS_HTREE_HASH_SIZE]>,
 ) -> TeeResult {
-    tee_fs_htree_sync_to_storage(&mut fh.ht, Some(&mut fh.dfh.hash))?;
+    tee_fs_htree_sync_to_storage(
+        fh.ht.as_deref_mut().ok_or(TEE_ERROR_BAD_STATE)?,
+        Some(&mut fh.dfh.hash),
+    )?;
 
     if let Some(h) = hash {
         h.copy_from_slice(&fh.dfh.hash);
@@ -693,7 +764,7 @@ pub(super) trait TeeFsDirfileOperations {
         hash: Option<&mut [u8; TEE_FS_HTREE_HASH_SIZE]>,
         uuid: Option<&TEE_UUID>,
         dfh: Option<&TeeFsDirfileFileh>,
-    ) -> TeeResult<Box<TeeFsFd>>;
+    ) -> TeeResult<KBox<TeeFsFd>>;
 
     /// Closes a file, changes are discarded unless commit_writes is called before
     fn close(&self, fh: &mut TeeFsFd);
@@ -713,7 +784,7 @@ pub(super) trait TeeFsDirfileOperations {
 }
 
 /// Implementation of TeeFsDirfileOperations for REE file system
-#[derive(Copy, Clone, Debug, Default)]
+#[derive(Clone, Copy, Debug, Default)]
 pub(super) struct ReeDirfOps;
 
 impl TeeFsDirfileOperations for ReeDirfOps {
@@ -723,7 +794,7 @@ impl TeeFsDirfileOperations for ReeDirfOps {
         hash: Option<&mut [u8; TEE_FS_HTREE_HASH_SIZE]>,
         uuid: Option<&TEE_UUID>,
         dfh: Option<&TeeFsDirfileFileh>,
-    ) -> TeeResult<Box<TeeFsFd>> {
+    ) -> TeeResult<KBox<TeeFsFd>> {
         tee_debug!(
             "ReeDirfOps::open: create: {}, hash: {:?}, uuid: {:?}, dfh: {:?}",
             create,
@@ -762,7 +833,7 @@ impl TeeFsDirfileOperations for ReeDirfOps {
 pub(super) struct TeeFileOperations {
     pub name: &'static str,
 
-    pub open: fn(po: &TeePobj, size: Option<&mut usize>) -> TeeResult<Box<TeeFsFd>>,
+    pub open: fn(po: &TeePobj, size: Option<&mut usize>) -> TeeResult<KBox<TeeFsFd>>,
 
     #[allow(clippy::type_complexity)]
     pub create: fn(
@@ -773,9 +844,9 @@ pub(super) struct TeeFileOperations {
         data_core: &[u8],
         data_user: &[u8],
         data_size: usize,
-    ) -> TeeResult<Box<TeeFsFd>>,
+    ) -> TeeResult<KBox<TeeFsFd>>,
 
-    pub close: fn(fh: &mut Option<Box<TeeFsFd>>),
+    pub close: fn(fh: &mut Option<KBox<TeeFsFd>>),
 
     pub read: fn(
         fh: &mut TeeFsFd,
@@ -794,7 +865,7 @@ pub(super) struct TeeFileOperations {
 
     pub truncate: fn(fh: &mut TeeFsFd, size: usize) -> TeeResult,
 
-    pub opendir: fn(uuid: &TEE_UUID) -> TeeResult<Box<TeeFsDir>>,
+    pub opendir: fn(uuid: &TEE_UUID) -> TeeResult<KBox<TeeFsDir>>,
 
     pub readdir: fn(d: &mut TeeFsDir, ent: &mut TeeFsDirent) -> TeeResult,
 
@@ -803,43 +874,51 @@ pub(super) struct TeeFileOperations {
     pub echo: fn() -> String,
 }
 
-pub(super) fn ree_fs_open(po: &TeePobj, size: Option<&mut usize>) -> TeeResult<Box<TeeFsFd>> {
-    tee_debug!("ree_fs_open: po: {:?}", po);
-    let _global_lock = REE_FS_MUTEX.lock();
-    let mut state = REE_FS_STATE.lock();
-    state.get_dirh()?;
+pub(super) fn ree_fs_open(po: &TeePobj, size: Option<&mut usize>) -> TeeResult<KBox<TeeFsFd>> {
+    new_fs_file_owner(|owners| {
+        tee_debug!("ree_fs_open: po: {:?}", po);
+        let _global_lock = REE_FS_MUTEX.lock();
+        let mut state = REE_FS_STATE.lock();
+        state.get_dirh()?;
 
-    let ret = {
-        let dirh = state.dirh_mut();
-        let objid = po.obj_id.lock();
-        let dfh_result = tee_fs_dirfile_find(dirh, &po.uuid, &objid.obj_id);
-        dfh_result.and_then(|mut dfh| {
-            let mut hash_buf = dfh.hash;
-            let mut fdp =
-                ree_fs_open_primitive(Some(&po.uuid), false, Some(&mut hash_buf), Some(&dfh))
-                    .map_err(|err| {
-                        if err == TEE_ERROR_ITEM_NOT_FOUND {
-                            TEE_ERROR_CORRUPT_OBJECT
-                        } else {
-                            err
-                        }
-                    })?;
-            dfh.hash.copy_from_slice(&hash_buf);
+        let ret = {
+            let dirh = state.dirh_mut();
+            let objid = po.obj_id.lock();
+            let dfh_result = tee_fs_dirfile_find(dirh, &po.uuid, &objid.obj_id);
+            dfh_result.and_then(|mut dfh| {
+                let mut hash_buf = dfh.hash;
+                let mut fdp = ree_fs_open_primitive_inner(
+                    owners,
+                    Some(&po.uuid),
+                    false,
+                    Some(&mut hash_buf),
+                    Some(&dfh),
+                )
+                .map_err(|err| {
+                    if err == TEE_ERROR_ITEM_NOT_FOUND {
+                        TEE_ERROR_CORRUPT_OBJECT
+                    } else {
+                        err
+                    }
+                })?;
+                dfh.hash.copy_from_slice(&hash_buf);
 
-            if let Some(size_ref) = size {
-                let meta = tee_fs_htree_get_meta(&mut fdp.ht);
-                *size_ref = meta.length as usize;
-            }
+                if let Some(size_ref) = size {
+                    let meta =
+                        tee_fs_htree_get_meta(fdp.ht.as_deref_mut().ok_or(TEE_ERROR_BAD_STATE)?);
+                    *size_ref = meta.length as usize;
+                }
 
-            Ok(fdp)
-        })
-    };
+                Ok(fdp)
+            })
+        };
 
-    if ret.is_err() {
-        // Releasing the cached handle is best effort; preserve the open error.
-        let _ = state.put_dirh_primitive(true);
-    }
-    ret
+        if ret.is_err() {
+            // Releasing the cached handle is best effort; preserve the open error.
+            let _ = state.put_dirh_primitive(true);
+        }
+        ret
+    })
 }
 
 /// 为安全文件（fdp 对应的文件）在目录文件（dirh）中设置一个名字 po.obj_id，并同步目录、清理旧文件。
@@ -908,42 +987,45 @@ fn ree_fs_create(
     data_core: &[u8],
     data_user: &[u8],
     data_size: usize,
-) -> TeeResult<Box<TeeFsFd>> {
-    // One of data_core and data_user must be NULL
-    debug_assert!(data_core.is_empty() || data_user.is_empty());
+) -> TeeResult<KBox<TeeFsFd>> {
+    new_fs_file_owner(|owners| {
+        // One of data_core and data_user must be NULL
+        debug_assert!(data_core.is_empty() || data_user.is_empty());
 
-    let _global_lock = REE_FS_MUTEX.lock();
-    let mut state = REE_FS_STATE.lock();
+        let _global_lock = REE_FS_MUTEX.lock();
+        let mut state = REE_FS_STATE.lock();
 
-    let mut dfh = TeeFsDirfileFileh::default();
-    let mut fdp: Option<Box<TeeFsFd>> = None;
-    state.get_dirh()?;
+        let mut dfh = TeeFsDirfileFileh::default();
+        let mut fdp: Option<TeeFsFd> = None;
+        state.get_dirh()?;
 
-    let ret = ree_fs_create_inner(
-        &mut state,
-        &ReeFsCreateParams {
-            po,
-            overwrite,
-            head,
-            attr,
-            data_core,
-            data_user,
-            data_size,
-        },
-        &mut dfh,
-        &mut fdp,
-    );
+        let ret = ree_fs_create_inner(
+            owners,
+            &mut state,
+            &ReeFsCreateParams {
+                po,
+                overwrite,
+                head,
+                attr,
+                data_core,
+                data_user,
+                data_size,
+            },
+            &mut dfh,
+            &mut fdp,
+        );
 
-    if ret.is_err() {
-        // Releasing the cached handle is best effort; retain the operation result.
-        let _ = state.put_dirh_primitive(true);
-        if let Some(ref mut fdp_val) = fdp {
-            ree_fs_close_primitive(fdp_val);
-            // Removing the partial file must not replace the creation error.
-            let _ = tee_fs_rpc_remove_dfh(Some(&dfh));
+        if ret.is_err() {
+            // Releasing the cached handle is best effort; retain the operation result.
+            let _ = state.put_dirh_primitive(true);
+            if let Some(ref mut fdp_val) = fdp {
+                ree_fs_close_primitive(fdp_val);
+                // Removing the partial file must not replace the creation error.
+                let _ = tee_fs_rpc_remove_dfh(Some(&dfh));
+            }
         }
-    }
-    ret
+        ret
+    })
 }
 
 struct ReeFsCreateParams<'a> {
@@ -958,16 +1040,22 @@ struct ReeFsCreateParams<'a> {
 
 /// Inner helper for `ree_fs_create` to avoid borrow conflicts with `state`.
 fn ree_fs_create_inner(
+    owners: HtreeOwners,
     state: &mut ReeFsDirh,
     params: &ReeFsCreateParams<'_>,
     dfh: &mut TeeFsDirfileFileh,
-    fdp: &mut Option<Box<TeeFsFd>>,
-) -> TeeResult<Box<TeeFsFd>> {
+    fdp: &mut Option<TeeFsFd>,
+) -> TeeResult<TeeFsFd> {
     tee_fs_dirfile_get_tmp(state.dirh_mut(), dfh)?;
 
     let mut hash_buf = dfh.hash;
-    let opened_fdp =
-        ree_fs_open_primitive(Some(&params.po.uuid), true, Some(&mut hash_buf), Some(dfh))?;
+    let opened_fdp = ree_fs_open_primitive_inner(
+        owners,
+        Some(&params.po.uuid),
+        true,
+        Some(&mut hash_buf),
+        Some(dfh),
+    )?;
     dfh.hash.copy_from_slice(&hash_buf);
 
     *fdp = Some(opened_fdp);
@@ -996,7 +1084,10 @@ fn ree_fs_create_inner(
     }
 
     tee_debug!("ree_fs_create: sync to storage");
-    tee_fs_htree_sync_to_storage(&mut fdp_val.ht, Some(&mut fdp_val.dfh.hash))?;
+    tee_fs_htree_sync_to_storage(
+        fdp_val.ht.as_deref_mut().ok_or(TEE_ERROR_BAD_STATE)?,
+        Some(&mut fdp_val.dfh.hash),
+    )?;
 
     tee_debug!("ree_fs_create: set name");
     set_name(state.dirh_mut(), fdp_val, params.po, params.overwrite).inspect_err(|e| {
@@ -1006,7 +1097,7 @@ fn ree_fs_create_inner(
     fdp.take().ok_or(TEE_ERROR_GENERIC)
 }
 
-pub(super) fn ree_fs_close(fh: &mut Option<Box<TeeFsFd>>) {
+pub(super) fn ree_fs_close(fh: &mut Option<KBox<TeeFsFd>>) {
     if let Some(mut fdp) = fh.take() {
         let _global_lock = REE_FS_MUTEX.lock();
         {
@@ -1050,7 +1141,11 @@ pub(super) fn ree_fs_write(
         ree_fs_write_primitive(fh, pos, buf_core, buf_user, len).inspect_err(|e| {
             error!("ree_fs_write: write primitive failed: {:#010X}", e);
         })?;
-        tee_fs_htree_sync_to_storage(&mut fh.ht, Some(&mut fh.dfh.hash)).inspect_err(|e| {
+        tee_fs_htree_sync_to_storage(
+            fh.ht.as_deref_mut().ok_or(TEE_ERROR_BAD_STATE)?,
+            Some(&mut fh.dfh.hash),
+        )
+        .inspect_err(|e| {
             error!("ree_fs_write: sync to storage failed: {:#010X}", e);
         })?;
         tee_fs_dirfile_update_hash(state.dirh_mut(), &fh.dfh).inspect_err(|e| {
@@ -1076,7 +1171,10 @@ pub(super) fn ree_fs_truncate(fh: &mut TeeFsFd, len: usize) -> TeeResult {
     let ret = (|| -> TeeResult {
         ree_fs_ftruncate_internal(fh, len)?;
 
-        tee_fs_htree_sync_to_storage(&mut fh.ht, Some(&mut fh.dfh.hash))?;
+        tee_fs_htree_sync_to_storage(
+            fh.ht.as_deref_mut().ok_or(TEE_ERROR_BAD_STATE)?,
+            Some(&mut fh.dfh.hash),
+        )?;
 
         tee_fs_dirfile_update_hash(state.dirh_mut(), &fh.dfh)?;
         commit_dirh_writes(state.dirh_mut())?;
@@ -1200,21 +1298,21 @@ pub(super) fn tee_svc_storage_file_ops(
 }
 
 /// 打开目录句柄
-fn open_dirh() -> TeeResult<Box<TeeFsDirfileDirh>> {
+fn open_dirh() -> TeeResult<KBox<TeeFsDirfileDirh>> {
     let ree_dir_ops = ReeDirfOps;
     match tee_fs_dirfile_open(false, None, &ree_dir_ops) {
-        Ok(dirh) => Ok(Box::new(*dirh)),
+        Ok(dirh) => Ok(dirh),
         Err(TEE_ERROR_ITEM_NOT_FOUND) => {
             tee_debug!("open_dirh: TEE_ERROR_ITEM_NOT_FOUND, create new dirh");
             let dirh = tee_fs_dirfile_open(true, None, &ree_dir_ops)?;
             tee_debug!("open_dirh: create new dirh: {:?}", dirh);
-            Ok(Box::new(*dirh))
+            Ok(dirh)
         }
         Err(e) => Err(e),
     }
 }
 
-fn close_dirh(dirh: &mut Box<TeeFsDirfileDirh>) -> TeeResult {
+fn close_dirh(dirh: &mut TeeFsDirfileDirh) -> TeeResult {
     // 关闭目录句柄
     tee_fs_dirfile_close(dirh)
     //*dirh = Arc::new(TeeFsDirfileDirh::default());
@@ -1235,7 +1333,7 @@ fn commit_dirh_writes(dirh: &mut TeeFsDirfileDirh) -> TeeResult {
 /// the lock scope.
 pub(super) struct ReeFsDirh {
     /// Directory handle cache
-    handle: Option<Box<TeeFsDirfileDirh>>,
+    handle: Option<KBox<TeeFsDirfileDirh>>,
     /// Reference count (for compatibility with the put_dirh semantic of the C version)
     refcount: usize,
 }
@@ -1331,36 +1429,39 @@ impl Drop for ReeFsDirh {
     }
 }
 
-pub(super) fn ree_fs_opendir_rpc(uuid: &TEE_UUID) -> TeeResult<Box<TeeFsDir>> {
-    let mut d = Box::new(TeeFsDir::default());
-    d.uuid = *uuid;
+pub(super) fn ree_fs_opendir_rpc(uuid: &TEE_UUID) -> TeeResult<KBox<TeeFsDir>> {
+    new_fs_owner(|| {
+        let mut d = TeeFsDir {
+            uuid: *uuid,
+            ..Default::default()
+        };
 
-    let _global_lock = REE_FS_MUTEX.lock();
-    let mut state = REE_FS_STATE.lock();
-    state.get_dirh()?;
-    d.has_dirh_ref = true;
+        let _global_lock = REE_FS_MUTEX.lock();
+        let mut state = REE_FS_STATE.lock();
+        state.get_dirh()?;
+        d.has_dirh_ref = true;
 
-    // See that there's at least one file
-    d.idx = -1;
-    d.d.oid_len = d.d.oid.len() as u32;
+        // See that there's at least one file
+        d.idx = -1;
+        d.d.oid_len = d.d.oid.len() as u32;
 
-    let dirh = state.dirh_mut();
-    let res = tee_fs_dirfile_get_next(dirh, &d.uuid, &mut d.idx, &mut d.d.oid);
+        let dirh = state.dirh_mut();
+        let res = tee_fs_dirfile_get_next(dirh, &d.uuid, &mut d.idx, &mut d.d.oid);
 
-    d.idx = -1;
+        d.idx = -1;
 
-    match res {
-        Ok(oid_len) => {
-            d.d.oid_len = oid_len as u32;
-            Ok(d)
+        match res {
+            Ok(oid_len) => {
+                d.d.oid_len = oid_len as u32;
+                Ok(d)
+            }
+            Err(e) => {
+                // Releasing the cached handle is best effort; retain the operation result.
+                let _ = state.put_dirh_primitive(false);
+                Err(e)
+            }
         }
-        Err(e) => {
-            d.has_dirh_ref = false;
-            // Releasing the cached handle is best effort; retain the operation result.
-            let _ = state.put_dirh_primitive(false);
-            Err(e)
-        }
-    }
+    })
 }
 
 pub(super) fn ree_fs_closedir_rpc(d: &mut TeeFsDir) -> TeeResult {
@@ -1394,142 +1495,4 @@ pub(super) fn ree_fs_readdir_rpc(d: &mut TeeFsDir, ent: &mut TeeFsDirent) -> Tee
     }
 }
 
-#[unittest::mod_test]
-pub(super) mod tests_tee_ree_fs {
-    use unittest::{assert, assert_eq};
-
-    use super::*;
-
-    const NODE_SIZE_TEST: usize = size_of::<super::TeeFsHtreeNodeImage>(); // 66
-    const HTREE_IMAGE_SIZE_TEST: usize = size_of::<super::TeeFsHtreeImage>(); // 256
-    const BLOCK_NODES_TEST: usize = BLOCK_SIZE / (NODE_SIZE_TEST * 2); // 4096 / (66 * 2) = 31
-
-    #[unittest::def_test]
-    fn test_get_offs_size_head() {
-        let result = get_offs_size(TeeFsHtreeType::Head, 0, 0);
-        assert_eq!(result.unwrap(), (0_usize, HTREE_IMAGE_SIZE_TEST));
-
-        let result = get_offs_size(TeeFsHtreeType::Head, 0, 1);
-        assert_eq!(
-            result.unwrap(),
-            (HTREE_IMAGE_SIZE_TEST, HTREE_IMAGE_SIZE_TEST)
-        );
-
-        let result = get_offs_size(TeeFsHtreeType::Head, 100, 0);
-        assert_eq!(result.unwrap(), (0, HTREE_IMAGE_SIZE_TEST));
-    }
-
-    #[unittest::def_test]
-    fn test_get_offs_size_node() {
-        let result = get_offs_size(TeeFsHtreeType::Node, 0, 0);
-        assert_eq!(result.unwrap(), (4096, NODE_SIZE_TEST));
-        let result = get_offs_size(TeeFsHtreeType::Node, 0, 1);
-        assert_eq!(result.unwrap(), (4162, NODE_SIZE_TEST));
-        let result = get_offs_size(TeeFsHtreeType::Node, 30, 0);
-        assert_eq!(result.unwrap(), (8056, NODE_SIZE_TEST));
-        let result = get_offs_size(TeeFsHtreeType::Node, 30, 1);
-        assert_eq!(result.unwrap(), (8122, NODE_SIZE_TEST));
-        let result = get_offs_size(TeeFsHtreeType::Node, 31, 0);
-        assert_eq!(result.unwrap(), (258048, NODE_SIZE_TEST));
-        let result = get_offs_size(TeeFsHtreeType::Node, 31, 1);
-        assert_eq!(result.unwrap(), (258114, NODE_SIZE_TEST));
-    }
-
-    #[unittest::def_test]
-    fn test_get_offs_size_block() {
-        let _block_nodes_x2_minus_1 = BLOCK_NODES_TEST * 2 - 1;
-        let result = get_offs_size(TeeFsHtreeType::Block, 0, 0);
-        assert_eq!(result.unwrap(), (8192, BLOCK_SIZE));
-        let result = get_offs_size(TeeFsHtreeType::Block, 0, 1);
-        assert_eq!(result.unwrap(), (12288, BLOCK_SIZE));
-        let result = get_offs_size(TeeFsHtreeType::Block, 30, 0);
-        assert_eq!(result.unwrap(), (253952, BLOCK_SIZE));
-        let result = get_offs_size(TeeFsHtreeType::Block, 30, 1);
-        assert_eq!(result.unwrap(), (262144, BLOCK_SIZE));
-        let result = get_offs_size(TeeFsHtreeType::Block, 31, 0);
-        assert_eq!(result.unwrap(), (266240, BLOCK_SIZE));
-        let result = get_offs_size(TeeFsHtreeType::Block, 31, 1);
-        assert_eq!(result.unwrap(), (270336, BLOCK_SIZE));
-    }
-
-    #[unittest::def_test]
-    fn test_get_offs_size_unsupported_type() {
-        let result = get_offs_size(TeeFsHtreeType::UnsupportedType, 0, 0);
-        assert_eq!(result.unwrap_err(), TEE_ERROR_GENERIC);
-    }
-
-    #[unittest::def_test(user)]
-    fn test_ree_fs_primitive_operations() {
-        let uuid = TEE_UUID {
-            timeLow: 0x12345678,
-            timeMid: 0x1234,
-            timeHiAndVersion: 0x5678,
-            clockSeqAndNode: [0x9a, 0xbc, 0xde, 0xf0, 0x12, 0x34, 0x56, 0x78],
-        };
-
-        let dfh = TeeFsDirfileFileh {
-            file_number: 0x12345678,
-            hash: [0x01; TEE_FS_HTREE_HASH_SIZE],
-            idx: 1,
-        };
-
-        let mut hash = [0u8; TEE_FS_HTREE_HASH_SIZE];
-        let mut fdp =
-            ree_fs_open_primitive(Some(&uuid), true, Some(&mut hash), Some(&dfh)).unwrap();
-
-        assert_eq!(fdp.uuid, uuid);
-        assert_eq!(fdp.dfh.file_number, dfh.file_number);
-
-        let test_data =
-            b"Hello, TEE World! This is a test message for ree_fs_primitive operations.";
-        let write_result = ree_fs_write_primitive(&mut fdp, 0, test_data, &[], test_data.len());
-        assert!(write_result.is_ok());
-
-        let mut read_buffer = vec![0u8; test_data.len()];
-        let mut read_len = read_buffer.len();
-        let read_result =
-            ree_fs_read_primitive(&mut fdp, 0, &mut read_buffer, &mut [], &mut read_len);
-        assert!(read_result.is_ok());
-        assert_eq!(read_len, test_data.len());
-        assert_eq!(&read_buffer[..read_len], test_data);
-
-        let mut partial_buffer = vec![0u8; 10];
-        let mut partial_len = partial_buffer.len();
-        let partial_read_result =
-            ree_fs_read_primitive(&mut fdp, 0, &mut partial_buffer, &mut [], &mut partial_len);
-        assert!(partial_read_result.is_ok());
-        assert_eq!(partial_len, 10);
-        assert_eq!(&partial_buffer[..partial_len], &test_data[..10]);
-
-        let mut mid_buffer = vec![0u8; 15];
-        let mut mid_len = mid_buffer.len();
-        let mid_read_result =
-            ree_fs_read_primitive(&mut fdp, 10, &mut mid_buffer, &mut [], &mut mid_len);
-        assert!(mid_read_result.is_ok());
-        assert_eq!(mid_len, 15);
-        assert_eq!(&mid_buffer[..mid_len], &test_data[10..25]);
-
-        let additional_data = b" Additional data appended to the file.";
-        let additional_write_result = ree_fs_write_primitive(
-            &mut fdp,
-            test_data.len(),
-            additional_data,
-            &[],
-            additional_data.len(),
-        );
-        assert!(additional_write_result.is_ok());
-
-        let total_len = test_data.len() + additional_data.len();
-        let mut full_buffer = vec![0u8; total_len];
-        let mut full_len = full_buffer.len();
-        let full_read_result =
-            ree_fs_read_primitive(&mut fdp, 0, &mut full_buffer, &mut [], &mut full_len);
-        assert!(full_read_result.is_ok());
-        assert_eq!(full_len, total_len);
-
-        let mut expected_full_data = Vec::new();
-        expected_full_data.extend_from_slice(test_data);
-        expected_full_data.extend_from_slice(additional_data);
-        assert_eq!(&full_buffer[..full_len], expected_full_data.as_slice());
-    }
-}
+unittest::path_mod_test!(pub(super) mod tests_tee_ree_fs, "../../ut-tests/tee/tee_ree_fs/tests_tee_ree_fs.rs");

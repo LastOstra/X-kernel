@@ -1,6 +1,21 @@
 # kvmm — Kernel Virtual Machine Monitor
 
+The GIC-entry register fixture retains a fixed-length Vec until its hooks and
+VCPU are retired; it never resizes after publishing the register address.
+Hook-factory and hook-installation tests retain narrow standard Box lint
+exceptions until those production ownership interfaces are migrated.
+
 ## Overview
+
+MMIO devices are transferred as prepared `KBox<dyn MmioDevice>` owners.
+Registration takes no ownership allocation under the bus lock; the existing
+Vec may still grow infallibly. Runtime self-tests prepare NOWAIT owners before
+locking the bus and return false if preparation fails. GICD accepts caller-owned
+register storage and resets it without allocating. Control-plane callers reserve
+this storage and its distributor owner before creating host GICH mappings.
+World-switch hook owners remain Box: their factory/installation interfaces and
+secondary-vCPU startup have no recoverable allocation contract yet. They need a
+separate failure/lifecycle design, not an added expect or a blanket NOWAIT change.
 
 `kvmm` is x-kernel's lightweight type-1 hypervisor module, providing hardware-assisted
 virtualization across three architectures:
@@ -42,37 +57,88 @@ virt/kvmm/src/
         └── guest_test.S  # Selftest guest (HLT + VMCALL loop)
 ```
 
+### Unit-test Layout
+
+Guest unit tests live in `ut-tests/` and are mounted with
+`unittest::path_mod_test!` under their original private modules:
+
+| File | Module | Cases | Gate |
+|---|---|---|---|
+| `ut-tests/vdev.rs` | `vdev::unittest_tests` | 3 common + 1 AArch64 | `unittest` |
+| `ut-tests/selftest.rs` | `selftest::tests` | 1 | `unittest`, AArch64 |
+| `ut-tests/arch/riscv64.rs` | `arch::riscv64::tests` | 1 | `unittest`, RISC-V |
+| `ut-tests/guest_memory.rs` | `mm::tests` | 4 | `unittest`, supported VMM architecture |
+| `ut-tests/guest_table_allocation.rs` | `mm::<backend>::allocation_tests` | 3 | `unittest`, supported VMM architecture |
+| `ut-tests/guest_table_split.rs` | `mm::<backend>::allocation_tests::split` | 2 | `unittest`, AArch64/RISC-V |
+
+The original three cases retain `serial` execution. Two additional device-owner
+tests cover dispatch, destruction and rejected preparation without hardware.
+AArch64 also checks caller-owned GICD storage initialization and registers five
+cases in total; RISC-V registers four and x86_64 registers three. These are
+kernel harness tests, not host Cargo tests. The runtime self-test entry points
+remain in `src/selftest.rs`. Assembly stays beside its architecture module,
+so the existing `include_str!` paths and guest symbols are unchanged.
+
+To run in a dedicated validation checkout, prepare `.config` from
+`platforms/kplat-aarch64/qemu_defconfig` or
+`platforms/kplat-riscv64/qemu_defconfig`, run `make defconfig`, enable
+`KFEAT_VMM=y` through `make menuconfig`, then run
+`make unittest UNITTEST_CRATE=kvmm`. Both defconfigs disable VMM by default.
+AArch64 requires EL2/VHE; XKMake enables QEMU virtualization for this config.
+RISC-V requires an H-extension CPU and HS-mode entry. The architecture gates
+remain on the source modules; relocating tests does not enable other platforms.
+
 ### VmmArch Trait
+
+Interface outline (default bodies omitted); the complete contract is in
+`src/arch/mod.rs`.
 
 ```rust
 pub trait VmmArch {
     type ArchVcpu: Default + Send;
+    type GuestMem: GuestMem + Send + Sync;
 
-    fn init_vcpu(vcpu: &mut Vcpu<Self>, entry: u64, sp: u64) -> bool;
-    fn restore_guest_ctx(vcpu: &mut Vcpu<Self>);
-    fn enter_guest(vcpu: &mut Vcpu<Self>) -> bool;
-    fn exit_handler(vcpu: &mut Vcpu<Self>) -> ExitAction;
-    fn save_guest_ctx(vcpu: &mut Vcpu<Self>);
-    fn guest_test_entry() -> u64;
-    fn percpu_hw_init() -> bool { true }
+    fn schedule_observer(
+        vcpu: &mut Vcpu<Self>,
+    ) -> Option<alloc::sync::Arc<dyn kiface_task_api::TaskScheduleObserver>>
+    where Self: Sized;
+    fn init_vcpu(vcpu: &mut Vcpu<Self>, entry: u64, sp: u64) -> bool
+    where Self: Sized;
+    fn init_secondary_vcpu(vcpu: &mut Vcpu<Self>, entry_pa: u64, context_id: u64) -> bool
+    where Self: Sized;
+    fn restore_guest_ctx(vcpu: &mut Vcpu<Self>) where Self: Sized;
+    fn enter_guest(vcpu: &mut Vcpu<Self>) -> bool where Self: Sized;
+    fn exit_handler(vcpu: &mut Vcpu<Self>) -> ExitAction where Self: Sized;
+    fn save_guest_ctx(vcpu: &mut Vcpu<Self>) where Self: Sized;
+    fn guest_test_code() -> (*const u8, usize);
+    fn percpu_hw_init() -> bool;
+    fn activate_guest_mem(vcpu: &mut Vcpu<Self>, guest_mem: &Self::GuestMem)
+    where Self: Sized;
+    fn teardown_vcpu(vcpu: &mut Vcpu<Self>) where Self: Sized;
 }
 ```
 
 `init_vcpu` provides a unified interface to set up guest entry point and stack pointer,
 translating them into arch-specific registers (ELR/SP_EL1, vsepc/sp, VMCS RIP/RSP).
 
-`guest_test_entry` returns the architecture's selftest guest entry point address.
+`guest_test_code` returns the selftest guest code pointer and byte length.
 `percpu_hw_init` performs per-CPU hardware initialization (idempotent) — defaults to
 a no-op for architectures that need none (e.g. AArch64 VHE).
+
+`schedule_observer` prepares task-owned residency before publication;
+`activate_guest_mem` installs second-stage translation on the executing task;
+`teardown_vcpu` stops architecture-owned hardware with IRQs masked. The run loop
+keeps IRQs masked across entry and device cleanup. The x86 entry implementation
+also rejects IRQ-enabled direct calls before any VMCS selection or VMX access.
 
 ### vCPU Run Loop (`vmm_run_vcpu`)
 
 ```
-restore_guest_ctx()
 loop {
+    restore_guest_ctx()
     enter_guest()       → vmlaunch / sret / eret
     save_guest_ctx()
-    exit_handler()      → Resume / VmExit / Exit
+    exit_handler()      → Resume / VmSkip / VmExit / VmAbort / Exit
 }
 ```
 
@@ -80,7 +146,7 @@ loop {
 
 The selftest is architecture-generic — `selftest_impl<A: VmmArch>()` and
 `selftest_smp_impl<A: VmmArch>()` are parameterized by the `VmmArch` trait,
-using `A::guest_test_entry()` and `A::percpu_hw_init()` to dispatch per-arch
+using `A::guest_test_code()` and `A::percpu_hw_init()` to dispatch per-arch
 setup. A `CurrentArch` type alias (cfg-selected) maps to the concrete backend.
 
 The selftest has two modes:
@@ -92,7 +158,7 @@ Uses a static 16 KB guest stack.
 physical CPU. Each vCPU thread:
 1. Pins itself to a target CPU via `ktask::set_current_affinity`
 2. Performs per-CPU hardware init (idempotent — safe when multiple vCPUs share a CPU)
-3. Allocates a private 4 KB stack page via `kalloc::GlobalPage::alloc_zero()`
+3. Allocates a private 4 KB stack page via `kalloc::alloc_zeroed_page_ref(UsageKind::Global)`
 4. Initializes vCPU state with `init_vcpu(entry, sp)`
 5. Runs the guest via `vmm_run_vcpu`
 
@@ -114,7 +180,71 @@ Key design decisions:
   struct, eliminating cross-CPU data races.
 - **x86_64**: VMXON page allocated dynamically per CPU (not static BSS). VMCS page
   allocated per vCPU inside `init_vcpu`. Idempotency via `VMXON_DONE` percpu flag.
-- **RISC-V**: All state is CSR-based and naturally per-hart. `hext_init()` is idempotent.
+- **RISC-V**: `hext_init()` initializes per-hart CSRs idempotently. Guest entry
+  also saves host `gp` (per-CPU base) and `tp` (current task) in `host_ctx[15]`
+  and `host_ctx[16]`. Exit saves guest x4 before restoring host `tp`, restores
+  it before the host trap vector, and restores `gp` before returning to Rust.
+  The IRQ-off run window excludes migration during this exchange; it is not
+  an NMI/RNMI entry protocol.
+
+### Host table-page ownership
+
+Host tables and per-vCPU hardware/code/stack pages are held directly as
+kalloc::PageRef. Constructors zero fresh exclusive allocations before returning
+their first holder. A table walker obtains its direct-map VA from the physical
+address; actual accesses retain their existing unsafe hardware/aliasing contract.
+The RISC-V root holds four exact independent pages in one PageRef range, with
+its required four-page alignment. All existing buffer paths select exact pages.
+
+Child-table builders keep fresh pages typed until initialization and parent
+publication, then transfer the exact length-one hold with `PageRef::into_raw`.
+Each constructor creates its partial mapper immediately after allocating the
+zeroed root. Before another allocation can fail, every earlier child is linked
+under that mapper. Its normal destructor also releases an unpublished linked
+prefix. In particular, EPT's zero root has no PDPT to follow, and Stage-2 never
+stages unlinked raw L2 owners. Unlinked candidates remain local `PageRef` owners.
+
+Private constructor and ensure-table helpers accept an allocation callback with
+requested page count and alignment in bytes. The callback supplies fresh zeroed
+exact backing; production uses the existing Global-class kalloc helper. Kernel
+tests inject failure locally at EPT calls 1..6 and Stage-2/G-stage calls 1..5,
+without global hooks or OOM. Success controls own 6/5/8 base pages respectively;
+G-stage's first call owns its exact four-page root. Ensure-table fixtures cover
+allocation failure before publication, existing-table reuse without allocation,
+split translation/attribute preservation, partial progress and empty-table release.
+A failing architecture fixture also checks reserved `Vm::new` rollback of both
+Global table storage and VirtMem backing.
+
+`mm::free_pt_page` restores each child transfer once after hardware use and
+required translation retirement. Empty Stage-2 L3 and G-stage L0 reclamation
+clears the parent and completes the existing architecture fence before consuming
+the hold. The G-stage terminal fence remains for other range updates. This is
+release ordering within the existing protocol, not a new remote-vCPU shootdown
+mechanism. If a later live-map allocation fails, earlier installed leaves and
+children remain mapper-owned; the operation does not promise transactional rollback.
+Root and vCPU page-vector holders protect storage only. They do not certify guest
+quiescence, software walker exclusion or device completion. The per-CPU VMXON
+allocation intentionally retains its existing unreclaimed CPU-lifetime hold.
+
+### Guest RAM reservation ownership
+
+`GuestRamReservation` owns one exact zeroed `VirtMem` PageRef range. It derives
+its HPA base from that range and never manually returns referenced pages through
+the raw allocator. Sizes must be nonzero, 4-KiB aligned, representable as a host
+usize, and have a nonoverflowing guest end. A reservation can have a non-power-of-two
+page count without implicit compound semantics or spare-page ownership. Allocation
+alignment and second-stage hierarchy/permission policy remain unchanged.
+
+`VmGuestMemory` declares the mapper before its reservation so default field
+destruction releases tables first. While a mapper is being constructed, the
+reservation is already a local owner and drops if construction fails. On success,
+vCPU-held VM Arcs retain both owners through the existing stop/teardown lifecycle;
+`stop_and_join` waits for published vCPU tasks, and other retained VM owners can
+delay final release. Zero-memory VMs skip reservation and mapper construction;
+unreserved VMs have only a mapper and keep their existing external-backing contract.
+No permanent physical reference is added per guest second-stage leaf. The VM owner,
+existing mapping mutex, guest quiescence and architecture operations remain separate
+from ordinary host CPU page-table retirement.
 
 ### vCPU Run-State Machine (`VcpuRunState`)
 
@@ -153,7 +283,28 @@ running guest code on another physical CPU are the subject of the next stage
 (see *Future Work → Interrupt Injection*). Until then, guests receive no
 virtual interrupts.
 
+### Guest-entry failure
+
+The run loop pairs device preparation with either `VcpuHook::on_exit` after
+successful entry, or `VcpuHook::on_entry_failure` in reverse order if entry is
+rejected. Both execute before the IRQ-masked window ends. Failure rollback
+does not read back guest progress and precedes architecture teardown. The
+run-loop fixture in `ut-tests/entry.rs` verifies ordering, IRQ restoration,
+and absence of guest-save/exit-handler calls using a rejecting architecture.
+It is not a hardware virtualization test.
+The x86 entry backend preserves the outer IRQ exclusion on both VMCS-load
+failure and VM entry/exit; it must not issue `sti` between VMCS selection and
+device cleanup. VMX hardware execution requires a separate capable host.
+
 ### AArch64 world-switch / thread fixes
+
+SP_EL0 holds host current in kernel execution but is also guest architectural
+state. The entry stub saves host SP_EL0 in a 16-byte host-stack frame before
+loading guest state. The exit stub saves guest SP_EL0 to the vCPU and restores
+host SP_EL0 before reinstalling host exception vectors. It discards the saved
+pointer frame when restoring the host stack before returning to Rust. This does
+not acquire a task reference or change the vCPU layout; the scheduler retains
+the running host task.
 
 The EL2 exception registers are not vCPU-private and can be clobbered by a
 host exception once the exit handler unmasks IRQs. They are therefore captured
@@ -215,8 +366,9 @@ simplest possible guest:
   are banked per vCPU, shared SPI enable bits are VM-wide, and ISPENDR/SGIR latch
   pending interrupts for the selected target vCPUs.
 - **GICC → GICV**: the guest CPU interface (`0x0801_0000`) is redirected to the
-  hardware virtual interface GICV (`0x0804_0000`) via `map_region`, so ack/EOI
-  are hardware-assisted.
+  firmware-described hardware GICV via `map_region`, so ack/EOI are
+  hardware-assisted. The backend must advertise disjoint GICH/GICV regions;
+  `kvmm-api` checks GICH capacity and maps only the two GICV interface pages.
 - **`aarch64::vgic`** owns virtual CPU-interface/GICH state. Pending interrupts are
   latched independently from enable state; `VgicHook::on_entry` drains only
   `pending & enabled` into free LRs inside the IRQ-masked world-switch window.
@@ -224,9 +376,25 @@ simplest possible guest:
   back in `on_exit`, then the physical GICH LR/VMCR/APR state is cleared so
   another VM that later runs on the same pCPU cannot observe stale virtual
   interrupt state.
+- **Virtual timer residency:** [vcpu-residency.md](vcpu-residency.md) describes
+  the task-owned register snapshot and explicit CPU-local forwarding. The
+  observer is installed before task publication and owns no pointer into Vcpu.
+  Route setup uses `kirq::try_register_percpu`: the mapped host PPI must resolve
+  to PerCpu flow with every local slot disabled. Registration does not activate
+  delivery. Forwarding preparation failure uses unsafe `try_free_percpu_irq`:
+  the capability is still unpublished, so no local activation or admitted
+  handler exists and no execution drain is needed. The preparation mutex
+  excludes competing setup and retains a pending-rollback flag until
+  removal returns an owner; errors and no-action results block new registration.
+  Later attempts retry cleanup first. Returned handlers are destroyed outside
+  the gate, then preparation rechecks state before retrying registration.
+  Successful preparation publishes the permanent forwarding capability.
 - **Virtual timer**: guest `CNTV_CTL_EL02`/`CNTV_CVAL_EL02` are saved on exit and
   restored on entry; the timer is not disabled on exit because the host IRQ 27
-  path must keep observing guest virtual timer expiry. The host IRQ route only
+  path observes expiry while this task remains resident. Actual task switch-out
+  saves and disables CNTV before CPU reuse; switch-in reconstructs local active
+  state and restores offset/CVAL before CTL. WFI uses an interruptible host wait
+  at the guest deadline, not periodic polling. The host IRQ route only
   wakes the per-pCPU owner task; before each guest entry, the VMM recomputes
   whether the current vCPU's saved virtual timer deadline is overdue and latches
   virtual PPI 27 pending when needed. Delivery still requires the guest's banked
@@ -299,9 +467,8 @@ wall time. When the vCPU is the only runnable task that yield is a cheap
 self-repick (~µs, measured); when a host task is ready on the pCPU it hands the
 CPU over. Result on the Rhealstone task-switch test: jitter 10.3 ms → 263 µs,
 vCPU utilisation 49 % → 98 %, host shell responsive, vtimer inject latency
-~130 µs. The remaining knob (a later step) is letting the vCPU actually sleep
-during guest WFI instead of busy-yielding, and ultimately enabling kernel
-preemption so no explicit yield is needed.
+~130 µs. The remaining knob (a later step) is enabling kernel preemption so no
+explicit yield is needed; the vCPU already sleeps interruptibly during guest WFI.
 
 ---
 
@@ -354,7 +521,7 @@ on return from VS-mode. x-kernel's linker script does not define this symbol (no
 relaxation), causing an out-of-range relocation.
 
 **Fix**: Save host `gp` into `host_ctx[15]` on guest entry and restore from there on exit,
-instead of recomputing from the undefined linker symbol. Added `HCTX_GP` offset at 448.
+instead of recomputing from the undefined linker symbol. `HCTX_GP` is at offset 472.
 
 ### 2. RISC-V: Unhandled `scause=22` (virtual instruction)
 
@@ -493,7 +660,7 @@ current logical processor before being loaded (vmptrld) on a different one. With
 vmclear, the destination CPU may read stale processor-internal VMCS cache — producing
 undefined behavior (typically an infinite hang on vmlaunch/vmresume).
 
-The `handle_hlt` exit calls `ktask::yield_now()`, which allows the scheduler to
+The `handle_hlt` exit calls `ktask::sleep` (1 ms), which allows the scheduler to
 migrate the vCPU thread to a different physical CPU. On resume, `enter_guest` does
 `vmptrld` on the new CPU without the required vmclear on the old CPU.
 
@@ -510,7 +677,7 @@ fn handle_hlt(vcpu: &mut Vcpu<X86Vmx>) -> ExitAction {
     vmcs_write(VmcsField::GuestRip, rip + inst_len);
     vmx::vmclear(vcpu.arch.vmcs_pa);  // flush VMCS to memory
     vcpu.launched = false;             // next entry must use vmlaunch
-    ktask::yield_now();                // thread may migrate
+    ktask::sleep(ktime_types::TimeSpan::from_millis(1)); // thread may migrate
     ExitAction::Resume
 }
 ```
@@ -534,7 +701,9 @@ refresh handles all per-CPU-variable host fields.
 ---
 
 All three architecture selftests pass in both single-vCPU and SMP modes:
-- **AArch64**: 100 iterations of WFI + HVC, verified on QEMU `virt` with EL2
+- **AArch64**: 100 finite HVC round trips on QEMU `virt` with EL2. The timerless
+  smoke guest does not execute WFI: indefinite WFI now correctly parks rather
+  than periodically polling. Separate GICv2 guest tests supply real deadlines.
 - **RISC-V**: 100 iterations of WFI + ecall, verified on QEMU `virt` with H-extension (4 CPUs × 2 vCPUs)
 - **x86_64**: 100 iterations of HLT + VMCALL, verified on QEMU with `-cpu max,+vmx` (4 CPUs × 2 vCPUs)
 
@@ -548,9 +717,11 @@ and vCPUs can be distributed across all available CPUs via affinity pinning.
 Each vCPU runs as a `ktask` kernel thread via `spawn_vcpu_thread()`. From the scheduler's
 perspective, a vCPU thread is identical to any other kernel thread:
 
-- **Preemption**: Host timer interrupts force VM-exits; the scheduler can then preempt the
-  vCPU thread at any timer tick, regardless of guest behavior.
-- **Cooperative yield**: WFI/HLT exits call `ktask::yield_now()` so idle guests release
+- **Preemption**: Host timer interrupts force VM-exits. Kernel preemption is disabled, so the
+  run loop yields cooperatively at most once per ~1 ms (see *IRQ exit scheduling*).
+- **Cooperative wait**: AArch64 WFI uses an interruptible task wait, with an
+  owned deadline only when CNTV is enabled and unmasked. RISC-V WFI also uses
+  `ktask::interruptible_sleep_until` and x86 HLT uses a 1 ms `ktask::sleep`, so idle guests release
   their time slice early (optimization, not required for correctness).
 - **API**: `spawn_vcpu_thread<A>(vcpu) -> KtaskRef` — moves the Vcpu into the thread,
   caller uses `.join()` to wait (returns 0 on success, 1 on error).

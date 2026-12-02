@@ -8,9 +8,11 @@
 pub use kdevice::DeviceNumber as DeviceId;
 use ktime_types::SystemTime;
 
+use crate::Dentry;
+
 /// Filesystem node type values.
 #[repr(u8)]
-#[derive(Debug, Clone, Copy, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum NodeType {
     Unknown         = 0,
     Fifo            = 0o1,
@@ -34,13 +36,6 @@ impl NodeType {
             0o14 => Self::Socket,
             _ => Self::Unknown,
         }
-    }
-
-    pub(crate) const fn is_special(self) -> bool {
-        matches!(
-            self,
-            Self::CharacterDevice | Self::BlockDevice | Self::Fifo | Self::Socket
-        )
     }
 }
 
@@ -151,6 +146,52 @@ impl Umode {
     }
 }
 
+/// What a completed unlink/rmdir removed, captured under the inode lock
+/// the removal held.
+///
+/// The parent inode, the entry name and the victim dentry all come from
+/// the operation itself, so no later lookup can describe a different object.
+#[derive(Clone, Debug)]
+pub struct RemovedEntry {
+    /// Pinned parent inode, as the removal saw it.
+    pub parent: alloc::sync::Arc<crate::VfsInode>,
+    /// The removed entry's name.
+    pub name: alloc::string::String,
+    /// A reference to the dentry that was unlinked.
+    ///
+    /// Held only until the caller has reported the removal and dropped this
+    /// value. Without it the victim's inode can be evicted inside the removal
+    /// itself -- before the caller queues the parent's `IN_DELETE` -- and the
+    /// eviction-driven retirement would then report the object's own death
+    /// first, inverting the order Linux produces.
+    pub victim_dentry: Dentry,
+    /// The victim's authoritative pre-unlink link count, when the backend could
+    /// report it. Retirement needs this; everything else does not, so a failed
+    /// read costs only the retirement decision, not the events.
+    pub victim_nlink: Option<u64>,
+}
+
+/// What a completed rename moved and replaced, captured under the inode
+/// lock the rename itself held.
+///
+/// The identities come from the dentries the rename operated on, not from a
+/// second path lookup, so a concurrent namespace change between lookups cannot
+/// make them describe a different object than the one that actually moved.
+#[derive(Clone, Debug)]
+pub struct RenameOutcome {
+    /// Whether the rename actually moved something. kvfs short-circuits a
+    /// rename between two links of one inode without touching the namespace,
+    /// and then this is `false` and both identities are `None`.
+    pub moved: bool,
+    /// Pinned source inode, captured when the move executed.
+    pub source: Option<alloc::sync::Arc<crate::VfsInode>>,
+    /// Pinned target inode, when the rename replaced one.
+    pub replaced: Option<alloc::sync::Arc<crate::VfsInode>>,
+    /// The replaced target's authoritative pre-rename link count, when the
+    /// backend could report it; retirement needs it, the events do not.
+    pub replaced_nlink: Option<u64>,
+}
+
 /// Filesystem node metadata.
 #[derive(Clone, Debug)]
 pub struct Metadata {
@@ -200,7 +241,7 @@ pub struct InodeTimes {
 }
 
 /// Filesystem node metadata update.
-#[derive(Default, Clone, Debug)]
+#[derive(Clone, Debug, Default)]
 pub struct MetadataUpdate {
     /// File size
     pub size: Option<u64>,
@@ -220,116 +261,46 @@ pub struct MetadataUpdate {
 /// Requested timestamp value together with its authorization semantics.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum SetattrTime {
-    /// Set the timestamp to the current wall-clock value.
-    Current(SystemTime),
+    /// Set the timestamp to the current wall-clock value, resolved when the
+    /// update is applied.
+    Current,
     /// Set the timestamp to a caller-supplied value.
     Explicit(SystemTime),
 }
 
 impl SetattrTime {
-    /// Returns the resolved timestamp written to the filesystem.
-    pub const fn value(self) -> SystemTime {
+    /// Resolves the request against a shared clock sample.
+    ///
+    /// - `now`: the wall-clock value sampled once for the whole update.
+    ///
+    /// Returns: the timestamp written to the filesystem.
+    pub const fn resolve(self, now: SystemTime) -> SystemTime {
         match self {
-            Self::Current(value) | Self::Explicit(value) => value,
+            Self::Current => now,
+            Self::Explicit(value) => value,
         }
     }
 }
 
-#[unittest::mod_test]
-mod tests {
-    use unittest::{assert, assert_eq, def_test};
+unittest::path_mod_test!(tests, "../ut-tests/types.rs");
 
-    use super::*;
-    use crate::{SuperBlock, VfsError};
-
-    #[def_test]
-    fn test_node_type_conversion() {
-        assert_eq!(NodeType::from(0o1), NodeType::Fifo);
-        assert_eq!(NodeType::from(0o2), NodeType::CharacterDevice);
-        assert_eq!(NodeType::from(0o4), NodeType::Directory);
-        assert_eq!(NodeType::from(0o6), NodeType::BlockDevice);
-        assert_eq!(NodeType::from(0o10), NodeType::RegularFile);
-        assert_eq!(NodeType::from(0o12), NodeType::Symlink);
-        assert_eq!(NodeType::from(0o14), NodeType::Socket);
-        assert_eq!(NodeType::from(0o0), NodeType::Unknown);
-        assert_eq!(NodeType::from(0o77), NodeType::Unknown);
-    }
-
-    #[def_test]
-    fn test_node_permission_bitflags() {
-        let rwx =
-            NodePermission::OWNER_READ | NodePermission::OWNER_WRITE | NodePermission::OWNER_EXEC;
-        assert!(rwx.contains(NodePermission::OWNER_READ));
-        assert!(rwx.contains(NodePermission::OWNER_WRITE));
-        assert!(rwx.contains(NodePermission::OWNER_EXEC));
-        assert!(!rwx.contains(NodePermission::GROUP_READ));
-
-        let default = NodePermission::default();
-        assert!(default.contains(NodePermission::OWNER_READ));
-        assert!(default.contains(NodePermission::OWNER_WRITE));
-        assert!(!default.contains(NodePermission::OWNER_EXEC));
-        assert!(default.contains(NodePermission::GROUP_READ));
-        assert!(default.contains(NodePermission::GROUP_WRITE));
-        assert!(default.contains(NodePermission::OTHER_READ));
-        assert!(default.contains(NodePermission::OTHER_WRITE));
-
-        let special = NodePermission::SET_UID | NodePermission::SET_GID | NodePermission::STICKY;
-        assert!(special.contains(NodePermission::SET_UID));
-        assert!(special.contains(NodePermission::SET_GID));
-        assert!(special.contains(NodePermission::STICKY));
-    }
-
-    #[def_test]
-    fn mknod_node_type_decodes_linux_type_field() {
-        assert_eq!(
-            Umode::from_bits(0o600).mknod_node_type(),
-            NodeType::RegularFile
-        );
-        assert_eq!(
-            Umode::from_bits(0o100600).mknod_node_type(),
-            NodeType::RegularFile
-        );
-        assert_eq!(Umode::from_bits(0o010600).mknod_node_type(), NodeType::Fifo);
-        assert_eq!(
-            Umode::from_bits(0o020600).mknod_node_type(),
-            NodeType::CharacterDevice
-        );
-        assert_eq!(
-            Umode::from_bits(0o060600).mknod_node_type(),
-            NodeType::BlockDevice
-        );
-        assert_eq!(
-            Umode::from_bits(0o140600).mknod_node_type(),
-            NodeType::Socket
-        );
-        assert_eq!(
-            Umode::from_bits(0o040700).mknod_node_type(),
-            NodeType::Directory
-        );
-        assert_eq!(
-            Umode::from_bits(0o120777).mknod_node_type(),
-            NodeType::Symlink
-        );
-        assert_eq!(
-            Umode::from_bits(0o030600).mknod_node_type(),
-            NodeType::Unknown
-        );
-    }
-
-    #[def_test]
-    fn test_vfs_error_types() {
-        let _not_found = VfsError::NotFound;
-        let _already_exists = VfsError::AlreadyExists;
-        let _not_a_directory = VfsError::NotADirectory;
-        let _is_a_directory = VfsError::IsADirectory;
-        let _directory_not_empty = VfsError::DirectoryNotEmpty;
-        let _permission_denied = VfsError::PermissionDenied;
-        let _invalid_input = VfsError::InvalidInput;
-    }
-
-    #[def_test]
-    fn test_super_block_handle_type_constraints() {
-        fn assert_traits<T: Send + Sync + Clone>() {}
-        assert_traits::<alloc::sync::Arc<SuperBlock>>();
+bitflags::bitflags! {
+    /// `fallocate(2)` mode flags (`FALLOC_FL_*` in the Linux UAPI).
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub struct FallocateFlags: u32 {
+        /// Keep the file size unchanged when the range extends it.
+        const KEEP_SIZE = 0x01;
+        /// De-allocate the range; requires [`FallocateFlags::KEEP_SIZE`].
+        const PUNCH_HOLE = 0x02;
+        /// Remove the range and shift the tail left; must be used alone.
+        const COLLAPSE_RANGE = 0x08;
+        /// Convert the range to zeros.
+        const ZERO_RANGE = 0x10;
+        /// Insert zero-filled space and shift the tail right; must be used
+        /// alone.
+        const INSERT_RANGE = 0x20;
+        /// Break shared storage for the range; only [`FallocateFlags::KEEP_SIZE`]
+        /// may accompany it.
+        const UNSHARE_RANGE = 0x40;
     }
 }

@@ -16,7 +16,7 @@ use crate::{
     device::{
         IF_OPER_DOWN, IF_OPER_UNKNOWN, LINK_FLAG_LOOPBACK, LINK_FLAG_LOWER_UP, LINK_FLAG_RUNNING,
         LINK_FLAG_UP, LOOPBACK_MAX_MTU, LinkKind, LinkSendSnapshot, LinkSnapshot, NetDevice,
-        net_rx,
+        RxPoll, net_rx,
     },
     ip::IpAddress,
 };
@@ -116,23 +116,22 @@ impl NetDevice for LoopbackDevice {
         }
     }
 
-    fn poll_rx(
-        &mut self,
-        ifindex: i32,
-        _timestamp: MonotonicInstant,
-    ) -> KResult<Option<PacketBuf>> {
+    fn poll_rx(&mut self, ifindex: i32, _timestamp: MonotonicInstant) -> KResult<RxPoll> {
         self.rx_ifindex = Some(ifindex);
         if !self.is_link_up() {
-            return Ok(None);
+            return Ok(RxPoll::Empty);
         }
         // Task-context fallback when NetRx did not run (unit tests, or the
         // vector is owned by another action). Stamped UDP is consumed first.
-        // A true result is a bounded-progress hint, not a missing packet:
-        // `has_rx_work` is checked again by Router after this poll, and the
-        // next round continues draining remaining work. Retrying here would make
-        // device polling unbounded while producers keep enqueueing packets.
+        // This fallback has its own entry-time round bound and is not charged
+        // to Router's device RX budget. Empty below can still follow successful
+        // UDP delivery. Do not retry until empty: concurrent producers could
+        // otherwise make this poll unbounded.
         net_rx::drain_pending();
-        Ok(net_rx::pop_deferred(ifindex))
+        Ok(match net_rx::pop_deferred(ifindex) {
+            Some(packet) => RxPoll::Consumed(Some(packet)),
+            None => RxPoll::Empty,
+        })
     }
 
     fn has_rx_work(&self) -> bool {
@@ -159,23 +158,11 @@ impl NetDevice for LoopbackDevice {
         }
         packet.set_ifindex(ifindex);
         packet.set_owner(PacketOwner::Loopback);
-        let Some(packet) = net_rx::prepare_for_enqueue(packet) else {
-            // Malformed IPv4 UDP is dropped in task context. Linux
-            // `loopback_xmit` still returns `NETDEV_TX_OK` after `NET_RX_DROP`.
-            return true;
-        };
-
-        // Linux `netif_rx`: if the caller is not already in BH/IRQ context,
-        // disable BH around enqueue + raise so `local_bh_enable` runs
-        // `NET_RX_SOFTIRQ` before this function returns.
-        let enqueue_result = {
+        let enqueue_result = net_rx::enqueue(packet, &self.name, crate::netfilter::global());
+        if enqueue_result.is_ok() {
             let _bh = kirq::context::local_bh_disable();
-            let result = net_rx::enqueue(packet);
-            if result.is_ok() {
-                kirq::softirq::raise_softirq(kirq::softirq::SoftirqVec::NetRx);
-            }
-            result
-        };
+            kirq::softirq::raise_softirq(kirq::softirq::SoftirqVec::NetRx);
+        }
         if let Err(dropped) = enqueue_result {
             warn!(
                 "Loopback device buffer is full, dropping packet to {}",
@@ -250,50 +237,4 @@ impl NetDevice for LoopbackDevice {
     }
 }
 
-#[unittest::mod_test]
-mod tests {
-    use alloc::vec;
-
-    use unittest::def_test;
-
-    use super::*;
-    use crate::device::IPV4_MIN_MTU;
-
-    // Serial: reads the shared NetRx queue length around the send.
-    #[def_test(serial)]
-    fn loopback_rechecks_current_mtu_before_enqueue() {
-        let mut device = LoopbackDevice::new();
-        device.set_mtu(IPV4_MIN_MTU).unwrap();
-        let packet =
-            PacketBuf::from_ip_packet_vec(0, vec![0; IPV4_MIN_MTU + 1], PacketOwner::Ipv4Stack);
-        let queued_before = net_rx::queued_len();
-
-        assert!(!device.send_ip_packet(
-            1,
-            IpAddress::Ipv4(crate::ip::Ipv4Address::new(127, 0, 0, 1)),
-            IpAddress::Ipv4(crate::ip::Ipv4Address::new(127, 0, 0, 1)),
-            packet,
-            MonotonicInstant::ORIGIN,
-        ));
-        assert_eq!(net_rx::queued_len(), queued_before);
-        assert!(!device.has_rx_work());
-    }
-
-    #[def_test]
-    fn loopback_link_state_updates_are_idempotent() {
-        let mut device = LoopbackDevice::new();
-        assert_eq!(device.mtu(), LOOPBACK_MAX_MTU);
-
-        device.set_link_up(false);
-        device.set_link_up(false);
-        let down = device.link_snapshot(1);
-        assert_eq!(down.flags & LINK_FLAG_UP, 0);
-        assert_eq!(down.operstate, IF_OPER_DOWN);
-
-        device.set_link_up(true);
-        device.set_link_up(true);
-        let up = device.link_snapshot(1);
-        assert_ne!(up.flags & LINK_FLAG_UP, 0);
-        assert_eq!(up.operstate, IF_OPER_UNKNOWN);
-    }
-}
+unittest::path_mod_test!(tests, "../../ut-tests/device/loopback/tests.rs");

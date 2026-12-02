@@ -13,10 +13,10 @@ use alloc::{borrow::ToOwned, string::String, sync::Arc, vec::Vec};
 use kcred::Cred;
 
 use crate::{
-    AccMode, DeviceId, FMode, Filename, LookupFlags, LookupIntent, MountFlags, NodePermission,
-    NodeType, OpenFlags, OpenHow, OpenParams, Path, ResolvedObject, Umode, VfsError, VfsFile,
-    VfsFileBuilder, VfsInode, VfsResult, d_inode, d_is_dir, d_is_negative, d_is_symlink,
-    node::LookupCreateResult, path::PathBuf,
+    AccMode, CreatedEntry, DeviceId, FMode, Filename, LookupFlags, LookupIntent, Mount, MountFlags,
+    NodePermission, NodeType, OpenFlags, OpenHow, OpenParams, Path, RemovedEntry, RenderedPath,
+    ResolvedObject, Umode, VfsError, VfsFile, VfsFileBuilder, VfsInode, VfsResult, d_inode,
+    d_is_dir, d_is_negative, d_is_symlink, node::LookupCreateResult, path::PathBuf,
 };
 
 /// Deferred cleanup context used while resolving symbolic-link targets.
@@ -140,6 +140,9 @@ struct Nameidata<'a> {
     dfd: i32,
     intent: LookupIntent,
     flags: LookupFlags,
+    /// Mount the walk started on, pinned for `NO_XDEV`. Symlink hops inherit
+    /// it so the constraint spans the whole resolution, not one nameidata.
+    no_xdev_mount: Option<Arc<Mount>>,
 }
 
 impl<'a> Nameidata<'a> {
@@ -171,6 +174,7 @@ impl<'a> Nameidata<'a> {
             dfd: AT_FDCWD,
             intent,
             flags,
+            no_xdev_mount: None,
         }
     }
 
@@ -187,6 +191,9 @@ impl<'a> Nameidata<'a> {
             self.path.clone()
         };
         self.inode = Some(d_inode(self.path.dentry()).clone());
+        if self.flags.contains(LookupFlags::NO_XDEV) && self.no_xdev_mount.is_none() {
+            self.no_xdev_mount = Some(self.path.mount().clone());
+        }
     }
 
     fn follow_flags_for_intermediate(&self) -> LookupFlags {
@@ -230,6 +237,10 @@ impl<'a> Nameidata<'a> {
             self.flags,
         );
         nd.total_link_count = self.total_link_count;
+        // `NO_XDEV` spans the whole resolution, not one nameidata: the symlink
+        // hop must stay on the mount the lookup started on, even when its
+        // target is absolute.
+        nd.no_xdev_mount = self.no_xdev_mount.clone();
         let resolved = nd.path_lookupat(containing_dir, cred);
         self.total_link_count = nd.total_link_count;
         self.flags = saved_flags;
@@ -243,6 +254,14 @@ impl<'a> Nameidata<'a> {
             return Ok(link);
         };
 
+        // A magic link is a direct jump out of the walked namespace. Scoped
+        // lookups (`BENEATH`/`IN_ROOT`) refuse it even when the target currently
+        // lies inside the anchor, rather than trusting a post-hoc membership
+        // check (Linux `LOOKUP_BENEATH`/`LOOKUP_IN_ROOT`).
+        if self.flags.is_anchored() {
+            return Err(VfsError::CrossesDevices);
+        }
+
         loop {
             self.reserve_link_follow()?;
             let resolved =
@@ -254,6 +273,23 @@ impl<'a> Nameidata<'a> {
         }
     }
 
+    /// Resolves the topmost mount over `path`, honouring `RESOLVE_NO_XDEV`.
+    ///
+    /// Linux pairs the check with the mount traversal itself
+    /// (`LOOKUP_NO_XDEV` in `walk_component`); KVFS performs the traversal
+    /// lazily in `resolve_final_mount`, so the constraint is applied at the
+    /// same points.
+    fn resolve_final_mount_checked(&self, path: Path) -> VfsResult<Path> {
+        let source_mount = path.mount().clone();
+        let resolved = path.resolve_final_mount();
+        if self.flags.contains(LookupFlags::NO_XDEV)
+            && !Arc::ptr_eq(resolved.mount(), &source_mount)
+        {
+            return Err(VfsError::CrossesDevices);
+        }
+        Ok(resolved)
+    }
+
     fn step_into(
         &mut self,
         containing_dir: &Path,
@@ -261,19 +297,28 @@ impl<'a> Nameidata<'a> {
         component: WalkComponent,
         cred: &Cred,
     ) -> VfsResult<Path> {
+        let follows = component == WalkComponent::More || self.flags.follows_final();
+
         if d_inode(next.dentry()).magic_link().is_some() {
-            if self.flags.rejects_magic_links() {
-                return Err(VfsError::FilesystemLoop);
-            }
-            if component == WalkComponent::More || self.flags.follows_final() {
+            if follows {
+                // `RESOLVE_NO_MAGICLINKS` / `RESOLVE_NO_SYMLINKS` forbid
+                // *following* a magic link; obtaining the link itself
+                // (`O_PATH | O_NOFOLLOW`) stays allowed.
+                if self.flags.rejects_magic_links() || self.flags.contains(LookupFlags::NO_SYMLINKS)
+                {
+                    return Err(VfsError::FilesystemLoop);
+                }
                 return self.follow_magic_link(next);
             }
             return Ok(next);
         }
 
-        if d_is_symlink(next.dentry())
-            && (component == WalkComponent::More || self.flags.follows_final())
-        {
+        if d_is_symlink(next.dentry()) && follows {
+            // `openat2(RESOLVE_NO_SYMLINKS)`: Linux reports ELOOP for any
+            // symlink the walk would follow, including intermediate ones.
+            if self.flags.contains(LookupFlags::NO_SYMLINKS) {
+                return Err(VfsError::FilesystemLoop);
+            }
             return self.follow_symlink(containing_dir, next, cred);
         }
         Ok(next)
@@ -284,24 +329,75 @@ impl<'a> Nameidata<'a> {
         self.path = path;
     }
 
+    /// Moves the walk to `path`, enforcing every constraint that spans a path
+    /// state transition: `NO_XDEV` mount identity and the `BENEATH`/`IN_ROOT`
+    /// anchor.
+    fn enter(&mut self, path: Path) -> VfsResult<()> {
+        self.check_transition(&path)?;
+        self.set_path(path);
+        Ok(())
+    }
+
+    fn check_transition(&self, path: &Path) -> VfsResult<()> {
+        if let Some(start) = &self.no_xdev_mount
+            && !Arc::ptr_eq(path.mount(), start)
+        {
+            return Err(VfsError::CrossesDevices);
+        }
+        if self.flags.is_anchored() {
+            self.ensure_below_root(path)?;
+        }
+        Ok(())
+    }
+
+    /// Verifies that `path` is still inside the anchored subtree.
+    ///
+    /// This is the authoritative boundary check: it walks the live mount and
+    /// dentry topology, so a concurrent rename that moved an intermediate
+    /// directory out of the anchor is observed instead of trusted from an
+    /// earlier `..` decision.
+    fn ensure_below_root(&self, path: &Path) -> VfsResult<()> {
+        match path.render_from(&self.root)? {
+            RenderedPath::Reachable(_) => Ok(()),
+            RenderedPath::Unreachable(_) => Err(VfsError::CrossesDevices),
+        }
+    }
+
+    fn check_final(&self, path: &Path) -> VfsResult<()> {
+        self.check_transition(path)
+    }
+
     fn hash_name(&mut self, name: &str) -> Qstr {
         let qstr = Qstr::new(name);
         self.last = Some(qstr.clone());
         qstr
     }
 
-    fn handle_dots(&mut self, last_type: LastType) {
+    fn handle_dots(&mut self, last_type: LastType) -> VfsResult<()> {
         match last_type {
-            LastType::Root => self.set_path(self.root.clone()),
+            LastType::Root => self.enter(self.root.clone())?,
             LastType::Dot => {}
             LastType::Dotdot => {
-                if !self.path.ptr_eq(&self.root) {
+                if self.path.ptr_eq(&self.root) {
+                    // `openat2(RESOLVE_BENEATH)`: the walk may not leave the
+                    // directory the pathname was anchored at, so a ".." that
+                    // would cross above it is EXDEV (Linux `LOOKUP_BENEATH`).
+                    // `RESOLVE_IN_ROOT` keeps the same walk root but clamps
+                    // ".." there instead of failing.
+                    if self.flags.contains(LookupFlags::BENEATH) {
+                        return Err(VfsError::CrossesDevices);
+                    }
+                } else {
                     let parent = self.path.parent().unwrap_or_else(|| self.root.clone());
-                    self.set_path(parent);
+                    // `enter` rejects an upward `..` that leaves the anchor or
+                    // crosses a mount under `NO_XDEV`, instead of silently
+                    // walking into the parent mount.
+                    self.enter(parent)?;
                 }
             }
             LastType::Norm => {}
         }
+        Ok(())
     }
 
     fn lookup_fast(&self, name: &str) -> Option<VfsResult<Path>> {
@@ -315,6 +411,11 @@ impl<'a> Nameidata<'a> {
     }
 
     fn lookup_slow(&self, name: &str) -> VfsResult<Path> {
+        // `openat2(RESOLVE_CACHED)`: a component that is not in the dentry
+        // cache would require a filesystem lookup, which the caller forbade.
+        if self.flags.is_cached_only() {
+            return Err(VfsError::WouldBlock);
+        }
         Ok(Path::new(
             self.path.mount().clone(),
             self.path.dentry().lookup(name)?,
@@ -329,18 +430,17 @@ impl<'a> Nameidata<'a> {
     ) -> VfsResult<()> {
         let qstr = self.hash_name(name);
         let name = qstr.as_str();
-        if !d_is_dir(self.path.dentry()) {
-            return Err(VfsError::NotADirectory);
-        }
+        // The container's directory-ness is owned by `link_path_walk`'s
+        // `d_can_lookup` check, which runs for every component before it is
+        // walked (and before the search permission), mirroring Linux.
         let containing_dir = self.path.clone();
         let next = match self.lookup_fast(name) {
             Some(dentry) => dentry?,
             None => self.lookup_slow(name)?,
-        }
-        .resolve_final_mount();
+        };
+        let next = self.resolve_final_mount_checked(next)?;
         let next = self.step_into(&containing_dir, next, component, cred)?;
-        self.set_path(next);
-        Ok(())
+        self.enter(next)
     }
 
     fn next_path_component<'p>(
@@ -360,8 +460,11 @@ impl<'a> Nameidata<'a> {
             let result = match component {
                 "" if *at_start => Some((LastType::Root, "/")),
                 "" => None,
-                "." if *at_start => Some((LastType::Dot, ".")),
-                "." => None,
+                // A "." is a component wherever it appears: Linux keeps it (leading or
+                // not), so the walk still verifies that the component it follows
+                // sits in a directory (`d_can_lookup` -> ENOTDIR). Dropping a
+                // non-leading "." made `file/.` resolve as `file` and succeed.
+                "." => Some((LastType::Dot, ".")),
                 ".." => Some((LastType::Dotdot, "..")),
                 name => Some((LastType::Norm, name)),
             };
@@ -398,12 +501,20 @@ impl<'a> Nameidata<'a> {
         self.last_type = last_type;
         self.hash_name(name);
         if walk_component == WalkComponent::More {
-            self.handle_dots(last_type);
+            self.handle_dots(last_type)?;
         }
         Ok(())
     }
 
     fn link_path_walk(&mut self, base: &Path, cred: &Cred) -> VfsResult<Path> {
+        // `openat2(RESOLVE_BENEATH)`: an absolute pathname cannot be
+        // constrained to the caller's subtree, so Linux answers EXDEV before
+        // walking. `RESOLVE_IN_ROOT` instead rebases absolute paths at the walk
+        // root, which `Nameidata::new` already does when the caller passes the
+        // directory fd as both root and base.
+        if self.flags.contains(LookupFlags::BENEATH) && self.name.as_pathname().is_absolute() {
+            return Err(VfsError::CrossesDevices);
+        }
         if self.pathname.is_empty() {
             if self.flags.contains(LookupFlags::EMPTY_PATH) {
                 return Ok(base.clone());
@@ -419,6 +530,15 @@ impl<'a> Nameidata<'a> {
         {
             let has_more = Self::has_more_path_components(pathname, at_start);
             if last_type != LastType::Root {
+                // The component being resolved must sit in a directory, and
+                // Linux checks that before the search permission: `d_can_lookup`
+                // reports ENOTDIR first, `may_lookup` only then EACCES
+                // (fs/namei.c `link_path_walk`). Without this ordering a path
+                // like `file/child` or `file/.` failed the MAY_EXEC check on the
+                // regular file itself and surfaced EACCES instead.
+                if !self.path.dentry().can_lookup() {
+                    return Err(VfsError::NotADirectory);
+                }
                 self.path.permission(crate::Permission::MAY_EXEC, cred)?;
             }
             if !has_more {
@@ -441,7 +561,7 @@ impl<'a> Nameidata<'a> {
         }
         match self.last_type {
             LastType::Root | LastType::Dot | LastType::Dotdot => {
-                self.handle_dots(self.last_type);
+                self.handle_dots(self.last_type)?;
             }
             LastType::Norm => {
                 let name = self
@@ -457,6 +577,7 @@ impl<'a> Nameidata<'a> {
     }
 
     fn complete_path_lookup(&self, path: Path) -> VfsResult<Path> {
+        self.check_final(&path)?;
         if self.flags.contains(LookupFlags::DIRECTORY) && !path.dentry().can_lookup() {
             return Err(VfsError::NotADirectory);
         }
@@ -604,10 +725,36 @@ impl<'a> Nameidata<'a> {
             path.check_writable_mount()?;
         }
         path.permission(crate::Permission::MAY_OPEN | acc_mode.permission(), cred)?;
+        // Linux `may_open()` runs `inode_permission()` before the append-only
+        // rules, so an unauthorized writer sees `EACCES`, not `EPERM`.
+        if d_inode(path.dentry())
+            .flags()
+            .contains(crate::NodeFlags::APPEND_ONLY)
+            && (truncate || acc_mode.requires_write() && !open_flags.contains(OpenFlags::APPEND))
+        {
+            return Err(VfsError::OperationNotPermitted);
+        }
+        // `O_NOATIME` is reserved for the inode owner or effective `CAP_FOWNER`
+        // over the inode's user namespace. Linux `inode_owner_or_capable()`
+        // only needs the inode's uid mapped, so an unmapped gid must not deny.
+        if open_flags.contains(OpenFlags::NO_ATIME) {
+            let inode = d_inode(path.dentry());
+            let metadata = inode.metadata();
+            if cred.fsuid() != metadata.uid
+                && !crate::permission::capable_wrt_inode_uid(cred, metadata.uid, kcred::CAP_FOWNER)
+            {
+                return Err(VfsError::OperationNotPermitted);
+            }
+        }
         Ok(MayOpenResult { truncate })
     }
 
-    fn check_resolved_open(path: &Path, flags: &OpenParams, was_created: bool) -> VfsResult<()> {
+    fn check_resolved_open(
+        path: &Path,
+        flags: &OpenParams,
+        lookup_flags: LookupFlags,
+        was_created: bool,
+    ) -> VfsResult<()> {
         if flags.will_create() {
             if flags.is_exclusive_create() && !was_created {
                 return Err(VfsError::AlreadyExists);
@@ -616,7 +763,15 @@ impl<'a> Nameidata<'a> {
                 return Err(VfsError::IsADirectory);
             }
         }
-        if flags.lookup_flags().contains(LookupFlags::DIRECTORY) && !d_is_dir(path.dentry()) {
+        // `OPENAT2_REGULAR`: the request only accepts a regular file. Linux
+        // reports `EFTYPE`, and checks it after the `O_CREAT`/`O_EXCL` rules.
+        if flags.requires_regular() && d_inode(path.dentry()).node_type() != NodeType::RegularFile {
+            return Err(VfsError::WrongFileType);
+        }
+        // The trailing-slash demand rides the lookup flags across symlink
+        // expansion (see [`Self::open_path`]) and is consumed here exactly as
+        // [`Self::complete_path_lookup`] consumes it for plain lookups.
+        if lookup_flags.contains(LookupFlags::DIRECTORY) && !path.dentry().can_lookup() {
             return Err(VfsError::NotADirectory);
         }
         Ok(())
@@ -626,16 +781,17 @@ impl<'a> Nameidata<'a> {
         if !may_open.truncate {
             return Ok(());
         }
-        file.path().truncate_opened(0)
+        file.path().truncate_opened(0, file.cred())
     }
 
     fn may_open_resolved(
         path: &Path,
         flags: &OpenParams,
+        lookup_flags: LookupFlags,
         was_created: bool,
         cred: &Cred,
     ) -> VfsResult<MayOpenResult> {
-        Self::check_resolved_open(path, flags, was_created)?;
+        Self::check_resolved_open(path, flags, lookup_flags, was_created)?;
         let (open_flag, acc_mode) = flags.may_open_args(was_created);
         Self::may_open(path, acc_mode, open_flag, cred)
     }
@@ -696,6 +852,12 @@ impl<'a> Nameidata<'a> {
             return Err(VfsError::NotFound);
         }
 
+        // Re-validate the parent against the anchor / starting mount right
+        // before the create side effect: a concurrent rename that moved the
+        // parent out of the subtree must be refused before anything is created,
+        // because the post-create `enter` check cannot undo a creation.
+        self.check_transition(&self.path)?;
+
         match dir.lookup_or_create_with(name, flags.is_exclusive_create(), |candidate| {
             self.path.vfs_create(
                 candidate,
@@ -708,6 +870,11 @@ impl<'a> Nameidata<'a> {
             LookupCreateResult::Existing(entry) => Ok(self.path.with_dentry(entry)),
             LookupCreateResult::Created(entry) => {
                 file.mark_created();
+                // Captured here, under the parent's inode lock: the created
+                // dentry's location is mutable afterwards, so the inotify
+                // create event must use this snapshot of where and under what
+                // name the entry was born.
+                file.set_created_under(self.path.inode(), name);
                 Ok(self.path.with_dentry(entry))
             }
         }
@@ -721,27 +888,43 @@ impl<'a> Nameidata<'a> {
         cred: &Cred,
     ) -> VfsResult<Option<PathBuf>> {
         if self.last_type != LastType::Norm {
-            self.handle_dots(self.last_type);
+            self.handle_dots(self.last_type)?;
             return Ok(None);
         }
 
         let path = if let Some(path) = self.lookup_fast_for_open(flags)? {
             path
         } else {
+            // A miss here would consult the filesystem (and possibly create or
+            // truncate); `RESOLVE_CACHED` forbids that outright.
+            if self.flags.is_cached_only() {
+                return Err(VfsError::WouldBlock);
+            }
             self.lookup_open(file, flags, umask, cred)?
         };
 
         if file.was_created() {
-            self.set_path(path.resolve_final_mount());
+            let resolved = path.resolve_final_mount();
+            self.enter(resolved)?;
             return Ok(None);
         }
 
         let containing_dir = self.path.clone();
-        let path = path.resolve_final_mount();
+        let path = self.resolve_final_mount_checked(path)?;
         if d_is_symlink(path.dentry())
             && flags.lookup_flags().follows_final()
+            // Magic links (e.g. `/proc/self/exe`, `/proc/self/fd/N`) are also
+            // symlinks, but must be followed through the magic-link machinery
+            // (`step_into` -> `follow_magic_link`) rather than `read_link`, so
+            // that `open` reaches the backing file rather than re-resolving the
+            // display path (which is stale for memfd-backed exe links).
             && d_inode(path.dentry()).magic_link().is_none()
         {
+            // This final-component fast path reads the link target itself, so
+            // it must apply the same `NO_SYMLINKS` rule as `step_into`.
+            if self.flags.contains(LookupFlags::NO_SYMLINKS) {
+                return Err(VfsError::FilesystemLoop);
+            }
             self.reserve_link_follow()?;
             let target = d_inode(path.dentry()).read_link(path.dentry())?;
             if target.is_empty() {
@@ -750,7 +933,7 @@ impl<'a> Nameidata<'a> {
             return Ok(Some(PathBuf::from(target)));
         }
         let path = self.step_into(&containing_dir, path, WalkComponent::Final, cred)?;
-        self.set_path(path);
+        self.enter(path)?;
         Ok(None)
     }
 
@@ -763,22 +946,46 @@ impl<'a> Nameidata<'a> {
         umask: NodePermission,
         cred: &Cred,
     ) -> VfsResult<Arc<VfsFile>> {
+        // `RESOLVE_CACHED` with a side effect is rejected before anything can
+        // be created or truncated, matching Linux's `build_open_flags`.
+        if flags.lookup_flags().is_cached_only()
+            && (flags.will_create() || flags.file_flags().contains(OpenFlags::TRUNCATE))
+        {
+            return Err(VfsError::WouldBlock);
+        }
         let mut name = filename.clone();
         let mut walk_base = base.clone();
         let mut total_link_count = 0;
+        // The mount the walk started on, carried across symlink hops so
+        // `NO_XDEV` covers the whole resolution rather than a single nameidata.
+        let mut start_mount: Option<Arc<Mount>> = None;
+        // Resolution constraints accumulate in the lookup flags, as Linux keeps
+        // them in `nd->flags` while it expands symlinks (`path_openat`). A
+        // trailing slash demands a directory for the final resolved path, and
+        // that demand cannot live in the path string: `link/` where `link`
+        // points at a regular file must fail with ENOTDIR, yet the expanded
+        // target ("target") carries no slash. Each hop's `Nameidata` inherits
+        // the accumulated flags and contributes its own trailing-slash demand
+        // through `lookup_fast_for_open`.
+        let mut lookup_flags = flags.lookup_flags();
         loop {
-            let mut nd = Nameidata::new(
-                root,
-                &walk_base,
-                &name,
-                LookupIntent::Open,
-                flags.lookup_flags(),
-            );
+            let mut nd = Nameidata::new(root, &walk_base, &name, LookupIntent::Open, lookup_flags);
             nd.total_link_count = total_link_count;
+            nd.no_xdev_mount = start_mount.clone();
             nd.link_path_walk(&walk_base, cred)?;
-            let Some(next) = nd.open_last_lookups(&mut file, flags, umask, cred)? else {
+            if start_mount.is_none() {
+                start_mount = nd.no_xdev_mount.clone();
+            }
+            // `open_last_lookups` is where `lookup_fast_for_open` turns this
+            // hop's trailing slash into `DIRECTORY`, so the demand is only
+            // visible in `nd.flags` after it runs.
+            let next = nd.open_last_lookups(&mut file, flags, umask, cred)?;
+            lookup_flags |= nd.flags;
+            let Some(next) = next else {
                 let path = nd.path.clone();
-                let may_open = Self::may_open_resolved(&path, flags, file.was_created(), cred)?;
+                nd.check_final(&path)?;
+                let may_open =
+                    Self::may_open_resolved(&path, flags, lookup_flags, file.was_created(), cred)?;
                 let opened = file.vfs_open(path)?;
                 Self::handle_truncate(&opened, &may_open)?;
                 return Ok(opened);
@@ -803,6 +1010,9 @@ impl<'a> Nameidata<'a> {
     ) -> VfsResult<Arc<VfsFile>> {
         let path =
             filename.lookup_at(root, base, LookupIntent::Open, flags.lookup_flags(), cred)?;
+        if flags.requires_regular() && d_inode(path.dentry()).node_type() != NodeType::RegularFile {
+            return Err(VfsError::WrongFileType);
+        }
         file.vfs_open(path)
     }
 
@@ -847,6 +1057,23 @@ impl Filename {
         Nameidata::path_openat(root, base, self, &flags, umask, cred)
     }
 
+    /// Opens this filename from raw `openat2(2)` `struct open_how` fields.
+    ///
+    /// `root`/`base` follow the caller's `RESOLVE_IN_ROOT` decision: an
+    /// `in_root` caller passes the directory fd's path as both, which rebases
+    /// absolute pathnames and stops ".." at that directory.
+    pub fn open_with_openat2_at(
+        &self,
+        root: &Path,
+        base: &Path,
+        how: crate::Openat2How,
+        umask: NodePermission,
+        cred: Arc<Cred>,
+    ) -> VfsResult<Arc<VfsFile>> {
+        let flags = OpenHow::from_openat2(how.flags, how.mode, how.resolve)?.into_open_params()?;
+        Nameidata::path_openat(root, base, self, &flags, umask, cred)
+    }
+
     /// Resolves this filename relative to `root` and `base`.
     pub fn lookup_at(
         &self,
@@ -871,7 +1098,7 @@ impl Filename {
     }
 
     /// Creates a directory with the final lookup and VFS policy under the
-    /// parent directory namespace lock.
+    /// parent directory inode lock.
     ///
     /// # Errors
     ///
@@ -886,18 +1113,37 @@ impl Filename {
         umask: NodePermission,
         cred: &Cred,
     ) -> VfsResult<Path> {
+        self.mkdir_at_entry(root, base, permission, umask, cred)
+            .map(|created| created.path)
+    }
+
+    /// Creates a directory like [`Filename::mkdir_at`] and reports the created
+    /// entry with the parent identity and name captured by the operation.
+    pub fn mkdir_at_entry(
+        &self,
+        root: &Path,
+        base: &Path,
+        permission: NodePermission,
+        umask: NodePermission,
+        cred: &Cred,
+    ) -> VfsResult<CreatedEntry> {
         let (parent, last, _) = self
             .parent_at(root, base, LookupIntent::Open, cred)?
             .into_create()?;
         let name = last.as_str();
 
-        parent
+        let path = parent
             .dentry()
             .as_dir()?
             .create_exclusive_with(name, |candidate| {
                 parent.vfs_mkdir(candidate, permission, umask, cred)
             })
-            .map(|entry| parent.with_dentry(entry))
+            .map(|entry| parent.with_dentry(entry))?;
+        Ok(CreatedEntry {
+            path,
+            name: String::from(name),
+            parent: parent.inode(),
+        })
     }
 
     /// Creates a node accepted by Linux `mknodat(2)` semantics.
@@ -925,6 +1171,21 @@ impl Filename {
         umask: NodePermission,
         cred: &Cred,
     ) -> VfsResult<Path> {
+        self.mknod_at_entry(root, base, mode, device, umask, cred)
+            .map(|created| created.path)
+    }
+
+    /// Creates a node like [`Filename::mknod_at`] and reports the created
+    /// entry with the parent identity and name captured by the operation.
+    pub fn mknod_at_entry(
+        &self,
+        root: &Path,
+        base: &Path,
+        mode: Umode,
+        device: DeviceId,
+        umask: NodePermission,
+        cred: &Cred,
+    ) -> VfsResult<CreatedEntry> {
         let node_type = may_mknod(mode)?;
         let mode = mode.with_node_type(node_type);
         let (parent, last, has_trailing_slash) = self
@@ -937,7 +1198,7 @@ impl Filename {
             DeviceId::default()
         };
 
-        parent
+        let path = parent
             .dentry()
             .as_dir()?
             .create_exclusive_with(name, |candidate| {
@@ -950,7 +1211,12 @@ impl Filename {
                     parent.vfs_mknod(candidate, mode, device, umask, cred)
                 }
             })
-            .map(|entry| parent.with_dentry(entry))
+            .map(|entry| parent.with_dentry(entry))?;
+        Ok(CreatedEntry {
+            path,
+            name: String::from(name),
+            parent: parent.inode(),
+        })
     }
 
     /// Creates a symbolic link with a single locked final lookup.
@@ -967,12 +1233,26 @@ impl Filename {
         target: &str,
         cred: &Cred,
     ) -> VfsResult<Path> {
+        self.symlink_at_entry(root, base, target, cred)
+            .map(|created| created.path)
+    }
+
+    /// Creates a symbolic link like [`Filename::symlink_at`] and reports the
+    /// created entry with the parent identity and name captured by the
+    /// operation.
+    pub fn symlink_at_entry(
+        &self,
+        root: &Path,
+        base: &Path,
+        target: &str,
+        cred: &Cred,
+    ) -> VfsResult<CreatedEntry> {
         let (parent, last, has_trailing_slash) = self
             .parent_at(root, base, LookupIntent::Open, cred)?
             .into_create()?;
         let name = last.as_str();
 
-        parent
+        let path = parent
             .dentry()
             .as_dir()?
             .create_exclusive_with(name, |candidate| {
@@ -981,7 +1261,12 @@ impl Filename {
                 }
                 parent.vfs_symlink(candidate, target, cred)
             })
-            .map(|entry| parent.with_dentry(entry))
+            .map(|entry| parent.with_dentry(entry))?;
+        Ok(CreatedEntry {
+            path,
+            name: String::from(name),
+            parent: parent.inode(),
+        })
     }
 
     /// Creates a hard link with a single locked target lookup.
@@ -992,12 +1277,25 @@ impl Filename {
     /// [`VfsError::CrossesDevices`] when source and destination mounts differ,
     /// or the pathname, authorization, mount, or filesystem error.
     pub fn link_at(&self, root: &Path, base: &Path, source: &Path, cred: &Cred) -> VfsResult<Path> {
+        self.link_at_entry(root, base, source, cred)
+            .map(|created| created.path)
+    }
+
+    /// Creates a hard link like [`Filename::link_at`] and reports the created
+    /// entry with the parent identity and name captured by the operation.
+    pub fn link_at_entry(
+        &self,
+        root: &Path,
+        base: &Path,
+        source: &Path,
+        cred: &Cred,
+    ) -> VfsResult<CreatedEntry> {
         let (parent, last, has_trailing_slash) = self
             .parent_at(root, base, LookupIntent::Open, cred)?
             .into_create()?;
         let name = last.as_str();
 
-        parent
+        let path = parent
             .dentry()
             .as_dir()?
             .create_exclusive_with(name, |candidate| {
@@ -1006,7 +1304,12 @@ impl Filename {
                 }
                 parent.vfs_link(candidate, source, cred)
             })
-            .map(|entry| parent.with_dentry(entry))
+            .map(|entry| parent.with_dentry(entry))?;
+        Ok(CreatedEntry {
+            path,
+            name: String::from(name),
+            parent: parent.inode(),
+        })
     }
 
     /// Unlinks a non-directory entry with a single locked final lookup.
@@ -1014,15 +1317,28 @@ impl Filename {
     /// # Errors
     ///
     /// Returns the pathname, target-type, authorization, mount, or filesystem
-    /// error for the final entry protected by the parent namespace lock.
+    /// error for the final entry protected by the parent inode lock.
     pub fn unlink_at(&self, root: &Path, base: &Path, cred: &Cred) -> VfsResult<()> {
+        self.unlink_at_tracked(root, base, cred).map(|_| ())
+    }
+
+    /// Unlinks like [`Filename::unlink_at`] and reports the removed entry's
+    /// metadata, captured under the removal's own inode lock.
+    pub fn unlink_at_tracked(
+        &self,
+        root: &Path,
+        base: &Path,
+        cred: &Cred,
+    ) -> VfsResult<Option<RemovedEntry>> {
         let lookup = self.parent_at(root, base, LookupIntent::Open, cred)?;
         if lookup.last_type != LastType::Norm {
             return Err(VfsError::IsADirectory);
         }
-        lookup
-            .parent
-            .unlink_with_pathname(lookup.last.as_str(), lookup.has_trailing_slash, cred)
+        lookup.parent.unlink_with_pathname_tracked(
+            lookup.last.as_str(),
+            lookup.has_trailing_slash,
+            cred,
+        )
     }
 
     /// Removes a directory with a single locked final lookup.
@@ -1032,9 +1348,19 @@ impl Filename {
     /// Returns Linux-compatible errors for root, dot, and dotdot final
     /// components, or the pathname, authorization, mount, or filesystem error.
     pub fn rmdir_at(&self, root: &Path, base: &Path, cred: &Cred) -> VfsResult<()> {
+        self.rmdir_at_tracked(root, base, cred).map(|_| ())
+    }
+
+    /// Removes a directory like [`Filename::rmdir_at`] and reports the victim.
+    pub fn rmdir_at_tracked(
+        &self,
+        root: &Path,
+        base: &Path,
+        cred: &Cred,
+    ) -> VfsResult<Option<RemovedEntry>> {
         let lookup = self.parent_at(root, base, LookupIntent::Open, cred)?;
         match lookup.last_type {
-            LastType::Norm => lookup.parent.rmdir(lookup.last.as_str(), cred),
+            LastType::Norm => lookup.parent.rmdir_tracked(lookup.last.as_str(), cred),
             LastType::Dotdot => Err(VfsError::DirectoryNotEmpty),
             LastType::Dot => Err(VfsError::InvalidInput),
             LastType::Root => Err(VfsError::ResourceBusy),
@@ -1065,1389 +1391,4 @@ pub fn may_mknod(mode: Umode) -> VfsResult<NodeType> {
     }
 }
 
-#[unittest::mod_test]
-mod tests {
-    use alloc::{string::String, sync::Arc, vec::Vec};
-
-    use hashbrown::HashMap;
-    use ktime_types::SystemTime;
-    use unittest::{assert, assert_eq, def_test};
-
-    use super::*;
-    use crate::{
-        Dentry, DirContext, FileDirOperations, FileOperations, InodeDirOperations, InodeOperations,
-        InodeSymlinkOperations, LockedDentry, MagicLinkOps, Metadata, MetadataUpdate, Mount,
-        NodePermission, NodeType, ResolvedObject, StatFs, SuperBlock, SuperBlockOperations,
-        VfsError, VfsFile, VfsInode, VfsInodeInit,
-    };
-
-    #[def_test]
-    fn lookup_flags_are_typed_not_raw_bools() {
-        let flags = LookupFlags::follow() | LookupFlags::NO_MAGIC_LINKS;
-        assert!(flags.follows_final());
-        assert!(flags.rejects_magic_links());
-        assert_eq!(DEFAULT_MAX_LINKS, 40);
-    }
-
-    struct TestSuperBlock;
-
-    static TEST_SUPER_BLOCK_OPERATIONS: TestSuperBlock = TestSuperBlock;
-    static TEST_FILE_SYSTEM_TYPE: crate::FileSystemType =
-        crate::FileSystemType::internal("namei-test");
-
-    impl SuperBlockOperations for TestSuperBlock {
-        fn statfs(&self, _super_block: &SuperBlock) -> VfsResult<StatFs> {
-            Ok(StatFs {
-                fs_type: 0,
-                block_size: 4096,
-                blocks: 0,
-                blocks_free: 0,
-                blocks_available: 0,
-                file_count: 0,
-                free_file_count: 0,
-                name_length: 255,
-                fragment_size: 4096,
-            })
-        }
-    }
-
-    struct TestDir {
-        inode: u64,
-        children: crate::Mutex<HashMap<String, Dentry>>,
-        creations: crate::Mutex<Vec<CreateRecord>>,
-    }
-
-    #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-    struct CreateRecord {
-        mode: Umode,
-        exclusive: bool,
-        device: DeviceId,
-    }
-
-    impl TestDir {
-        fn new(inode: u64) -> Self {
-            Self {
-                inode,
-                children: crate::Mutex::default(),
-                creations: crate::Mutex::default(),
-            }
-        }
-
-        fn insert(&self, name: &str, entry: Dentry) {
-            self.children.lock().insert(String::from(name), entry);
-        }
-
-        fn creations(&self) -> Vec<CreateRecord> {
-            self.creations.lock().clone()
-        }
-
-        fn instantiate_created(
-            &self,
-            dentry: &LockedDentry<'_>,
-            mode: Umode,
-            device: DeviceId,
-        ) -> VfsResult<()> {
-            let inode = self.inode + self.creations.lock().len() as u64 + 100;
-            let init = VfsInodeInit::new(inode, 0, mode)
-                .with_owner_links_and_rdev(0, 0, 1, device)
-                .with_stat_data(
-                    4096,
-                    1,
-                    SystemTime::UNIX_EPOCH,
-                    SystemTime::UNIX_EPOCH,
-                    SystemTime::UNIX_EPOCH,
-                );
-            let inode = VfsInode::new_file(
-                Arc::new(TestFile::new(inode, mode.node_type(), &[], None)),
-                init,
-            );
-            dentry.instantiate(inode)
-        }
-    }
-
-    impl InodeOperations for TestDir {
-        fn directory_operations(&self) -> Option<&dyn InodeDirOperations> {
-            Some(self)
-        }
-
-        fn getattr(
-            &self,
-            _idmap: &crate::MountIdmap,
-            _path: Option<&crate::Path>,
-            _request_mask: crate::GetattrRequestMask,
-            _query_flags: crate::GetattrQueryFlags,
-        ) -> VfsResult<Metadata> {
-            Ok(kstat(self.inode, NodeType::Directory, 0))
-        }
-
-        fn setattr(
-            &self,
-            _idmap: &crate::MountIdmap,
-            _dentry: &Dentry,
-            update: MetadataUpdate,
-        ) -> VfsResult<MetadataUpdate> {
-            Ok(update)
-        }
-    }
-
-    impl InodeDirOperations for TestDir {
-        fn lookup(
-            &self,
-            _dir: &VfsInode,
-            dentry: &LockedDentry<'_>,
-            _flags: crate::InodeLookupFlags,
-        ) -> VfsResult<Option<Dentry>> {
-            let entry = self.children.lock().get(dentry.name()).cloned();
-            let Some(entry) = entry else {
-                return Ok(None);
-            };
-            dentry.instantiate_or_alias(entry.vfs_inode())
-        }
-
-        fn create(
-            &self,
-            _idmap: &crate::MountIdmap,
-            _dir: &VfsInode,
-            dentry: &LockedDentry<'_>,
-            mode: crate::Umode,
-            exclusive: bool,
-            _cred: &Cred,
-        ) -> VfsResult<()> {
-            self.creations.lock().push(CreateRecord {
-                mode,
-                exclusive,
-                device: DeviceId::default(),
-            });
-            self.instantiate_created(dentry, mode, DeviceId::default())
-        }
-
-        fn mkdir(
-            &self,
-            _idmap: &crate::MountIdmap,
-            _dir: &VfsInode,
-            dentry: &LockedDentry<'_>,
-            mode: Umode,
-            _cred: &Cred,
-        ) -> VfsResult<()> {
-            self.creations.lock().push(CreateRecord {
-                mode,
-                exclusive: true,
-                device: DeviceId::default(),
-            });
-            let inode = self.inode + self.creations.lock().len() as u64 + 100;
-            let inode = VfsInode::new_openable_dir(
-                Arc::new(TestDir::new(inode)),
-                VfsInodeInit::new(inode, 0, mode)
-                    .with_owner_links_and_rdev(0, 0, 1, DeviceId::default())
-                    .with_stat_data(
-                        4096,
-                        1,
-                        SystemTime::UNIX_EPOCH,
-                        SystemTime::UNIX_EPOCH,
-                        SystemTime::UNIX_EPOCH,
-                    ),
-            );
-            dentry.instantiate(inode)
-        }
-
-        fn mknod(
-            &self,
-            _idmap: &crate::MountIdmap,
-            _dir: &VfsInode,
-            dentry: &LockedDentry<'_>,
-            mode: Umode,
-            device: DeviceId,
-            _cred: &Cred,
-        ) -> VfsResult<()> {
-            self.creations.lock().push(CreateRecord {
-                mode,
-                exclusive: true,
-                device,
-            });
-            self.instantiate_created(dentry, mode, device)
-        }
-
-        fn link(
-            &self,
-            _old_dentry: &Dentry,
-            _dir: &VfsInode,
-            _new_dentry: &LockedDentry<'_>,
-        ) -> VfsResult<()> {
-            Err(VfsError::OperationNotSupported)
-        }
-
-        fn unlink(&self, _dir: &VfsInode, _dentry: &LockedDentry<'_>) -> VfsResult<()> {
-            Err(VfsError::OperationNotSupported)
-        }
-
-        fn rename(
-            &self,
-            _idmap: &crate::MountIdmap,
-            _old_dir: &VfsInode,
-            _old_dentry: &LockedDentry<'_>,
-            _new_dir: &VfsInode,
-            _new_dentry: &LockedDentry<'_>,
-            _flags: crate::RenameFlags,
-        ) -> VfsResult<()> {
-            Err(VfsError::OperationNotSupported)
-        }
-    }
-
-    impl FileOperations for TestDir {
-        fn dir_operations(&self) -> Option<&dyn FileDirOperations> {
-            Some(self)
-        }
-
-        fn supports_read(&self) -> bool {
-            true
-        }
-
-        fn read(&self, _file: &VfsFile, _buf: &mut [u8], _offset: u64) -> VfsResult<usize> {
-            Err(VfsError::IsADirectory)
-        }
-    }
-
-    impl FileDirOperations for TestDir {
-        fn iterate_shared(
-            &self,
-            _file: &crate::VfsFile,
-            _ctx: &mut DirContext<'_>,
-        ) -> VfsResult<usize> {
-            Ok(0)
-        }
-    }
-
-    struct TestFile {
-        inode: u64,
-        node_type: NodeType,
-        data: crate::Mutex<Vec<u8>>,
-        release_write_counts: crate::Mutex<Vec<usize>>,
-        magic_link: Option<Arc<TestMagicLink>>,
-    }
-
-    impl TestFile {
-        fn new(
-            inode: u64,
-            node_type: NodeType,
-            data: &[u8],
-            magic_link: Option<Arc<TestMagicLink>>,
-        ) -> Self {
-            Self {
-                inode,
-                node_type,
-                data: crate::Mutex::new(data.to_vec()),
-                release_write_counts: crate::Mutex::new(Vec::new()),
-                magic_link,
-            }
-        }
-    }
-
-    impl InodeOperations for TestFile {
-        fn symlink_operations(&self) -> Option<&dyn InodeSymlinkOperations> {
-            if self.node_type == NodeType::Symlink {
-                Some(self)
-            } else {
-                None
-            }
-        }
-
-        fn getattr(
-            &self,
-            _idmap: &crate::MountIdmap,
-            _path: Option<&crate::Path>,
-            _request_mask: crate::GetattrRequestMask,
-            _query_flags: crate::GetattrQueryFlags,
-        ) -> VfsResult<Metadata> {
-            Ok(kstat(
-                self.inode,
-                self.node_type,
-                self.data.lock().len() as u64,
-            ))
-        }
-
-        fn setattr(
-            &self,
-            _idmap: &crate::MountIdmap,
-            _dentry: &Dentry,
-            update: MetadataUpdate,
-        ) -> VfsResult<MetadataUpdate> {
-            Ok(update)
-        }
-    }
-
-    impl InodeSymlinkOperations for TestFile {
-        fn get_link(
-            &self,
-            _dentry: Option<&Dentry>,
-            _inode: &VfsInode,
-            _done: &mut crate::DelayedCall,
-        ) -> VfsResult<String> {
-            String::from_utf8(self.data.lock().clone()).map_err(|_| VfsError::InvalidData)
-        }
-    }
-
-    impl FileOperations for TestFile {
-        fn supports_read(&self) -> bool {
-            true
-        }
-
-        fn supports_write(&self) -> bool {
-            true
-        }
-
-        fn read(&self, _file: &VfsFile, buf: &mut [u8], offset: u64) -> VfsResult<usize> {
-            let data = self.data.lock();
-            let offset = offset as usize;
-            if offset >= data.len() {
-                return Ok(0);
-            }
-            let count = buf.len().min(data.len() - offset);
-            buf[..count].copy_from_slice(&data[offset..offset + count]);
-            Ok(count)
-        }
-
-        fn write(&self, _file: &VfsFile, buf: &[u8], offset: u64) -> VfsResult<usize> {
-            let offset = offset as usize;
-            let mut data = self.data.lock();
-            if offset + buf.len() > data.len() {
-                data.resize(offset + buf.len(), 0);
-            }
-            data[offset..offset + buf.len()].copy_from_slice(buf);
-            Ok(buf.len())
-        }
-
-        fn release(&self, inode: &VfsInode, file: &VfsFile) -> VfsResult<()> {
-            if file.mode().contains(FMode::WRITE) {
-                self.release_write_counts.lock().push(inode.write_count());
-            }
-            Ok(())
-        }
-
-        fn magic_link(self: Arc<Self>) -> Option<Arc<dyn MagicLinkOps>> {
-            self.magic_link
-                .clone()
-                .map(|link| link as Arc<dyn MagicLinkOps>)
-        }
-    }
-
-    struct TestMagicLink {
-        display: String,
-        target: Path,
-        last_intent: crate::Mutex<Option<LookupIntent>>,
-        follow_count: crate::Mutex<usize>,
-    }
-
-    impl TestMagicLink {
-        fn new(display: &str, target: Path) -> Self {
-            Self {
-                display: String::from(display),
-                target,
-                last_intent: crate::Mutex::new(None),
-                follow_count: crate::Mutex::new(0),
-            }
-        }
-
-        fn follow_count(&self) -> usize {
-            *self.follow_count.lock()
-        }
-
-        fn last_intent(&self) -> Option<LookupIntent> {
-            *self.last_intent.lock()
-        }
-    }
-
-    impl MagicLinkOps for TestMagicLink {
-        fn readlink_display(&self) -> VfsResult<String> {
-            Ok(self.display.clone())
-        }
-
-        fn follow(&self, intent: LookupIntent, flags: LookupFlags) -> VfsResult<ResolvedObject> {
-            if flags.rejects_magic_links() || !flags.follows_final() {
-                return Err(VfsError::FilesystemLoop);
-            }
-            *self.last_intent.lock() = Some(intent);
-            *self.follow_count.lock() += 1;
-            Ok(ResolvedObject::location(self.target.clone()))
-        }
-    }
-
-    struct TestTree {
-        fs: Arc<SuperBlock>,
-        root: Path,
-        base: Path,
-        target: Path,
-        magic_file: Arc<TestMagicLink>,
-        magic_dir: Arc<TestMagicLink>,
-    }
-
-    fn kstat(inode: u64, node_type: NodeType, size: u64) -> Metadata {
-        Metadata {
-            device: 0,
-            inode,
-            nlink: 1,
-            mode: crate::Umode::new(node_type, NodePermission::default()),
-            uid: 0,
-            gid: 0,
-            size,
-            block_size: 4096,
-            blocks: 1,
-            rdev: Default::default(),
-            atime: SystemTime::UNIX_EPOCH,
-            mtime: SystemTime::UNIX_EPOCH,
-            ctime: SystemTime::UNIX_EPOCH,
-        }
-    }
-
-    fn file_entry(
-        inode: u64,
-        parent: &Dentry,
-        name: &str,
-        node_type: NodeType,
-        data: &[u8],
-        magic_link: Option<Arc<TestMagicLink>>,
-    ) -> Dentry {
-        let inode = VfsInode::new_file(
-            Arc::new(TestFile::new(inode, node_type, data, magic_link)),
-            inode_init(inode, node_type, data.len() as u64),
-        );
-        Dentry::new_file_from_inode(inode, Some(parent.clone()), String::from(name))
-    }
-
-    fn fifo_entry(inode: u64, parent: &Dentry, name: &str) -> Dentry {
-        let node = Arc::new(TestFile::new(inode, NodeType::Fifo, &[], None));
-        let inode = VfsInode::new_special(
-            node,
-            crate::NodeFlags::empty(),
-            inode_init(inode, NodeType::Fifo, 0),
-        );
-        Dentry::new_file_from_inode(inode, Some(parent.clone()), String::from(name))
-    }
-
-    fn dir_entry(inode: u64, parent: &Dentry, name: &str) -> (Dentry, Arc<TestDir>) {
-        let ops = Arc::new(TestDir::new(inode));
-        let inode =
-            VfsInode::new_openable_dir(ops.clone(), inode_init(inode, NodeType::Directory, 0));
-        let entry = Dentry::new_dir_from_inode(inode, Some(parent.clone()), String::from(name));
-        (entry, ops)
-    }
-
-    fn inode_init(inode: u64, node_type: NodeType, size: u64) -> VfsInodeInit {
-        VfsInodeInit::new(
-            inode,
-            size,
-            crate::Umode::new(node_type, NodePermission::default()),
-        )
-        .with_owner_links_and_rdev(0, 0, 1, Default::default())
-        .with_stat_data(
-            4096,
-            1,
-            SystemTime::UNIX_EPOCH,
-            SystemTime::UNIX_EPOCH,
-            SystemTime::UNIX_EPOCH,
-        )
-    }
-
-    fn test_tree() -> TestTree {
-        let root_ops = Arc::new(TestDir::new(1));
-        let root_inode =
-            VfsInode::new_openable_dir(root_ops.clone(), inode_init(1, NodeType::Directory, 0));
-        let root = Dentry::new_dir_from_inode(root_inode, None, String::new());
-        let target = file_entry(2, &root, "target", NodeType::RegularFile, b"target", None);
-        root_ops.insert("target", target.clone());
-
-        let link = file_entry(3, &root, "link", NodeType::Symlink, b"/target", None);
-        root_ops.insert("link", link);
-
-        let (target_dir, target_dir_ops) = dir_entry(4, &root, "dir");
-        let leaf = file_entry(5, &target_dir, "leaf", NodeType::RegularFile, b"leaf", None);
-        target_dir_ops.insert("leaf", leaf.clone());
-        root_ops.insert("dir", target_dir.clone());
-
-        let dir_link = file_entry(6, &root, "dirlink", NodeType::Symlink, b"/dir", None);
-        root_ops.insert("dirlink", dir_link);
-
-        let autodir_inode = VfsInode::new_dir(
-            Arc::new(TestFile::new(9, NodeType::Directory, &[], None)),
-            inode_init(9, NodeType::Directory, 0),
-        );
-        let autodir =
-            Dentry::new_dir_from_inode(autodir_inode, Some(root.clone()), String::from("autodir"));
-        root_ops.insert("autodir", autodir);
-
-        let fs = SuperBlock::new(&TEST_FILE_SYSTEM_TYPE, &TEST_SUPER_BLOCK_OPERATIONS, |_| {
-            root.clone()
-        });
-        let mount = Mount::new_root(&fs);
-        let root_location = mount.root_path();
-        let target_location = Path::new(mount.clone(), target);
-        let target_dir_location = Path::new(mount.clone(), target_dir);
-
-        let magic_file = Arc::new(TestMagicLink::new(
-            "/display/target",
-            target_location.clone(),
-        ));
-        let magic_entry = file_entry(
-            7,
-            &root,
-            "magic",
-            NodeType::Symlink,
-            b"/display/target",
-            Some(magic_file.clone()),
-        );
-        root_ops.insert("magic", magic_entry);
-
-        let magic_dir = Arc::new(TestMagicLink::new(
-            "/display/dir",
-            target_dir_location.clone(),
-        ));
-        let magic_dir_entry = file_entry(
-            8,
-            &root,
-            "magicdir",
-            NodeType::Symlink,
-            b"/display/dir",
-            Some(magic_dir.clone()),
-        );
-        root_ops.insert("magicdir", magic_dir_entry);
-
-        TestTree {
-            fs,
-            root: root_location.clone(),
-            base: root_location,
-            target: target_location,
-            magic_file,
-            magic_dir,
-        }
-    }
-
-    #[def_test]
-    fn negative_cached_dentry_is_not_a_pathwalk_target() {
-        let tree = test_tree();
-        let negative =
-            Dentry::new_negative(Some(tree.root.dentry().clone()), String::from("missing"));
-        tree.root
-            .dentry()
-            .insert_cache(String::from("missing"), negative);
-
-        let err = Filename::new("/missing")
-            .lookup_at(
-                &tree.root,
-                &tree.base,
-                LookupIntent::Open,
-                LookupFlags::follow(),
-                &kcred::initial_cred(),
-            )
-            .unwrap_err();
-        assert_eq!(err, VfsError::NotFound);
-    }
-
-    #[def_test]
-    fn parent_at_preserves_root_final_type() {
-        let tree = test_tree();
-
-        let lookup = Filename::new("/")
-            .parent_at(
-                &tree.root,
-                &tree.base,
-                LookupIntent::Open,
-                &kcred::initial_cred(),
-            )
-            .unwrap();
-
-        assert!(lookup.parent().ptr_eq(&tree.root));
-        assert_eq!(lookup.name(), "/");
-        assert_eq!(lookup.last_type(), LastType::Root);
-    }
-
-    #[def_test]
-    fn mkdir_at_reports_existing_root() {
-        let tree = test_tree();
-
-        let err = Filename::new("/")
-            .mkdir_at(
-                &tree.root,
-                &tree.base,
-                NodePermission::default(),
-                NodePermission::empty(),
-                &kcred::initial_cred(),
-            )
-            .unwrap_err();
-
-        assert_eq!(err, VfsError::AlreadyExists);
-    }
-
-    #[def_test]
-    fn create_operations_preserve_trailing_slash_policy() {
-        let tree = test_tree();
-
-        let err = Filename::new("/missing/")
-            .symlink_at(&tree.root, &tree.base, "target", &kcred::initial_cred())
-            .unwrap_err();
-        assert_eq!(err, VfsError::NotFound);
-
-        let created = Filename::new("/missing/")
-            .mkdir_at(
-                &tree.root,
-                &tree.base,
-                NodePermission::default(),
-                NodePermission::empty(),
-                &kcred::initial_cred(),
-            )
-            .unwrap();
-        assert!(created.parent().unwrap().ptr_eq(&tree.root));
-        assert_eq!(created.name(), "missing");
-    }
-
-    #[def_test]
-    fn may_mknod_assigns_linux_errors_to_decoded_types() {
-        assert_eq!(
-            may_mknod(Umode::from_bits(0o600)),
-            Ok(NodeType::RegularFile)
-        );
-        assert_eq!(
-            may_mknod(Umode::from_bits(0o040700)),
-            Err(VfsError::OperationNotPermitted)
-        );
-        assert_eq!(
-            may_mknod(Umode::from_bits(0o120777)),
-            Err(VfsError::InvalidInput)
-        );
-        assert_eq!(
-            may_mknod(Umode::from_bits(0o030600)),
-            Err(VfsError::InvalidInput)
-        );
-    }
-
-    #[def_test]
-    fn mknod_at_dispatches_types_and_prepares_callback_arguments() {
-        let tree = test_tree();
-        let root_ops = tree.root.downcast_node::<TestDir>().unwrap();
-        let cred = kcred::initial_cred();
-        let umask = NodePermission::from_bits_truncate(0o027);
-
-        let regular = Filename::new("/regular")
-            .mknod_at(
-                &tree.root,
-                &tree.base,
-                Umode::new(
-                    NodeType::RegularFile,
-                    NodePermission::from_bits_truncate(0o6754),
-                ),
-                DeviceId::new(8, 1),
-                umask,
-                &cred,
-            )
-            .unwrap();
-        assert_eq!(regular.node_type(), NodeType::RegularFile);
-
-        let fifo = Filename::new("/fifo")
-            .mknod_at(
-                &tree.root,
-                &tree.base,
-                Umode::new(NodeType::Fifo, NodePermission::from_bits_truncate(0o666)),
-                DeviceId::new(8, 2),
-                umask,
-                &cred,
-            )
-            .unwrap();
-        assert_eq!(fifo.node_type(), NodeType::Fifo);
-
-        let device = DeviceId::new(8, 3);
-        let character = Filename::new("/character")
-            .mknod_at(
-                &tree.root,
-                &tree.base,
-                Umode::new(
-                    NodeType::CharacterDevice,
-                    NodePermission::from_bits_truncate(0o666),
-                ),
-                device,
-                umask,
-                &cred,
-            )
-            .unwrap();
-        assert_eq!(character.node_type(), NodeType::CharacterDevice);
-
-        let creations = root_ops.creations();
-        assert_eq!(creations.len(), 3);
-        assert_eq!(creations[0].mode, Umode::from_bits(0o106750));
-        assert!(creations[0].exclusive);
-        assert_eq!(creations[0].device, DeviceId::default());
-        assert_eq!(creations[1].mode, Umode::from_bits(0o010640));
-        assert_eq!(creations[1].device, DeviceId::default());
-        assert_eq!(creations[2].mode, Umode::from_bits(0o020640));
-        assert_eq!(creations[2].device, device);
-    }
-
-    #[def_test]
-    fn fifo_open_preserves_resolved_path_and_inode_identity() {
-        let tree = test_tree();
-        let root_ops = tree.root.downcast_node::<TestDir>().unwrap();
-        let fifo = fifo_entry(20, tree.root.dentry(), "fifo-open");
-        let expected = tree.root.with_dentry(fifo.clone());
-        root_ops.insert("fifo-open", fifo);
-
-        let file = Filename::new("/fifo-open")
-            .open_with_flags_at(
-                &tree.root,
-                &tree.base,
-                linux_raw_sys::general::O_RDWR | linux_raw_sys::general::O_NONBLOCK,
-                NodePermission::empty(),
-                NodePermission::empty(),
-                kcred::initial_cred(),
-            )
-            .unwrap();
-
-        assert_eq!(file.path().display_path().unwrap(), "/fifo-open");
-        assert!(Arc::ptr_eq(file.inode(), &expected.inode()));
-        assert_eq!(file.node_type(), NodeType::Fifo);
-        assert_eq!(file.path().metadata().inode, 20);
-        assert!(file.is_stream());
-        assert!(file.mode().contains(FMode::READ | FMode::WRITE));
-    }
-
-    #[def_test]
-    fn mkdir_at_uses_locked_vfs_mode_preparation() {
-        let tree = test_tree();
-        let cred = kcred::initial_cred();
-        let created = Filename::new("/created-dir/")
-            .mkdir_at(
-                &tree.root,
-                &tree.base,
-                NodePermission::from_bits_truncate(0o7777),
-                NodePermission::from_bits_truncate(0o027),
-                &cred,
-            )
-            .unwrap();
-
-        assert!(created.is_dir());
-        assert_eq!(
-            created.metadata().mode.permission().bits(),
-            NodePermission::from_bits_truncate(0o1750).bits()
-        );
-
-        let existing = Filename::new("/target").mkdir_at(
-            &tree.root,
-            &tree.base,
-            NodePermission::from_bits_truncate(0o755),
-            NodePermission::empty(),
-            &cred,
-        );
-        assert!(matches!(existing, Err(VfsError::AlreadyExists)));
-    }
-
-    #[def_test]
-    fn mknod_at_preserves_linux_error_precedence() {
-        let tree = test_tree();
-        tree.root
-            .dentry()
-            .update_metadata(MetadataUpdate {
-                mode: Some(NodePermission::from_bits_truncate(0o777)),
-                ..Default::default()
-            })
-            .unwrap();
-        let cred = kcred::Cred::new(1000, 1000);
-
-        let existing = Filename::new("/target").mknod_at(
-            &tree.root,
-            &tree.base,
-            Umode::new(
-                NodeType::CharacterDevice,
-                NodePermission::from_bits_truncate(0o600),
-            ),
-            DeviceId::new(1, 3),
-            NodePermission::empty(),
-            &cred,
-        );
-        assert!(matches!(existing, Err(VfsError::AlreadyExists)));
-
-        let existing_with_trailing_slash = Filename::new("/target/").mknod_at(
-            &tree.root,
-            &tree.base,
-            Umode::new(
-                NodeType::RegularFile,
-                NodePermission::from_bits_truncate(0o600),
-            ),
-            DeviceId::default(),
-            NodePermission::empty(),
-            &cred,
-        );
-        assert!(matches!(
-            existing_with_trailing_slash,
-            Err(VfsError::AlreadyExists)
-        ));
-
-        let denied = Filename::new("/device").mknod_at(
-            &tree.root,
-            &tree.base,
-            Umode::new(
-                NodeType::CharacterDevice,
-                NodePermission::from_bits_truncate(0o600),
-            ),
-            DeviceId::new(1, 3),
-            NodePermission::empty(),
-            &cred,
-        );
-        assert!(matches!(denied, Err(VfsError::OperationNotPermitted)));
-
-        let trailing = Filename::new("/absent/").mknod_at(
-            &tree.root,
-            &tree.base,
-            Umode::new(
-                NodeType::RegularFile,
-                NodePermission::from_bits_truncate(0o600),
-            ),
-            DeviceId::default(),
-            NodePermission::empty(),
-            &cred,
-        );
-        assert!(matches!(trailing, Err(VfsError::NotFound)));
-
-        let readonly_mount = Mount::new_root_with_flags(&tree.fs, crate::MountFlags::RDONLY);
-        let readonly_root = readonly_mount.root_path();
-        let existing_readonly = Filename::new("/target").mknod_at(
-            &readonly_root,
-            &readonly_root,
-            Umode::new(
-                NodeType::RegularFile,
-                NodePermission::from_bits_truncate(0o600),
-            ),
-            DeviceId::default(),
-            NodePermission::empty(),
-            &cred,
-        );
-        assert!(matches!(existing_readonly, Err(VfsError::AlreadyExists)));
-        let absent_readonly = Filename::new("/readonly").mknod_at(
-            &readonly_root,
-            &readonly_root,
-            Umode::new(
-                NodeType::RegularFile,
-                NodePermission::from_bits_truncate(0o600),
-            ),
-            DeviceId::default(),
-            NodePermission::empty(),
-            &cred,
-        );
-        assert!(matches!(absent_readonly, Err(VfsError::ReadOnlyFilesystem)));
-    }
-
-    #[def_test]
-    fn mknod_at_strips_setgid_like_linux_vfs_prepare_mode() {
-        let tree = test_tree();
-        tree.root
-            .dentry()
-            .update_metadata(MetadataUpdate {
-                mode: Some(NodePermission::from_bits_truncate(0o2777)),
-                owner: Some((0, 4242)),
-                ..Default::default()
-            })
-            .unwrap();
-        let cred = kcred::Cred::new(1000, 1000);
-
-        let stripped = Filename::new("/stripped")
-            .mknod_at(
-                &tree.root,
-                &tree.base,
-                Umode::new(
-                    NodeType::RegularFile,
-                    NodePermission::from_bits_truncate(0o2770),
-                ),
-                DeviceId::default(),
-                NodePermission::empty(),
-                &cred,
-            )
-            .unwrap();
-        assert_eq!(
-            stripped.metadata().mode.permission().bits(),
-            NodePermission::from_bits_truncate(0o770).bits()
-        );
-
-        let preserved = Filename::new("/preserved")
-            .mknod_at(
-                &tree.root,
-                &tree.base,
-                Umode::new(
-                    NodeType::RegularFile,
-                    NodePermission::from_bits_truncate(0o2760),
-                ),
-                DeviceId::default(),
-                NodePermission::empty(),
-                &cred,
-            )
-            .unwrap();
-        assert_eq!(
-            preserved.metadata().mode.permission().bits(),
-            NodePermission::from_bits_truncate(0o2760).bits()
-        );
-
-        tree.root
-            .dentry()
-            .update_metadata(MetadataUpdate {
-                mode: Some(NodePermission::from_bits_truncate(0o0777)),
-                owner: Some((0, 4242)),
-                ..Default::default()
-            })
-            .unwrap();
-        let preserved_without_parent_setgid = Filename::new("/ordinary-parent")
-            .mknod_at(
-                &tree.root,
-                &tree.base,
-                Umode::new(
-                    NodeType::RegularFile,
-                    NodePermission::from_bits_truncate(0o2770),
-                ),
-                DeviceId::default(),
-                NodePermission::empty(),
-                &cred,
-            )
-            .unwrap();
-        assert_eq!(
-            preserved_without_parent_setgid
-                .metadata()
-                .mode
-                .permission()
-                .bits(),
-            NodePermission::from_bits_truncate(0o2770).bits()
-        );
-    }
-
-    #[def_test]
-    fn open_create_uses_shared_vfs_mode_preparation() {
-        let tree = test_tree();
-        tree.root
-            .dentry()
-            .update_metadata(MetadataUpdate {
-                mode: Some(NodePermission::from_bits_truncate(0o2777)),
-                owner: Some((0, 4242)),
-                ..Default::default()
-            })
-            .unwrap();
-        let file = Filename::new("/open-created")
-            .open_with_flags_at(
-                &tree.root,
-                &tree.base,
-                linux_raw_sys::general::O_CREAT
-                    | linux_raw_sys::general::O_EXCL
-                    | linux_raw_sys::general::O_WRONLY,
-                NodePermission::from_bits_truncate(0o2776),
-                NodePermission::from_bits_truncate(0o006),
-                Arc::new(kcred::Cred::new(1000, 1000)),
-            )
-            .unwrap();
-
-        assert_eq!(
-            file.path().metadata().mode.permission().bits(),
-            NodePermission::from_bits_truncate(0o770).bits()
-        );
-    }
-
-    #[def_test]
-    fn open_create_existing_precedes_create_only_errors() {
-        let tree = test_tree();
-        let mount = Mount::new_root_with_flags(&tree.fs, crate::MountFlags::RDONLY);
-        let root = mount.root_path();
-
-        let existing = Filename::new("/target").open_with_flags_at(
-            &root,
-            &root,
-            linux_raw_sys::general::O_CREAT | linux_raw_sys::general::O_RDONLY,
-            NodePermission::empty(),
-            NodePermission::empty(),
-            kcred::initial_cred(),
-        );
-        assert_eq!(existing.map(|_| ()), Ok(()));
-
-        let tree = test_tree();
-        let mount = Mount::new_root_with_flags(&tree.fs, crate::MountFlags::RDONLY);
-        let root = mount.root_path();
-        let exclusive = Filename::new("/target").open_with_flags_at(
-            &root,
-            &root,
-            linux_raw_sys::general::O_CREAT
-                | linux_raw_sys::general::O_EXCL
-                | linux_raw_sys::general::O_RDONLY,
-            NodePermission::empty(),
-            NodePermission::empty(),
-            kcred::initial_cred(),
-        );
-        assert!(matches!(exclusive, Err(VfsError::AlreadyExists)));
-    }
-
-    #[def_test]
-    fn final_symlink_follow_policy_is_typed() {
-        let tree = test_tree();
-
-        let followed = Filename::new("/link")
-            .lookup_at(
-                &tree.root,
-                &tree.base,
-                LookupIntent::Open,
-                LookupFlags::follow(),
-                &kcred::initial_cred(),
-            )
-            .unwrap();
-        assert!(followed.dentry().is_same_inode(tree.target.dentry()));
-
-        let link = Filename::new("/link")
-            .lookup_at(
-                &tree.root,
-                &tree.base,
-                LookupIntent::Open,
-                LookupFlags::no_follow(),
-                &kcred::initial_cred(),
-            )
-            .unwrap();
-        assert_eq!(link.dentry().node_type(), NodeType::Symlink);
-        assert_eq!(link.dentry().read_link().unwrap(), "/target");
-    }
-
-    #[def_test]
-    fn non_final_symlink_is_followed_even_when_final_no_follow() {
-        let tree = test_tree();
-
-        let leaf = Filename::new("/dirlink/leaf")
-            .lookup_at(
-                &tree.root,
-                &tree.base,
-                LookupIntent::Open,
-                LookupFlags::no_follow(),
-                &kcred::initial_cred(),
-            )
-            .unwrap();
-        assert_eq!(leaf.name(), "leaf");
-        assert_eq!(leaf.dentry().node_type(), NodeType::RegularFile);
-    }
-
-    #[def_test]
-    fn magic_link_follow_uses_lookup_intent() {
-        let tree = test_tree();
-
-        let followed = Filename::new("/magic")
-            .lookup_at(
-                &tree.root,
-                &tree.base,
-                LookupIntent::Exec,
-                LookupFlags::follow(),
-                &kcred::initial_cred(),
-            )
-            .unwrap();
-        assert!(followed.ptr_eq(&tree.target));
-        assert_eq!(tree.magic_file.last_intent(), Some(LookupIntent::Exec));
-        assert_eq!(tree.magic_file.follow_count(), 1);
-    }
-
-    #[def_test]
-    fn open_magic_link_uses_captured_path_not_display_name() {
-        let tree = test_tree();
-        // The display name is not a path in this tree. Following the link must
-        // use its retained Path, just as procfd retains an unlinked inode.
-        let file = Filename::new("/magic")
-            .open_with_flags_at(
-                &tree.root,
-                &tree.base,
-                linux_raw_sys::general::O_RDONLY,
-                NodePermission::empty(),
-                NodePermission::empty(),
-                kcred::initial_cred(),
-            )
-            .unwrap();
-        assert!(file.path().ptr_eq(&tree.target));
-        assert_eq!(tree.magic_file.last_intent(), Some(LookupIntent::Open));
-        assert_eq!(tree.magic_file.follow_count(), 1);
-    }
-
-    #[def_test]
-    fn open_magic_link_preserves_no_follow_and_exclusive_create() {
-        let tree = test_tree();
-        for (flags, expected) in [
-            (linux_raw_sys::general::O_NOFOLLOW, VfsError::FilesystemLoop),
-            (
-                linux_raw_sys::general::O_CREAT | linux_raw_sys::general::O_EXCL,
-                VfsError::AlreadyExists,
-            ),
-        ] {
-            let result = Filename::new("/magic").open_with_flags_at(
-                &tree.root,
-                &tree.base,
-                flags,
-                NodePermission::empty(),
-                NodePermission::empty(),
-                kcred::initial_cred(),
-            );
-            assert_eq!(result.err(), Some(expected));
-        }
-        let file = Filename::new("/magic")
-            .open_with_flags_at(
-                &tree.root,
-                &tree.base,
-                linux_raw_sys::general::O_PATH | linux_raw_sys::general::O_NOFOLLOW,
-                NodePermission::empty(),
-                NodePermission::empty(),
-                kcred::initial_cred(),
-            )
-            .unwrap();
-        assert_eq!(file.inode().node_type(), NodeType::Symlink);
-        assert_eq!(tree.magic_file.follow_count(), 0);
-    }
-
-    #[def_test]
-    fn magic_link_no_follow_and_readlink_do_not_follow_target() {
-        let tree = test_tree();
-
-        let link = Filename::new("/magic")
-            .lookup_at(
-                &tree.root,
-                &tree.base,
-                LookupIntent::Open,
-                LookupFlags::no_follow(),
-                &kcred::initial_cred(),
-            )
-            .unwrap();
-        assert_eq!(link.dentry().node_type(), NodeType::Symlink);
-        assert_eq!(tree.magic_file.follow_count(), 0);
-
-        assert_eq!(
-            Filename::new("/magic")
-                .readlink_at(&tree.root, &tree.base, &kcred::initial_cred())
-                .unwrap(),
-            "/display/target"
-        );
-        assert_eq!(tree.magic_file.follow_count(), 0);
-    }
-
-    #[def_test]
-    fn magic_link_rejection_applies_to_final_and_non_final_components() {
-        let tree = test_tree();
-
-        let err = Filename::new("/magic")
-            .lookup_at(
-                &tree.root,
-                &tree.base,
-                LookupIntent::Open,
-                LookupFlags::follow() | LookupFlags::NO_MAGIC_LINKS,
-                &kcred::initial_cred(),
-            )
-            .unwrap_err();
-        assert_eq!(err, VfsError::FilesystemLoop);
-
-        let err = Filename::new("/magicdir/leaf")
-            .lookup_at(
-                &tree.root,
-                &tree.base,
-                LookupIntent::Open,
-                LookupFlags::no_follow() | LookupFlags::NO_MAGIC_LINKS,
-                &kcred::initial_cred(),
-            )
-            .unwrap_err();
-        assert_eq!(err, VfsError::FilesystemLoop);
-        assert_eq!(tree.magic_dir.follow_count(), 0);
-    }
-
-    #[def_test]
-    fn non_final_magic_link_is_followed_by_namei() {
-        let tree = test_tree();
-
-        let leaf = Filename::new("/magicdir/leaf")
-            .lookup_at(
-                &tree.root,
-                &tree.base,
-                LookupIntent::Stat,
-                LookupFlags::no_follow(),
-                &kcred::initial_cred(),
-            )
-            .unwrap();
-        assert_eq!(leaf.name(), "leaf");
-        assert_eq!(tree.magic_dir.last_intent(), Some(LookupIntent::Stat));
-    }
-
-    #[def_test]
-    fn pathname_walk_requires_search_permission_on_intermediate_directory() {
-        let tree = test_tree();
-        tree.root
-            .dentry()
-            .update_metadata(MetadataUpdate {
-                mode: Some(NodePermission::from_bits_truncate(0o711)),
-                ..Default::default()
-            })
-            .unwrap();
-        let dir = Filename::new("/dir")
-            .lookup_at(
-                &tree.root,
-                &tree.base,
-                LookupIntent::Open,
-                LookupFlags::follow(),
-                &kcred::initial_cred(),
-            )
-            .unwrap();
-        dir.dentry()
-            .update_metadata(MetadataUpdate {
-                mode: Some(NodePermission::from_bits_truncate(0o600)),
-                owner: Some((1000, 1000)),
-                ..Default::default()
-            })
-            .unwrap();
-
-        let cred = kcred::Cred::new(1000, 1000);
-        let result = Filename::new("/dir/leaf").lookup_at(
-            &tree.root,
-            &tree.base,
-            LookupIntent::Open,
-            LookupFlags::follow(),
-            &cred,
-        );
-
-        assert_eq!(result.unwrap_err(), VfsError::PermissionDenied);
-    }
-
-    #[def_test]
-    fn open_checks_final_inode_and_captures_opening_credential() {
-        let tree = test_tree();
-        tree.root
-            .dentry()
-            .update_metadata(MetadataUpdate {
-                mode: Some(NodePermission::from_bits_truncate(0o711)),
-                ..Default::default()
-            })
-            .unwrap();
-        tree.target
-            .dentry()
-            .update_metadata(MetadataUpdate {
-                mode: Some(NodePermission::from_bits_truncate(0o600)),
-                owner: Some((1000, 1000)),
-                ..Default::default()
-            })
-            .unwrap();
-
-        let denied = Filename::new("/target").open_with_flags_at(
-            &tree.root,
-            &tree.base,
-            linux_raw_sys::general::O_RDONLY,
-            NodePermission::empty(),
-            NodePermission::empty(),
-            Arc::new(kcred::Cred::new(2000, 2000)),
-        );
-        assert!(matches!(denied, Err(VfsError::PermissionDenied)));
-
-        let cred = Arc::new(kcred::Cred::new(1000, 1000));
-        let file = Filename::new("/target")
-            .open_with_flags_at(
-                &tree.root,
-                &tree.base,
-                linux_raw_sys::general::O_RDONLY,
-                NodePermission::empty(),
-                NodePermission::empty(),
-                cred.clone(),
-            )
-            .unwrap();
-        assert!(Arc::ptr_eq(file.cred(), &cred));
-    }
-
-    #[def_test]
-    fn o_path_directory_rejects_non_directory() {
-        let tree = test_tree();
-        let flags = linux_raw_sys::general::O_PATH | linux_raw_sys::general::O_DIRECTORY;
-
-        let regular = Filename::new("/target").open_with_flags_at(
-            &tree.root,
-            &tree.base,
-            flags,
-            NodePermission::empty(),
-            NodePermission::empty(),
-            kcred::initial_cred(),
-        );
-        assert!(matches!(regular, Err(VfsError::NotADirectory)));
-
-        let directory = Filename::new("/dir")
-            .open_with_flags_at(
-                &tree.root,
-                &tree.base,
-                flags,
-                NodePermission::empty(),
-                NodePermission::empty(),
-                kcred::initial_cred(),
-            )
-            .unwrap();
-        assert_eq!(directory.node_type(), NodeType::Directory);
-
-        let autodir = Filename::new("/autodir").open_with_flags_at(
-            &tree.root,
-            &tree.base,
-            flags,
-            NodePermission::empty(),
-            NodePermission::empty(),
-            kcred::initial_cred(),
-        );
-        assert!(matches!(autodir, Err(VfsError::NotADirectory)));
-    }
-
-    #[def_test]
-    fn o_path_trailing_slash_follows_symlink_and_requires_directory() {
-        let tree = test_tree();
-
-        let regular = Filename::new("/target/").open_with_flags_at(
-            &tree.root,
-            &tree.base,
-            linux_raw_sys::general::O_PATH,
-            NodePermission::empty(),
-            NodePermission::empty(),
-            kcred::initial_cred(),
-        );
-        assert!(matches!(regular, Err(VfsError::NotADirectory)));
-
-        let flags = linux_raw_sys::general::O_PATH | linux_raw_sys::general::O_NOFOLLOW;
-        let directory = Filename::new("/dirlink/")
-            .open_with_flags_at(
-                &tree.root,
-                &tree.base,
-                flags,
-                NodePermission::empty(),
-                NodePermission::empty(),
-                kcred::initial_cred(),
-            )
-            .unwrap();
-        assert_eq!(directory.node_type(), NodeType::Directory);
-
-        let regular_link = Filename::new("/link/").open_with_flags_at(
-            &tree.root,
-            &tree.base,
-            flags,
-            NodePermission::empty(),
-            NodePermission::empty(),
-            kcred::initial_cred(),
-        );
-        assert!(matches!(regular_link, Err(VfsError::NotADirectory)));
-    }
-
-    #[def_test]
-    fn writable_open_lifetime_updates_inode_write_count() {
-        let tree = test_tree();
-        let inode = tree.target.inode().clone();
-        let file_ops = inode.downcast::<TestFile>().unwrap();
-
-        let first = dentry_open(
-            tree.target.clone(),
-            OpenFlags::WRITE_ONLY.bits(),
-            kcred::initial_cred(),
-        )
-        .unwrap();
-        assert_eq!(inode.write_count(), 1);
-        let second = dentry_open(
-            tree.target.clone(),
-            OpenFlags::WRITE_ONLY.bits(),
-            kcred::initial_cred(),
-        )
-        .unwrap();
-        assert_eq!(inode.write_count(), 2);
-
-        drop(first);
-        assert_eq!(inode.write_count(), 1);
-        {
-            let release_write_counts = file_ops.release_write_counts.lock();
-            assert_eq!(release_write_counts.as_slice(), &[2]);
-        }
-        drop(second);
-        assert_eq!(inode.write_count(), 0);
-        let release_write_counts = file_ops.release_write_counts.lock();
-        assert_eq!(release_write_counts.as_slice(), &[2, 1]);
-    }
-}
+unittest::path_mod_test!(tests, "../ut-tests/namei.rs");

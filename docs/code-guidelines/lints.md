@@ -9,8 +9,19 @@ lint 已强制的规则不再写进 `docs/ai/skills/code-guidelines/`。
 ## 等级与检查范围
 
 - MUST 对应 `deny`，SHOULD 对应 `warn`；`make clippy` 带 `-D warnings`，两者都阻塞合入。
+- `make build` 也以 `[workspace.lints.rust] warnings = "deny"` 把 workspace 成员的 warning 当错误：
+  `make clippy` 只覆盖 `--cfg unittest` 的依赖图，生产构建里只被 ut-tests 使用的 dead code
+  会在这里暴露。修法是 `#[cfg(unittest)]`、按 target/feature 收窄，或带 CG-024 reason 的
+  `expect`；不要全局放宽 lint。
 - `make clippy` 带 `--cfg unittest` 检查选定平台的依赖图（本地库、proc-macro、host `build.rs`），
-  不带 `--all-targets`。因此 `cfg(not(unittest))` 代码、未选中的测试/bench target 从不被 lint。
+  不带 `--all-targets`。因此 `cfg(not(unittest))` 代码、未选中的测试/bench target 不被 clippy
+  检查，由 `make build` 的 warning 门禁覆盖。
+- `--cfg unittest` 不会启用 Cargo 的 `unittest` feature，也不会选择测试专用 optional 依赖。
+  CI 的 AArch64 `qemu_defconfig` lint 阶段额外执行 `make UNITTEST=y clippy` 和
+  `make UNITTEST=y dylint`，覆盖该测试依赖图；普通配置检查仍保留。
+  本地修改测试专用 crate 时也应执行这两条命令，不能仅依赖普通 pre-commit 检查。
+- 根 workspace 的每个成员（含隐式 path 依赖成员）必须声明 `[lints] workspace = true`，
+  `make check_lints` 检查，`make clippy` 前置执行；不继承即绕过全部等级，不设豁免。
 - `xtask` 是独立 workspace，不继承根 lint；单独运行
   `cargo clippy --manifest-path xtask/Cargo.toml -p xkmake --no-deps`。
 
@@ -24,9 +35,19 @@ lint 已强制的规则不再写进 `docs/ai/skills/code-guidelines/`。
 
 - `#[def_test]` / `#[mod_test]`（`util/macros`）豁免 `unwrap_used`、`expect_used`、`panic`、`too_many_lines`，
   `#[mod_test]` 另豁免 `missing_docs`。测试代码不手写 `allow`/`expect`；内联测试模块用 `#[mod_test]`。
-- 文件模块（`mod name;`）不能用属性宏（E0658）：写成 `#[mod_test] mod tests { include!("tests.rs"); }`
-  （被 include 的文件不重复声明 cfg 或模块文档），或在辅助函数上逐点写 `<rule-id>: test scenario: ` 例外。
+- 文件模块（`mod name;`）不能用属性宏（E0658）：写成 `unittest::path_mod_test!(tests, "../ut-tests/tests.rs");`，
+  由宏统一添加 `cfg(unittest)` 和测试 lint 豁免。只有必须 `include!` 的特殊场景才写成
+  `#[mod_test] mod tests { include!("tests.rs"); }`；被 include 的文件不重复声明 cfg 或模块文档。
 - host 侧 `#[test]` 由 `clippy.toml` 的 `allow-*-in-tests` 覆盖。
+- 被无 allocator 引导程序复用的 crate（如 `klazy`），必须在 `path_mod_test!` 调用外保留
+  `#[cfg(unittest)]`：宏内部的 cfg 只删除展开后的测试模块，不能阻止宏解析引用带 `alloc`
+  的 `unittest` runtime。该保护仅在引导程序的 `cfg(unittest)` 为假时有效，且不会从
+  Cargo 构建图移除无条件声明的 `unittest` 依赖。标准 Makefile/XKMake 流程会为 boot helper
+  移除 `RUSTFLAGS` 并覆盖 `CARGO_ENCODED_RUSTFLAGS`，排除内核的 `--cfg unittest`；
+  直接用 Cargo 构建引导程序时也必须排除该标志，不能仅依赖外层 cfg。若要支持带该标志的
+  引导构建，需另行设计测试 feature 和 optional dependency 隔离，并验证 feature 合并行为。
+  此类迁移还须验证 x86 普通与 `UNITTEST=y` 的完整 `make build`，
+  仅编译内核或运行 AArch64 UT 无法覆盖 boot stub / UEFI loader。
 
 ## 新增 lint 与工具链升级
 
@@ -82,6 +103,13 @@ Dylint 的待迁入表在 stack 落地后的 pending.md。
 
 | lint | 目标等级 | 待定政策 / 阻塞项 |
 |---|---|---|
+
+## Kernel UT Dylint
+
+`std_box_in_kernel_tests` is a deny-by-default Dylint rule implementing
+[CG-049](CG-049-no-std-box-in-kernel-tests.md). It applies to compiled kernel
+UT code, not every production item in a `--cfg unittest` build. Both CI Dylint
+legs select the UNITTEST graph; standalone host tests are outside this rollout.
 
 ## 开放问题
 

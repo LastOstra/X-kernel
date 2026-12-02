@@ -61,8 +61,8 @@ use strum::EnumCount;
 /// Similar to [`std::io::ErrorKind`].
 ///
 /// [`std::io::ErrorKind`]: https://doc.rust-lang.org/std/io/enum.ErrorKind.html
-#[repr(i32)]
 #[non_exhaustive]
+#[repr(i32)]
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd, Hash, EnumCount)]
 pub enum KErrorKind {
     /// A socket address could not be bound because the address is already in use elsewhere.
@@ -174,6 +174,19 @@ pub enum KErrorKind {
     /// Defaults to EINTR. This does not establish that an enclosing transfer
     /// made no progress; its owner must preserve completed bytes first.
     IoWaitInterrupted,
+    /// Stale state: the caller's revision/epoch check failed against the
+    /// current state (Linux `ESTALE`, e.g. `bpf` compare-and-swap detach).
+    Stale,
+    /// The operation would deadlock (Linux `EDEADLK`).
+    ///
+    /// Priority inheritance reports this when a task waits for a lock it
+    /// already owns, or the owner chain returns to the waiter.
+    Deadlock,
+    /// The resolved object has the wrong file type for the request
+    /// (Linux `EFTYPE`, e.g. `openat2` `OPENAT2_REGULAR` on a non-regular file).
+    WrongFileType,
+    /// Too many users or user namespaces are already attached.
+    TooManyUsers,
 }
 
 impl KErrorKind {
@@ -218,15 +231,19 @@ impl KErrorKind {
             PermissionDenied => "Permission denied",
             ReadOnlyFilesystem => "Read-only filesystem",
             ResourceBusy => "Resource busy",
+            Stale => "Stale file handle",
             StorageFull => "No storage space",
             TimedOut => "Timed out",
             TooManyOpenFiles => "Too many open files",
+            TooManyUsers => "Too many users",
             UnexpectedEof => "Unexpected end of file",
             Unsupported => "Operation not supported",
             WouldBlock => "Operation would block",
             WriteZero => "Write zero",
             FileTooLarge => "File too large",
             IoWaitInterrupted => "File wait interrupted",
+            Deadlock => "Resource deadlock",
+            WrongFileType => "Inappropriate file type or format",
         }
     }
 
@@ -288,6 +305,10 @@ impl KErrorKind {
             44 => ConnectionAborted,
             45 => FileTooLarge,
             46 => IoWaitInterrupted,
+            47 => Stale,
+            48 => Deadlock,
+            49 => WrongFileType,
+            50 => TooManyUsers,
             _ => return None,
         })
     }
@@ -348,12 +369,16 @@ impl From<KErrorKind> for LinuxError {
             PermissionDenied => LinuxError::EACCES,
             ReadOnlyFilesystem => LinuxError::EROFS,
             ResourceBusy => LinuxError::EBUSY,
+            Stale => LinuxError::ESTALE,
             StorageFull => LinuxError::ENOSPC,
             TimedOut => LinuxError::ETIMEDOUT,
             TooManyOpenFiles => LinuxError::EMFILE,
+            TooManyUsers => LinuxError::EUSERS,
             UnexpectedEof | WriteZero => LinuxError::EIO,
             Unsupported => LinuxError::ENOSYS,
             WouldBlock => LinuxError::EAGAIN,
+            Deadlock => LinuxError::EDEADLK,
+            WrongFileType => LinuxError::EFTYPE,
         }
     }
 }
@@ -400,11 +425,15 @@ impl TryFrom<LinuxError> for KErrorKind {
             LinuxError::EACCES => PermissionDenied,
             LinuxError::EROFS => ReadOnlyFilesystem,
             LinuxError::EBUSY => ResourceBusy,
+            LinuxError::ESTALE => Stale,
             LinuxError::ENOSPC => StorageFull,
             LinuxError::ETIMEDOUT => TimedOut,
             LinuxError::EMFILE => TooManyOpenFiles,
+            LinuxError::EUSERS => TooManyUsers,
             LinuxError::ENOSYS => Unsupported,
             LinuxError::EAGAIN => WouldBlock,
+            LinuxError::EDEADLK => Deadlock,
+            LinuxError::EFTYPE => WrongFileType,
             _ => {
                 return Err(e);
             }
@@ -426,7 +455,7 @@ impl TryFrom<LinuxError> for KErrorKind {
 /// carrier; formatting, canonicalization, and conversions can then panic or
 /// reinterpret it as a kernel kind. Use positive errno values at that boundary.
 #[repr(transparent)]
-#[derive(Clone, Copy, Eq, PartialEq, Ord, PartialOrd, Hash)]
+#[derive(Clone, Copy, Eq, Hash, Ord, PartialEq, PartialOrd)]
 pub struct KError(i32);
 
 enum KErrorData {
@@ -498,6 +527,18 @@ impl KError {
             self.canonicalize(),
             Self::Interrupted | Self::IoWaitInterrupted
         )
+    }
+
+    /// Encodes this error as the raw return value a syscall dispatch layer
+    /// stores in the user trap context: the negated Linux errno.
+    ///
+    /// The error is first converted through [`LinuxError`], so kernel
+    /// [`KErrorKind`]s are canonicalized to a Linux-compatible errno before the
+    /// sign is applied. This is the syscall ABI boundary: ordinary kernel
+    /// callers should propagate [`KError`] and let the dispatch layer encode it
+    /// exactly once.
+    pub fn into_syscall_return(self) -> isize {
+        -LinuxError::from(self).into_raw() as isize
     }
 }
 
@@ -623,16 +664,19 @@ kerror_consts!(
     PermissionDenied,
     ReadOnlyFilesystem,
     ResourceBusy,
+    Stale,
     StorageFull,
     TimedOut,
     TooManyOpenFiles,
+    TooManyUsers,
     UnexpectedEof,
     Unsupported,
     WouldBlock,
     WriteZero,
     ConnectionAborted,
     FileTooLarge,
-    IoWaitInterrupted
+    IoWaitInterrupted,
+    WrongFileType
 );
 
 /// A specialized [`Result`] type with [`KError`] as the error type.
@@ -744,227 +788,4 @@ pub mod __priv {
     pub use log::warn;
 }
 
-#[cfg(test)]
-mod tests {
-    use strum::EnumCount;
-
-    use crate::{KError, KErrorKind, LinuxError};
-
-    #[test]
-    fn test_try_from() {
-        let max_code = KErrorKind::COUNT as i32;
-        assert_eq!(max_code, 46);
-        assert_eq!(KError::FileTooLarge.code(), 45);
-        assert_eq!(max_code, KError::IoWaitInterrupted.code());
-
-        assert_eq!(KError::AddrInUse.code(), 1);
-        assert_eq!(Ok(KError::AddrInUse), KError::try_from_i32(1));
-        assert_eq!(Ok(KError::AlreadyConnected), KError::try_from_i32(2));
-        assert_eq!(
-            Ok(KError::ConnectionAborted),
-            KError::try_from_i32(KError::ConnectionAborted.code())
-        );
-        assert_eq!(
-            Ok(KError::IoWaitInterrupted),
-            KError::try_from_i32(max_code)
-        );
-        assert_eq!(Err(max_code + 1), KError::try_from_i32(max_code + 1));
-        assert_eq!(Err(0), KError::try_from_i32(0));
-        assert_eq!(Err(i32::MAX), KError::try_from_i32(i32::MAX));
-    }
-
-    #[test]
-    fn test_conversion() {
-        for i in 1.. {
-            let err = LinuxError::new(i);
-            if err.name().is_none() {
-                break;
-            }
-            assert_eq!(err.into_raw(), i);
-            let e = KError::from(err);
-            assert_eq!(e.code(), -i);
-            assert_eq!(LinuxError::from(e), err);
-        }
-    }
-}
-
-#[unittest::mod_test]
-mod tests_unittest {
-    use alloc::format;
-
-    use unittest::def_test;
-
-    use crate::{KError, KErrorKind, LinuxError};
-
-    const KIND_LINUX_PAIRS: &[(KErrorKind, LinuxError)] = &[
-        (KErrorKind::IoWaitInterrupted, LinuxError::EINTR),
-        (KErrorKind::AddrInUse, LinuxError::EADDRINUSE),
-        (KErrorKind::AlreadyConnected, LinuxError::EISCONN),
-        (KErrorKind::AlreadyExists, LinuxError::EEXIST),
-        (KErrorKind::ArgumentListTooLong, LinuxError::E2BIG),
-        (KErrorKind::BadAddress, LinuxError::EFAULT),
-        (KErrorKind::BadFileDescriptor, LinuxError::EBADF),
-        (KErrorKind::BadState, LinuxError::EFAULT),
-        (KErrorKind::BrokenPipe, LinuxError::EPIPE),
-        (KErrorKind::ConnectionAborted, LinuxError::ECONNABORTED),
-        (KErrorKind::ConnectionRefused, LinuxError::ECONNREFUSED),
-        (KErrorKind::ConnectionReset, LinuxError::ECONNRESET),
-        (KErrorKind::CrossesDevices, LinuxError::EXDEV),
-        (KErrorKind::DirectoryNotEmpty, LinuxError::ENOTEMPTY),
-        (KErrorKind::FileTooLarge, LinuxError::EFBIG),
-        (KErrorKind::FilesystemLoop, LinuxError::ELOOP),
-        (KErrorKind::IllegalBytes, LinuxError::EILSEQ),
-        (KErrorKind::InProgress, LinuxError::EINPROGRESS),
-        (KErrorKind::Interrupted, LinuxError::EINTR),
-        (KErrorKind::InvalidData, LinuxError::EINVAL),
-        (KErrorKind::InvalidExecutable, LinuxError::ENOEXEC),
-        (KErrorKind::InvalidInput, LinuxError::EINVAL),
-        (KErrorKind::Io, LinuxError::EIO),
-        (KErrorKind::IsADirectory, LinuxError::EISDIR),
-        (KErrorKind::NameTooLong, LinuxError::ENAMETOOLONG),
-        (KErrorKind::NoMemory, LinuxError::ENOMEM),
-        (KErrorKind::NoSuchDevice, LinuxError::ENODEV),
-        (KErrorKind::NoSuchProcess, LinuxError::ESRCH),
-        (KErrorKind::NotADirectory, LinuxError::ENOTDIR),
-        (KErrorKind::NotASocket, LinuxError::ENOTSOCK),
-        (KErrorKind::NotATty, LinuxError::ENOTTY),
-        (KErrorKind::NotConnected, LinuxError::ENOTCONN),
-        (KErrorKind::NotFound, LinuxError::ENOENT),
-        (KErrorKind::OperationNotPermitted, LinuxError::EPERM),
-        (KErrorKind::OperationNotSupported, LinuxError::EOPNOTSUPP),
-        (KErrorKind::OutOfRange, LinuxError::ERANGE),
-        (KErrorKind::PermissionDenied, LinuxError::EACCES),
-        (KErrorKind::ReadOnlyFilesystem, LinuxError::EROFS),
-        (KErrorKind::ResourceBusy, LinuxError::EBUSY),
-        (KErrorKind::StorageFull, LinuxError::ENOSPC),
-        (KErrorKind::TimedOut, LinuxError::ETIMEDOUT),
-        (KErrorKind::TooManyOpenFiles, LinuxError::EMFILE),
-        (KErrorKind::UnexpectedEof, LinuxError::EIO),
-        (KErrorKind::Unsupported, LinuxError::ENOSYS),
-        (KErrorKind::WouldBlock, LinuxError::EAGAIN),
-        (KErrorKind::WriteZero, LinuxError::EIO),
-    ];
-
-    #[def_test]
-    fn test_kerrorkind_as_str_and_code() {
-        assert_eq!(KErrorKind::AddrInUse.as_str(), "Address in use");
-        assert_eq!(
-            KErrorKind::InvalidExecutable.as_str(),
-            "Invalid executable format"
-        );
-        assert_eq!(KErrorKind::WouldBlock.as_str(), "Operation would block");
-        assert_eq!(KErrorKind::AddrInUse.code(), 1);
-    }
-
-    #[def_test]
-    fn test_kerrorkind_try_from_rejects_invalid_values() {
-        assert_eq!(KErrorKind::try_from(0), Err(0));
-        assert_eq!(KErrorKind::try_from(-1), Err(-1));
-        assert!(KErrorKind::try_from(1).is_ok());
-        assert!(KErrorKind::try_from(i32::MAX).is_err());
-    }
-
-    #[def_test]
-    fn test_kerror_linux_and_kernel_conversions() {
-        let linux = KError::from(LinuxError::EACCES);
-        assert_eq!(linux.code(), -LinuxError::EACCES.into_raw());
-        assert_eq!(
-            linux.canonicalize(),
-            KError::from(KErrorKind::PermissionDenied)
-        );
-
-        let kernel = KError::from(KErrorKind::BadFileDescriptor);
-        assert_eq!(LinuxError::from(kernel), LinuxError::EBADF);
-        assert_eq!(
-            KErrorKind::try_from(kernel),
-            Ok(KErrorKind::BadFileDescriptor)
-        );
-    }
-
-    #[def_test]
-    fn test_kerror_try_from_i32_and_formatting() {
-        let linux = KError::try_from_i32(-LinuxError::ENOENT.into_raw()).unwrap();
-        assert_eq!(linux.code(), -LinuxError::ENOENT.into_raw());
-        assert_eq!(LinuxError::from(linux), LinuxError::ENOENT);
-
-        let kernel = KError::try_from_i32(KErrorKind::TimedOut.code()).unwrap();
-        assert_eq!(kernel.code(), KErrorKind::TimedOut.code());
-        assert_eq!(KErrorKind::try_from(kernel), Ok(KErrorKind::TimedOut));
-
-        assert_eq!(KError::try_from_i32(0), Err(0));
-    }
-
-    #[def_test]
-    fn test_kerrorkind_to_linuxerror_mapping_table() {
-        for &(kind, linux) in KIND_LINUX_PAIRS {
-            assert_eq!(LinuxError::from(kind), linux);
-            assert!(!kind.as_str().is_empty());
-            assert_eq!(format!("{kind}"), kind.as_str());
-        }
-    }
-
-    #[def_test]
-    fn test_linuxerror_to_kerrorkind_mapping_and_error_cases() {
-        for &(kind, linux) in KIND_LINUX_PAIRS {
-            let mapped = KErrorKind::try_from(linux);
-            if matches!(
-                kind,
-                KErrorKind::IoWaitInterrupted
-                    | KErrorKind::BadState
-                    | KErrorKind::InvalidData
-                    | KErrorKind::UnexpectedEof
-                    | KErrorKind::WriteZero
-            ) {
-                continue;
-            }
-            assert_eq!(mapped, Ok(kind));
-        }
-
-        assert_eq!(
-            KErrorKind::try_from(LinuxError::EDEADLK),
-            Err(LinuxError::EDEADLK)
-        );
-    }
-
-    #[def_test]
-    fn test_kerror_debug_display_and_canonicalize() {
-        let kernel = KError::from(KErrorKind::ReadOnlyFilesystem);
-        assert_eq!(format!("{kernel}"), "Read-only filesystem");
-        assert!(format!("{kernel:?}").contains("ReadOnlyFilesystem"));
-
-        let linux = KError::from(LinuxError::EPIPE);
-        assert!(format!("{linux}").contains("Broken pipe"));
-        assert!(format!("{linux:?}").contains("LinuxError"));
-        assert_eq!(linux.canonicalize(), KError::from(KErrorKind::BrokenPipe));
-
-        let unmapped = KError::from(LinuxError::EDEADLK);
-        assert_eq!(unmapped.canonicalize(), unmapped);
-        assert_eq!(KErrorKind::try_from(unmapped), Err(LinuxError::EDEADLK));
-    }
-
-    #[def_test]
-    fn test_kerror_constants_and_try_from_i32_invalid_linux() {
-        assert_eq!(
-            KError::PermissionDenied.code(),
-            KErrorKind::PermissionDenied.code()
-        );
-        assert_eq!(KError::WouldBlock.code(), KErrorKind::WouldBlock.code());
-        assert_eq!(KError::try_from_i32(-123456), Err(-123456));
-    }
-
-    #[def_test]
-    fn file_wait_interruption_preserves_source_and_defaults_to_eintr() {
-        let marker = KError::IoWaitInterrupted;
-        assert_eq!(KError::FileTooLarge.code(), 45);
-        assert_eq!(marker.code(), 46);
-        assert_eq!(KError::try_from_i32(marker.code()), Ok(marker));
-        assert_eq!(marker.canonicalize(), marker);
-        assert_ne!(marker, KError::Interrupted);
-        assert_eq!(LinuxError::from(marker), LinuxError::EINTR);
-        assert!(marker.is_interrupted());
-        assert!(KError::Interrupted.is_interrupted());
-        assert!(KError::from(LinuxError::EINTR).is_interrupted());
-        assert!(!KError::from(LinuxError::ERESTARTSYS).is_interrupted());
-        assert!(!KError::WouldBlock.is_interrupted());
-    }
-}
+unittest::path_mod_test!(tests_unittest, "../ut-tests/kerrno_unittest.rs");

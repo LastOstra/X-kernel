@@ -15,7 +15,7 @@ use core::{
 use kerrno::{KError, KResult};
 use kpoll::{PollContext, PollRegisterError, PollRegistrations};
 use kspin::SpinNoIrq;
-use ktask::future::{block_on, interruptible};
+use ktask::future::block_on_interruptible;
 use log::warn;
 use tipc_handle::HandleWaitState;
 
@@ -26,8 +26,8 @@ use crate::{
 };
 
 /// Lifecycle state of one channel endpoint.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
 #[repr(u8)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum IpcChanState {
     /// Server endpoint queued on a port.
     Accepting     = 1,
@@ -357,7 +357,7 @@ impl IpcChan {
                 _ => {
                     // Register through a short-lived poll future to avoid a
                     // separate wait primitive in the core object.
-                    let result: Result<(), KError> = block_on(interruptible(poll_fn(|cx| {
+                    let result: Result<(), KError> = block_on_interruptible(poll_fn(|cx| {
                         let mut context = registrations.context(cx);
                         if self
                             .register(&mut context, HandleEventMask::READY | HandleEventMask::HUP)
@@ -373,7 +373,7 @@ impl IpcChan {
                         } else {
                             core::task::Poll::Pending
                         }
-                    })))
+                    }))
                     .map_err(KError::from)?;
                     result?;
                 }

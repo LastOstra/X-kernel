@@ -10,14 +10,13 @@ mod fp;
 mod irq;
 mod mmu;
 mod tlb;
-mod tls;
 mod trap;
 
 pub use cache::{
-    dma_read_barrier, flush_icache_all, flush_icache_all_local, flush_icache_range,
-    flush_icache_remote,
+    dma_clean_range, dma_invalidate_range, dma_read_barrier, flush_icache_all,
+    flush_icache_all_local, flush_icache_range, flush_icache_remote,
 };
-pub use cpu::{await_interrupts, stop_cpu};
+pub use cpu::{fixup_idle_irq_return, idle_wait, stop_cpu};
 pub use fp::{enable_fp, enable_lsx};
 #[expect(
     deprecated,
@@ -33,5 +32,4 @@ pub use mmu::{
     read_user_page_table, write_kernel_page_table, write_pwc, write_user_page_table,
 };
 pub use tlb::flush_tlb;
-pub use tls::{read_thread_pointer, write_thread_pointer};
 pub use trap::{init_trap_state, write_trap_vector_base};

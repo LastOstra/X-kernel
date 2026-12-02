@@ -66,7 +66,8 @@ impl From<PagingFlags> for RvFlags {
             ret |= Self::R;
         }
         if f.contains(PagingFlags::WRITE) {
-            ret |= Self::W;
+            // Sv39/Sv48 reserve W=1,R=0; writable leaves must also be readable.
+            ret |= Self::R | Self::W;
         }
         if f.contains(PagingFlags::EXECUTE) {
             ret |= Self::X;
@@ -82,12 +83,15 @@ impl From<PagingFlags> for RvFlags {
 ///
 /// A `#[repr(transparent)]` wrapper around `u64` following the RISC-V
 /// Sv39/Sv48 PTE format. Physical addresses are stored in bits 10–53
-/// (shifted right by 2 from the actual address).
+/// (shifted right by 2 from the actual address). RSW bit 8 records mapping
+/// ownership independently of permission flags and address updates.
 #[derive(Clone, Copy)]
 #[repr(transparent)]
 pub struct Rv64PageEntry(u64);
 
 impl Rv64PageEntry {
+    // Linux RISC-V _PAGE_SOFT reserves RSW bits 8 and 9 for software.
+    const MANAGED_MASK: u64 = 1 << 8;
     const PADDR_MASK: u64 = (1 << 54) - (1 << 10);
 }
 
@@ -117,11 +121,23 @@ impl PageTableEntry for Rv64PageEntry {
 
     fn set_flags(&mut self, flags: PagingFlags, _is_huge: bool) {
         let f = RvFlags::from(flags) | RvFlags::A | RvFlags::D;
-        self.0 = (self.0 & Self::PADDR_MASK) | f.bits() as u64;
+        self.0 = (self.0 & (Self::PADDR_MASK | Self::MANAGED_MASK)) | f.bits() as u64;
     }
 
     fn bits(self) -> usize {
         self.0 as usize
+    }
+
+    fn is_managed(&self) -> bool {
+        self.0 & Self::MANAGED_MASK != 0
+    }
+
+    fn set_managed(&mut self, is_managed: bool) {
+        if is_managed {
+            self.0 |= Self::MANAGED_MASK;
+        } else {
+            self.0 &= !Self::MANAGED_MASK;
+        }
     }
 
     fn is_present(&self) -> bool {
@@ -146,19 +162,23 @@ pub trait SvVirtAddr: memaddr::MemoryAddr + Send + Sync {
 
     #[inline]
     fn flush_tlb_process(vaddr: Option<Self>) {
-        Self::flush_tlb(vaddr);
+        Self::flush_tlb_all_cpus(vaddr);
     }
 
     #[cfg(feature = "smp")]
     #[inline]
-    fn flush_tlb_process_mask(vaddr: Option<Self>, target_mask: kcpu_id_map::KCpuMask) {
-        let _ = target_mask;
-        Self::flush_tlb(vaddr);
+    fn flush_tlb_process_mask(vaddr: Option<Self>, _target_mask: kcpu_id_map::KCpuMask) {
+        Self::flush_tlb_all_cpus(vaddr);
     }
 
+    /// Completes invalidation on all relevant CPUs before returning.
+    #[cfg(feature = "smp")]
+    fn flush_tlb_all_cpus(vaddr: Option<Self>);
+
+    #[cfg(not(feature = "smp"))]
     #[inline]
     fn flush_tlb_all_cpus(vaddr: Option<Self>) {
-        Self::flush_tlb_process(vaddr);
+        Self::flush_tlb(vaddr);
     }
 }
 
@@ -172,14 +192,14 @@ impl SvVirtAddr for VirtAddr {
     #[inline]
     fn flush_tlb_process_mask(vaddr: Option<Self>, target_mask: kcpu_id_map::KCpuMask) {
         karch::flush_tlb(vaddr);
-        crate::defs::TlbFlushIf::flush_process_mask(vaddr, target_mask);
+        crate::defs::TlbFlushIf::flush_process_mask(vaddr, target_mask)
     }
 
     #[cfg(feature = "smp")]
     #[inline]
     fn flush_tlb_all_cpus(vaddr: Option<Self>) {
         karch::flush_tlb(vaddr);
-        crate::defs::TlbFlushIf::flush_all_cpus(vaddr);
+        crate::defs::TlbFlushIf::flush_all_cpus(vaddr)
     }
 }
 
@@ -207,18 +227,18 @@ impl<VA: SvVirtAddr> PagingMetaData for Sv39MetaData<VA> {
 
     #[inline]
     fn flush_tlb_process(vaddr: Option<VA>) {
-        <VA as SvVirtAddr>::flush_tlb_process(vaddr);
+        <VA as SvVirtAddr>::flush_tlb_process(vaddr)
     }
 
     #[cfg(feature = "smp")]
     #[inline]
     fn flush_tlb_process_mask(vaddr: Option<VA>, target_mask: kcpu_id_map::KCpuMask) {
-        <VA as SvVirtAddr>::flush_tlb_process_mask(vaddr, target_mask);
+        <VA as SvVirtAddr>::flush_tlb_process_mask(vaddr, target_mask)
     }
 
     #[inline]
     fn flush_tlb_all_cpus(vaddr: Option<VA>) {
-        <VA as SvVirtAddr>::flush_tlb_all_cpus(vaddr);
+        <VA as SvVirtAddr>::flush_tlb_all_cpus(vaddr)
     }
 }
 
@@ -236,18 +256,18 @@ impl<VA: SvVirtAddr> PagingMetaData for Sv48MetaData<VA> {
 
     #[inline]
     fn flush_tlb_process(vaddr: Option<VA>) {
-        <VA as SvVirtAddr>::flush_tlb_process(vaddr);
+        <VA as SvVirtAddr>::flush_tlb_process(vaddr)
     }
 
     #[cfg(feature = "smp")]
     #[inline]
     fn flush_tlb_process_mask(vaddr: Option<VA>, target_mask: kcpu_id_map::KCpuMask) {
-        <VA as SvVirtAddr>::flush_tlb_process_mask(vaddr, target_mask);
+        <VA as SvVirtAddr>::flush_tlb_process_mask(vaddr, target_mask)
     }
 
     #[inline]
     fn flush_tlb_all_cpus(vaddr: Option<VA>) {
-        <VA as SvVirtAddr>::flush_tlb_all_cpus(vaddr);
+        <VA as SvVirtAddr>::flush_tlb_all_cpus(vaddr)
     }
 }
 

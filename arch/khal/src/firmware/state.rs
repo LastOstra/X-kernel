@@ -15,12 +15,22 @@ pub fn cmdline() -> Option<&'static str> {
         }
         return None;
     }
-    of::chosen_bootargs()
+    rs_fdtree::boot::fdt().and_then(|tree| tree.chosen_bootargs())
+}
+
+/// Log level requested by the device tree (`/chosen/x-kernel,log-level`).
+///
+/// Unvalidated on purpose: the logger owns the level vocabulary, and this
+/// layer only knows the firmware transport.
+pub fn dt_log_level() -> Option<&'static str> {
+    rs_fdtree::boot::fdt()
+        .and_then(|tree| tree.chosen())
+        .and_then(|chosen| chosen.x_kernel_log_level())
 }
 
 /// Returns the validated device-tree blob.
 pub fn dtb_bytes() -> Option<&'static [u8]> {
-    Some(of::fdt()?.as_bytes())
+    Some(rs_fdtree::boot::fdt()?.as_bytes())
 }
 
 #[cfg(target_os = "none")]

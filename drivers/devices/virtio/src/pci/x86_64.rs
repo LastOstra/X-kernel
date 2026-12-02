@@ -2,7 +2,10 @@
 // Copyright 2025 KylinSoft Co., Ltd. <https://www.kylinos.cn/>
 // See LICENSES for license details.
 
-use device_res::{IrqController, IrqOp, IrqRouteDesc, IrqTrigger, MsiResource};
+//! x86 PCI interrupt setup and transport-owned MSI-X allocation cleanup.
+//! IRQ actions and device quiescence remain the device owner's responsibility.
+
+use driver_os_api::{IrqOp, IrqResource, MsiResource, ResResult};
 use pci::{
     PciConfigAccess,
     msix::{self, MsixCapability, MsixTable, MsixTableEntry, PCI_BAR_COUNT},
@@ -21,6 +24,8 @@ impl Drop for super::PciTransport {
     }
 }
 
+/// Device-side MSI-X configuration plus its exact host allocation owner.
+/// It does not own a registered IRQ action or establish hardware quiescence.
 pub(super) struct PciMsixState {
     common_cfg: VirtioPciCommonCfg,
     config: PciConfigAccess,
@@ -28,13 +33,10 @@ pub(super) struct PciMsixState {
     bdf: DeviceFunction,
     irq_provider: &'static dyn IrqOp,
     msi: MsiResource,
+    config_msi: Option<MsiResource>,
 }
 
-pub(super) enum PciIrqState {
-    Legacy,
-    Msix(PciMsixState),
-    Failed,
-}
+use super::PciIrqState;
 
 impl PciIrqState {
     pub(super) fn new(msix: Option<PciMsixState>) -> Self {
@@ -45,36 +47,57 @@ impl PciIrqState {
     }
 
     pub(super) fn is_failed(&self) -> bool {
-        matches!(self, Self::Failed)
+        matches!(self, Self::Failed(_))
     }
 
     pub(super) fn msix_mut(&mut self) -> Option<&mut PciMsixState> {
         match self {
             Self::Msix(msix) => Some(msix),
-            Self::Legacy | Self::Failed => None,
+            Self::Legacy | Self::Failed(_) => None,
         }
     }
 
     pub(super) fn fail(&mut self) {
-        if !matches!(self, Self::Msix(_)) {
-            return;
+        match core::mem::replace(self, Self::Failed(None)) {
+            Self::Msix(msix) => {
+                msix.disable();
+                *self = Self::Failed(Some(msix));
+            }
+            state => *self = state,
         }
+    }
 
-        let Self::Msix(msix) = core::mem::replace(self, Self::Failed) else {
-            unreachable!();
-        };
-        msix.release();
+    pub(super) fn try_release(&mut self) -> ResResult<()> {
+        let state = core::mem::replace(self, Self::Failed(None));
+        match state {
+            Self::Msix(mut msix) | Self::Failed(Some(mut msix)) => {
+                msix.disable();
+                if let Err(error) = msix.try_release_config() {
+                    *self = Self::Failed(Some(msix));
+                    return Err(error);
+                }
+                match msix.irq_provider.try_free_msix(msix.msi) {
+                    Ok(()) => Ok(()),
+                    Err((error, resource)) => {
+                        msix.msi = resource;
+                        *self = Self::Failed(Some(msix));
+                        Err(error)
+                    }
+                }
+            }
+            Self::Legacy => {
+                *self = Self::Legacy;
+                Ok(())
+            }
+            Self::Failed(None) => Ok(()),
+        }
     }
 
     pub(super) fn release(&mut self) {
-        if !matches!(self, Self::Msix(_)) {
-            return;
+        match core::mem::replace(self, Self::Failed(None)) {
+            Self::Msix(msix) | Self::Failed(Some(msix)) => msix.release(),
+            Self::Legacy | Self::Failed(None) => {}
         }
-
-        let Self::Msix(msix) = core::mem::replace(self, Self::Legacy) else {
-            unreachable!();
-        };
-        msix.release();
     }
 }
 
@@ -82,6 +105,23 @@ impl PciMsixState {
     const CONFIG_TABLE_ENTRY: u16 = 0;
     const NO_VECTOR: u16 = 0xffff;
     const QUEUE_TABLE_ENTRY: u16 = 1;
+
+    pub(super) fn config_irq(&self) -> Option<IrqResource> {
+        self.config_msi.as_ref().map(|msi| msi.irq)
+    }
+
+    fn try_release_config(&mut self) -> ResResult<()> {
+        let Some(msi) = self.config_msi.take() else {
+            return Ok(());
+        };
+        match self.irq_provider.try_free_msix(msi) {
+            Ok(()) => Ok(()),
+            Err((error, msi)) => {
+                self.config_msi = Some(msi);
+                Err(error)
+            }
+        }
+    }
 
     pub(super) fn bdf(&self) -> DeviceFunction {
         self.bdf
@@ -110,6 +150,9 @@ impl PciMsixState {
 
     pub(super) fn release(self) {
         self.disable();
+        if let Some(msi) = self.config_msi {
+            self.irq_provider.free_msix(msi);
+        }
         self.irq_provider.free_msix(self.msi);
     }
 
@@ -299,12 +342,34 @@ fn map_virtio_common_cfg<H: VirtIoHal, C: ConfigurationAccess>(
     Some(VirtioPciCommonCfg::new(common_cfg))
 }
 
+fn configure_msix_sources(
+    table: &MsixTable,
+    config_msi: &MsiResource,
+    queue_msi: &MsiResource,
+) -> Option<usize> {
+    [
+        (PciMsixState::CONFIG_TABLE_ENTRY as usize, config_msi),
+        (PciMsixState::QUEUE_TABLE_ENTRY as usize, queue_msi),
+    ]
+    .into_iter()
+    .find_map(|(entry, resource)| {
+        msix::configure_msix_entry(
+            table,
+            entry,
+            resource.message.address,
+            resource.message.data,
+        )
+        .is_none()
+        .then_some(entry)
+    })
+}
+
 pub(super) fn setup_msix<H: VirtIoHal, C: ConfigurationAccess>(
     root: &mut PciRoot<C>,
     bdf: DeviceFunction,
     config: &mut PciConfigAccess,
     irq_provider: &'static dyn IrqOp,
-) -> Option<(usize, PciMsixState)> {
+) -> Option<(IrqResource, PciMsixState)> {
     use core::mem::size_of;
 
     const REQUIRED_MSIX_TABLE_ENTRIES: u16 = 2;
@@ -364,34 +429,37 @@ pub(super) fn setup_msix<H: VirtIoHal, C: ConfigurationAccess>(
         let table = unsafe { MsixTable::new(table_base, usize::from(cap.table_size)) };
 
         let msi = irq_provider.alloc_msix().ok()?;
-        Some((common_cfg, table, msi))
+        let config_msi = match irq_provider.alloc_msix() {
+            Ok(msi) => msi,
+            Err(_) => {
+                irq_provider.free_msix(msi);
+                return None;
+            }
+        };
+        Some((common_cfg, table, msi, config_msi))
     })();
-    let Some((common_cfg, table, msi)) = prepared else {
+    let Some((common_cfg, table, msi, config_msi)) = prepared else {
         root.set_command(bdf, command);
         return None;
     };
 
     msix::prepare_msix(root, config, bdf, &cap);
 
-    for entry in 0..usize::from(REQUIRED_MSIX_TABLE_ENTRIES) {
-        if msix::configure_msix_entry(&table, entry, msi.message.address, msi.message.data)
-            .is_some()
-        {
-            continue;
-        }
-
+    let failed_entry = configure_msix_sources(&table, &config_msi, &msi);
+    if let Some(entry) = failed_entry {
         log::warn!(
             "PCI virtio device at {:?}: MSI-X table entry {} is unavailable",
             bdf,
             entry
         );
         msix::disable_msix(root, config, bdf, &cap);
+        irq_provider.free_msix(config_msi);
         irq_provider.free_msix(msi);
         root.set_command(bdf, command);
         return None;
     }
 
-    let irq = msi.irq.number;
+    let irq = msi.irq;
     let msix = PciMsixState {
         common_cfg,
         config: *config,
@@ -399,40 +467,16 @@ pub(super) fn setup_msix<H: VirtIoHal, C: ConfigurationAccess>(
         bdf,
         irq_provider,
         msi,
+        config_msi: Some(config_msi),
     };
 
-    log::info!("PCI virtio device at {:?}: MSI-X IRQ = {}", bdf, irq);
+    log::info!(
+        "PCI virtio device at {:?}: MSI-X IRQ = {}",
+        bdf,
+        irq.virq().raw()
+    );
 
     Some((irq, msix))
 }
 
-/// Reads the PCI Interrupt Line register (config space offset 0x3C) for the
-/// given device and returns it as a legacy IRQ number.
-///
-/// Returns 0xFF if the register has not been programmed by firmware, which
-/// means the device has no usable legacy IRQ assignment. The caller should
-/// treat 0xFF as "no IRQ".
-pub(super) fn legacy_irq_for_bdf(
-    config: &PciConfigAccess,
-    bdf: DeviceFunction,
-    irq_provider: &'static dyn IrqOp,
-) -> Option<usize> {
-    let word = config.read_word(bdf, 0x3C);
-    let irq_line = (word & 0xFF) as usize;
-    if irq_line == 0xFF || irq_line == 0 {
-        log::warn!(
-            "PCI device {:?}: Interrupt Line not assigned ({:#x}), legacy IRQ unavailable",
-            bdf,
-            irq_line
-        );
-        return None;
-    }
-
-    let desc = IrqRouteDesc {
-        hwirq: irq_line,
-        trigger: IrqTrigger::LevelLow,
-        controller: IrqController::IoApic,
-        domain: None,
-    };
-    Some(irq_provider.map_irq(desc).ok()?.number)
-}
+unittest::path_mod_test!(tests_msix_release, "../../ut-tests/msix_release.rs");

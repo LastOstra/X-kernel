@@ -1,77 +1,154 @@
-# memspace — 安全与可靠性分析
-## 信任模型
+# memspace — Security and Reliability Analysis
 
-`memspace` 信任：
+## Commitment admission and cleanup
 
-- syscall、loader、kernel VM 调用方已完成输入来源校验；
-- `page_table` 正确执行 PTE 修改和 TLB finalization；
-- KVFS file address-space、anon 与 vmobj crate 正确维护各自 object lifetime；
-  `pagecache` 只维护其私有 folio storage；
-- 调用方通过外层锁保证同一 `MmSpace` 的独占可变访问。
+Untrusted private writable requests exceeding managed RAM are rejected with
+`NoMemory`, including writable `mprotect` and `mremap` growth. This admission is
+independent of a process's `RLIMIT_AS`. `MAP_NORESERVE`, shared mappings, and
+many individually admissible mappings can still exhaust physical memory; the
+default heuristic is not a denial-of-service boundary or a backing reservation.
 
-`memspace` 负责：
+Only installed accounted VMA ranges own global charges. Metadata snapshots do
+not acquire ownership; splitting/relocating must preserve accounted/noreserve
+state, and failed preparation must drop its local `CommitCharge`. Releasing
+pages with `MADV_DONTNEED` preserves the VMA commitment. VMA unmap and clear
+release the corresponding charge exactly once, including fork failure cleanup.
 
-- 地址空间边界检查；
-- VMA 非重叠、有序和 metadata 一致性；
-- VMA permission 与 page-table permission 的同步；
-- fault class 的保存和上报；
-- object-side invalidate request 的复核和 PTE zap。
-- `MmUserHandle` / `MmPin` 生命周期 capability，区分 active user mappings
-  与对象 pin。
+Private range teardown excludes new faults/fork while removing PTEs and object
+association. After a successful sparse page-table walk, `PageTableMut::finish()`
+synchronously completes required invalidation before
+`AnonPrivateObject::remove_range` removes the affected slots and drops their
+logical shares. If a required target never acknowledges, teardown remains in
+that wait with the logical shares still owned. No raw-frame callback or temporary
+release array is needed. A partial page-table walk failure leaves original slots
+and their logical COW shares intact.
+Independent PTE references protect physical storage through retirement. Clearing
+an MM allocates no VMA or private-page snapshot lists, but this is not an
+end-to-end NOFAIL exit guarantee.
 
-## 外部边界 / 攻击面
+## Post-populate hook safety
 
-- `mmap` / `munmap` / `mprotect` / `mremap` / `brk` 等地址空间编辑请求。
-- CPU page fault 或 user-runtime fault request。
-- `fork()` / clone address-space copy。
-- file/anon object-side invalidation request。
-- kernel linear mapping 和 I/O mapping helper。
+`PopulateHook` uses safe one-shot adaptation over `KBox<dyn FnMut(&mut MmSpace)>`;
+it adds no raw-pointer ownership or unsafe code. Taking a hook empties the
+completion slot, calling consumes its owner, and cancellation or construction
+failure drops captures without invoking the callback. Capture destructors run
+in the dropping caller's context, independently of allocation flags.
 
-## unsafe 代码清单
+Raw fault dispatch keeps the outer MM lock while invoking post-populate hooks.
+Those callbacks must not reacquire that lock or assume reclaim-safe execution.
+The separate admission wait hook runs only after the active-MM resolver releases
+MM serialization.
+NOWAIT permits allocation without reclaim but can fail; callers must allocate
+before committing any operation that cannot tolerate loss of its completion
+action. Default KERNEL construction requires sleepable, reclaim-compatible
+context and must not be used merely because the lock is a sleeping mutex.
+
+Tests cover consuming-only captures, one-shot extraction, capture cleanup on
+cancellation and invalid flags, synchronous dispatch, and NoMemory outcome
+classification. They do not force global allocator exhaustion or exercise
+reclaim, which the current backend does not implement. Existing production
+backends construct no post-populate hooks.
+
+## Trust Model
+
+The analysis scope covers the production implementation in `src/` and the kernel test fixtures in `ut-tests/`.
+Test files are mounted inside the original private modules via `unittest::path_mod_test!` and are compiled only under
+`cfg(unittest)`; the ASID tests are still gated by the parent module's AArch64 architecture gate.
+The test migration does not change production visibility, unsafe preconditions, or the lifetime of address-space resources.
+
+`memspace` trusts:
+
+- that the syscall, loader, and kernel VM callers have already validated the origin of their inputs;
+- that `page_table` correctly performs PTE modification and TLB finalization;
+- that the KVFS file address-space, anon, and vmobj crates correctly maintain their respective object lifetimes;
+  `pagecache` maintains only its own private folio storage;
+- that callers guarantee exclusive mutable access to the same `MmSpace` through an outer lock.
+
+`memspace` is responsible for:
+
+- address-space boundary checks;
+- VMA non-overlap, ordering, and metadata consistency;
+- synchronization of VMA permissions with page-table permissions;
+- saving and reporting the fault class;
+- re-validation of object-side invalidate requests and PTE zap.
+- The `MmUserHandle` / `MmPin` lifetime capabilities, which distinguish active user mappings
+  from object pins.
+
+## External Boundaries / Attack Surface
+
+- Address-space editing requests such as `mmap` / `munmap` / `mprotect` / `mremap` / `brk`.
+- CPU page faults or user-runtime fault requests.
+- `fork()` / clone address-space copy.
+- File/anon object-side invalidation requests.
+- Kernel linear mapping and I/O mapping helpers.
+
+## Unsafe Code Inventory
 
 `src/aspace.rs`
 
-- `read()` / `write()` 中的 `copy_nonoverlapping`
-  - 依赖页表查询得到的物理地址可通过 direct map 转成有效内核地址。
-  - 依赖调用方保证目标用户地址范围已通过 VMA/permission 检查。
+- `copy_nonoverlapping` in `read()` / `write()`
+  - Relies on the physical address obtained from the page-table query being convertible to a valid kernel address through the direct map.
+  - Relies on the caller guaranteeing that the target user address range has already passed the VMA/permission checks.
 
-`src/vma.rs`、`src/fault.rs` 和当前 backend metadata 代码不引入新的 `unsafe`。
+`src/vma.rs`, `src/fault.rs` and `src/backend/mod.rs` introduce no `unsafe`.
+Typed allocation and zero-fill use kalloc; `src/backend/private.rs` copies a
+validated private range with `copy_nonoverlapping` under MM/COW exclusion.
 
-## 内存安全不变量
+## Memory Safety Invariants
 
-- 每个 VMA 范围必须完全落在 `MmSpace` 地址空间边界内。
-- `VmAreaSet::try_insert()` 必须拒绝重叠 VMA。
-- `VmAreaSet::unmap()` / `protect()` 必须在 split/trim 后保持 VMA 非重叠、有序。
-- `page_offset()` 与 `FileMappingInfo.offset` 必须随 VMA split/trim 同步调整。
-- `VmArea::max_flags()` 必须在 split/protect/fork/mremap 后保留原始最大权限。
-- `VmArea::backing()` 与 `VmRuntimeRef::backing_info()` 必须一致。
-- `mprotect` 更新 VMA current permission 时，present PTE flags 必须使用
-  `VmRuntimeOps::on_protect()` 返回值；不能无条件把 requested flags 直接写入页表。
-- `msync_range()` 只能让 shared file runtime 执行 writeback；anonymous、
-  linear 和 private file mappings 不能写回 file source。
-- `FilePrivate` backing 必须同时保留 file source object、anon result object 和
-  anon lineage。
-- private-anon page state 必须由 `AnonPrivateObject` 持有，runtime 不能拥有独立
-  private frame table。
-- detach frame、unmap PTE、TLB finalization、frame release 必须保持顺序。
-- 私有映射的 sparse range unmap 只跳过不存在的页表子树和 non-present
-  项；实际叶大小必须符合 runtime。页表遍历失败时保留 backing ownership，
-  detached slots 的 RAII rollback 恢复对象记录；已经清除的 PTE 前缀可在
-  后续 fault 中重新建立，不能在失败路径提前释放 frame。原地址空间锁与
-  TLB guard 仍覆盖该过程，不释放中间页表。
+- Every VMA range must lie entirely within the address-space bounds of `MmSpace`.
+- `VmAreaSet::try_insert()` must reject overlapping VMAs.
+- `VmAreaSet::unmap()` / `protect()` must keep VMAs non-overlapping and ordered after split/trim.
+- `page_offset()` and `FileMappingInfo.offset` must be adjusted in step with VMA split/trim.
+- `VmArea::max_flags()` must preserve the original maximum permission after split/protect/fork/mremap.
+- `VmArea::backing()` and `VmRuntimeRef::backing_info()` must be consistent.
+- When `mprotect` updates the VMA current permission, the present PTE flags must use
+  the return value of `VmRuntimeOps::on_protect()`; the requested flags must not be written into the page table unconditionally.
+- `msync_range()` may only let the shared file runtime perform a file-range datasync (including filesystem persistence); anonymous,
+  linear and private file mappings must not write back to the file source.
+- A `FilePrivate` backing must keep the file source object, the anon result object and the
+  anon lineage together.
+- Private-anon page state must be held by `AnonPrivateObject`, and the runtime must not own a separate
+  private frame table.
+- Keep slots in the object during the sparse PTE walk. After PTE removal,
+  transfer logical guards out without allocating cleanup storage. Confirmed
+  access retirement permits drop; otherwise retain the affected guards without
+  keeping old contents associated with the object. Physical backing remains
+  under independent PageRef holds and returns only after the final hold ends.
+- A sparse range unmap of a private mapping skips only nonexistent page-table subtrees and non-present
+  entries; the actual leaf size must match the runtime. When a page-table walk fails, backing ownership is kept,
+  original object slots remain untouched; the already cleared PTE prefix can be
+  re-established by later faults, and logical shares must not end on the failure path. The original address-space lock and
+  the TLB guard still cover the process and do not release intermediate page tables.
+- `LinearBackend::_owner` must outlive every PTE that maps the owned physical
+  range. `VmRuntimeRef::new_linear_owned` / `MmapMapper::map_physical_owned`
+  are the only paths that install such an owner; releasing it while the VMA is
+  live would be a physical use-after-free.
 - `mremap` move-style source retirement must not call ordinary runtime
   `unmap()` on the moved source range.
-- `resolve_futex_backing()` 对 shared VMA 必须返回 object-relative offset；
-  不能把 VMA-relative address 当作跨进程 key。
-- `MmUserHandle` 是唯一能保留用户映射生命周期的 capability；`MmPin` 和普通
-  `Arc<Mutex<MmSpace>>` observer 只能保留对象可观察性，不能阻止最后一个 user
-  释放时清空映射。
+- `relocate_mapping()` prepares every destination PTE before removing source
+  PTEs. On failure, it finalizes rollback TLB invalidation before dropping only
+  destination metadata and runtime references; rollback cannot detach the
+  anonymous slots still owned by the source.
+- Mapping-policy registrations use a separate metadata-only retirement hook;
+  rollback does not call runtime `unmap()` and therefore cannot release source
+  anonymous slots or alter source PTE ownership.
+- For a shared VMA, `resolve_futex_backing()` must return an object-relative offset;
+  a VMA-relative address must not be used as a cross-process key.
+- `MmUserHandle` is the only capability that can retain the lifetime of user mappings; `MmPin` and an ordinary
+  `Arc<Mutex<MmSpace>>` observer can retain only object observability and cannot prevent the mappings from being cleared when the last user
+  is released.
 - `MmPin` can be cloned in a short critical section. Final release can destroy
   the page table and requires sleepable context outside spinlocks, after CPUs
   stop using that root. Cloning cannot resurrect active users of a torn-down MM.
   An exiting thread's pin does not authorize further access to user memory.
+- A linear mapping of backing memory owned elsewhere (a dma-buf or GEM object)
+  must pass its owner through `MmapMapper::map_physical_owned`. The VMA owns
+  that `Arc`, so every teardown path — munmap, execve, exit and each per-fork
+  clone — releases exactly one reference, keeping the backing alive for every
+  remaining mapping.
 
-## 线程安全
+## Thread Safety
 
 - `MmSpace` mutable operations require external exclusive access.
 - `InvalidateSink` spinlock only protects queue mutation; it must not cover
@@ -79,90 +156,227 @@
 - `PageTable::modify()` enforces one mutable page-table guard at a time.
 - file/anon object locks must not be acquired while holding `InvalidateSink`'s
   spinlock.
-- `msync_range()` may block through file-backed runtime/provider sync and is
-  only valid in process context.
+- `MmUserHandle::msync_range()` retains the active MM user across sleepable
+  persistence. Callers must not hold MM or provider locks. MM releases its mutex
+  before the file runtime hook and looks up each subsequent VMA after relocking;
+  only an owned runtime and checked file byte range cross that unlock.
+- File-coordinate overflow must not select anonymous fallback coordinates;
+  anonymous page-to-byte translation also rejects multiplication/addition overflow.
 - Scheduling adds the CPU to the new `MmCpuResidency` before activating its
   root; old-MM CPU bits remain conservative rather than being cleared at each
   switch. Page-table flush paths must not reconstruct the target set.
-- `MmUserHandle::clone_user_unless_zero()` 和最后一个 user release 使用同一个原子
-  状态转换；进入 torn-down 状态后，`MmPin::try_upgrade_user()` 必须失败。
+- `MmUserHandle::clone_user_unless_zero()` and the release of the last user use the same atomic
+  state transition; once the torn-down state is entered, `MmPin::try_upgrade_user()` must fail.
   Cloning can acquire an active user under a short spinlock, but the returned
   handle must be released outside it. Last-user release locks the MM and clears
   mappings; it requires sleepable context without the MM lock already held.
 
-## 威胁分析
+## Threat Analysis
 
-1. VMA metadata 与 runtime backing 漂移。
-   - 防护：`runtime_for_vma()` 比较 `runtime.backing_info()` 和
-     `vma.backing()`，不一致时拒绝继续执行。
+1. VMA metadata drifts from the runtime backing.
+   - Mitigation: `runtime_for_vma()` compares `runtime.backing_info()` with
+     `vma.backing()` and refuses to continue when they differ.
 
-2. File-private source object 与 anon result object 混淆。
-   - 防护：`VmBackingKind::FilePrivate` 显式保存两个 object id 和 lineage。
+2. A file-private source object is confused with an anon result object.
+   - Mitigation: `VmBackingKind::FilePrivate` explicitly stores both object ids and the lineage.
 
-3. Object-side invalidate 错误 zap 无关 VMA。
-   - 防护：`apply_invalidate_request()` 重新检查 object id、view kind、VMA
-     overlap 和 object offset。
+3. An object-side invalidate wrongly zaps an unrelated VMA.
+   - Mitigation: `apply_invalidate_request()` rechecks the object id, view kind, VMA
+     overlap and object offset.
 
-4. Invalidate request 失败后丢失。
-   - 防护：失败 request 重新入队；本轮 drain 结束，下一边界再重试。
+4. An invalidate request is lost after it fails.
+   - Mitigation: a failed request is re-enqueued; the current drain round ends and the request is retried at the next boundary.
 
-5. COW write fault 覆盖竞争 PTE。
-   - 防护：COW path 同时比较 object slot 和 `PteSnapshot`，变化时返回 retry。
+5. A COW write fault overwrites a competing PTE.
+   - Mitigation: the COW path compares both the object slot and the `PteSnapshot`, and returns retry if either changed.
 
-6. TLB stale entry 访问已释放 frame。
-   - 防护：释放 detached frame 前显式完成 `PageTableMut::finish()`。
+6. A stale TLB entry accesses a freed frame.
+   - Mitigation: managed PTE references retire only after confirmed invalidation;
+     final physical release belongs to PageRef. COW logical shares end only after
+     old-owner access retirement.
 
-7. 调度切换时过早把当前 CPU 从旧 mm 的目标集合移除。
-   - 防护：切入路径先把 CPU 发布到新 mm，待硬件页表切换完成后再从旧 mm 清除。
+7. The current CPU is removed too early from the old mm's target set during a scheduler switch.
+   - Mitigation: the switch path publishes the CPU to the new mm before activating its root; old-mm CPU bits are retained conservatively rather than cleared at each switch.
 
-7. relocation source retirement误用 ordinary unmap。
-   - 防护：successful move uses metadata-only retirement after destination
+8. Relocation source retirement misuses ordinary unmap.
+   - Mitigation: a successful move uses metadata-only retirement after destination
      install and PTE transfer.
 
-8. mm object observer 阻止退出清理或重新激活已 teardown 的地址空间。
-   - 防护：只有 `MmUserHandle` 增加 active user 计数；`MmPin` 只 pin 对象，且
-     upgrade 与最后一个 release 通过单原子状态互斥。
+9. An mm object observer blocks exit cleanup or reactivates a torn-down address space.
+   - Mitigation: only `MmUserHandle` increments the active user count; `MmPin` only pins the object, and
+     upgrade and the last release are mutually exclusive through a single atomic state.
 
-## 故障模式与影响分析（FMEA）
+10. Exit cleanup copies a large VMA set under memory pressure.
+    - Mitigation: walk the stable set directly before and after TLB completion;
+      this outer walk needs no VMA-count-sized allocation. Backend teardown may
+      still allocate and has its own failure constraints.
 
-| 故障 | 条件 | 处理 | 影响 |
+## Failure Mode and Effects Analysis (FMEA)
+
+| Failure | Condition | Handling | Impact |
 |---|---|---|---|
-| VMA overlap | 插入路径未校验 | `VmAreaSet::try_insert()` 拒绝 | 避免地址空间歧义 |
-| Runtime/backing mismatch | runtime 与 VMA metadata 不一致 | 返回 `BadAddress` 并记录 warning | fault/map 操作失败 |
-| Invalidate apply failure | runtime unmap 或 page-table path 失败 | request 回队，本轮 drain 停止 | stale PTE 延迟清除 |
-| COW conflict | object slot 或 PTE 变化 | 返回 retry-class outcome | fault retry |
-| OOM | frame 或页表分配失败 | 返回 `OutOfMemory` / `NoMemory` | syscall 或 fault 失败 |
-| File EOF fault | file object 拒绝越界页 | `BusError` outcome | 上层映射为 SIGBUS-class 行为 |
-| `mremap` source teardown destroys moved private backing | 误把 relocation 当 ordinary unmap | metadata-only retirement | 避免 moved mapping 指向已释放对象页 |
-| Stale mm user acquire | 最后一个 user release 与新 user acquire 并发 | 单原子状态 CAS；torn-down 后 upgrade/acquire 失败 | 避免退出清理后重新使用已清空映射 |
+| VMA overlap | The insertion path does not validate | `install_runtime_mapping` pre-checks with `VmAreaSet::overlaps()` and returns `AlreadyExists` before modifying the page table or registering the object view, and `VmAreaSet::try_insert()` rejects it once more | Avoids address-space ambiguity; overlaps that a user-space syscall sequence can trigger degrade to a recoverable error instead of panicking the whole machine |
+| Runtime/backing mismatch | The runtime is inconsistent with the VMA metadata | Return `BadAddress` and log a warning | The fault/map operation fails |
+| Invalidate apply failure | Runtime unmap or the page-table path fails | The request is re-enqueued and the current drain stops | Clearing of the stale PTE is delayed |
+| COW conflict | The object slot or PTE changed | Return a retry-class outcome | Fault retry |
+| OOM | Frame or page-table allocation fails | Return `OutOfMemory` / `NoMemory` | The syscall or fault fails |
+| File backend fault | File page out of range, I/O failure or quota exhausted | `BusError` outcome | The upper layer delivers SIGBUS; ENOSPC for an ordinary write is unchanged |
+| `mremap` source teardown removes moved logical slots | Relocation is mistaken for an ordinary unmap | Metadata-only retirement | Preserves anonymous refault contents and COW sharing; PTE references alone cannot preserve object-slot semantics |
+| Stale mm user acquire | The last user release races with a new user acquire | Single atomic-state CAS; upgrade/acquire fails after teardown | Avoids reusing the cleared mappings after exit cleanup |
 
-## 故障管理
+## Fault Management
 
-- 地址空间编辑失败通过 `KResult` 返回。
-- Fault path 返回 `FaultOutcome`，不得在 `memspace` 边界压成 bool。
-- Retry-class fault 包括 ordinary retry 和 COW conflict retry。
-- `BusError` 表示 backing object 级错误，例如 mapped-file EOF/range fault。
-- Invalidate drain 失败只影响当前 request；request 保留在队列中等待下一边界。
+- Address-space edit failures are returned through `KResult`.
+- The fault path returns `FaultOutcome`, which must not be collapsed into a bool at the `memspace` boundary.
+- Retry-class faults include ordinary retry and COW conflict retry.
+- `BusError` denotes a backing-object-level error, including mapped-file EOF/range faults, I/O
+  failure and `StorageFull`. Quota exhaustion does not indicate an address permission error and should not be classified as SIGSEGV; allocation failure
+  `NoMemory` is still classified separately as `OutOfMemory`.
+- An invalidate drain failure affects only the current request; the request stays in the queue to wait for the next boundary.
 
-## 已知限制
+## Known Limitations
 
-- `AddrSpace` 仍作为 `MmSpace` 的兼容别名存在。
-- `BackendOps` 仍用于 anonymous/linear runtime 的共享执行 helper。
-- Writable regular-file `MAP_SHARED`、reclaim/swap/memcg/NUMA/THP 不由
-  `memspace` 当前路径实现。
-- `MS_INVALIDATE`、locked-page `EBUSY` 和释放 `MmSpace` 锁后再执行慢速
-  provider sync 未实现。
-- Invalidate sink 是 queue/drain 模型，不提供 Linux 同步 rmap 树的强同步语义。
+- `AddrSpace` still exists as a compatibility alias of `MmSpace`.
+- `BackendOps` is still used as the shared execution helper for anonymous/linear runtimes.
+- Writable regular-file `MAP_SHARED`, reclaim/swap/memcg/NUMA/THP are not implemented by the current
+  `memspace` paths.
+- `MS_INVALIDATE`, locked-page `EBUSY`, and running the slow
+  provider sync after releasing the `MmSpace` lock are not implemented.
+- The invalidate sink uses a queue/drain model and does not provide the strong synchronization semantics of Linux's synchronous rmap tree.
 
-## 审计清单
+## Audit Checklist
 
-- [ ] 新 runtime 的 `backing_info()` 是否与安装的 `VmArea.backing()` 一致。
-- [ ] VMA split/trim/protect 是否保持 `page_offset` 和 file offset 连续性。
-- [ ] Fault path 是否先做 VMA permission check，再调用 runtime。
-- [ ] File-private path 是否同时保留 file object 和 anon object identity。
-- [ ] Private-anon frame release 是否发生在 TLB finalization 之后。
-- [ ] Invalidate request 是否通过 `vmobj` object/view language 进入 `MmSpace`。
-- [ ] `InvalidateSink` spinlock 内是否只做队列操作。
-- [ ] Unsupported Linux semantics 是否显式返回错误而不是静默降级。
-- [ ] 新增地址空间 observer 是否只持有 `MmPin` 或普通 `Arc`，不误用
-  `MmUserHandle` 延长用户映射生命周期。
+- [ ] Does the new runtime's `backing_info()` match the installed `VmArea.backing()`?
+- [ ] Do VMA split/trim/protect preserve the continuity of `page_offset` and the file offset?
+- [ ] Does the fault path perform the VMA permission check before calling the runtime?
+- [ ] Does the file-private path preserve both the file object and the anon object identity?
+- [ ] Do removed logical shares remain retained through access retirement, with physical pages protected independently until the last PageRef ends?
+- [ ] Do invalidate requests enter `MmSpace` through the `vmobj` object/view language?
+- [ ] Is only queue manipulation done inside the `InvalidateSink` spinlock?
+- [ ] Do unsupported Linux semantics explicitly return an error rather than silently degrading?
+- [ ] Does a newly added address-space observer hold only an `MmPin` or a plain `Arc`, without misusing
+  `MmUserHandle` to extend the lifetime of user mappings?
+
+## Invalidation Completion Notification Order
+
+`VmRuntimeOps::on_invalidate_complete(range)` runs under the exclusive MM lock
+only after the notified range's PTE removal and synchronous `PageTableMut::finish()`
+have completed. It may release only that range's runtime references and must not
+clear other mappings. If a page-table edit fails after a cleared prefix,
+`zap_present_range` completes that prefix's invalidation before notifying it;
+the unprocessed suffix keeps its references and the request remains retryable.
+TLB completion has no failure return. A required target that never acknowledges
+keeps execution in the synchronous wait, before the callback or backing release.
+
+## DMA Mapping Capability
+
+memspace directly implements kiface-mm-api DmaMappingIf. The caller selects Coherent
+or Normal mode, not arbitrary flags. The provider serializes protection with
+one kernel `Mutex<MmSpace>` through PTE changes and synchronous `finish`.
+Acquisition and completion leave IRQs enabled, so a contending task can still
+acknowledge shootdowns. IRQ/NMI code uses the cached root instead of this mutex. A required target that does not ACK keeps completion
+waiting. Range or preparation errors can follow partial PTE changes; the caller
+must retain the backing and must not treat it as reusable.
+Coherent is READ|WRITE|UNCACHED|SHARED; Normal is READ|WRITE. The caller owns the
+allocation and quiesces device access before restoration. Allocation, platform
+sharing, rollback and device-cache synchronization are outside this capability.
+
+A busy filesystem write-admission boundary is a retryable file fault, not a
+permanent memory-access failure. The fault must unwind the MM lock before retry;
+otherwise a filesystem transition revoking that same MM can deadlock. Completed
+synchronous object invalidation includes PTE removal and TLB invalidation; an
+already-destroyed MM has no remaining mappings to revoke.
+
+Admission Retry is not materialization progress and must not exhaust a user
+copy's no-progress bound. The active-MM resolver retains lifetime through waits,
+but carries no borrowed VMA/PTE references across MM unlock. A provider returning
+Retry must support the lock-free-of-MM wait hook; unsupported waits fail rather
+than spin indefinitely. Every retry repeats current VMA and permission checks.
+Waiting may block in task context and must not run under an MM or non-sleepable
+lock, or inside an exception handler.
+
+Relocation derives permissions from its source snapshot and accepts an explicit
+target-replacement policy. Fixed replacement removes the target and discarded
+source tail before preparing the retained source. File runtimes open inherited
+registrations without new-map admission; failures retire destination registrations
+while preserving retained source PTEs. File expansion also uses open and updates
+the existing object-side view range before the VMA extension is published.
+
+The unlocked `msync` interval includes final runtime/file-reference destruction.
+A concurrent unmap and close can leave that temporary reference as the last
+owner, so reacquiring MM first could block all mappings during file release.
+
+## Managed file mapping relocation
+
+move_pages grows its rollback ledger only for present source leaves and reserves
+each slot before publishing the corresponding destination. Sparse holes require
+no ledger allocation. Allocation failure rolls back the prepared destination
+prefix while preserving every source. map_existing clones a managed source's actual transferred hold under exclusive
+table access, or preserves a raw source's external ownership protocol. Failed
+destination preparation removes only the prepared prefix; source PTEs and their
+runtime owners remain intact. After all destinations exist, source PTE removal
+retires its holds while destination holds independently retain the same pages.
+Folio/content-token release has no TLB-completion dependency. `PageTableMut::finish()`
+completes required invalidation before releasing retired PTE holds; destination
+holds independently retain the relocated pages. This completion boundary has no
+ordinary error return or failed-flush retention path.
+
+## Owned Linear Mapping Page Retention
+
+Device-like linear mappings normally name memory that outlives the VMA. A file
+whose backing pages are released with the file object instead supplies an owner
+through `VmRuntimeRef::new_linear_owned`, reached from
+`MmapMapper::map_physical_owned`. `LinearBackend::_owner` retains that
+`Arc<dyn Any + Send + Sync>` until the last VMA runtime is dropped; while the
+mapping exists the owner keeps the physical pages allocated, so `close(fd)`
+cannot free memory that user PTEs still reference. The io_uring ring mapping is
+the current producer; dropping the owner early is a user-triggerable physical
+use-after-free and information leak.
+
+## Kernel mapping serialization and completion
+
+One kernel task mutex serializes readers, PTE changes and synchronous completion.
+MMIO registry and DMA metadata spinlocks must end before mapping work. A target
+must never wait IRQ-off for a lock retained by a shootdown initiator. Raw linear
+backing remains caller-owned; the read guard cannot bypass update admission.
+
+Before AP startup, sealing transfers ownership from the boot-only spinlock into
+the task mutex while holding the boot guard, which excludes preemption without
+masking IRQs. IRQ handlers never acquire the boot lock. The slot is empty afterward;
+IRQ and AP root reads use the immutable cache. No raw access bypasses the mutex.
+
+PTE errors may leave partial changes: retain backing/VA and any Retiring MMIO
+release identity. Retiring entries cannot be acquired as live mappings. Runtime
+metadata access and mutations require sleepable task context before locking.
+
+## Anonymous physical lifetime and COW sharing
+
+Private object identities own PageRef backing; each anonymous PTE holds an
+independent reference. Shared anonymous pages also own typed backing and clone
+holds into leaves. Address/metadata lookup cannot create ownership. The obsolete
+raw allocation/free helper pair is removed; `alloc_frame` returns PageRef.
+External linear fixtures retain typed owners while borrowing physical addresses.
+The page-table storage handler marks its raw PA transfers with the `_raw` suffix.
+
+COW logical shares are separate from physical references. The owning-MM mutex
+must exclude source fork reservation between an exclusivity check and writable
+publication; observer handles and PTE clones do not grant or remove logical
+shares. Old logical-slot guards survive until old-owner access retirement:
+synchronous `finish` completes before the committed single-page replacement
+guard is dropped. Range cleanup first removes PTEs, completes invalidation and
+then removes affected logical slots. No failed-flush hold is forgotten, and a
+refault cannot restore the discarded association. Physical retention alone cannot
+prevent a sibling from writing contents still observable through an old private
+translation. Both committed single-page replacement and range cleanup wait for
+synchronous invalidation before ending the removed logical shares. A permanently
+unresponsive target can block that completion indefinitely; the old logical
+shares remain owned throughout the wait, and cleanup has not returned.
+
+Candidate-consuming object transactions validate exact geometry and compare the
+slot before invoking the PTE commit. Clone/map/compare failure leaves the old
+slot unchanged and drops candidates. No fallible runtime work follows a
+successful PTE commit before slot insertion. The uncommitted fork child is not
+runnable during rollback. Logical slot and physical backing destruction require
+owning-MM teardown/exclusion; dropping a runtime is not proof of remote access
+retirement for arbitrary live aliases. Tests check actual allocation lifetime,
+logical-slot sharing, managed source conflict, and final cleanup separately.

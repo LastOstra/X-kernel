@@ -59,6 +59,11 @@ fn sys_riscv_flush_icache(flags: usize) -> KResult<isize> {
 ///
 /// # Arguments
 ///
+/// - `uctx`: the current user thread's exclusively borrowed trap context.
+/// - `thread`: the same calling thread, already held by the syscall entry loop;
+///   the seccomp check reads its per-thread mode instead of re-deriving the
+///   current task.
+///
 /// `uctx` must be the current user thread's exclusively borrowed trap context.
 /// The runtime must have established current process/thread state, address-space
 /// access, scheduler, allocator, and subsystem initialization. Despite the name,
@@ -83,7 +88,10 @@ fn sys_riscv_flush_icache(flags: usize) -> KResult<isize> {
     reason = "CG-028-focused-functions: linear syscall dispatch table: one short match arm per \
               syscall number, arms share no state"
 )]
-pub fn handle_syscall(uctx: &mut UserContext) -> UserThreadRuntimeAction {
+pub fn handle_syscall(
+    uctx: &mut UserContext,
+    thread: &kprocess::Thread,
+) -> UserThreadRuntimeAction {
     let Some(sysno) = Sysno::new(uctx.sysno()) else {
         warn!("Invalid syscall number: {}", uctx.sysno());
         uctx.set_retval(-LinuxError::ENOSYS.into_raw() as _);
@@ -91,6 +99,17 @@ pub fn handle_syscall(uctx: &mut UserContext) -> UserThreadRuntimeAction {
     };
 
     trace!("Syscall {sysno:?}");
+
+    // One-time installation of the filesystem notification routing for
+    // inotify; afterwards this is one relaxed load per syscall.
+    crate::notify::install_fs_notifier();
+
+    // seccomp filters run before dispatch (Linux evaluates seccomp before
+    // the syscall handler). The current thread's mode/chain decides whether
+    // the syscall is allowed, gets an errno, or kills the process/thread.
+    if let Some(seccomp_decision) = evaluate_seccomp(uctx, thread) {
+        return seccomp_decision;
+    }
 
     let result = match sysno {
         // fs ctl
@@ -155,6 +174,18 @@ pub fn handle_syscall(uctx: &mut UserContext) -> UserThreadRuntimeAction {
         ),
         Sysno::sync => sys_sync(),
         Sysno::syncfs => sys_syncfs(uctx.arg0() as _),
+        Sysno::quotactl => sys_quotactl(
+            uctx.arg0() as _,
+            uctx.arg1().into(),
+            uctx.arg2() as _,
+            uctx.arg3(),
+        ),
+        Sysno::quotactl_fd => sys_quotactl_fd(
+            uctx.arg0() as _,
+            uctx.arg1() as _,
+            uctx.arg2() as _,
+            uctx.arg3(),
+        ),
 
         // file ops
         #[cfg(target_arch = "x86_64")]
@@ -246,7 +277,15 @@ pub fn handle_syscall(uctx: &mut UserContext) -> UserThreadRuntimeAction {
 
         // fd ops
         #[cfg(target_arch = "x86_64")]
+        Sysno::creat => sys_creat(uctx.arg0().into(), uctx.arg1() as _),
+        #[cfg(target_arch = "x86_64")]
         Sysno::open => sys_open(uctx.arg0().into(), uctx.arg1() as _, uctx.arg2() as _),
+        Sysno::openat2 => sys_openat2(
+            uctx.arg0() as _,
+            uctx.arg1().into(),
+            uctx.arg2().into(),
+            uctx.arg3(),
+        ),
         Sysno::openat => sys_openat(
             uctx.arg0() as _,
             uctx.arg1().into(),
@@ -346,6 +385,15 @@ pub fn handle_syscall(uctx: &mut UserContext) -> UserThreadRuntimeAction {
         ),
 
         // io mpx
+        Sysno::io_uring_setup => sys_io_uring_setup(uctx.arg0() as _, uctx.arg1().into()),
+        Sysno::io_uring_enter => sys_io_uring_enter(
+            uctx.arg0() as _,
+            uctx.arg1() as _,
+            uctx.arg2() as _,
+            uctx.arg3() as _,
+            uctx.arg4().into(),
+            uctx.arg5() as _,
+        ),
         #[cfg(target_arch = "x86_64")]
         Sysno::poll => sys_poll(uctx.arg0().into(), uctx.arg1() as _, uctx.arg2() as _),
         Sysno::ppoll => sys_ppoll(
@@ -394,6 +442,17 @@ pub fn handle_syscall(uctx: &mut UserContext) -> UserThreadRuntimeAction {
             uctx.arg4().into(),
             uctx.arg5() as _,
         ),
+        // x86_64 keeps the legacy epoll entries that newer architectures
+        // dropped; some programs call the legacy entries directly.
+        #[cfg(target_arch = "x86_64")]
+        Sysno::epoll_create => sys_epoll_create(uctx.arg0() as _),
+        #[cfg(target_arch = "x86_64")]
+        Sysno::epoll_wait => sys_epoll_wait(
+            uctx.arg0() as _,
+            uctx.arg1().into(),
+            uctx.arg2() as _,
+            uctx.arg3() as _,
+        ),
 
         // fs mount
         Sysno::mount => sys_mount(
@@ -404,6 +463,34 @@ pub fn handle_syscall(uctx: &mut UserContext) -> UserThreadRuntimeAction {
             uctx.arg4().into(),
         ) as _,
         Sysno::umount2 => sys_umount2(uctx.arg0().into(), uctx.arg1() as _) as _,
+        Sysno::pivot_root => sys_pivot_root(uctx.arg0().into(), uctx.arg1().into()),
+
+        // new mount API
+        Sysno::fsopen => sys_fsopen(uctx.arg0().into(), uctx.arg1() as _),
+        Sysno::fspick => sys_fspick(uctx.arg0() as _, uctx.arg1().into(), uctx.arg2() as _),
+        Sysno::fsconfig => sys_fsconfig(
+            uctx.arg0() as _,
+            uctx.arg1() as _,
+            uctx.arg2().into(),
+            uctx.arg3().into(),
+            uctx.arg4() as _,
+        ),
+        Sysno::fsmount => sys_fsmount(uctx.arg0() as _, uctx.arg1() as _, uctx.arg2() as _),
+        Sysno::move_mount => sys_move_mount(
+            uctx.arg0() as _,
+            uctx.arg1().into(),
+            uctx.arg2() as _,
+            uctx.arg3().into(),
+            uctx.arg4() as _,
+        ),
+        Sysno::open_tree => sys_open_tree(uctx.arg0() as _, uctx.arg1().into(), uctx.arg2() as _),
+        Sysno::mount_setattr => sys_mount_setattr(
+            uctx.arg0() as _,
+            uctx.arg1().into(),
+            uctx.arg2() as _,
+            uctx.arg3().into(),
+            uctx.arg4() as _,
+        ),
 
         // pipe
         Sysno::pipe2 => sys_pipe2(uctx.arg0().into(), uctx.arg1() as _),
@@ -412,6 +499,27 @@ pub fn handle_syscall(uctx: &mut UserContext) -> UserThreadRuntimeAction {
 
         // event
         Sysno::eventfd2 => sys_eventfd2(uctx.arg0() as _, uctx.arg1() as _),
+
+        // inotify
+        //
+        // Moved out of the `dummy fds` group below. Returning ENOSYS here is
+        // not a safe "probe and fall back" failure the way it is for
+        // `memfd_secret`: Chromium's `base::FilePathWatcher` has no
+        // equivalent fallback, so it reports `inotify_init() failed: Function
+        // not implemented (38)` and its browser process then never finishes
+        // starting up (no renderer is forked, no window is created). See
+        // `kfd_objects::inotify` for the object.
+        Sysno::inotify_init1 => sys_inotify_init1(uctx.arg0() as _),
+        // The legacy `inotify_init()` is `inotify_init1(0)` on Linux, and
+        // binaries built before the `_init1` spelling call it directly. It
+        // exists only on the 32-bit and x86-64 system call tables this crate
+        // lists; arm64 never had a separate number.
+        #[cfg(any(target_arch = "x86_64", target_arch = "arm"))]
+        Sysno::inotify_init => sys_inotify_init1(0),
+        Sysno::inotify_add_watch => {
+            sys_inotify_add_watch(uctx.arg0() as _, uctx.arg1().into(), uctx.arg2() as _)
+        }
+        Sysno::inotify_rm_watch => sys_inotify_rm_watch(uctx.arg0() as _, uctx.arg1() as _),
 
         // pidfd
         Sysno::pidfd_open => sys_pidfd_open(uctx.arg0() as _, uctx.arg1() as _),
@@ -489,6 +597,8 @@ pub fn handle_syscall(uctx: &mut UserContext) -> UserThreadRuntimeAction {
         Sysno::msync => sys_msync(uctx.arg0(), uctx.arg1() as _, uctx.arg2() as _),
         Sysno::mlock => sys_mlock(uctx.arg0(), uctx.arg1() as _),
         Sysno::mlock2 => sys_mlock2(uctx.arg0(), uctx.arg1() as _, uctx.arg2() as _),
+        Sysno::mlockall => sys_mlockall(uctx.arg0() as _),
+        Sysno::munlockall => sys_munlockall(),
 
         // task info
         Sysno::getpid => sys_getpid(),
@@ -506,7 +616,7 @@ pub fn handle_syscall(uctx: &mut UserContext) -> UserThreadRuntimeAction {
             uctx.arg3().into(),
         ),
         Sysno::sched_getaffinity => {
-            sys_sched_getaffinity(uctx.arg0() as _, uctx.arg1() as _, uctx.arg2().into())
+            sys_sched_getaffinity(uctx.arg0() as _, uctx.arg1() as u32, uctx.arg2().into())
         }
         Sysno::sched_setaffinity => {
             sys_sched_setaffinity(uctx.arg0() as _, uctx.arg1() as _, uctx.arg2().into())
@@ -517,12 +627,38 @@ pub fn handle_syscall(uctx: &mut UserContext) -> UserThreadRuntimeAction {
         }
         Sysno::sched_getparam => sys_sched_getparam(uctx.arg0() as _, uctx.arg1().into()),
         Sysno::sched_setparam => sys_sched_setparam(uctx.arg0() as _, uctx.arg1().into()),
+        Sysno::sched_get_priority_min => sys_sched_get_priority_min(uctx.arg0() as _),
+        Sysno::sched_get_priority_max => sys_sched_get_priority_max(uctx.arg0() as _),
+        Sysno::sched_rr_get_interval => {
+            sys_sched_rr_get_interval(uctx.arg0() as _, uctx.arg1().into())
+        }
+        #[cfg(not(target_arch = "x86_64"))]
+        Sysno::sched_rr_get_interval_time64 => {
+            sys_sched_rr_get_interval(uctx.arg0() as _, uctx.arg1().into())
+        }
+        Sysno::sched_setattr => {
+            sys_sched_setattr(uctx.arg0() as _, uctx.arg1().into(), uctx.arg2() as _)
+        }
+        Sysno::sched_getattr => sys_sched_getattr(
+            uctx.arg0() as _,
+            uctx.arg1().into(),
+            uctx.arg2() as _,
+            uctx.arg3() as _,
+        ),
         Sysno::getcpu => sys_getcpu(uctx.arg0().into(), uctx.arg1().into(), uctx.arg2()),
         Sysno::getpriority => sys_getpriority(uctx.arg0() as _, uctx.arg1() as _),
         Sysno::setpriority => sys_setpriority(uctx.arg0() as _, uctx.arg1() as _, uctx.arg2() as _),
 
         // task ops
         Sysno::execve => sys_execve(uctx, uctx.arg0() as _, uctx.arg1() as _, uctx.arg2() as _),
+        Sysno::execveat => sys_execveat(
+            uctx,
+            uctx.arg0() as _,
+            uctx.arg1() as _,
+            uctx.arg2() as _,
+            uctx.arg3() as _,
+            uctx.arg4() as _,
+        ),
         Sysno::set_tid_address => sys_set_tid_address(uctx.arg0()),
         #[cfg(target_arch = "x86_64")]
         Sysno::arch_prctl => sys_arch_prctl(uctx, uctx.arg0() as _, uctx.arg1() as _),
@@ -566,13 +702,27 @@ pub fn handle_syscall(uctx: &mut UserContext) -> UserThreadRuntimeAction {
             uctx.arg4(),
         ),
         Sysno::clone3 => sys_clone3(uctx, uctx.arg0(), uctx.arg1()),
+        Sysno::unshare => sys_unshare(uctx.arg0()),
+        Sysno::setns => sys_setns(uctx.arg0(), uctx.arg1()),
         #[cfg(target_arch = "x86_64")]
         Sysno::fork => sys_fork(uctx),
         #[cfg(target_arch = "x86_64")]
         Sysno::vfork => sys_vfork(uctx),
         Sysno::exit => sys_exit(uctx.arg0() as _),
         Sysno::exit_group => sys_exit_group(uctx.arg0() as _),
-        Sysno::wait4 => sys_waitpid(uctx.arg0() as _, uctx.arg1() as _, uctx.arg2() as _),
+        Sysno::wait4 => sys_wait4(
+            uctx.arg0() as _,
+            uctx.arg1() as _,
+            uctx.arg2() as _,
+            uctx.arg3().into(),
+        ),
+        Sysno::waitid => sys_waitid(
+            uctx.arg0() as _,
+            uctx.arg1() as _,
+            uctx.arg2().into(),
+            uctx.arg3() as _,
+            uctx.arg4().into(),
+        ),
         Sysno::getsid => sys_getsid(uctx.arg0() as i32),
         Sysno::setsid => sys_setsid(),
         Sysno::getpgid => sys_getpgid(uctx.arg0() as i32),
@@ -608,18 +758,14 @@ pub fn handle_syscall(uctx: &mut UserContext) -> UserThreadRuntimeAction {
         Sysno::kill => sys_kill(uctx.arg0() as _, uctx.arg1() as _),
         Sysno::tkill => sys_tkill(uctx.arg0() as _, uctx.arg1() as _),
         Sysno::tgkill => sys_tgkill(uctx.arg0() as _, uctx.arg1() as _, uctx.arg2() as _),
-        Sysno::rt_sigqueueinfo => sys_rt_sigqueueinfo(
-            uctx.arg0() as _,
-            uctx.arg1() as _,
-            uctx.arg2().into(),
-            uctx.arg3() as _,
-        ),
+        Sysno::rt_sigqueueinfo => {
+            sys_rt_sigqueueinfo(uctx.arg0() as _, uctx.arg1() as _, uctx.arg2().into())
+        }
         Sysno::rt_tgsigqueueinfo => sys_rt_tgsigqueueinfo(
             uctx.arg0() as _,
             uctx.arg1() as _,
             uctx.arg2() as _,
             uctx.arg3().into(),
-            uctx.arg4() as _,
         ),
         Sysno::sigaltstack => sys_sigaltstack(uctx, uctx.arg0().into(), uctx.arg1().into()),
         Sysno::restart_syscall => sys_restart_syscall(),
@@ -662,7 +808,7 @@ pub fn handle_syscall(uctx: &mut UserContext) -> UserThreadRuntimeAction {
             uctx.arg3().into(),
         ),
         Sysno::sysinfo => sys_sysinfo(uctx.arg0().into()),
-        Sysno::syslog => sys_syslog(uctx.arg0() as _, uctx.arg1() as _, uctx.arg2() as _),
+        Sysno::syslog => sys_syslog(uctx.arg0() as _, uctx.arg1().into(), uctx.arg2() as _),
         Sysno::getrandom => sys_getrandom(uctx.arg0() as _, uctx.arg1() as _, uctx.arg2() as _),
         Sysno::seccomp => sys_seccomp(uctx.arg0() as _, uctx.arg1() as _, uctx.arg2() as _),
         #[cfg(target_arch = "riscv64")]
@@ -807,18 +953,11 @@ pub fn handle_syscall(uctx: &mut UserContext) -> UserThreadRuntimeAction {
 
         #[cfg(feature = "ebpf")]
         Sysno::bpf => posix_bpf::sys_bpf(uctx.arg0() as _, uctx.arg1() as _, uctx.arg2() as _),
-        #[cfg(not(feature = "ebpf"))]
-        Sysno::bpf => sys_dummy_fd(sysno),
 
         // dummy fds
         Sysno::fanotify_init
-        | Sysno::inotify_init1
         | Sysno::userfaultfd
         | Sysno::perf_event_open
-        | Sysno::io_uring_setup
-        | Sysno::fsopen
-        | Sysno::fspick
-        | Sysno::open_tree
         | Sysno::memfd_secret => sys_dummy_fd(sysno),
 
         Sysno::timer_create => {
@@ -836,6 +975,13 @@ pub fn handle_syscall(uctx: &mut UserContext) -> UserThreadRuntimeAction {
 
         // sync_file_range: return success (no-op, same as fsync for directories)
         Sysno::sync_file_range => Ok(0),
+
+        // I/O priority scheduling is not modeled. Accept ioprio_set as a no-op
+        // and report the default (class NONE, data 0) for ioprio_get so services
+        // that request an I/O priority (systemd IOSchedulingClass=) do not fail
+        // at the IOPRIO exec step.
+        Sysno::ioprio_set => Ok(0),
+        Sysno::ioprio_get => Ok(0),
 
         // Known benign unimplemented syscalls (glibc handles ENOSYS gracefully)
         Sysno::rseq => {
@@ -869,7 +1015,7 @@ pub fn handle_syscall(uctx: &mut UserContext) -> UserThreadRuntimeAction {
 
     debug!("Syscall {sysno} return {result:?}");
 
-    uctx.set_retval(result.unwrap_or_else(|err| -LinuxError::from(err).into_raw() as _) as _);
+    uctx.set_retval(result.unwrap_or_else(|err| err.into_syscall_return()) as _);
 
     // The signal frame already recorded whether the interrupted syscall should
     // restart. Applying that decision again would roll back the restored context.
@@ -882,3 +1028,122 @@ pub fn handle_syscall(uctx: &mut UserContext) -> UserThreadRuntimeAction {
         UserThreadRuntimeAction::Continue
     }
 }
+
+/// Evaluates the current thread's seccomp filters and, if a decision was
+/// reached, applies it to `uctx`.
+///
+/// Returns `Some(action)` when seccomp decided the syscall must not be
+/// dispatched normally: an errno was forced, or the process/thread was
+/// killed. Returns `None` when the syscall is allowed to proceed.
+fn evaluate_seccomp(
+    uctx: &mut UserContext,
+    thread: &kprocess::Thread,
+) -> Option<UserThreadRuntimeAction> {
+    use kseccomp::Decision;
+
+    // The caller passes the thread the entry loop already holds. The disabled
+    // case returns before building the `seccomp_data` snapshot, so an
+    // unconfined process pays one lock-free mode load and no argument copying.
+    let seccomp = thread.seccomp();
+    let decision = if seccomp.is_disabled() {
+        Decision::Allow
+    } else {
+        let data = kseccomp::SeccompData::new(
+            uctx.sysno() as i32,
+            audit_arch(),
+            uctx.ip() as u64,
+            [
+                uctx.arg0() as u64,
+                uctx.arg1() as u64,
+                uctx.arg2() as u64,
+                uctx.arg3() as u64,
+                uctx.arg4() as u64,
+                uctx.arg5() as u64,
+            ],
+        );
+        seccomp.evaluate(&data)
+    };
+
+    match decision {
+        Decision::Allow => None,
+        Decision::Errno(errno) => {
+            uctx.set_retval(-(errno as i32) as usize);
+            Some(UserThreadRuntimeAction::Continue)
+        }
+        Decision::KillProcess => {
+            // Kill the whole process (`SECCOMP_RET_KILL_PROCESS`, or a strict
+            // mode violation, which Linux terminates with `SIGKILL`).
+            posix_process::do_exit(seccomp_kill_signal(&kprocess::current_user_thread()), true);
+            Some(UserThreadRuntimeAction::Continue)
+        }
+        Decision::KillThread => {
+            // Kill only the current thread.
+            posix_process::do_exit(seccomp_kill_signal(&kprocess::current_user_thread()), false);
+            Some(UserThreadRuntimeAction::Continue)
+        }
+        Decision::Unsupported => {
+            // `SECCOMP_RET_TRAP`, or a value with no recognised action, cannot
+            // be honoured; Linux terminates the thread with SIGSYS rather than
+            // letting the syscall through.
+            posix_process::do_exit(seccomp_kill_signal(&kprocess::current_user_thread()), false);
+            Some(UserThreadRuntimeAction::Continue)
+        }
+        Decision::UserNotif | Decision::Trace => {
+            // The filter asked for a facility this kernel does not implement;
+            // fail closed with ENOSYS rather than silently allowing.
+            uctx.set_retval(-LinuxError::ENOSYS.into_raw() as _);
+            Some(UserThreadRuntimeAction::Continue)
+        }
+    }
+}
+
+/// Returns the termination signal for a seccomp kill decision.
+///
+/// Linux's strict mode kills the offending thread with `SIGKILL`
+/// (`__secure_computing_strict`), while a filter returning
+/// `SECCOMP_RET_KILL_*` delivers `SIGSYS`.
+fn seccomp_kill_signal(thread: &kprocess::Thread) -> i32 {
+    if thread.seccomp().is_strict_allowlist() {
+        ksignal::Signo::SIGKILL as i32
+    } else {
+        ksignal::Signo::SIGSYS as i32
+    }
+}
+
+/// Returns the Linux audit architecture for the current build.
+///
+/// The value must match the target's `AUDIT_ARCH_*`: a filter that compares
+/// `arch` against a different constant would silently take its fallback
+/// branch.
+fn audit_arch() -> u32 {
+    #[cfg(target_arch = "x86_64")]
+    {
+        kseccomp::AUDIT_ARCH_X86_64
+    }
+    #[cfg(target_arch = "aarch64")]
+    {
+        kseccomp::AUDIT_ARCH_AARCH64
+    }
+    #[cfg(target_arch = "riscv64")]
+    {
+        kseccomp::AUDIT_ARCH_RISCV64
+    }
+    #[cfg(target_arch = "loongarch64")]
+    {
+        kseccomp::AUDIT_ARCH_LOONGARCH64
+    }
+    #[cfg(not(any(
+        target_arch = "x86_64",
+        target_arch = "aarch64",
+        target_arch = "riscv64",
+        target_arch = "loongarch64"
+    )))]
+    {
+        // The kernel does not target any other architecture today; a new one
+        // must add its `AUDIT_ARCH_*` above rather than reporting a wrong
+        // value to filters.
+        compile_error!("no seccomp audit architecture for this target");
+    }
+}
+
+unittest::path_mod_test!(tests, "../ut-tests/dispatch/tests.rs");

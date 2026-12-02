@@ -4,6 +4,19 @@
 
 //! Top-level feature selection for [X-Kernel].
 //!
+//! System capabilities are assembled here: `ipi` selects the runtime, task,
+//! RCU and IPI-provider features together; `smp` includes that assembly and
+//! selects the participating subsystems' SMP support. Runtime's local feature
+//! switches are not substitutes for these system-level selections.
+//! PMU, NMI and ARM timer recovery likewise select their runtime and provider
+//! capabilities here. Each kernel crate's `smp` feature controls only its own
+//! code; it must not forward SMP to dependencies or force it in dependency
+//! declarations. This crate selects platform, scheduler, lock, page-table and
+//! IPI-provider SMP support together. Enabling a leaf crate's `smp` feature
+//! alone is not a complete multicore kernel configuration.
+//! Host multithreaded tests may select real locks through dev-dependencies;
+//! those test-only selections do not configure production kernels.
+//!
 //! # Cargo Features
 //!
 //! - CPU
@@ -47,8 +60,23 @@
 //!       watchdog boot initialization; periodic inspection requires system integration.
 #![no_std]
 
+// Link container-owned tests without a runtime dependency on the container.
+#[cfg(all(unittest, feature = "kernel-tests"))]
+extern crate krcu_list as _;
+#[cfg(all(unittest, feature = "kernel-tests"))]
+extern crate krcu_list_kernel_tests as _;
+#[cfg(all(unittest, feature = "kernel-tests"))]
+extern crate kxarray as _;
+#[cfg(all(unittest, feature = "kernel-tests"))]
+extern crate kxarray_kernel_tests as _;
+
 #[cfg(feature = "kwork_stall_check")]
 extern crate kworkng as _;
+
+// Linked for its `register_init` entry: containers mount devpts by name at
+// runtime, and no other crate references its symbols.
+#[cfg(feature = "fs_devpts")]
+extern crate devpts as _;
 
 #[cfg(feature = "fs_fat")]
 extern crate fat as _;

@@ -6,11 +6,12 @@ use alloc::sync::Arc;
 use core::ffi::c_int;
 
 use chrono::{Datelike, Timelike};
+use kpoll::IoEvents;
 use kvfs::{
     DeviceFileOps, DeviceId, DirMapping, NodeFlags, SimpleFs, VfsError, VfsFile, VfsResult,
 };
 use linux_raw_sys::ioctl::RTC_RD_TIME;
-use osvm::VirtMutPtr;
+use posix_types::{UserPtr, UserWrite};
 
 use crate::{DeviceFile, add_device_entry};
 
@@ -18,6 +19,7 @@ use crate::{DeviceFile, add_device_entry};
 pub(crate) const RTC0_DEVICE_ID: DeviceId = DeviceId::new(250, 0);
 
 #[repr(C)]
+#[derive(UserWrite)]
 struct rtc_time {
     tm_sec: c_int,
     tm_min: c_int,
@@ -43,12 +45,18 @@ impl DeviceFileOps for Rtc {
         Ok(0)
     }
 
-    fn ioctl(&self, _file: &VfsFile, cmd: u32, arg: usize) -> VfsResult<usize> {
+    fn ioctl(
+        &self,
+        _file: &VfsFile,
+        _cred: &kcred::Cred,
+        cmd: u32,
+        arg: usize,
+    ) -> VfsResult<usize> {
         match cmd {
             RTC_RD_TIME => {
                 let unix_nanos = i64::try_from(ktime::realtime().unix_nanos()).unwrap_or(i64::MAX);
                 let wall = chrono::DateTime::from_timestamp_nanos(unix_nanos);
-                (arg as *mut rtc_time).write_vm(rtc_time {
+                UserPtr::<rtc_time>::from(arg).write_vm(rtc_time {
                     tm_sec: wall.second() as _,
                     tm_min: wall.minute() as _,
                     tm_hour: wall.hour() as _,
@@ -65,6 +73,17 @@ impl DeviceFileOps for Rtc {
         Ok(0)
     }
 
+    /// Implements `rtc_dev_poll`.
+    ///
+    /// `rtc_dev_poll` reports readable only while an update interrupt is queued
+    /// (`RTC_UF | RTC_IRQF` in `drivers/rtc/dev.c`). This device has no
+    /// interrupt queue, so no interrupt is ever pending and the answer is
+    /// always "not ready"; providing the handler is what `file_can_poll` tests,
+    /// and in Linux `rtc_dev_fops` does provide one.
+    fn poll(&self, _file: &VfsFile) -> Option<IoEvents> {
+        Some(IoEvents::empty())
+    }
+
     fn flags(&self) -> NodeFlags {
         NodeFlags::NON_CACHEABLE
     }
@@ -77,3 +96,5 @@ pub(crate) fn add_root_entries(root: &mut DirMapping, fs: Arc<SimpleFs>) {
         DeviceFile::new_character(fs.clone(), RTC0_DEVICE_ID, Arc::new(Rtc)),
     );
 }
+
+unittest::path_mod_test!(tests, "../../ut-tests/rtc.rs");

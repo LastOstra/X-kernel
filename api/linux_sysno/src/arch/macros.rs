@@ -2,7 +2,9 @@
 // Copyright 2025 KylinSoft Co., Ltd. <https://www.kylinos.cn/>
 // See LICENSES for license details.
 
-/// Helper for generating support code for a list of syscalls.
+/// An input name did not match a syscall in the selected table.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct UnknownSyscallName;
 macro_rules! syscall_enum {
     (
         $(#[$outer:meta])*
@@ -35,7 +37,7 @@ macro_rules! syscall_enum {
         ///
         /// `new` rejects numbers absent from this table; membership does not imply
         /// kernel implementation. Name parsing is exact and case-sensitive and
-        /// returns `Err(())` for unknown names.
+        /// returns [`crate::UnknownSyscallName`] for unknown names.
         ///
         /// # Panics
         ///
@@ -140,9 +142,22 @@ macro_rules! syscall_enum {
                 Self::$first_syscall
             }
 
-            /// Returns the last syscall in the table.
+            /// Returns the syscall with the largest numeric identifier.
             pub const fn last() -> Self {
-                Self::ALL[Self::ALL.len() - 1]
+                let mut last = Self::ALL[0];
+                let mut index = 1;
+                while index < Self::ALL.len() {
+                    if Self::ALL[index].id() > last.id() {
+                        last = Self::ALL[index];
+                    }
+                    index += 1;
+                }
+                last
+            }
+
+            /// Returns the largest numeric identifier in the table.
+            pub const fn max_id() -> usize {
+                Self::last().id() as usize
             }
 
             /// Returns the syscall number.
@@ -163,8 +178,11 @@ macro_rules! syscall_enum {
 
             /// Returns the length of the syscall table, including any gaps.
             /// This is not the same thing as the total number of syscalls.
+            ///
+            /// Derived from the largest identifier, not from the declaration
+            /// order of `ALL`, so extension blocks may be added anywhere.
             pub const fn table_size() -> usize {
-                (Self::last().id() - Self::first().id()) as usize + 1
+                Self::max_id() - Self::first().id() as usize + 1
             }
 
             /// Returns an iterator that iterates over all possible syscalls.
@@ -174,7 +192,7 @@ macro_rules! syscall_enum {
         }
 
         impl core::str::FromStr for $Name {
-            type Err = ();
+            type Err = $crate::arch::UnknownSyscallName;
 
             fn from_str(s: &str) -> Result<Self, Self::Err> {
                 match s {
@@ -188,7 +206,7 @@ macro_rules! syscall_enum {
                             core::stringify!($extension_syscall) => Ok(Self::$extension_syscall),
                         )*
                     )*)?
-                    _ => Err(()),
+                    _ => Err($crate::arch::UnknownSyscallName),
                 }
             }
         }

@@ -14,9 +14,8 @@ pub(crate) mod bridge_port_map;
 pub(crate) mod connection_manager;
 pub(crate) mod stream;
 
-use alloc::boxed::Box;
-
 use enum_dispatch::enum_dispatch;
+use kalloc_types::KBox;
 pub use kclass::prelude::{VsockAddr, VsockConnId};
 use kerrno::{KError, KResult};
 use kio::{IoBuf, IoBufMut, Read, Write};
@@ -95,6 +94,21 @@ impl Configurable for VsockSocket {
 }
 
 impl SocketOps for VsockSocket {
+    /// Returns the `SO_TYPE` reported for this socket.
+    fn socket_type(&self) -> i32 {
+        linux_raw_sys::net::SOCK_STREAM as i32
+    }
+
+    fn socket_family(&self) -> i32 {
+        linux_raw_sys::net::AF_VSOCK as i32
+    }
+
+    /// AF_VSOCK sockets are created without a protocol here, matching the 0
+    /// `vsock_create` records for that case.
+    fn socket_protocol(&self) -> i32 {
+        0
+    }
+
     fn bind(&self, local_addr: SocketAddrEx) -> KResult {
         let local_addr = local_addr.into_vsock()?;
         self.transport.bind(local_addr)
@@ -110,11 +124,12 @@ impl SocketOps for VsockSocket {
     }
 
     fn accept(&self, options: AcceptOptions) -> KResult<Socket> {
+        let storage = KBox::<Self>::new_uninit()?;
         self.transport
             .accept(options.nonblocking)
             .map(|(transport, _addr)| {
                 let socket = VsockSocket::new(transport);
-                Socket::Vsock(Box::new(socket))
+                Socket::Vsock(KBox::write(storage, socket))
             })
     }
 

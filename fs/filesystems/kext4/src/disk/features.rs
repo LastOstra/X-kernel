@@ -48,12 +48,16 @@ bitflags::bitflags! {
         const GDT_CSUM = 0x0010;
         /// The superblock records minimum and preferred inode extra sizes.
         const EXTRA_ISIZE = 0x0040;
+        /// Quota usage is maintained in filesystem-owned quota inodes.
+        const QUOTA = 0x0100;
         /// Allocation uses clusters larger than filesystem blocks.
         const BIGALLOC = 0x0200;
         /// Metadata structures carry CRC32C checksums.
         const METADATA_CSUM = 0x0400;
         /// Directories may exceed the legacy htree size limits.
         const LARGE_DIR = 0x4000;
+        /// Inodes carry project IDs used for project quota accounting.
+        const PROJECT = 0x2000;
         /// The orphan file contains entries pending cleanup.
         const ORPHAN_PRESENT = 0x0001_0000;
     }
@@ -121,6 +125,11 @@ impl FeatureSet {
     pub(crate) const fn has_huge_file(self) -> bool {
         self.read_only_compat
             .contains(ReadOnlyCompatFeatures::HUGE_FILE)
+    }
+
+    pub(crate) const fn has_project(self) -> bool {
+        self.read_only_compat
+            .contains(ReadOnlyCompatFeatures::PROJECT)
     }
 
     pub(crate) const fn has_extra_isize(self) -> bool {
@@ -202,59 +211,13 @@ impl FeatureSet {
 
         Ok(())
     }
-}
 
-#[unittest::mod_test]
-mod unittests {
-    use unittest::{assert_eq, def_test};
-
-    use super::{FeatureSet, IncompatFeatures};
-    use crate::{Ext4Error, UnsupportedKind};
-
-    #[def_test]
-    fn mount_negotiation_rejects_filesystem_without_extents() {
-        let features = FeatureSet::new(0, IncompatFeatures::FILETYPE.bits(), 0);
-
-        assert_eq!(
-            features.validate_mount(),
-            Err(Ext4Error::Unsupported(UnsupportedKind::NonExtentFilesystem))
-        );
+    /// Checks features required by inode and allocation mutations.
+    pub(crate) fn validate_writable(self) -> Ext4Result<()> {
+        self.validate_mount()
     }
 }
 
-#[unittest::mod_test]
-mod tests {
-    use unittest::def_test;
+unittest::path_mod_test!(unittests, "../../ut-tests/disk/features/unittests.rs");
 
-    use super::{CompatFeatures, FeatureSet, IncompatFeatures};
-    use crate::{Ext4Error, FeatureClass};
-
-    #[def_test]
-    fn overlapping_feature_bits_remain_in_their_own_classes() {
-        let features = FeatureSet::new(
-            CompatFeatures::HAS_JOURNAL.bits(),
-            IncompatFeatures::RECOVER.bits(),
-            0,
-        );
-
-        assert!(features.has_journal());
-        assert!(features.needs_recovery());
-        assert_eq!(features.compat(), CompatFeatures::HAS_JOURNAL);
-        assert_eq!(features.incompat(), IncompatFeatures::RECOVER);
-    }
-
-    #[def_test]
-    fn unknown_incompatible_bits_are_retained_and_rejected() {
-        const UNKNOWN: u32 = 1 << 31;
-        let features = FeatureSet::new(0, UNKNOWN, 0);
-
-        assert_eq!(features.incompat().bits(), UNKNOWN);
-        assert_eq!(
-            features.validate_read_only(),
-            Err(Ext4Error::UnsupportedFeature {
-                class: FeatureClass::Incompatible,
-                bits: UNKNOWN,
-            })
-        );
-    }
-}
+unittest::path_mod_test!(tests, "../../ut-tests/disk/features/tests.rs");

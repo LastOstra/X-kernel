@@ -5,7 +5,7 @@
 use core::{
     cell::RefCell,
     ptr::NonNull,
-    sync::atomic::{AtomicUsize, Ordering},
+    sync::atomic::{AtomicBool, AtomicUsize, Ordering},
 };
 
 use virtio_drivers::{
@@ -15,7 +15,10 @@ use virtio_drivers::{
 use zerocopy::{FromBytes, Immutable, IntoBytes};
 
 #[cfg(feature = "block")]
-pub use crate::blk::{BlockTestHal, BlockTestHardware, BlockTestTransport, block_test_disk};
+pub use crate::blk::{
+    BlockTestHal, BlockTestHardware, BlockTestTransport, block_test_disk, block_test_disk_try_with,
+    block_test_disk_with, block_test_disk_with_hw, fire_block_test_irq,
+};
 
 extern crate alloc;
 use alloc::{
@@ -91,13 +94,28 @@ unsafe impl Hal for MockHal {
     }
 }
 
+/// Selector-aware config-space responder used by multi-query probes.
+type ConfigHandler = dyn Fn(u8, u8, usize) -> u8 + Send + Sync;
+
 pub struct MockTransport {
     pub device_type: DeviceType,
+    pub max_queue_size: u32,
+    /// Optional selector-aware config-space responder for multi-query probes.
+    pub config_handler: Option<Arc<ConfigHandler>>,
     pub status: RefCell<DeviceStatus>,
+    /// Every status written, in order, shared with the test that observes it.
+    pub status_history: Arc<kspin::SpinNoIrq<alloc::vec::Vec<DeviceStatus>>>,
     pub features: u64,
-    pub config_space: RefCell<[u8; 256]>,
+    pub config_space: Arc<kspin::SpinNoIrq<[u8; 256]>>,
+    pub config_read_count: Arc<AtomicUsize>,
+    /// Device config generation reported to the driver (r7b pins).
+    pub config_generation_value: Arc<AtomicUsize>,
+    /// When set, every generation read advances it (unstable-config sim).
+    pub config_generation_changes: Arc<AtomicBool>,
     pub interrupt_ack_count: Arc<AtomicUsize>,
     pub interrupt_status: Arc<AtomicUsize>,
+    pub interrupt_mode: virtio_drivers::transport::InterruptMode,
+    pub queue_index: Option<u16>,
     pub queue: Option<Arc<kspin::SpinNoIrq<MockQueue>>>,
 }
 
@@ -118,12 +136,20 @@ impl MockTransport {
     pub fn new_with_type(device_type: DeviceType) -> Self {
         Self {
             device_type,
+            max_queue_size: 256,
+            config_handler: None,
             status: RefCell::new(DeviceStatus::empty()),
+            status_history: Arc::new(kspin::SpinNoIrq::new(alloc::vec::Vec::new())),
             features: 0,
-            config_space: RefCell::new([0; 256]),
+            config_space: Arc::new(kspin::SpinNoIrq::new([0; 256])),
+            config_read_count: Arc::new(AtomicUsize::new(0)),
+            config_generation_value: Arc::new(AtomicUsize::new(0)),
+            config_generation_changes: Arc::new(AtomicBool::new(false)),
             interrupt_ack_count: Arc::new(AtomicUsize::new(0)),
             interrupt_status: Arc::new(AtomicUsize::new(0)),
             queue: None,
+            queue_index: None,
+            interrupt_mode: virtio_drivers::transport::InterruptMode::Register,
         }
     }
 }
@@ -146,7 +172,9 @@ impl Transport for MockTransport {
     fn write_driver_features(&mut self, _features: u64) {}
 
     fn max_queue_size(&mut self, _queue: u16) -> u32 {
-        32
+        // Large enough for every device implementation under test; for example
+        // the vsock queues are 128 entries. Tests may lower this per transport.
+        self.max_queue_size
     }
 
     fn notify(&mut self, _queue: u16) {}
@@ -157,6 +185,7 @@ impl Transport for MockTransport {
 
     fn set_status(&mut self, status: DeviceStatus) {
         *self.status.borrow_mut() = status;
+        self.status_history.lock().push(status);
     }
 
     fn set_guest_page_size(&mut self, _guest_page_size: u32) {}
@@ -167,13 +196,15 @@ impl Transport for MockTransport {
 
     fn queue_set(
         &mut self,
-        _queue: u16,
+        queue_index: u16,
         size: u32,
         descriptors: PhysAddr,
         driver_area: PhysAddr,
         device_area: PhysAddr,
     ) {
-        if let Some(queue) = &self.queue {
+        if let Some(queue) = &self.queue
+            && self.queue_index.is_none_or(|index| index == queue_index)
+        {
             *queue.lock() = MockQueue {
                 size: size as usize,
                 descriptors: descriptors as usize,
@@ -193,25 +224,52 @@ impl Transport for MockTransport {
         false
     }
 
+    fn interrupt_mode(&self) -> virtio_drivers::transport::InterruptMode {
+        self.interrupt_mode
+    }
+
     fn ack_interrupt(&mut self) -> InterruptStatus {
         self.interrupt_ack_count.fetch_add(1, Ordering::Relaxed);
         InterruptStatus::from_bits_truncate(self.interrupt_status.swap(0, Ordering::AcqRel) as u32)
     }
 
     fn read_config_generation(&self) -> u32 {
-        0
+        // Observable generation for the r7b stable-read pins: the test
+        // controls it through `config_generation_value` (ratchets when
+        // `config_generation_changes` is set, emulating a flapping
+        // device).
+        if self.config_generation_changes.load(Ordering::Relaxed) {
+            self.config_generation_value.fetch_add(1, Ordering::Relaxed) as u32
+        } else {
+            self.config_generation_value.load(Ordering::Relaxed) as u32
+        }
     }
 
     fn read_config_space<T: FromBytes + IntoBytes>(&self, offset: usize) -> Result<T> {
+        self.config_read_count.fetch_add(1, Ordering::Relaxed);
         let size = core::mem::size_of::<T>();
-        let config = self.config_space.borrow();
-        if offset
-            .checked_add(size)
-            .is_none_or(|end| end > config.len())
-        {
-            return Err(Error::ConfigSpaceTooSmall);
+        // Capture the selector before invoking the handler: a handler may
+        // inspect the same config space, so the lock must not be held across
+        // the callback.
+        let (select, subsel) = {
+            let config = self.config_space.lock();
+            if offset
+                .checked_add(size)
+                .is_none_or(|end| end > config.len())
+            {
+                return Err(Error::ConfigSpaceTooSmall);
+            }
+            (config[0], config[1])
+        };
+
+        if let Some(handler) = self.config_handler.as_deref() {
+            let bytes: alloc::vec::Vec<u8> = (0..size)
+                .map(|index| handler(select, subsel, offset + index))
+                .collect();
+            return T::read_from_bytes(&bytes).map_err(|_| Error::ConfigSpaceTooSmall);
         }
 
+        let config = self.config_space.lock();
         T::read_from_bytes(&config[offset..offset + size]).map_err(|_| Error::ConfigSpaceTooSmall)
     }
 
@@ -221,7 +279,7 @@ impl Transport for MockTransport {
         value: T,
     ) -> Result<()> {
         let bytes = value.as_bytes();
-        let mut config = self.config_space.borrow_mut();
+        let mut config = self.config_space.lock();
         if offset
             .checked_add(bytes.len())
             .is_none_or(|end| end > config.len())

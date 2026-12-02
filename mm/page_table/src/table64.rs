@@ -75,6 +75,9 @@ unsafe impl Send for UserCpuMaskProvider {}
 // externally synchronized residency state.
 unsafe impl Sync for UserCpuMaskProvider {}
 
+mod retirement;
+use retirement::RetiredReferences;
+
 const fn p4_idx(vaddr: usize) -> usize {
     (vaddr >> (12 + 27)) & (ENTRY_COUNT - 1)
 }
@@ -94,8 +97,10 @@ const fn p1_idx(vaddr: usize) -> usize {
 /// A 64-bit page table with configurable metadata and handlers.
 ///
 /// `PageTable64` owns the root page table frame and all recursively allocated
-/// sub-table frames. On [`Drop`], the entire frame tree is deallocated.
-/// Callers must stop hardware use of the page table before dropping it.
+/// sub-table frames. Managed leaves additionally own data lifetime holds;
+/// raw leaves do not. On [`Drop`], the frame tree and remaining data holds are
+/// released. Callers must stop hardware use, exclude future reactivation and
+/// complete required translation retirement before dropping the table.
 /// AArch64 user tables with a registered ASID provider invalidate that ASID's
 /// translations, including intermediate walk-cache entries, before freeing frames.
 ///
@@ -151,6 +156,14 @@ impl<M: PagingMetaData, PTE: PageTableEntry, H: PagingHandler> PageTable64<M, PT
     /// current task's residency mask.
     pub fn try_new_kernel() -> PtResult<Self> {
         Self::try_new_inner(true)
+    }
+
+    /// Returns whether this table owns the global kernel mappings.
+    ///
+    /// Kernel tables invalidate through the all-CPU scope; user tables use the
+    /// owning address space's residency mask.
+    pub const fn is_kernel(&self) -> bool {
+        self.is_kernel
     }
 
     fn try_new_inner(is_kernel: bool) -> PtResult<Self> {
@@ -273,7 +286,8 @@ impl<M: PagingMetaData, PTE: PageTableEntry, H: PagingHandler> PageTable64<M, PT
     ///
     /// The returned [`PageTableMut`] borrows `&mut self`, ensuring exclusive
     /// access. All mutating operations on the page table must go through this
-    /// type. TLB flushes are deferred until [`PageTableMut::finish`] or `Drop`.
+    /// type. Automatic retirement advances at finish, Drop and bounded drains;
+    /// Finalization synchronously completes invalidation before releasing holds.
     pub fn modify(&mut self) -> PageTableMut<'_, M, PTE, H> {
         PageTableMut::new(self)
     }
@@ -292,12 +306,20 @@ impl<M: PagingMetaData, PTE: PageTableEntry, H: PagingHandler> PageTable64<M, PT
 
 impl<M: PagingMetaData, PTE: PageTableEntry, H: PagingHandler> PageTable64<M, PTE, H> {
     fn alloc_table() -> PtResult<PhysAddr> {
-        if let Some(paddr) = H::alloc_frame() {
+        if let Some(paddr) = H::alloc_frame_raw() {
             let ptr = H::p2v(paddr).as_mut_ptr();
-            // SAFETY: `H::alloc_frame()` returns a 4K-aligned physical frame.
+            // SAFETY: `H::alloc_frame_raw()` returns a 4K-aligned physical frame.
             // `H::p2v()` returns a valid virtual address that uniquely maps the
             // frame with read-write access. The frame size is `PAGE_SIZE_4K`.
             unsafe { core::ptr::write_bytes(ptr, 0, PAGE_SIZE_4K) };
+            // A hardware walker does not acquire the address-space lock. Complete
+            // the clear before a parent descriptor or TTBR can expose this frame;
+            // a barrier in `finish()` would run after that publication window.
+            // This explicit DSB is scoped to the verified AArch64 KVM regression.
+            // Other backends retain their existing protocols; their publication
+            // ordering is outside this fix's architecture audit (docs/design.md).
+            #[cfg(target_arch = "aarch64")]
+            karch::dsb_ishst();
             Ok(paddr)
         } else {
             Err(PtError::NoMemory)
@@ -330,15 +352,43 @@ impl<M: PagingMetaData, PTE: PageTableEntry, H: PagingHandler> PageTable64<M, PT
         crate::walk_page_table!(self, vaddr, table_of, next_table, ref)
     }
 
-    fn dealloc_tree(&self, table_paddr: PhysAddr, level: usize) {
-        if level < M::LEVELS - 1 {
-            for entry in self.table_of(table_paddr) {
-                if self.next_table(entry).is_ok() {
-                    self.dealloc_tree(entry.paddr(), level + 1);
-                }
-            }
+    fn dealloc_entry(&self, entry: &PTE, level: usize) {
+        if entry.is_unused() {
+            return;
         }
-        H::dealloc_frame(table_paddr);
+        if level == M::LEVELS - 1 || entry.is_huge() {
+            if entry.is_managed() {
+                let bytes = 1usize << (12 + 9 * (M::LEVELS - 1 - level));
+                // SAFETY: This inactive owned subtree is being destroyed once,
+                // after required hardware retirement. Borrowed roots are skipped
+                // by Drop and copy_from rejects live managed destination leaves.
+                drop(unsafe { H::mapping_reference_from_raw(entry.paddr(), bytes) });
+            }
+        } else if entry.is_table() {
+            self.dealloc_tree(entry.paddr(), level + 1);
+        }
+    }
+
+    fn dealloc_tree(&self, table_paddr: PhysAddr, level: usize) {
+        for entry in self.table_of(table_paddr) {
+            self.dealloc_entry(entry, level);
+        }
+        H::dealloc_frame_raw(table_paddr);
+    }
+
+    #[cfg(feature = "copy-from")]
+    fn entry_has_managed_leaf(&self, entry: &PTE, level: usize) -> bool {
+        if entry.is_unused() {
+            return false;
+        }
+        if level == M::LEVELS - 1 || entry.is_huge() {
+            return entry.is_managed();
+        }
+        entry.is_table()
+            && self
+                .table_of(entry.paddr())
+                .iter()
+                .any(|child| self.entry_has_managed_leaf(child, level + 1))
     }
 }
 
@@ -372,11 +422,9 @@ impl<M: PagingMetaData, PTE: PageTableEntry, H: PagingHandler> Drop for PageTabl
             if self.borrowed_entries.get(i) {
                 continue;
             }
-            if self.next_table(entry).is_ok() {
-                self.dealloc_tree(entry.paddr(), 1);
-            }
+            self.dealloc_entry(entry, 0);
         }
-        H::dealloc_frame(self.root_paddr());
+        H::dealloc_frame_raw(self.root_paddr());
     }
 }
 
@@ -394,18 +442,71 @@ impl<M: PagingMetaData> ToFlush<M> {
     }
 }
 
+/// Kernel-mapping invalidation detached from a [`PageTableMut`] guard.
+///
+/// The page-table writes are already published when this value is produced, so
+/// the caller may release the lock that protects the table and then call
+/// [`complete`](Self::complete). That ordering matters when the invalidation
+/// waits for remote CPUs: a CPU that needs the same lock must not be spinning
+/// with interrupts disabled, or it can never acknowledge the shootdown.
+///
+/// Dropping the value without completing still performs the invalidation, but
+/// it then runs synchronously at the drop site, which may still hold the lock.
+/// Callers that need an explicit completion boundary use
+/// [`complete`](Self::complete).
+pub struct DeferredKernelTlbFlush {
+    scope: Option<DeferredKernelTlbFlushScope>,
+    flush_all_cpus: fn(Option<usize>),
+}
+
+enum DeferredKernelTlbFlushScope {
+    Full,
+    Addresses(alloc::vec::Vec<usize>),
+}
+
+impl DeferredKernelTlbFlush {
+    /// Completes detached invalidation on every relevant CPU before returning.
+    pub fn complete(mut self) {
+        self.invalidate();
+    }
+
+    fn invalidate(&mut self) {
+        let Some(scope) = self.scope.take() else {
+            return;
+        };
+        match scope {
+            DeferredKernelTlbFlushScope::Full => (self.flush_all_cpus)(None),
+            DeferredKernelTlbFlushScope::Addresses(addresses) => {
+                for address in addresses {
+                    (self.flush_all_cpus)(Some(address));
+                }
+            }
+        }
+    }
+}
+
+impl Drop for DeferredKernelTlbFlush {
+    fn drop(&mut self) {
+        self.invalidate();
+    }
+}
+
 /// Mutable page table access with deferred TLB flushes.
 ///
 /// `PageTableMut` borrows `&mut PageTable64` and provides map/unmap/remap/protect
 /// operations. Each mutating operation records the affected virtual address for
-/// deferred TLB flushing. The flushes are executed when [`finish`](Self::finish)
-/// is called or when `PageTableMut` is dropped.
+/// deferred TLB flushing. Managed data holds are retained after leaf removal
+/// until the required synchronous invalidation completes. Finalization occurs
+/// at [`finish`](Self::finish), Drop, or a bounded retirement-storage drain.
 ///
 /// # TLB flush batching
 ///
 /// Up to 16 addresses are flushed individually; beyond
 /// that, a full TLB shootdown is performed. This avoids the overhead of
-/// per-operation TLB invalidation during batch mappings.
+/// per-operation TLB invalidation during batch mappings. Duplicate addresses
+/// share an invalidation; huge-leaf changes conservatively request a full flush.
+/// Retirement storage is independent: 16 inline holds, up to 256 with fallible
+/// heap spill. Reaching that bound or failing to spill completes a batch early.
 ///
 /// # Example
 ///
@@ -413,8 +514,8 @@ impl<M: PagingMetaData> ToFlush<M> {
 /// let mut pt: X64PageTable<H> = PageTable64::try_new()?;
 /// {
 ///     let mut m = pt.modify();
-///     m.map(vaddr, paddr, PageSize::Size4K, PagingFlags::READ | PagingFlags::WRITE)?;
-///     m.map(vaddr2, paddr2, PageSize::Size4K, PagingFlags::READ)?;
+///     m.map(vaddr, reference, PagingFlags::READ | PagingFlags::WRITE)?;
+///     m.map(vaddr2, reference2, PagingFlags::READ)?;
 /// } // Drop flushes TLB automatically
 /// ```
 pub struct PageTableMut<'a, M: PagingMetaData, PTE: PageTableEntry, H: PagingHandler> {
@@ -423,6 +524,7 @@ pub struct PageTableMut<'a, M: PagingMetaData, PTE: PageTableEntry, H: PagingHan
     /// Whether an entry was installed into a previously unused slot on an
     /// architecture that needs no invalidation for that transition.
     fresh_map: bool,
+    retired_mapping_refs: RetiredReferences<H::MappingReference>,
     #[cfg(unittest)]
     sparse_entries_visited: usize,
 }
@@ -443,8 +545,53 @@ impl<'a, M: PagingMetaData, PTE: PageTableEntry, H: PagingHandler> PageTableMut<
             inner,
             flush: ToFlush::None,
             fresh_map: false,
+            retired_mapping_refs: RetiredReferences::new(),
             #[cfg(unittest)]
             sparse_entries_visited: 0,
+        }
+    }
+
+    fn queue_retired_reference(&mut self, reference: H::MappingReference) {
+        if !self.flush.has_pending() {
+            // A multi-hold replacement may have drained while retiring its
+            // first hold. This still-local hold shared that completed change.
+            drop(reference);
+            return;
+        }
+        match self.retired_mapping_refs.try_push(reference) {
+            Ok(()) => {
+                if self.retired_mapping_refs.is_full() {
+                    self.flush_pending();
+                }
+            }
+            Err(reference) => {
+                // The PTE change is already in the summary. Keep this hold
+                // live through completion, then release it with this batch;
+                // carrying it into the next batch would skew the boundaries.
+                self.flush_pending();
+                drop(reference);
+            }
+        }
+    }
+
+    fn retire_mapping_reference(&mut self, old_entry: PTE, size: PageSize) {
+        if old_entry.is_managed() {
+            // SAFETY: The removed owned leaf uniquely held this exact transfer.
+            // Its PTE change is already queued for invalidation; the recovered
+            // hold is moved into retirement before it can be released.
+            let reference =
+                unsafe { H::mapping_reference_from_raw(old_entry.paddr(), size as usize) };
+            self.queue_retired_reference(reference);
+        }
+    }
+
+    fn flush_leaf(&mut self, vaddr: M::VirtAddr, size: PageSize) {
+        if size.is_huge() {
+            // A huge leaf can have cached translations throughout its range;
+            // one base-page invalidation is not a portable retirement boundary.
+            self.flush = ToFlush::Full;
+        } else {
+            self.flush(vaddr);
         }
     }
 
@@ -456,7 +603,7 @@ impl<'a, M: PagingMetaData, PTE: PageTableEntry, H: PagingHandler> PageTableMut<
                 self.flush = ToFlush::Addresses(addresses);
             }
             ToFlush::Addresses(ref mut addrs) => {
-                if addrs.try_push(vaddr).is_err() {
+                if !addrs.contains(&vaddr) && addrs.try_push(vaddr).is_err() {
                     self.flush = ToFlush::Full;
                 }
             }
@@ -494,7 +641,26 @@ impl<'a, M: PagingMetaData, PTE: PageTableEntry, H: PagingHandler> PageTableMut<
         }
     }
 
+    fn ensure_mutable_subtree(&self, vaddr: M::VirtAddr) -> PtResult {
+        #[cfg(feature = "copy-from")]
+        {
+            let address = vaddr.into();
+            let index = if M::LEVELS == 3 {
+                p3_idx(address)
+            } else {
+                p4_idx(address)
+            };
+            if self.inner.borrowed_entries.get(index) {
+                return Err(PtError::InvalidAddress);
+            }
+        }
+        #[cfg(not(feature = "copy-from"))]
+        let _ = vaddr;
+        Ok(())
+    }
+
     fn get_entry_mut(&mut self, vaddr: M::VirtAddr) -> PtResult<(&mut PTE, PageSize)> {
+        self.ensure_mutable_subtree(vaddr)?;
         crate::walk_page_table!(self, vaddr, table_of_mut, next_table_mut, mut)
     }
 
@@ -503,6 +669,7 @@ impl<'a, M: PagingMetaData, PTE: PageTableEntry, H: PagingHandler> PageTableMut<
         vaddr: M::VirtAddr,
         page_size: PageSize,
     ) -> PtResult<&mut PTE> {
+        self.ensure_mutable_subtree(vaddr)?;
         crate::walk_page_table_create!(self, vaddr, page_size)
     }
 
@@ -519,9 +686,14 @@ impl<'a, M: PagingMetaData, PTE: PageTableEntry, H: PagingHandler> PageTableMut<
 
     /// Maps a virtual address to a physical address with the given page size and flags.
     ///
-    /// Allocates intermediate page table frames as needed (via `H::alloc_frame`).
+    /// Allocates intermediate page table frames as needed (via `H::alloc_frame_raw`).
     /// The target entry must be unused; mapping over an existing entry returns
     /// [`PtError::AlreadyMapped`].
+    ///
+    /// This installs no mapping hold. The backing owner must keep the entire
+    /// range live through removal and confirmed invalidation; `finish()` alone
+    /// is not a release proof. Use [`map`](Self::map) or
+    /// [`map_sized`](Self::map_sized) to transfer that responsibility here.
     ///
     /// # Errors
     ///
@@ -529,7 +701,7 @@ impl<'a, M: PagingMetaData, PTE: PageTableEntry, H: PagingHandler> PageTableMut<
     /// - [`PtError::NoMemory`] — frame allocation for an intermediate table failed.
     /// - [`PtError::MappedToHugePage`] — an intermediate entry is a huge page.
     /// - [`PtError::InvalidAddress`] — `vaddr` or `paddr` is outside the valid address range.
-    pub fn map(
+    pub fn map_raw(
         &mut self,
         vaddr: M::VirtAddr,
         paddr: PhysAddr,
@@ -552,17 +724,223 @@ impl<'a, M: PagingMetaData, PTE: PageTableEntry, H: PagingHandler> PageTableMut<
         // they only owe the other walkers an ordered entry write, which
         // `finish` emits once for the whole batch.
         if M::INVALID_TO_VALID_NEEDS_TLBI {
-            self.flush(vaddr);
+            self.flush_leaf(vaddr, page_size);
         } else {
             self.fresh_map = true;
         }
         Ok(())
     }
 
-    /// Remaps an existing mapping to a new physical address with new flags.
+    /// Maps one 4 KiB data page while retaining its supplied lifetime hold.
+    ///
+    /// Unmapping, sparse invalidation and protection that clears the PTE move
+    /// the hold to the retirement batch. It is dropped only after `finish`
+    /// completes the required invalidation. Dropping an inactive page table
+    /// also releases its remaining holds under the table's destruction contract.
+    /// A failed map releases the supplied hold without installing a leaf. Page contents require separate access
+    /// synchronization.
+    ///
+    /// # Errors
+    /// Returns the same errors as [`map_sized`](Self::map_sized).
+    /// The selected hold must describe exactly one base page.
+    pub fn map(
+        &mut self,
+        vaddr: M::VirtAddr,
+        reference: impl Into<H::MappingReference>,
+        flags: PagingFlags,
+    ) -> PtResult {
+        self.map_sized(vaddr, reference.into(), PageSize::Size4K, flags)
+    }
+
+    /// Maps one leaf with a hold covering exactly its contiguous physical size.
+    ///
+    /// The reference covers every backing base page of a 4 KiB or larger leaf.
+    /// It is retired after invalidation, without splitting a huge leaf or using
+    /// reference counts as a compound-page protocol. Empty flags install no
+    /// leaf and drop the supplied hold after validation; an existing present
+    /// mapping still returns AlreadyMapped. A caller that later restores
+    /// access must retain its backing independently for fault rematerialization.
+    ///
+    /// # Errors
+    /// Returns NotAligned for mismatched reference size or alignment, and the
+    /// same errors as map_raw for invalid addresses, occupied leaves or table-frame
+    /// allocation. Borrowed subtrees reject mutation with InvalidAddress.
+    ///
+    /// Table-frame allocation is the only allocation needed for admission;
+    /// the leaf itself records the transferred hold without an owner index.
+    pub fn map_sized(
+        &mut self,
+        vaddr: M::VirtAddr,
+        reference: H::MappingReference,
+        size: PageSize,
+        flags: PagingFlags,
+    ) -> PtResult {
+        let paddr = Self::validate_reference(vaddr, &reference, size)?;
+        self.ensure_mutable_subtree(vaddr)?;
+        if flags.is_empty() {
+            return match self.query(vaddr) {
+                Ok(_) => Err(PtError::AlreadyMapped),
+                Err(PtError::NotMapped) => Ok(()),
+                Err(error) => Err(error),
+            };
+        }
+        let entry = self.get_entry_mut_or_create(vaddr, size)?;
+        if !entry.is_unused() {
+            return Err(PtError::AlreadyMapped);
+        }
+        let mut replacement = PTE::new_page(paddr, flags, size.is_huge());
+        replacement.set_managed(true);
+        // All fallible preparation finished. The descriptor now owns this
+        // exact transfer; publishing it does not acquire another reference.
+        let _transfer = H::mapping_reference_into_raw(reference);
+        *entry = replacement;
+        if M::INVALID_TO_VALID_NEEDS_TLBI {
+            self.flush_leaf(vaddr, size);
+        } else {
+            self.fresh_map = true;
+        }
+        Ok(())
+    }
+
+    /// Duplicates a present leaf without consuming its source ownership.
+    ///
+    /// A managed source acquires an independent hold through the provider before
+    /// destination publication. A raw source remains externally owned: its caller
+    /// must keep that backing alive for both mappings and their retirement.
+    /// Source and destination must name aligned leaf bases, not interior bytes.
+    ///
+    /// # Errors
+    /// Returns NotMapped for an absent source, NotAligned for leaf misalignment,
+    /// AlreadyMapped for an occupied destination, InvalidAddress for invalid or
+    /// borrowed ranges or unsupported managed cloning, and NoMemory for clone
+    /// overflow or table allocation failure. The source is unchanged on failure.
+    pub fn map_existing(
+        &mut self,
+        source: M::VirtAddr,
+        destination: M::VirtAddr,
+    ) -> PtResult<PageSize> {
+        let source_address: usize = source.into();
+        let destination_address: usize = destination.into();
+        if !M::vaddr_is_valid(source_address) || !M::vaddr_is_valid(destination_address) {
+            return Err(PtError::InvalidAddress);
+        }
+        let (entry, size) = self.get_entry_mut(source)?;
+        if !entry.is_present() {
+            return Err(PtError::NotMapped);
+        }
+        let entry = *entry;
+        if !size.is_aligned(source_address) || !size.is_aligned(destination_address) {
+            return Err(PtError::NotAligned);
+        }
+        let last = destination_address
+            .checked_add(size as usize - 1)
+            .ok_or(PtError::InvalidAddress)?;
+        if !M::vaddr_is_valid(last) {
+            return Err(PtError::InvalidAddress);
+        }
+        self.ensure_mutable_subtree(destination)?;
+        match self.query(destination) {
+            Ok(_) => return Err(PtError::AlreadyMapped),
+            Err(PtError::NotMapped) => {}
+            Err(error) => return Err(error),
+        }
+        if entry.is_managed() {
+            // SAFETY: Exclusive PageTableMut access keeps this exact live leaf
+            // and its transferred hold unchanged throughout provider cloning.
+            let reference =
+                unsafe { H::mapping_reference_try_clone_from_raw(entry.paddr(), size as usize) }?;
+            self.map_sized(destination, reference, size, entry.flags())?;
+        } else {
+            self.map_raw(destination, entry.paddr(), size, entry.flags())?;
+        }
+        Ok(size)
+    }
+
+    fn validate_reference(
+        vaddr: M::VirtAddr,
+        reference: &H::MappingReference,
+        size: PageSize,
+    ) -> PtResult<PhysAddr> {
+        let address = vaddr.into();
+        let paddr = H::mapping_reference_paddr(reference);
+        if H::mapping_reference_bytes(reference) != size as usize
+            || !size.is_aligned(address)
+            || !paddr.is_aligned(size)
+        {
+            return Err(PtError::NotAligned);
+        }
+        let last_va = address
+            .checked_add(size as usize - 1)
+            .ok_or(PtError::InvalidAddress)?;
+        let last_pa = paddr
+            .as_usize()
+            .checked_add(size as usize - 1)
+            .ok_or(PtError::InvalidAddress)?;
+        if !M::vaddr_is_valid(address)
+            || !M::vaddr_is_valid(last_va)
+            || !M::paddr_is_valid(paddr.as_usize())
+            || !M::paddr_is_valid(last_pa)
+        {
+            return Err(PtError::InvalidAddress);
+        }
+        Ok(paddr)
+    }
+
+    /// Replaces a matching leaf and its data hold as one mapping transaction.
+    ///
+    /// The new hold is retained before PTE mutation. A compare failure leaves
+    /// the previous hold untouched; success retires the old hold until invalidation
+    /// is confirmed. Empty flags clear the old leaf and release the unpublished
+    /// new hold. The replacement must preserve the leaf size.
+    ///
+    /// # Errors
+    /// Returns Changed on a stale snapshot or PageTable for invalid size/address.
+    pub fn replace_if_same(
+        &mut self,
+        vaddr: M::VirtAddr,
+        expected: PteSnapshot,
+        reference: H::MappingReference,
+        flags: PagingFlags,
+    ) -> Result<PteSnapshot, PteReplaceError> {
+        let size = expected.page_size();
+        let paddr = Self::validate_reference(vaddr, &reference, size)?;
+        let (entry, actual_size) = match self.get_entry_mut(vaddr) {
+            Ok(value) => value,
+            Err(PtError::NotMapped) => return Err(PteReplaceError::Changed { current: None }),
+            Err(error) => return Err(error.into()),
+        };
+        if !entry.is_present() {
+            return Err(PteReplaceError::Changed { current: None });
+        }
+        let current = PteSnapshot::from_entry(entry, actual_size);
+        if actual_size != size || !expected.matches_entry(entry) {
+            return Err(PteReplaceError::Changed {
+                current: Some(current),
+            });
+        }
+        let old_entry = *entry;
+        if flags.is_empty() {
+            entry.clear();
+            // No new leaf owns the incoming hold; it remains a local owner.
+            drop(reference);
+        } else {
+            let mut replacement = PTE::new_page(paddr, flags, size.is_huge());
+            replacement.set_managed(true);
+            let _transfer = H::mapping_reference_into_raw(reference);
+            *entry = replacement;
+        }
+        self.flush_leaf(vaddr, size);
+        self.retire_mapping_reference(old_entry, size);
+        Ok(current)
+    }
+
+    /// Updates an externally owned mapping using its raw physical address.
     ///
     /// The virtual address must already be mapped. The page size is preserved
-    /// from the existing mapping.
+    /// from the existing mapping. A managed leaf can keep its physical range
+    /// and change permissions; changing that range requires
+    /// [`replace_if_same`](Self::replace_if_same) with a new hold.
+    /// Empty flags clear the leaf and retire its hold after invalidation.
     ///
     /// # Returns
     ///
@@ -573,8 +951,10 @@ impl<'a, M: PagingMetaData, PTE: PageTableEntry, H: PagingHandler> PageTableMut<
     /// - [`PtError::NotMapped`] — `vaddr` is not mapped.
     /// - [`PtError::MappedToHugePage`] — an intermediate entry is a huge page
     ///   that blocks walking to the leaf.
-    /// - [`PtError::InvalidAddress`] — `vaddr` or `paddr` is outside the valid address range.
-    pub fn remap(
+    /// - [`PtError::InvalidAddress`] — an address is out of range, the subtree
+    ///   is borrowed, or a managed leaf would change its normalized PA without
+    ///   supplying a new hold through replace_if_same.
+    pub fn remap_raw(
         &mut self,
         vaddr: M::VirtAddr,
         paddr: PhysAddr,
@@ -590,22 +970,41 @@ impl<'a, M: PagingMetaData, PTE: PageTableEntry, H: PagingHandler> PageTableMut<
         if !entry.is_present() {
             return Err(PtError::NotMapped);
         }
-        entry.set_paddr(paddr);
-        entry.set_flags(flags, size.is_huge());
-        self.flush(vaddr);
+        let paddr = paddr.align_down(size);
+        if entry.is_managed() && entry.paddr() != paddr {
+            return Err(PtError::InvalidAddress);
+        }
+        let old_entry = *entry;
+        if flags.is_empty() {
+            entry.clear();
+        } else {
+            entry.set_paddr(paddr);
+            entry.set_flags(flags, size.is_huge());
+        }
+        self.flush_leaf(vaddr, size);
+        if flags.is_empty() {
+            self.retire_mapping_reference(old_entry, size);
+        }
         Ok(size)
     }
 
     /// Replaces a present mapping only if the leaf entry still equals
     /// `expected`.
     ///
-    /// This is the page-table commit primitive for COW-style transactions:
+    /// This address-only commit does not acquire a mapping hold. A raw backing
+    /// owner remains responsible for retirement; owned replacement uses
+    /// [`replace_if_same`](Self::replace_if_same).
+    ///
+    /// This is the page-table commit primitive for raw COW-style transactions:
     /// higher layers may allocate or prepare a replacement page first, then
     /// commit the PTE only if the mapping observed before preparation has not
     /// changed. A changed PTE is reported without overwriting the current
     /// mapping, so callers can drop prepared resources and retry.
     ///
-    /// The replacement preserves the page size from `expected`.
+    /// The replacement preserves the page size from `expected` and normalizes
+    /// the PA to that size. A managed leaf rejects a different physical range
+    /// without a replacement hold. Empty flags clear the leaf and retire its hold
+    /// after invalidation. A stale snapshot leaves both PTE and hold unchanged.
     ///
     /// # Returns
     ///
@@ -616,7 +1015,7 @@ impl<'a, M: PagingMetaData, PTE: PageTableEntry, H: PagingHandler> PageTableMut<
     /// - [`PteReplaceError::Changed`] — the current entry no longer matches.
     /// - [`PteReplaceError::PageTable`] — invalid address, invalid physical
     ///   address, or page-table walk failure.
-    pub fn replace_if_same(
+    pub fn replace_if_same_raw(
         &mut self,
         vaddr: M::VirtAddr,
         expected: PteSnapshot,
@@ -646,16 +1045,30 @@ impl<'a, M: PagingMetaData, PTE: PageTableEntry, H: PagingHandler> PageTableMut<
             });
         }
 
-        entry.set_paddr(paddr.align_down(expected.page_size()));
-        entry.set_flags(flags, expected.page_size().is_huge());
-        self.flush(vaddr);
+        let paddr = paddr.align_down(size);
+        if entry.is_managed() && entry.paddr() != paddr {
+            return Err(PteReplaceError::PageTable(PtError::InvalidAddress));
+        }
+        let old_entry = *entry;
+        if flags.is_empty() {
+            entry.clear();
+        } else {
+            entry.set_paddr(paddr);
+            entry.set_flags(flags, size.is_huge());
+        }
+        self.flush_leaf(vaddr, size);
+        if flags.is_empty() {
+            self.retire_mapping_reference(old_entry, size);
+        }
         Ok(current)
     }
 
     /// Changes the permission flags of an existing mapping.
     ///
     /// The virtual address must already be mapped (present). The page size
-    /// and physical address are preserved.
+    /// and physical address are preserved. Empty flags clear the leaf and
+    /// retire its managed hold after invalidation; an object needing later
+    /// fault rematerialization must keep its own backing reference.
     ///
     /// # Returns
     ///
@@ -674,12 +1087,16 @@ impl<'a, M: PagingMetaData, PTE: PageTableEntry, H: PagingHandler> PageTableMut<
         if !entry.is_present() {
             return Err(PtError::NotMapped);
         }
+        let old_entry = *entry;
         if flags.is_empty() {
             entry.clear();
         } else {
             entry.set_flags(flags, size.is_huge());
         }
-        self.flush(vaddr);
+        self.flush_leaf(vaddr, size);
+        if flags.is_empty() {
+            self.retire_mapping_reference(old_entry, size);
+        }
         Ok(size)
     }
 
@@ -688,6 +1105,8 @@ impl<'a, M: PagingMetaData, PTE: PageTableEntry, H: PagingHandler> PageTableMut<
     /// # Returns
     ///
     /// The previous `(physical_address, flags, page_size)` of the unmapped entry.
+    /// This tuple transfers no ownership. Managed data holds remain in the
+    /// retirement batch until invalidation; raw backing remains caller-owned.
     ///
     /// # Errors
     ///
@@ -704,8 +1123,10 @@ impl<'a, M: PagingMetaData, PTE: PageTableEntry, H: PagingHandler> PageTableMut<
         }
         let paddr = entry.paddr();
         let flags = entry.flags();
+        let old_entry = *entry;
         entry.clear();
-        self.flush(vaddr);
+        self.flush_leaf(vaddr, size);
+        self.retire_mapping_reference(old_entry, size);
         Ok((paddr, flags, size))
     }
 
@@ -730,7 +1151,7 @@ impl<'a, M: PagingMetaData, PTE: PageTableEntry, H: PagingHandler> PageTableMut<
     ///
     /// On partial failure, previously mapped pages within the region are **not**
     /// rolled back. The caller is responsible for cleanup.
-    pub fn map_region(
+    pub fn map_region_raw(
         &mut self,
         vaddr: M::VirtAddr,
         phys_getter: impl Fn(M::VirtAddr) -> PhysAddr,
@@ -775,7 +1196,7 @@ impl<'a, M: PagingMetaData, PTE: PageTableEntry, H: PagingHandler> PageTableMut<
             } else {
                 PageSize::Size4K
             };
-            self.map(v_addr, p_addr, p_size, flags)?;
+            self.map_raw(v_addr, p_addr, p_size, flags)?;
 
             vaddr_val += p_size as usize;
             rem_size -= p_size as usize;
@@ -872,6 +1293,8 @@ impl<'a, M: PagingMetaData, PTE: PageTableEntry, H: PagingHandler> PageTableMut<
             }
             // Directory entries need not carry a leaf's present bit (LoongArch).
             if !entry.is_unused() {
+                // Reject borrowing before constructing any mutable child view.
+                self.ensure_mutable_subtree(start.into())?;
                 if shift == 12 || entry.is_huge() {
                     if !entry.is_present() {
                         start = next;
@@ -880,8 +1303,10 @@ impl<'a, M: PagingMetaData, PTE: PageTableEntry, H: PagingHandler> PageTableMut<
                     if span != page_size as usize {
                         return Err(PtError::MappedToHugePage);
                     }
+                    let old_entry = *entry;
                     entry.clear();
-                    self.flush(start.into());
+                    self.flush_leaf(start.into(), page_size);
+                    self.retire_mapping_reference(old_entry, page_size);
                 } else if entry.is_table() {
                     match self.next_table_mut(entry) {
                         Ok(child) => {
@@ -937,7 +1362,16 @@ impl<'a, M: PagingMetaData, PTE: PageTableEntry, H: PagingHandler> PageTableMut<
     /// # Safety contract (caller responsibility)
     ///
     /// The source page table must outlive this page table. If the source is
-    /// dropped first, the borrowed entries will point to freed frames.
+    /// dropped first, the borrowed entries will point to freed frames. Source
+    /// managed data holds are borrowed with those entries, never duplicated.
+    /// Borrowers may query but cannot mutate shared subtrees; modify them through
+    /// the source, invalidating every borrower (for example a kernel broadcast).
+    /// The destination must be inactive when replacing root entries. Existing
+    /// managed destination leaves in those subtrees must first be unmapped;
+    /// pending managed retirements must already have completed. Before
+    /// overwriting any target-owned subtree, the caller must end its hardware
+    /// use and complete translation retirement; this operation reclaims that
+    /// subtree immediately. Fresh inactive target tables need no retirement.
     ///
     /// # Availability
     ///
@@ -947,6 +1381,10 @@ impl<'a, M: PagingMetaData, PTE: PageTableEntry, H: PagingHandler> PageTableMut<
         if size == 0 {
             return;
         }
+        assert!(
+            self.retired_mapping_refs.is_empty(),
+            "managed mappings must be fully retired before borrowing a subtree"
+        );
         let src_table = self.table_of(other.root_paddr);
         let dst_table = self.table_of_mut(self.root_paddr);
         let index_fn = if M::LEVELS == 3 {
@@ -958,6 +1396,13 @@ impl<'a, M: PagingMetaData, PTE: PageTableEntry, H: PagingHandler> PageTableMut<
         };
         let start_idx = index_fn(start.into());
         let end_idx = index_fn(start.into() + size - 1) + 1;
+        assert!(
+            (start_idx..end_idx).all(|index| {
+                self.inner.borrowed_entries.get(index)
+                    || !self.inner.entry_has_managed_leaf(&dst_table[index], 0)
+            }),
+            "managed mappings must be unmapped before borrowing a subtree"
+        );
         for i in start_idx..end_idx {
             let entry = &mut dst_table[i];
             if !self.inner.borrowed_entries.set(i, true) && self.next_table(entry).is_ok() {
@@ -967,67 +1412,96 @@ impl<'a, M: PagingMetaData, PTE: PageTableEntry, H: PagingHandler> PageTableMut<
         }
     }
 
-    /// Flushes all pending TLB entries and resets the flush state.
+    /// Synchronously completes pending invalidation and releases retired holds.
     ///
-    /// - If ≤ 16 addresses were recorded, each is flushed individually.
-    /// - If more than 16 addresses were recorded, a full TLB shootdown is performed.
-    ///
-    /// This method is also called automatically on `Drop`.
+    /// All required invalidations, including earlier automatic drains, have
+    /// completed when this returns. Permission revocation and raw backing
+    /// release may therefore proceed. Drop and bounded retirement-storage drains
+    /// establish the same completion boundary.
     pub fn finish(&mut self) -> TlbFlushReceipt {
-        let had_pending = self.flush.has_pending();
-        #[cfg(not(docsrs))]
+        let receipt = TlbFlushReceipt::new(self.flush.has_pending());
+        self.flush_pending();
+        receipt
+    }
+
+    /// Detaches the pending invalidation of a kernel page-table change.
+    ///
+    /// The PTE writes are already visible; the caller must drop this guard and
+    /// release the lock that protects the table before completing the returned
+    /// handle. That lets CPUs competing for the same lock answer the shootdown
+    /// IPI instead of spinning with interrupts disabled.
+    ///
+    /// Returns `None` when nothing is pending, or when the pending work cannot
+    /// be detached safely: user tables use residency-scoped flushes, fresh
+    /// mappings still need their publication fence, and managed retirements
+    /// must stay with the guard until their invalidation completes.
+    #[must_use = "the caller must complete the invalidation after unlocking"]
+    pub fn defer_kernel_invalidation(&mut self) -> Option<DeferredKernelTlbFlush> {
+        if !self.inner.is_kernel || self.fresh_map || !self.retired_mapping_refs.is_empty() {
+            return None;
+        }
+        let scope = match core::mem::replace(&mut self.flush, ToFlush::None) {
+            ToFlush::None => return None,
+            ToFlush::Full => DeferredKernelTlbFlushScope::Full,
+            ToFlush::Addresses(addresses) => DeferredKernelTlbFlushScope::Addresses(
+                addresses.iter().map(|address| (*address).into()).collect(),
+            ),
+        };
+        Some(DeferredKernelTlbFlush {
+            scope: Some(scope),
+            flush_all_cpus: |vaddr| {
+                let vaddr = vaddr.map(M::VirtAddr::from);
+                M::flush_tlb_all_cpus(vaddr)
+            },
+        })
+    }
+
+    #[cfg(not(docsrs))]
+    fn invalidate_pending(&self) {
         if self.inner.is_kernel {
-            // Kernel page table: flush ALL online CPUs — the mapping is
-            // shared across every process, so every CPU may hold stale
-            // TLB entries.
             match &self.flush {
                 ToFlush::None => {}
                 ToFlush::Addresses(addrs) => {
-                    for vaddr in addrs.iter() {
+                    for vaddr in addrs {
                         M::flush_tlb_all_cpus(Some(*vaddr));
                     }
                 }
-                ToFlush::Full => {
-                    M::flush_tlb_all_cpus(None);
-                }
+                ToFlush::Full => M::flush_tlb_all_cpus(None),
             }
-        } else {
-            // User page table: invalidate stale entries for this address
-            // space's ASID (AArch64) or residency mask (other arches).
-            #[cfg(target_arch = "aarch64")]
-            let asid = self.current_user_asid();
-            #[cfg(all(feature = "smp", not(target_arch = "aarch64")))]
-            let target_mask = self.current_user_cpu_mask();
-            match &self.flush {
-                ToFlush::None => {}
-                ToFlush::Addresses(addrs) => {
-                    for vaddr in addrs.iter() {
-                        #[cfg(target_arch = "aarch64")]
-                        M::flush_tlb_process_asid(Some(*vaddr), asid);
-                        #[cfg(all(feature = "smp", not(target_arch = "aarch64")))]
-                        M::flush_tlb_process_mask(Some(*vaddr), target_mask);
-                        #[cfg(not(any(target_arch = "aarch64", feature = "smp")))]
-                        M::flush_tlb_process(Some(*vaddr));
-                    }
-                }
-                ToFlush::Full => {
-                    #[cfg(target_arch = "aarch64")]
-                    M::flush_tlb_process_asid(None, asid);
-                    #[cfg(all(feature = "smp", not(target_arch = "aarch64")))]
-                    M::flush_tlb_process_mask(None, target_mask);
-                    #[cfg(not(any(target_arch = "aarch64", feature = "smp")))]
-                    M::flush_tlb_process(None);
-                }
-            }
+            return;
         }
-        // A pending invalidation already ends with a full-system barrier, so
-        // the weaker store-only fence is only needed when nothing was flushed.
-        if self.fresh_map && !had_pending {
+        #[cfg(target_arch = "aarch64")]
+        let asid = self.current_user_asid();
+        #[cfg(all(feature = "smp", not(target_arch = "aarch64")))]
+        let target_mask = self.current_user_cpu_mask();
+        let invalidate = |vaddr| {
+            #[cfg(target_arch = "aarch64")]
+            M::flush_tlb_process_asid(vaddr, asid);
+            #[cfg(all(feature = "smp", not(target_arch = "aarch64")))]
+            M::flush_tlb_process_mask(vaddr, target_mask);
+            #[cfg(not(any(target_arch = "aarch64", feature = "smp")))]
+            M::flush_tlb_process(vaddr);
+        };
+        match &self.flush {
+            ToFlush::None => {}
+            ToFlush::Addresses(addrs) => {
+                for vaddr in addrs {
+                    invalidate(Some(*vaddr));
+                }
+            }
+            ToFlush::Full => invalidate(None),
+        }
+    }
+
+    fn flush_pending(&mut self) {
+        #[cfg(not(docsrs))]
+        self.invalidate_pending();
+        if self.fresh_map && !self.flush.has_pending() {
             M::fence_fresh_map();
         }
         self.fresh_map = false;
         self.flush = ToFlush::None;
-        TlbFlushReceipt::new(had_pending)
+        self.retired_mapping_refs.clear();
     }
 }
 
@@ -1035,1071 +1509,10 @@ impl<M: PagingMetaData, PTE: PageTableEntry, H: PagingHandler> Drop
     for PageTableMut<'_, M, PTE, H>
 {
     fn drop(&mut self) {
-        self.finish();
+        self.flush_pending();
     }
 }
 
-#[unittest::mod_test]
-mod tests {
-    #[cfg(all(feature = "smp", not(target_arch = "aarch64")))]
-    use core::ptr::NonNull;
-    #[cfg(all(feature = "smp", not(target_arch = "aarch64")))]
-    use core::sync::atomic::AtomicBool;
-    use core::{
-        cell::UnsafeCell,
-        sync::atomic::{AtomicUsize, Ordering},
-    };
+unittest::path_mod_test!(tests, "../ut-tests/table64.rs");
 
-    #[cfg(all(feature = "smp", not(target_arch = "aarch64")))]
-    use kcpu_id_map::KCpuMask;
-    use memaddr::{PAGE_SIZE_4K, PhysAddr, VirtAddr};
-    use unittest::def_test;
-
-    use crate::{
-        PageSize, PageTable64, PageTableEntry, PagingFlags, PagingHandler, PagingMetaData,
-        PteReplaceError,
-    };
-
-    #[derive(Clone, Copy)]
-    #[repr(transparent)]
-    struct TestEntry(usize);
-
-    impl PageTableEntry for TestEntry {
-        const EMPTY: Self = Self(0);
-
-        fn new_page(paddr: PhysAddr, flags: PagingFlags, is_huge: bool) -> Self {
-            let mut bits = paddr.as_usize() | (flags.bits() << Self::FLAGS_SHIFT) | Self::PRESENT;
-            if is_huge {
-                bits |= Self::HUGE;
-            }
-            Self(bits)
-        }
-
-        fn new_table(paddr: PhysAddr) -> Self {
-            Self(paddr.as_usize() | Self::PRESENT | Self::TABLE)
-        }
-
-        fn paddr(&self) -> PhysAddr {
-            PhysAddr::from(self.0 & Self::PADDR_MASK)
-        }
-
-        fn flags(&self) -> PagingFlags {
-            PagingFlags::from_bits_truncate((self.0 & Self::FLAGS_MASK) >> Self::FLAGS_SHIFT)
-        }
-
-        fn set_paddr(&mut self, paddr: PhysAddr) {
-            self.0 = (self.0 & !Self::PADDR_MASK) | paddr.as_usize();
-        }
-
-        fn set_flags(&mut self, flags: PagingFlags, is_huge: bool) {
-            self.0 = (self.0 & !(Self::FLAGS_MASK | Self::HUGE))
-                | (flags.bits() << Self::FLAGS_SHIFT)
-                | Self::PRESENT;
-            if is_huge {
-                self.0 |= Self::HUGE;
-            }
-        }
-
-        fn bits(self) -> usize {
-            self.0
-        }
-
-        fn is_present(&self) -> bool {
-            self.0 & Self::PRESENT != 0
-        }
-
-        fn is_huge(&self) -> bool {
-            self.0 & Self::HUGE != 0
-        }
-    }
-
-    impl TestEntry {
-        const FLAGS_MASK: usize = 0x7f << 3;
-        const FLAGS_SHIFT: usize = 3;
-        const HUGE: usize = 1 << 2;
-        const PADDR_MASK: usize = !0xfff;
-        const PRESENT: usize = 1 << 0;
-        const TABLE: usize = 1 << 1;
-    }
-
-    impl core::fmt::Debug for TestEntry {
-        fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-            f.debug_struct("TestEntry")
-                .field("paddr", &self.paddr())
-                .field("flags", &self.flags())
-                .finish()
-        }
-    }
-
-    struct TestMeta;
-
-    impl PagingMetaData for TestMeta {
-        type VirtAddr = VirtAddr;
-
-        const LEVELS: usize = 4;
-        const PA_MAX_BITS: usize = usize::BITS as usize - 1;
-        const VA_MAX_BITS: usize = usize::BITS as usize - 1;
-
-        fn vaddr_is_valid(_vaddr: usize) -> bool {
-            true
-        }
-
-        fn paddr_is_valid(_paddr: usize) -> bool {
-            true
-        }
-
-        fn flush_tlb(_vaddr: Option<Self::VirtAddr>) {}
-
-        #[cfg(all(feature = "smp", not(target_arch = "aarch64")))]
-        fn flush_tlb_process_mask(_vaddr: Option<Self::VirtAddr>, _target_mask: KCpuMask) {}
-    }
-
-    /// Per-instance provider context owned by a single test case.
-    ///
-    /// Moving the flush bookkeeping off module-level statics makes parallel
-    /// test cases independent: each test instantiates its own `ProviderCtx`,
-    /// so concurrent `PageTableMut::drop` → `flush_tlb_process_mask` paths in
-    /// sibling tests can no longer pollute each other's counters. The
-    /// previous global-static design raced under the parallel scheduler,
-    /// inflating `flush_calls` with cross-test flushes.
-    #[cfg(all(feature = "smp", not(target_arch = "aarch64")))]
-    struct ProviderCtx {
-        /// Input residency mask that `test_user_cpu_mask_provider` snapshots.
-        provider_mask_bits: [AtomicBool; kbuild_config::NR_CPUS],
-        /// Number of times `flush_tlb_process_mask` was invoked.
-        flush_calls: AtomicUsize,
-        /// Last mask observed by `flush_tlb_process_mask`.
-        observed_mask_bits: [AtomicBool; kbuild_config::NR_CPUS],
-    }
-
-    #[cfg(all(feature = "smp", not(target_arch = "aarch64")))]
-    impl ProviderCtx {
-        const fn new() -> Self {
-            Self {
-                provider_mask_bits: [const { AtomicBool::new(false) }; kbuild_config::NR_CPUS],
-                flush_calls: AtomicUsize::new(0),
-                observed_mask_bits: [const { AtomicBool::new(false) }; kbuild_config::NR_CPUS],
-            }
-        }
-    }
-
-    /// Provider callback that both returns the residency mask and records the
-    /// observation into `ctx`. Counting here (rather than in
-    /// `TestMeta::flush_tlb_process_mask`, which has no access to the test
-    /// instance) makes each parallel test case self-contained: the counter
-    /// lives on the test-owned `ProviderCtx`, not a shared module static.
-    ///
-    /// # Safety
-    ///
-    /// `ctx` must point to the initialized, aligned `ProviderCtx` registered
-    /// by the test. The test must keep it alive for every provider invocation;
-    /// concurrent reads and updates must use its atomic fields.
-    #[cfg(all(feature = "smp", not(target_arch = "aarch64")))]
-    unsafe fn test_user_cpu_mask_provider(ctx: NonNull<()>) -> KCpuMask {
-        // SAFETY: the caller (PageTable64::set_user_cpu_mask_provider) upholds
-        // the provider contract; `ctx` points to a live `ProviderCtx`.
-        let ctx = unsafe { ctx.cast::<ProviderCtx>().as_ref() };
-        let mut mask = KCpuMask::new();
-        for (cpu, provider_bit) in ctx.provider_mask_bits.iter().enumerate() {
-            mask.set(cpu, provider_bit.load(Ordering::Relaxed));
-        }
-        // Record this observation. `finish()` calls `current_user_cpu_mask()`
-        // (this provider) and `flush_tlb_process_mask` in lockstep, so a
-        // provider invocation corresponds one-to-one with a process-mask
-        // TLB flush.
-        ctx.flush_calls.fetch_add(1, Ordering::Relaxed);
-        for (cpu, observed_bit) in ctx.observed_mask_bits.iter().enumerate() {
-            observed_bit.store(mask.get(cpu), Ordering::Relaxed);
-        }
-        mask
-    }
-
-    #[repr(align(4096))]
-    #[derive(Clone, Copy)]
-    struct TestFrame {
-        _bytes: [u8; PAGE_SIZE_4K],
-    }
-
-    const TEST_FRAME_COUNT: usize = 128;
-    struct FramePool(UnsafeCell<[TestFrame; TEST_FRAME_COUNT]>);
-
-    // SAFETY: The unit-test frame allocator publishes frames by monotonically
-    // advancing `NEXT_FRAME`; each successful allocation receives a distinct
-    // slot and `dealloc_frame` never returns slots to the pool. Concurrent test
-    // allocations can therefore race only on `NEXT_FRAME`, not on the same
-    // `UnsafeCell` element.
-    unsafe impl Sync for FramePool {}
-
-    static NEXT_FRAME: AtomicUsize = AtomicUsize::new(0);
-    static FRAME_POOL: FramePool = FramePool(UnsafeCell::new(
-        [TestFrame {
-            _bytes: [0; PAGE_SIZE_4K],
-        }; TEST_FRAME_COUNT],
-    ));
-
-    struct TestHandler;
-
-    impl PagingHandler for TestHandler {
-        fn alloc_frame() -> Option<PhysAddr> {
-            let index = NEXT_FRAME.fetch_add(1, Ordering::Relaxed);
-            if index >= TEST_FRAME_COUNT {
-                return None;
-            }
-            // SAFETY: Unit tests allocate each frame at most once by advancing
-            // `NEXT_FRAME`. `FramePool` is 4K-aligned and each slot is exactly
-            // one page, so the returned address satisfies `PagingHandler`.
-            let ptr = unsafe { FRAME_POOL.0.get().cast::<TestFrame>().add(index) };
-            Some(PhysAddr::from(ptr as usize))
-        }
-
-        fn dealloc_frame(_paddr: PhysAddr) {}
-
-        fn p2v(paddr: PhysAddr) -> VirtAddr {
-            VirtAddr::from(paddr.as_usize())
-        }
-    }
-
-    // Encode test-owned frames as low physical offsets, because real
-    // LoongArch PTEs mask off the guest kernel's high virtual-address bits.
-    #[cfg(any(target_arch = "aarch64", target_arch = "loongarch64"))]
-    struct OffsetTestHandler;
-    #[cfg(any(target_arch = "aarch64", target_arch = "loongarch64"))]
-    impl PagingHandler for OffsetTestHandler {
-        fn alloc_frame() -> Option<PhysAddr> {
-            TestHandler::alloc_frame()
-                .map(|frame| paddr(frame.as_usize() - FRAME_POOL.0.get() as usize + PAGE_SIZE_4K))
-        }
-
-        fn dealloc_frame(frame: PhysAddr) {
-            assert!(
-                (PAGE_SIZE_4K..=(TEST_FRAME_COUNT * PAGE_SIZE_4K)).contains(&frame.as_usize()),
-                "must not deallocate a mapped data frame"
-            );
-        }
-
-        fn p2v(frame: PhysAddr) -> VirtAddr {
-            assert!(
-                (PAGE_SIZE_4K..=(TEST_FRAME_COUNT * PAGE_SIZE_4K)).contains(&frame.as_usize()),
-                "must not descend into a mapped data frame"
-            );
-            vaddr(FRAME_POOL.0.get() as usize + frame.as_usize() - PAGE_SIZE_4K)
-        }
-    }
-
-    type TestPageTable = PageTable64<TestMeta, TestEntry, TestHandler>;
-
-    fn paddr(value: usize) -> PhysAddr {
-        PhysAddr::from(value)
-    }
-
-    fn vaddr(value: usize) -> VirtAddr {
-        VirtAddr::from(value)
-    }
-
-    #[def_test]
-    fn query_entry_returns_leaf_snapshot() {
-        let mut table = TestPageTable::try_new().expect("test page table");
-        let page = paddr(0x20_0000);
-        table
-            .modify()
-            .map(
-                vaddr(0x4000),
-                page,
-                PageSize::Size4K,
-                PagingFlags::READ | PagingFlags::WRITE,
-            )
-            .expect("map test page");
-
-        let snapshot = table.query_entry(vaddr(0x4123)).expect("query entry");
-
-        assert_eq!(snapshot.paddr(), page);
-        assert_eq!(snapshot.page_size(), PageSize::Size4K);
-        assert_eq!(snapshot.flags(), PagingFlags::READ | PagingFlags::WRITE);
-    }
-
-    #[def_test]
-    fn replace_if_same_commits_only_matching_snapshot() {
-        let mut table = TestPageTable::try_new().expect("test page table");
-        let old_page = paddr(0x30_0000);
-        let new_page = paddr(0x31_0000);
-        table
-            .modify()
-            .map(vaddr(0x8000), old_page, PageSize::Size4K, PagingFlags::READ)
-            .expect("map test page");
-        let expected = table.query_entry(vaddr(0x8000)).expect("query entry");
-
-        let old_snapshot = table
-            .modify()
-            .replace_if_same(
-                vaddr(0x8000),
-                expected,
-                new_page,
-                PagingFlags::READ | PagingFlags::WRITE,
-            )
-            .expect("replace matching entry");
-
-        assert_eq!(old_snapshot.paddr(), old_page);
-        assert_eq!(
-            table.query(vaddr(0x8000)).expect("query replaced mapping"),
-            (
-                new_page,
-                PagingFlags::READ | PagingFlags::WRITE,
-                PageSize::Size4K,
-            )
-        );
-    }
-
-    #[def_test]
-    fn replace_if_same_reports_changed_without_overwrite() {
-        let mut table = TestPageTable::try_new().expect("test page table");
-        let original_page = paddr(0x40_0000);
-        let competing_page = paddr(0x41_0000);
-        let prepared_page = paddr(0x42_0000);
-        table
-            .modify()
-            .map(
-                vaddr(0xc000),
-                original_page,
-                PageSize::Size4K,
-                PagingFlags::READ,
-            )
-            .expect("map test page");
-        let stale = table.query_entry(vaddr(0xc000)).expect("query entry");
-        table
-            .modify()
-            .remap(vaddr(0xc000), competing_page, PagingFlags::READ)
-            .expect("competing remap");
-
-        let result = table.modify().replace_if_same(
-            vaddr(0xc000),
-            stale,
-            prepared_page,
-            PagingFlags::READ | PagingFlags::WRITE,
-        );
-
-        assert!(matches!(
-            result,
-            Err(PteReplaceError::Changed { current: Some(current) })
-                if current.paddr() == competing_page
-        ));
-        assert_eq!(
-            table.query(vaddr(0xc000)).expect("query unchanged mapping"),
-            (competing_page, PagingFlags::READ, PageSize::Size4K)
-        );
-    }
-
-    #[def_test]
-    fn finish_reports_explicit_flush_boundary() {
-        let mut table = TestPageTable::try_new().expect("test page table");
-        let mut modify = table.modify();
-
-        assert!(!modify.finish().had_pending());
-        modify
-            .map(
-                vaddr(0x10_0000),
-                paddr(0x50_0000),
-                PageSize::Size4K,
-                PagingFlags::READ,
-            )
-            .expect("map test page");
-        assert!(modify.finish().had_pending());
-        assert!(!modify.finish().had_pending());
-    }
-
-    /// Pins the AArch64 fresh-map policy: flush-free invalid→valid
-    /// transitions (PR !852) correlated with KVM-killed vCPUs on aarch64
-    /// daily runs ("kvm run failed Function not implemented"). Re-landing
-    /// the optimization must be a deliberate, reviewed decision — flip this
-    /// assertion only with the root cause fixed.
-    #[cfg(target_arch = "aarch64")]
-    #[def_test]
-    fn aarch64_fresh_map_keeps_conservative_tlbi() {
-        assert!(crate::arch::aarch64::A64PagingMetaData::INVALID_TO_VALID_NEEDS_TLBI);
-    }
-
-    #[cfg(target_arch = "aarch64")]
-    #[def_test]
-    fn sparse_unmap_and_drop_skip_nonpresent_arm_huge_leaves() {
-        use crate::arch::aarch64::A64PageEntry;
-
-        for size in [PageSize::Size2M, PageSize::Size1G] {
-            let mut table =
-                PageTable64::<TestMeta, A64PageEntry, OffsetTestHandler>::try_new().unwrap();
-            {
-                let mut modify = table.modify();
-                modify
-                    .map(vaddr(0), paddr(0x4000_0000), size, PagingFlags::empty())
-                    .unwrap();
-                modify.finish();
-                let before = modify
-                    .get_entry_mut_or_create(vaddr(0), size)
-                    .unwrap()
-                    .bits();
-                modify
-                    .unmap_sparse_region(vaddr(0), size as usize, size)
-                    .unwrap();
-                assert!(!modify.finish().had_pending());
-                assert_eq!(
-                    modify
-                        .get_entry_mut_or_create(vaddr(0), size)
-                        .unwrap()
-                        .bits(),
-                    before
-                );
-            }
-            // Leave the non-present leaf installed: normal destruction must
-            // neither translate nor deallocate its data frame as a table.
-            drop(table);
-        }
-    }
-
-    #[cfg(target_arch = "aarch64")]
-    #[def_test]
-    fn page_table_walks_skip_nonpresent_arm_huge_leaves() {
-        use crate::arch::aarch64::A64PageEntry;
-
-        for size in [PageSize::Size2M, PageSize::Size1G] {
-            let mut table =
-                PageTable64::<TestMeta, A64PageEntry, OffsetTestHandler>::try_new().unwrap();
-            table
-                .modify()
-                .map(vaddr(0), paddr(0x4000_0000), size, PagingFlags::empty())
-                .unwrap();
-            assert_eq!(table.query(vaddr(0)), Err(crate::PtError::NotMapped));
-            assert_eq!(
-                table.modify().unmap(vaddr(0)),
-                Err(crate::PtError::NotMapped)
-            );
-        }
-    }
-
-    #[cfg(target_arch = "loongarch64")]
-    #[def_test]
-    fn sparse_unmap_traverses_loongarch_directories_without_valid_bit() {
-        use crate::arch::loongarch64::La64PageEntry;
-
-        let directory = La64PageEntry::new_table(paddr(PAGE_SIZE_4K));
-        assert!(!directory.is_unused());
-        assert!(!directory.is_present());
-        let mut table =
-            PageTable64::<TestMeta, La64PageEntry, OffsetTestHandler>::try_new().unwrap();
-        let mut modify = table.modify();
-        for address in [0, PAGE_SIZE_4K, 2 * PAGE_SIZE_4K] {
-            modify
-                .map(
-                    vaddr(address),
-                    paddr(0x400_0000 + address),
-                    PageSize::Size4K,
-                    PagingFlags::READ,
-                )
-                .unwrap();
-        }
-        modify.finish();
-        modify
-            .unmap_sparse_region(vaddr(PAGE_SIZE_4K), PAGE_SIZE_4K, PageSize::Size4K)
-            .unwrap();
-        assert_eq!(
-            modify.query(vaddr(PAGE_SIZE_4K)),
-            Err(crate::PtError::NotMapped)
-        );
-        assert!(modify.finish().had_pending());
-        assert_eq!(modify.query(vaddr(0)).unwrap().0, paddr(0x400_0000));
-        assert_eq!(
-            modify.query(vaddr(2 * PAGE_SIZE_4K)).unwrap().0,
-            paddr(0x400_2000)
-        );
-        modify
-            .map(
-                vaddr(PAGE_SIZE_4K),
-                paddr(0x500_0000),
-                PageSize::Size4K,
-                PagingFlags::READ,
-            )
-            .unwrap();
-        assert_eq!(
-            modify.query(vaddr(PAGE_SIZE_4K)).unwrap().0,
-            paddr(0x500_0000)
-        );
-    }
-
-    #[def_test]
-    fn sparse_unmap_skips_missing_subtrees_without_flushing() {
-        let mut table = TestPageTable::try_new().unwrap();
-        let mut modify = table.modify();
-        modify
-            .unmap_sparse_region(vaddr(0), 1usize << 32, PageSize::Size4K)
-            .unwrap();
-        assert_eq!(modify.sparse_entries_visited, 1);
-        assert!(!modify.finish().had_pending());
-        modify
-            .unmap_sparse_region(vaddr(0), 0, PageSize::Size4K)
-            .unwrap();
-        assert_eq!(modify.sparse_entries_visited, 1);
-    }
-
-    #[def_test]
-    fn sparse_unmap_preserves_neighbours_across_page_table_boundaries() {
-        let mut table = TestPageTable::try_new().unwrap();
-        let start = 1usize << 21;
-        let end = (1usize << 30) + PAGE_SIZE_4K;
-        let addresses = [
-            start - PAGE_SIZE_4K,
-            start,
-            end - 2 * PAGE_SIZE_4K,
-            end - PAGE_SIZE_4K,
-            end,
-        ];
-        {
-            let mut modify = table.modify();
-            for (index, address) in addresses.into_iter().enumerate() {
-                modify
-                    .map(
-                        vaddr(address),
-                        paddr(0x100_0000 + index * PAGE_SIZE_4K),
-                        PageSize::Size4K,
-                        PagingFlags::READ,
-                    )
-                    .unwrap();
-            }
-            modify.finish();
-            modify
-                .unmap_sparse_region(vaddr(start), end - start, PageSize::Size4K)
-                .unwrap();
-            // Allocated leaf tables still require scans; the 1 GiB hole does
-            // not require hundreds of thousands of root-to-leaf walks.
-            assert!(modify.sparse_entries_visited < 2048);
-            assert!(modify.finish().had_pending());
-            modify
-                .unmap_sparse_region(vaddr(start), end - start, PageSize::Size4K)
-                .unwrap();
-            assert!(!modify.finish().had_pending());
-        }
-        assert!(table.query(vaddr(addresses[0])).is_ok());
-        assert!(table.query(vaddr(addresses[4])).is_ok());
-        for address in &addresses[1..4] {
-            assert_eq!(table.query(vaddr(*address)), Err(crate::PtError::NotMapped));
-        }
-    }
-
-    #[def_test]
-    fn sparse_unmap_batches_dense_leaf_invalidations() {
-        let mut table = TestPageTable::try_new().unwrap();
-        let mut modify = table.modify();
-        for index in 0..32 {
-            modify
-                .map(
-                    vaddr(index * PAGE_SIZE_4K),
-                    paddr(0x200_0000 + index * PAGE_SIZE_4K),
-                    PageSize::Size4K,
-                    PagingFlags::READ,
-                )
-                .unwrap();
-        }
-        modify.finish();
-        modify
-            .unmap_sparse_region(vaddr(0), 32 * PAGE_SIZE_4K, PageSize::Size4K)
-            .unwrap();
-        assert_eq!(modify.sparse_entries_visited, 35);
-        assert!(matches!(modify.flush, super::ToFlush::Full));
-        assert!(modify.finish().had_pending());
-        for index in 0..32 {
-            assert_eq!(
-                modify.query(vaddr(index * PAGE_SIZE_4K)),
-                Err(crate::PtError::NotMapped)
-            );
-        }
-    }
-
-    #[def_test]
-    fn sparse_unmap_rejects_partial_huge_and_accepts_matching_leaves() {
-        let mut table = TestPageTable::try_new().unwrap();
-        let mut modify = table.modify();
-        modify
-            .map(
-                vaddr(0x20_0000),
-                paddr(0x40_0000),
-                PageSize::Size2M,
-                PagingFlags::READ,
-            )
-            .unwrap();
-        modify
-            .map(
-                vaddr(1 << 30),
-                paddr(2 << 30),
-                PageSize::Size1G,
-                PagingFlags::READ,
-            )
-            .unwrap();
-        modify.finish();
-        assert_eq!(
-            modify.unmap_sparse_region(vaddr(0x20_1000), PAGE_SIZE_4K, PageSize::Size4K),
-            Err(crate::PtError::MappedToHugePage)
-        );
-        assert!(!modify.finish().had_pending());
-        assert_eq!(modify.query(vaddr(0x20_0000)).unwrap().2, PageSize::Size2M);
-        modify
-            .unmap_sparse_region(vaddr(0x20_0000), 1 << 21, PageSize::Size2M)
-            .unwrap();
-        modify
-            .unmap_sparse_region(vaddr(1 << 30), 1 << 30, PageSize::Size1G)
-            .unwrap();
-        assert!(modify.finish().had_pending());
-        assert_eq!(
-            modify.query(vaddr(0x20_0000)),
-            Err(crate::PtError::NotMapped)
-        );
-        assert_eq!(modify.query(vaddr(1 << 30)), Err(crate::PtError::NotMapped));
-    }
-
-    #[def_test]
-    fn sparse_unmap_validates_ranges_before_mutating() {
-        let mut table = TestPageTable::try_new().unwrap();
-        let mut modify = table.modify();
-        modify
-            .map(
-                vaddr(0),
-                paddr(0x300_0000),
-                PageSize::Size4K,
-                PagingFlags::READ,
-            )
-            .unwrap();
-        modify.finish();
-        for (start, size, expected) in [
-            (1, PAGE_SIZE_4K, crate::PtError::NotAligned),
-            (0, PAGE_SIZE_4K - 1, crate::PtError::NotAligned),
-            (
-                usize::MAX - PAGE_SIZE_4K + 1,
-                PAGE_SIZE_4K,
-                crate::PtError::InvalidAddress,
-            ),
-            (
-                (1usize << 48) - PAGE_SIZE_4K,
-                2 * PAGE_SIZE_4K,
-                crate::PtError::InvalidAddress,
-            ),
-        ] {
-            assert_eq!(
-                modify.unmap_sparse_region(vaddr(start), size, PageSize::Size4K),
-                Err(expected)
-            );
-        }
-        assert_eq!(modify.sparse_entries_visited, 0);
-        assert!(modify.query(vaddr(0)).is_ok());
-        assert!(!modify.finish().had_pending());
-    }
-
-    #[def_test]
-    fn sparse_unmap_error_preserves_huge_leaf_and_prefix_flush() {
-        let mut table = TestPageTable::try_new().unwrap();
-        let mut modify = table.modify();
-        modify
-            .map(
-                vaddr(0),
-                paddr(0x500_0000),
-                PageSize::Size4K,
-                PagingFlags::READ,
-            )
-            .unwrap();
-        modify
-            .map(
-                vaddr(1 << 21),
-                paddr(0x600_0000),
-                PageSize::Size2M,
-                PagingFlags::READ,
-            )
-            .unwrap();
-        modify.finish();
-        assert_eq!(
-            modify.unmap_sparse_region(vaddr(0), 2 << 21, PageSize::Size4K),
-            Err(crate::PtError::MappedToHugePage)
-        );
-        assert_eq!(modify.query(vaddr(0)), Err(crate::PtError::NotMapped));
-        assert_eq!(modify.query(vaddr(1 << 21)).unwrap().2, PageSize::Size2M);
-        assert!(modify.finish().had_pending());
-    }
-
-    #[def_test]
-    fn sparse_unmap_supports_three_levels_and_high_addresses() {
-        struct ThreeLevelMeta;
-        impl PagingMetaData for ThreeLevelMeta {
-            type VirtAddr = VirtAddr;
-
-            const LEVELS: usize = 3;
-            const PA_MAX_BITS: usize = 48;
-            const VA_MAX_BITS: usize = 39;
-
-            fn flush_tlb(_vaddr: Option<VirtAddr>) {}
-        }
-        let mut table = PageTable64::<ThreeLevelMeta, TestEntry, TestHandler>::try_new().unwrap();
-        let mut modify = table.modify();
-        let start = usize::MAX - (1usize << 30) + 1;
-        modify
-            .map(
-                vaddr(start),
-                paddr(0x400_0000),
-                PageSize::Size4K,
-                PagingFlags::READ,
-            )
-            .unwrap();
-        modify.finish();
-        assert_eq!(
-            modify.unmap_sparse_region(vaddr(1 << 39), PAGE_SIZE_4K, PageSize::Size4K),
-            Err(crate::PtError::InvalidAddress)
-        );
-        modify
-            .unmap_sparse_region(vaddr(start), PAGE_SIZE_4K, PageSize::Size4K)
-            .unwrap();
-        assert_eq!(modify.sparse_entries_visited, 3);
-        assert!(modify.finish().had_pending());
-        assert_eq!(modify.query(vaddr(start)), Err(crate::PtError::NotMapped));
-    }
-
-    /// Verifies that an installed CPU-residency provider is consulted exactly
-    /// once per pending `finish()` flush, and that the mask it returns is the
-    /// one delivered to `flush_tlb_process_mask`.
-    ///
-    /// All bookkeeping lives on the stack-local `ProviderCtx`, so this case is
-    /// independent of any sibling test running under the parallel scheduler.
-    #[cfg(all(feature = "smp", not(target_arch = "aarch64")))]
-    #[def_test]
-    fn user_page_table_flush_uses_installed_process_mask() {
-        // The provider context outlives the page table, satisfying the
-        // provider lifetime contract.
-        let mut ctx = ProviderCtx::new();
-
-        let mut expected_targets = [false; kbuild_config::NR_CPUS];
-        let first_nonzero_cpu = 1;
-        let primary_target_cpu = if kbuild_config::NR_CPUS > 1 {
-            first_nonzero_cpu
-        } else {
-            0
-        };
-        ctx.provider_mask_bits[primary_target_cpu].store(true, Ordering::Relaxed);
-        expected_targets[primary_target_cpu] = true;
-
-        let secondary_target_cpu = kbuild_config::NR_CPUS.saturating_sub(1);
-        if secondary_target_cpu != primary_target_cpu {
-            ctx.provider_mask_bits[secondary_target_cpu].store(true, Ordering::Relaxed);
-            expected_targets[secondary_target_cpu] = true;
-        }
-
-        let mut table = TestPageTable::try_new().expect("test page table");
-        let ctx_ptr = NonNull::from(&mut ctx).cast();
-        // SAFETY: `ctx` lives on this stack frame for the entire lifetime of
-        // `table`, and `test_user_cpu_mask_provider` performs only the read +
-        // bookkeeping documented on `ProviderCtx`.
-        unsafe { table.set_user_cpu_mask_provider(ctx_ptr, test_user_cpu_mask_provider) };
-
-        table
-            .modify()
-            .map(
-                vaddr(0x20_0000),
-                paddr(0x40_0000),
-                PageSize::Size4K,
-                PagingFlags::READ,
-            )
-            .expect("map test page");
-
-        // `finish()` (via `Drop`) consults the provider once for the single
-        // pending address, so exactly one observation must be recorded.
-        assert_eq!(ctx.flush_calls.load(Ordering::Relaxed), 1);
-        for (cpu, observed_bit) in ctx.observed_mask_bits.iter().enumerate() {
-            assert_eq!(observed_bit.load(Ordering::Relaxed), expected_targets[cpu]);
-        }
-    }
-
-    #[cfg(target_arch = "aarch64")]
-    mod aarch64_drop {
-        use core::{
-            ptr::NonNull,
-            sync::atomic::{AtomicU16, AtomicUsize, Ordering},
-        };
-
-        use super::{
-            PageSize, PageTable64, PagingFlags, PagingHandler, PagingMetaData, PhysAddr, TestEntry,
-            TestHandler, TestMeta, VirtAddr, def_test, paddr, vaddr,
-        };
-
-        // Only the serial tests below use these probes. The scoped guard resets
-        // them on entry and exit; sibling tests use different metadata/handlers.
-        // Relaxed accesses record same-thread call order, not CPU synchronization.
-        static ASID_FLUSHES: AtomicUsize = AtomicUsize::new(0);
-        static LAST_ASID: AtomicU16 = AtomicU16::new(0);
-        static OTHER_FLUSHES: AtomicUsize = AtomicUsize::new(0);
-        static FREED_FRAMES: AtomicUsize = AtomicUsize::new(0);
-        static FREED_WITHOUT_ASID_FLUSH: AtomicUsize = AtomicUsize::new(0);
-
-        struct ProbeGuard;
-
-        impl ProbeGuard {
-            fn new() -> Self {
-                Self::reset();
-                Self
-            }
-
-            fn reset() {
-                ASID_FLUSHES.store(0, Ordering::Relaxed);
-                LAST_ASID.store(0, Ordering::Relaxed);
-                OTHER_FLUSHES.store(0, Ordering::Relaxed);
-                FREED_FRAMES.store(0, Ordering::Relaxed);
-                FREED_WITHOUT_ASID_FLUSH.store(0, Ordering::Relaxed);
-            }
-        }
-
-        impl Drop for ProbeGuard {
-            fn drop(&mut self) {
-                Self::reset();
-            }
-        }
-
-        struct DropMeta;
-
-        impl PagingMetaData for DropMeta {
-            type VirtAddr = VirtAddr;
-
-            const LEVELS: usize = TestMeta::LEVELS;
-            const PA_MAX_BITS: usize = TestMeta::PA_MAX_BITS;
-            const VA_MAX_BITS: usize = TestMeta::VA_MAX_BITS;
-
-            fn vaddr_is_valid(addr: usize) -> bool {
-                TestMeta::vaddr_is_valid(addr)
-            }
-
-            fn paddr_is_valid(addr: usize) -> bool {
-                TestMeta::paddr_is_valid(addr)
-            }
-
-            fn flush_tlb(_vaddr: Option<VirtAddr>) {
-                OTHER_FLUSHES.fetch_add(1, Ordering::Relaxed);
-            }
-
-            fn flush_tlb_process_asid(vaddr: Option<VirtAddr>, asid: u16) {
-                if vaddr.is_none() {
-                    LAST_ASID.store(asid, Ordering::Relaxed);
-                    ASID_FLUSHES.fetch_add(1, Ordering::Relaxed);
-                } else {
-                    OTHER_FLUSHES.fetch_add(1, Ordering::Relaxed);
-                }
-            }
-        }
-
-        struct DropHandler;
-
-        impl PagingHandler for DropHandler {
-            fn alloc_frame() -> Option<PhysAddr> {
-                TestHandler::alloc_frame()
-            }
-
-            fn dealloc_frame(paddr: PhysAddr) {
-                if ASID_FLUSHES.load(Ordering::Relaxed) == 0 {
-                    FREED_WITHOUT_ASID_FLUSH.fetch_add(1, Ordering::Relaxed);
-                }
-                FREED_FRAMES.fetch_add(1, Ordering::Relaxed);
-                TestHandler::dealloc_frame(paddr);
-            }
-
-            fn p2v(paddr: PhysAddr) -> VirtAddr {
-                TestHandler::p2v(paddr)
-            }
-        }
-
-        type DropPageTable = PageTable64<DropMeta, TestEntry, DropHandler>;
-
-        /// Reads the ASID associated with a test-owned, inactive page table.
-        ///
-        /// # Safety
-        ///
-        /// `ctx` must point to an `AtomicU16` that remains live until the page
-        /// table, including its destructor, has finished using this callback.
-        unsafe fn current_asid(ctx: NonNull<()>) -> u16 {
-            // SAFETY: Each test keeps the stack-owned ASID alive until after
-            // dropping its page table. This callback only reads that atomic.
-            unsafe { ctx.cast::<AtomicU16>().as_ref() }.load(Ordering::Relaxed)
-        }
-
-        fn map_test_page(table: &mut DropPageTable) {
-            table
-                .modify()
-                .map(
-                    vaddr(0x4000),
-                    paddr(0x20_0000),
-                    PageSize::Size4K,
-                    PagingFlags::READ,
-                )
-                .expect("map test page");
-            // Mapping finalization is complete. Observe only table destruction,
-            // which must invalidate the ASID even with no pending leaf flushes.
-            ProbeGuard::reset();
-        }
-
-        #[def_test(serial)]
-        fn user_drop_invalidates_latest_asid_before_freeing_frames() {
-            let _probe = ProbeGuard::new();
-            let asid = AtomicU16::new(7);
-            let mut table = DropPageTable::try_new().expect("user page table");
-            // SAFETY: `asid` outlives `table`, the callback only reads it, and
-            // this test table is never installed as a hardware translation root.
-            unsafe { table.set_user_asid_provider(NonNull::from(&asid).cast(), current_asid) };
-            map_test_page(&mut table);
-            asid.store(0x1234, Ordering::Relaxed);
-
-            drop(table);
-
-            assert_eq!(ASID_FLUSHES.load(Ordering::Relaxed), 1);
-            assert_eq!(LAST_ASID.load(Ordering::Relaxed), 0x1234);
-            assert_eq!(OTHER_FLUSHES.load(Ordering::Relaxed), 0);
-            assert_eq!(FREED_WITHOUT_ASID_FLUSH.load(Ordering::Relaxed), 0);
-            assert_eq!(FREED_FRAMES.load(Ordering::Relaxed), DropMeta::LEVELS);
-        }
-
-        #[def_test(serial)]
-        fn user_drop_without_provider_skips_asid_flush() {
-            let _probe = ProbeGuard::new();
-            let mut table = DropPageTable::try_new().expect("user page table");
-            map_test_page(&mut table);
-
-            drop(table);
-
-            assert_eq!(ASID_FLUSHES.load(Ordering::Relaxed), 0);
-            assert_eq!(OTHER_FLUSHES.load(Ordering::Relaxed), 0);
-            assert_eq!(FREED_FRAMES.load(Ordering::Relaxed), DropMeta::LEVELS);
-        }
-
-        #[def_test(serial)]
-        fn kernel_drop_skips_user_asid_flush() {
-            let _probe = ProbeGuard::new();
-            let asid = AtomicU16::new(0x5678);
-            let mut table = DropPageTable::try_new_kernel().expect("kernel page table");
-            // SAFETY: The context stays live until after `table` is dropped and
-            // the callback is read-only. The table is never activated. Installing
-            // a provider here exercises the kernel-table exclusion in Drop.
-            unsafe { table.set_user_asid_provider(NonNull::from(&asid).cast(), current_asid) };
-            map_test_page(&mut table);
-
-            drop(table);
-
-            assert_eq!(ASID_FLUSHES.load(Ordering::Relaxed), 0);
-            assert_eq!(OTHER_FLUSHES.load(Ordering::Relaxed), 0);
-            assert_eq!(FREED_FRAMES.load(Ordering::Relaxed), DropMeta::LEVELS);
-        }
-    }
-
-    /// Models an architecture whose walkers cannot cache a translation for an
-    /// invalid entry, so a fresh mapping skips invalidation and only fences.
-    struct FreshMapMeta;
-
-    static FRESH_MAP_INVALIDATIONS: AtomicUsize = AtomicUsize::new(0);
-    static FRESH_MAP_FENCES: AtomicUsize = AtomicUsize::new(0);
-
-    impl PagingMetaData for FreshMapMeta {
-        type VirtAddr = VirtAddr;
-
-        const INVALID_TO_VALID_NEEDS_TLBI: bool = false;
-        const LEVELS: usize = 4;
-        const PA_MAX_BITS: usize = usize::BITS as usize - 1;
-        const VA_MAX_BITS: usize = usize::BITS as usize - 1;
-
-        fn vaddr_is_valid(_vaddr: usize) -> bool {
-            true
-        }
-
-        fn paddr_is_valid(_paddr: usize) -> bool {
-            true
-        }
-
-        fn flush_tlb(_vaddr: Option<Self::VirtAddr>) {
-            FRESH_MAP_INVALIDATIONS.fetch_add(1, Ordering::Relaxed);
-        }
-
-        fn fence_fresh_map() {
-            FRESH_MAP_FENCES.fetch_add(1, Ordering::Relaxed);
-        }
-    }
-
-    type FreshMapPageTable = PageTable64<FreshMapMeta, TestEntry, TestHandler>;
-
-    fn reset_fresh_map_counters() {
-        FRESH_MAP_INVALIDATIONS.store(0, Ordering::Relaxed);
-        FRESH_MAP_FENCES.store(0, Ordering::Relaxed);
-    }
-
-    #[def_test(serial)]
-    fn fresh_map_fences_once_without_invalidating() {
-        reset_fresh_map_counters();
-        let mut table = FreshMapPageTable::try_new_kernel().expect("fresh-map page table");
-
-        let receipt = {
-            let mut guard = table.modify();
-            guard
-                .map(
-                    vaddr(0x4000),
-                    paddr(0x20_0000),
-                    PageSize::Size4K,
-                    PagingFlags::READ | PagingFlags::WRITE,
-                )
-                .expect("first fresh map");
-            guard
-                .map(
-                    vaddr(0x5000),
-                    paddr(0x21_0000),
-                    PageSize::Size4K,
-                    PagingFlags::READ | PagingFlags::WRITE,
-                )
-                .expect("second fresh map");
-            guard.finish()
-        };
-
-        assert!(!receipt.had_pending());
-        assert_eq!(FRESH_MAP_INVALIDATIONS.load(Ordering::Relaxed), 0);
-        // Two fresh maps in one boundary share a single fence.
-        assert_eq!(FRESH_MAP_FENCES.load(Ordering::Relaxed), 1);
-    }
-
-    #[def_test(serial)]
-    fn unmap_still_invalidates_on_a_fence_only_architecture() {
-        reset_fresh_map_counters();
-        let mut table = FreshMapPageTable::try_new_kernel().expect("fresh-map page table");
-        {
-            let mut guard = table.modify();
-            guard
-                .map(
-                    vaddr(0x4000),
-                    paddr(0x20_0000),
-                    PageSize::Size4K,
-                    PagingFlags::READ | PagingFlags::WRITE,
-                )
-                .expect("fresh map before unmap");
-            guard.finish();
-        }
-        reset_fresh_map_counters();
-
-        let receipt = {
-            let mut guard = table.modify();
-            let _ = guard.unmap(vaddr(0x4000)).expect("unmap fresh page");
-            guard.finish()
-        };
-
-        assert!(receipt.had_pending());
-        assert!(FRESH_MAP_INVALIDATIONS.load(Ordering::Relaxed) > 0);
-        // The invalidation sequence already orders the entry write.
-        assert_eq!(FRESH_MAP_FENCES.load(Ordering::Relaxed), 0);
-    }
-
-    #[def_test(serial)]
-    fn fresh_map_invalidates_when_architecture_requires_it() {
-        // `TestMeta` keeps the conservative default, so installing into an
-        // unused entry must still be reported as a pending invalidation.
-        let mut table = TestPageTable::try_new_kernel().expect("default-policy page table");
-        let mut guard = table.modify();
-        guard
-            .map(
-                vaddr(0x4000),
-                paddr(0x20_0000),
-                PageSize::Size4K,
-                PagingFlags::READ | PagingFlags::WRITE,
-            )
-            .expect("fresh map under default policy");
-        let receipt = guard.finish();
-        assert!(receipt.had_pending());
-    }
-}
+unittest::path_mod_test!(tests_owned, "../ut-tests/owned_mappings.rs");

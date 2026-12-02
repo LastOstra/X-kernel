@@ -7,7 +7,7 @@
 use super::BaseGuard;
 
 /// No-op guard (does nothing).
-#[derive(Debug, Clone, Copy)]
+#[derive(Clone, Copy, Debug)]
 pub struct NoOp;
 
 impl BaseGuard for NoOp {
@@ -26,6 +26,10 @@ impl NoOp {
     pub const fn new() -> Self {
         Self
     }
+
+    /// Consumes the host no-op guard without a scheduling checkpoint.
+    #[inline(always)]
+    pub fn release_without_check(self) {}
 }
 
 impl Default for NoOp {
@@ -95,13 +99,13 @@ mod kernel {
         #[inline]
         fn acquire() -> Self::State {
             #[cfg(feature = "preempt")]
-            crate::guard::KernelGuardIf::disable_preempt();
+            kiface_task_api::TaskPreemptionIf::disable_preempt();
         }
 
         #[inline]
         fn release(_state: Self::State) {
             #[cfg(feature = "preempt")]
-            crate::guard::KernelGuardIf::enable_preempt();
+            kiface_task_api::TaskPreemptionIf::enable_preempt();
         }
     }
 
@@ -111,6 +115,18 @@ mod kernel {
         pub fn new() -> Self {
             <Self as BaseGuard>::acquire();
             Self
+        }
+
+        /// Releases this guard's preemption credit without checking pending work.
+        ///
+        /// IRQ state and outer preemption credits are unchanged. The caller must
+        /// arrange a subsequent scheduling checkpoint, such as the completed
+        /// IRQ tail. Ordinary guard destruction continues to check pending work.
+        #[inline]
+        pub fn release_without_check(self) {
+            let _guard = core::mem::ManuallyDrop::new(self);
+            #[cfg(feature = "preempt")]
+            kiface_task_api::TaskPreemptionIf::enable_preempt_without_check();
         }
     }
 
@@ -136,7 +152,7 @@ mod kernel {
         fn acquire() -> Self::State {
             // Order: disable preemption first, then IRQs
             #[cfg(feature = "preempt")]
-            crate::guard::KernelGuardIf::disable_preempt();
+            kiface_task_api::TaskPreemptionIf::disable_preempt();
 
             crate::guard::arch::save_disable()
         }
@@ -147,7 +163,7 @@ mod kernel {
             crate::guard::arch::restore(state);
 
             #[cfg(feature = "preempt")]
-            crate::guard::KernelGuardIf::enable_preempt();
+            kiface_task_api::TaskPreemptionIf::enable_preempt();
         }
     }
 

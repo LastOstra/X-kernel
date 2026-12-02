@@ -8,6 +8,7 @@ use alloc::{sync::Arc, vec::Vec};
 use core::num::NonZeroUsize;
 
 use kcpu_id_map::LogicalCpuId;
+use kerrno::{KError, KResult};
 use kirq::softirq::{self, SoftirqVec};
 use klazy::Once;
 use ktime_types::TimeSpan;
@@ -17,7 +18,7 @@ use kworkerpool_ng::{
 };
 use kworkqueue_ng::{
     CpuPolicy, QueueConfig, QueueConfigError,
-    service::{self, Queue, QueuePartitionSource},
+    service::{self, PreparedQueue, Queue, QueuePartitionSource},
 };
 
 /// Callback execution context selected when creating an independent queue.
@@ -32,12 +33,20 @@ pub enum ExecutionKind {
 /// Independent queue creation failed before exposing any queue or accepting work.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum QueueCreateError {
+    /// Partition storage reservation failed before provider binding.
+    Allocation(KError),
     /// Queue preparation requires sleepable task context.
     InvalidContext,
     /// Kernel initialization has not published usable execution services.
     ServicesUnavailable,
     /// A configured CPU has no matching execution service.
     CpuUnavailable(LogicalCpuId),
+}
+
+impl From<KError> for QueueCreateError {
+    fn from(error: KError) -> Self {
+        Self::Allocation(error)
+    }
 }
 
 /// Prepares an independent queue against the registered service set.
@@ -47,6 +56,15 @@ pub(crate) fn prepare_queue(
     name: &str,
     config: QueueConfig,
     kind: ExecutionKind,
+) -> Result<Arc<Queue>, QueueCreateError> {
+    prepare_queue_with(name, config, kind, PreparedQueue::new)
+}
+
+fn prepare_queue_with(
+    name: &str,
+    config: QueueConfig,
+    kind: ExecutionKind,
+    reserve: impl FnOnce(QueueConfig) -> KResult<PreparedQueue>,
 ) -> Result<Arc<Queue>, QueueCreateError> {
     if !ktask::is_sleepable_context() {
         return Err(QueueCreateError::InvalidContext);
@@ -60,6 +78,7 @@ pub(crate) fn prepare_queue(
                 return Err(QueueCreateError::CpuUnavailable(cpu));
             }
         }
+        let prepared = reserve(config)?;
         let binding = |cpu| {
             #[expect(
                 clippy::expect_used,
@@ -72,11 +91,11 @@ pub(crate) fn prepare_queue(
         };
         #[cfg(feature = "stall-check")]
         let queue =
-            service::bind_queue_with_diagnostics(config, name, &services.diagnostics, binding);
+            service::bind_queue_with_diagnostics(prepared, name, &services.diagnostics, binding);
         #[cfg(not(feature = "stall-check"))]
         let queue = {
             let _ = name;
-            service::bind_queue(config, binding)
+            service::bind_queue(prepared, binding)
         };
         Ok(queue)
     })
@@ -129,6 +148,20 @@ impl Services {
         normal_max_active: usize,
         bh_max_active: usize,
     ) -> Result<Self, InitError> {
+        Self::prepare_with_reservation(
+            normal_max_active,
+            bh_max_active,
+            PreparedQueue::new,
+            |prepared| Self::start_prepared(prepared, limit, idle_for, budget),
+        )
+    }
+
+    fn prepare_with_reservation(
+        normal_max_active: usize,
+        bh_max_active: usize,
+        mut reserve: impl FnMut(QueueConfig) -> KResult<PreparedQueue>,
+        start: impl FnOnce([PreparedQueue; 3]) -> Result<Self, InitError>,
+    ) -> Result<Self, InitError> {
         if !ktask::is_sleepable_context() {
             return Err(InitError::BottomHalf(
                 BottomHalfPrepareError::InvalidContext,
@@ -146,11 +179,31 @@ impl Services {
             config(bh_max_active)?,
             config(bh_max_active)?,
         ];
+        let [normal_config, bh_config, high_config] = configs;
+        let prepared = [
+            reserve(normal_config)?,
+            reserve(bh_config)?,
+            reserve(high_config)?,
+        ];
+        start(prepared)
+    }
+
+    fn start_prepared(
+        prepared: [PreparedQueue; 3],
+        limit: NonZeroUsize,
+        idle_for: TimeSpan,
+        budget: NonZeroUsize,
+    ) -> Result<Self, InitError> {
         let bottom_half = BottomHalfServices::prepare(budget).map_err(InitError::BottomHalf)?;
-        let normal = NormalServices::start(limit, idle_for).map_err(InitError::Normal)?;
+        let normal = NormalServices::start_with_policy(
+            limit,
+            idle_for,
+            kworkerpool_ng::NormalFreezePolicy::Cooperative,
+        )
+        .map_err(InitError::Normal)?;
         #[cfg(feature = "stall-check")]
         let diagnostics = kworkqueue_ng::service::Directory::new();
-        let create = |config, name, kind| {
+        let create = |prepared, name, kind| {
             let binding = |cpu| match kind {
                 ExecutionKind::Normal =>
                 {
@@ -176,15 +229,15 @@ impl Services {
                 }
             };
             #[cfg(feature = "stall-check")]
-            let queue = service::bind_queue_with_diagnostics(config, name, &diagnostics, binding);
+            let queue = service::bind_queue_with_diagnostics(prepared, name, &diagnostics, binding);
             #[cfg(not(feature = "stall-check"))]
             let queue = {
                 let _ = name;
-                service::bind_queue(config, binding)
+                service::bind_queue(prepared, binding)
             };
             queue
         };
-        let [normal_config, bh_config, high_config] = configs;
+        let [normal_config, bh_config, high_config] = prepared;
         let defaults = [
             create(normal_config, "system", ExecutionKind::Normal),
             create(
@@ -210,7 +263,7 @@ impl Services {
 
 #[cfg(feature = "stall-check")]
 #[kiface::provide]
-impl watchdog::WorkqueueStallCheck {
+impl watchdog::WorkqueueStallInspectorIf {
     fn inspect(cpu: LogicalCpuId, now: ktime_types::MonotonicInstant, threshold: TimeSpan) {
         inspect_stalls(cpu, now, threshold, |name, cpu, elapsed| {
             log::warn!(
@@ -246,7 +299,7 @@ fn with_registry<R>(read: impl FnOnce(&Once<Services>) -> R) -> R {
     }
     #[cfg(all(unittest, not(feature = "system")))]
     {
-        let registry = tests::registry();
+        let registry = services_unittest::registry();
         read(registry.as_deref().unwrap_or(&SERVICES))
     }
 }
@@ -258,7 +311,9 @@ fn with_services<R>(read: impl FnOnce(Option<&Services>) -> R) -> R {
 /// Service initialization failed without replacing an existing installation.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum InitError {
-    /// A default queue's CPU set or configured release limit is invalid.
+    /// Default partition storage reservation failed before provider startup.
+    QueueAllocation(KError),
+    /// A default queue configuration is invalid or its CPU storage could not be reserved.
     Configuration(QueueConfigError),
     /// BH preparation rejected the execution context or CPU configuration.
     BottomHalf(BottomHalfPrepareError),
@@ -270,12 +325,20 @@ pub enum InitError {
     ActionsOccupied,
 }
 
+impl From<KError> for InitError {
+    fn from(error: KError) -> Self {
+        Self::QueueAllocation(error)
+    }
+}
+
 /// Starts normal services and installs both BH entries for every boot CPU.
 ///
 /// Called by kernel startup in sleepable task context after the boot CPU map,
 /// scheduler, timer and softirq providers are initialized on every present CPU,
 /// and before starting work-producing drivers. Do not install legacy Tasklet or
 /// High softirq actions when selecting this provider. CPU hotplug is unsupported.
+/// Callers must hold no locks needed by reclaim, I/O or filesystem callbacks;
+/// manager entries are allocated with KERNEL permissions.
 ///
 /// `limit` bounds worker tasks per CPU. `idle_for` is the positive worker idle
 /// retirement interval. `budget` bounds BH source inspections per dispatch pass,
@@ -290,8 +353,14 @@ pub enum InitError {
 /// Returns [`InitError`] and emits a warning on invalid preparation, duplicate
 /// initialization or occupied BH actions. A failed candidate stops its own
 /// prepared workers without changing existing services/actions. Default access
-/// stays unready unless an earlier initialization succeeded. Allocation failures
-/// follow the kernel allocator policy rather than this error protocol.
+/// stays unready unless an earlier initialization succeeded. Fixed worker-table or manager entry
+/// allocation failure returns `InitError::Normal(NormalRuntimeError::NoMemory)`
+/// after joined rollback. Fixed-table layout overflow returns
+/// `InitError::Normal(NormalRuntimeError::Allocation(InvalidInput))`.
+/// CPU-set reservation failure returns
+/// `InitError::Configuration(QueueConfigError::Allocation(_))` before any worker
+/// is started. Partition reservation returns `InitError::QueueAllocation` before
+/// BH preparation or worker startup. Other allocations retain the kernel allocator policy.
 ///
 /// # Panics
 /// Panics if boot/provider invariants are violated, including inconsistent CPU
@@ -303,6 +372,10 @@ pub fn init(
     budget: NonZeroUsize,
 ) -> Result<(), InitError> {
     let result = Services::prepare(limit, idle_for, budget).and_then(install);
+    if result.is_ok() {
+        crate::finalize::install();
+        crate::irq_resend::install();
+    }
     if let Err(error) = result {
         log::warn!("[kworkng] service initialization failed: {error:?}");
     }
@@ -373,7 +446,8 @@ fn install_with_actions(
     #[expect(
         clippy::expect_used,
         reason = "CG-021-no-panic-on-reachable-failure: Rollback runs in the same sleepable task \
-                  after dropping the preemption guard, with fresh inline completion registrations"
+                  after dropping the preemption guard; task joins use allocation-free completion \
+                  waits"
     )]
     retired
         .normal
@@ -417,5 +491,11 @@ fn run(priority: BottomHalfPriority) {
     });
 }
 
-#[cfg(all(unittest, not(feature = "system")))]
-pub(crate) mod tests;
+#[cfg(feature = "system")]
+unittest::path_mod_test!(system_unittest, "../ut-tests/system_unittest.rs");
+
+#[cfg(not(feature = "system"))]
+unittest::path_mod_test!(
+    pub(crate) mod services_unittest,
+    "../ut-tests/services_unittest.rs",
+);

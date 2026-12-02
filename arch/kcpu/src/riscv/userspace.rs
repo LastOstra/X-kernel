@@ -44,6 +44,7 @@ impl UserContext {
         sstatus.set_fs(FS::Initial); // set the FPU to initial state
 
         Self(ExceptionContext {
+            kernel_sp: 0,
             regs: GeneralRegisters {
                 a0: arg0,
                 sp: ustack_top.as_usize(),
@@ -77,6 +78,8 @@ impl UserContext {
     /// `on_user_exit` after restoring kernel context, before IRQ dispatch.
     /// Both callbacks run with local IRQs masked and must return with them
     /// masked, without sleeping or scheduling.
+    /// Between callbacks, kernel transfer code accesses only live context and
+    /// register state: no scheduling or RCU-protected lookup is permitted.
     pub fn run(
         &mut self,
         on_user_enter: impl FnOnce(),
@@ -97,7 +100,13 @@ impl UserContext {
             let stval = stval::read();
             match cause {
                 Trap::Interrupt(_) => {
-                    handle_trap!(IRQ, scause.bits());
+                    // The user-return entry dispatches here instead of the kernel
+                    // trap handler, so publish the interrupted user frame as this
+                    // CPU's active trap context for tick classification.
+                    let _tf_guard = crate::ExceptionContextGuard::new(&self.0);
+                    // SAFETY: supervisor trap entry cleared SIE and enter_user
+                    // restored kernel CPU state; on_user_exit retains the mask.
+                    unsafe { handle_trap!(IRQ, scause.bits()) };
                     ReturnReason::Interrupt
                 }
                 Trap::Exception(E::UserEnvCall) => {

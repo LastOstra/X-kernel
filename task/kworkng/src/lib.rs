@@ -144,19 +144,22 @@
 //! initialization deliberately retains a prepared allocation for kernel life;
 //! it must not be repeated for each interrupt. Prefer [`WorkHandle`] when the
 //! object must eventually be released.
+//! KBox preparation requires reclaim-safe, sleepable task context without
+//! reclaim-required locks; allocation failure occurs before static publication.
 //!
 //! ```no_run
 //! extern crate alloc;
-//! use alloc::boxed::Box;
-//!
+//! use kalloc_types::KBox;
 //! use kworkng::{Work, queue_static_work};
 //!
 //! fn service_device() {}
 //! // One-time task-context preparation; retain this reference in the producer.
 //! let work: &'static Work<fn()> =
-//!     Box::leak(Box::new(Work::with_callback(service_device as fn())));
+//!     KBox::leak(KBox::new(Work::with_callback(service_device as fn()))?);
 //! queue_static_work(work, None).unwrap(); // Safe, allocation-free publication.
 //! work.flush().unwrap(); // Optional task-context wait, not closure.
+//! //
+//! # Ok::<(), kerrno::KError>(())
 //! ```
 //!
 //! # Borrowed work and BH callbacks
@@ -223,16 +226,15 @@
 //! callback dependency cycles. These features do not change storage ownership.
 
 #![no_std]
+#![feature(allocator_api)]
 
 extern crate alloc;
 
-#[cfg(all(unittest, not(feature = "system")))]
-mod owned_tests;
+#[cfg(not(feature = "system"))]
+unittest::path_mod_test!(owned_unittest, "../ut-tests/owned_unittest.rs");
 
-#[cfg(all(unittest, feature = "system"))]
-mod live_owned_tests;
-#[cfg(all(unittest, feature = "system"))]
-mod system_tests;
+#[cfg(feature = "system")]
+unittest::path_mod_test!(live_owned_unittest, "../ut-tests/live_owned_unittest.rs");
 
 mod defaults;
 pub use defaults::{DefaultQueue, ServiceError};
@@ -247,7 +249,11 @@ pub use work_handle::WorkHandle;
 mod delayed_work_handle;
 pub use delayed_work_handle::DelayedWorkHandle;
 
+mod finalize;
+mod irq_resend;
 mod services;
+#[cfg(feature = "system")]
+unittest::path_mod_test!(finalize_unittest, "../ut-tests/finalize.rs");
 
 #[cfg(all(feature = "bench", not(unittest)))]
 #[path = "../benches/kernel.rs"]
@@ -258,13 +264,38 @@ pub mod benchmarks;
 /// Call [`runtime::init`] once after all boot CPUs have task/timer/softirq providers and
 /// before exposing work-producing drivers. The caller must reserve Tasklet/High
 /// actions for these services; initialization rejects already occupied actions.
+/// Before workers exist, audited primary startup may use
+/// [`runtime::init_finalization_preparation`] after allocator/per-CPU/IRQ-lock setup.
 pub mod runtime {
     pub use kworkerpool_ng::{BottomHalfPrepareError, NormalRuntimeError};
 
-    pub use crate::services::{InitError, init};
+    pub use crate::{
+        finalize::init_preparation as init_finalization_preparation,
+        services::{InitError, init},
+    };
 }
 
 pub use kworkqueue_ng::{
-    ArmError, CpuPolicy, DelayedFlushError, DelayedWork, DisableGuard, QueueConfig,
-    QueueConfigError, SubmitError, WaitError, Work,
+    ArmError, CpuPolicy, DelayedFlushError, DelayedWork, DisableGuard, FrozenQueue, QueueConfig,
+    QueueConfigError, QueueFreezeCancellation, QueueFreezeError, SubmitError, WaitError, Work,
 };
+
+/// Pauses the kernel-owned normal queue for the system PM coordinator.
+///
+/// # Suspend ordering
+/// First freeze ordinary producers and cooperative workers. Recovery must not
+/// depend on pending work in this queue; retain the guard until resources are
+/// usable. This does not stop IRQ/BH producers or privately owned queues.
+///
+/// # Errors
+/// Returns Closed before boot services are ready, otherwise the queue's error.
+pub fn freeze_system_normal_queue(
+    timeout: ktime_types::TimeSpan,
+    cancellation: &QueueFreezeCancellation,
+) -> Result<FrozenQueue, QueueFreezeError> {
+    services::with_default_queue(DefaultQueue::Normal, |queue| {
+        queue
+            .ok_or(QueueFreezeError::Closed)?
+            .freeze(timeout, cancellation)
+    })
+}

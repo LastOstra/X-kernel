@@ -7,27 +7,32 @@
 use alloc::{sync::Arc, vec::Vec};
 use core::ffi::c_int;
 
-use flatten_objects::FlattenObjects;
 use kerrno::{KError, KResult};
 use ksync::RwLock;
 use kvfs::VfsFile;
 
-use crate::{FdSnapshot, FileDescriptor};
+use crate::{FdSnapshot, FileDescriptor, fd_slots::FileSlots};
 
 /// Process-local file descriptor table.
 pub struct FdTable {
-    entries: FlattenObjects<FileDescriptor, { krlimit::FILE_LIMIT }>,
+    slots: FileSlots<FileDescriptor>,
 }
 
 impl Default for FdTable {
     fn default() -> Self {
         Self {
-            entries: FlattenObjects::new(),
+            slots: FileSlots::new(),
         }
     }
 }
 
 impl FdTable {
+    /// Returns the POSIX lock owner for this table at its stable shared address.
+    /// Shared tables retain the identity; a copied table obtains a new identity.
+    pub fn lock_owner(&self) -> kvfs::FileLockOwner {
+        kvfs::FileLockOwner::posix(self)
+    }
+
     /// Creates a shared descriptor table handle.
     pub fn new_shared() -> Arc<RwLock<Self>> {
         Arc::new(RwLock::new(Self::default()))
@@ -43,27 +48,27 @@ impl FdTable {
 
     /// Returns the number of occupied descriptors.
     pub fn count(&self) -> usize {
-        self.entries.count()
+        self.slots.count()
     }
 
     /// Returns an iterator over allocated descriptor numbers.
     pub fn ids(&self) -> impl DoubleEndedIterator<Item = usize> + '_ {
-        self.entries.ids()
+        self.slots.ids()
     }
 
     /// Returns the descriptor entry at the given index.
     pub fn get(&self, fd: usize) -> Option<&FileDescriptor> {
-        self.entries.get(fd)
+        self.slots.get(fd)
     }
 
     /// Returns a mutable descriptor entry at the given index.
     pub(crate) fn get_mut(&mut self, fd: usize) -> Option<&mut FileDescriptor> {
-        self.entries.get_mut(fd)
+        self.slots.get_mut(fd)
     }
 
     /// Inserts a descriptor entry at the first available slot.
     pub(crate) fn add(&mut self, descriptor: FileDescriptor) -> Result<usize, FileDescriptor> {
-        self.entries.add(descriptor)
+        self.slots.add(descriptor)
     }
 
     /// Inserts a descriptor entry at a fixed slot.
@@ -72,17 +77,17 @@ impl FdTable {
         fd: usize,
         descriptor: FileDescriptor,
     ) -> Result<usize, FileDescriptor> {
-        self.entries.add_at(fd, descriptor)
+        self.slots.add_at(fd, descriptor)
     }
 
     /// Removes the descriptor entry at the given index.
     pub(crate) fn remove(&mut self, fd: usize) -> Option<FileDescriptor> {
-        self.entries.remove(fd)
+        self.slots.remove(fd)
     }
 
     /// Clones the table contents from another descriptor table.
     pub(crate) fn clone_from(&mut self, other: &Self) {
-        self.entries.clone_from(&other.entries);
+        self.slots.clone_from(&other.slots);
     }
 
     /// Returns the open file stored in the given descriptor.
@@ -113,21 +118,71 @@ impl FdTable {
     ///
     /// # Errors
     ///
-    /// Returns `KError::TooManyOpenFiles` if occupied count is at least `max_nofile`
-    /// or no physical slot is available. The soft check is on count, not the FD number.
+    /// Returns `KError::TooManyOpenFiles` if no free descriptor number is below
+    /// both `max_nofile` and physical capacity. Existing high descriptors do not
+    /// prevent reuse of a low hole after the soft limit is reduced.
     pub fn add_file(
         &mut self,
         max_nofile: u64,
         file: Arc<VfsFile>,
         cloexec: bool,
     ) -> KResult<c_int> {
-        if self.count() as u64 >= max_nofile {
-            return Err(KError::TooManyOpenFiles);
+        self.allocate_descriptor(0, max_nofile, FileDescriptor::new(file, cloexec))
+    }
+
+    /// Duplicates into the lowest free descriptor at or above `minimum`.
+    ///
+    /// The new descriptor must be below `max_nofile` and physical table capacity.
+    /// Existing descriptors above a lowered soft limit remain valid sources and
+    /// do not prevent allocation into a free slot below that limit. The caller
+    /// holds the table write lock across source lookup and insertion.
+    ///
+    /// # Errors
+    ///
+    /// Returns `KError::BadFileDescriptor` for an absent source, checked first;
+    /// `KError::InvalidInput` for a negative minimum or one at/above `max_nofile`;
+    /// and `KError::TooManyOpenFiles` when the permitted range has no free slot.
+    /// Errors leave the table unchanged.
+    pub fn duplicate_from(
+        &mut self,
+        old_fd: c_int,
+        minimum: c_int,
+        max_nofile: u64,
+        cloexec: bool,
+    ) -> KResult<c_int> {
+        let source = self.get(old_fd as usize).ok_or(KError::BadFileDescriptor)?;
+        if minimum < 0 || minimum as u64 >= max_nofile {
+            return Err(KError::InvalidInput);
         }
 
-        self.add(FileDescriptor::new(file, cloexec))
+        let descriptor = FileDescriptor::new(source.file().clone(), cloexec);
+        self.allocate_descriptor(minimum as usize, max_nofile, descriptor)
+    }
+
+    /// Shared allocation for ordinary insertion and minimum-based duplication.
+    /// Command-specific validation happens before this policy-neutral search.
+    ///
+    /// The search starts at the free-descriptor bound and skips fully occupied
+    /// bitmap words instead of testing every occupied id, so its cost depends on
+    /// the number of dense words, not on the width of the requested range.
+    fn allocate_descriptor(
+        &mut self,
+        minimum: usize,
+        max_nofile: u64,
+        descriptor: FileDescriptor,
+    ) -> KResult<c_int> {
+        // The search is bounded by the fixed table capacity, even for RLIM_INFINITY.
+        let end = max_nofile.min(krlimit::FILE_LIMIT as u64) as usize;
+        self.slots
+            .alloc(minimum, end, descriptor)
             .map(|fd| fd as c_int)
             .map_err(|_| KError::TooManyOpenFiles)
+    }
+
+    /// Returns the free-descriptor bound for invariant checks in unit tests.
+    #[cfg(unittest)]
+    pub(crate) fn test_next_free(&self) -> usize {
+        self.slots.next_free()
     }
 
     /// Inserts an open file without applying a resource-limit policy.
@@ -279,7 +334,7 @@ impl Drop for FdTable {
             )]
             let descriptor = self.remove(fd).expect("descriptor id must remain present");
             // Teardown has no error channel and must close the remaining descriptors.
-            let _ = descriptor.close();
+            let _ = descriptor.close(self.lock_owner());
         }
     }
 }

@@ -40,7 +40,6 @@ pub(crate) struct FileRuntimeContext<'a> {
 pub(crate) struct AddressSpaceViewSpec {
     pub mm_id: u64,
     pub start: VirtAddr,
-    pub len: usize,
     pub object_start: u64,
     pub object_len: usize,
     pub kind: MappingViewKind,
@@ -55,11 +54,11 @@ pub(crate) struct SharedFileSourceSpec {
 }
 
 pub(crate) struct SharedFileSourceAdapter {
+    // Detach the view before the last file reference can run filesystem teardown.
+    mapping_view: Option<AddressSpaceViewGuard>,
     start: VirtAddr,
-    len: usize,
     file: Arc<VfsFile>,
     offset_page: u64,
-    _mapping_view: Option<AddressSpaceViewGuard>,
 }
 
 impl SharedFileSourceAdapter {
@@ -71,7 +70,6 @@ impl SharedFileSourceAdapter {
             AddressSpaceViewSpec {
                 mm_id: spec.mm_id,
                 start: spec.start,
-                len: spec.len,
                 object_start: spec.offset_page * PageSize::Size4K as u64,
                 object_len: spec.len,
                 kind: MappingViewKind::Shared,
@@ -79,19 +77,21 @@ impl SharedFileSourceAdapter {
         );
         Self {
             start: spec.start,
-            len: spec.len,
             file,
             offset_page: spec.offset_page,
-            _mapping_view: mapping_view,
+            mapping_view,
         }
+    }
+
+    pub(crate) fn extend_view_to(&self, end: VirtAddr) -> KResult<()> {
+        if let Some(view) = &self.mapping_view {
+            view.extend_to(end.as_usize() as u64)?;
+        }
+        Ok(())
     }
 
     pub(crate) fn start(&self) -> VirtAddr {
         self.start
-    }
-
-    pub(crate) const fn len(&self) -> usize {
-        self.len
     }
 
     pub(crate) const fn offset_page(&self) -> u64 {
@@ -119,16 +119,15 @@ impl SharedFileSourceAdapter {
         file: Arc<VfsFile>,
         mm_id: u64,
         start: VirtAddr,
-        len: usize,
+        _len: usize,
         offset_page: u64,
     ) -> Self {
         let _ = mm_id;
         Self {
             start,
-            len,
             file,
             offset_page,
-            _mapping_view: None,
+            mapping_view: None,
         }
     }
 }
@@ -138,12 +137,23 @@ pub(crate) fn register_address_space_view(
     handle: InvalidateHandle,
     spec: AddressSpaceViewSpec,
 ) -> Option<AddressSpaceViewGuard> {
+    let page = PageSize::Size4K as u64;
+    // Shared file mappings cover whole pages; normalize both ends so a
+    // non-page-aligned caller can never make invalidation build a page-unaligned
+    // zap range, which `try_invalidate` rejects.
+    let object_start = spec.object_start - spec.object_start % page;
+    let end = spec.object_start.saturating_add(spec.object_len as u64);
+    let len =
+        usize::try_from((end - end % page).saturating_sub(object_start)).unwrap_or(usize::MAX);
+    if len == 0 {
+        return None;
+    }
     Some(address_space.register_view(MappingViewSpec {
         mm_id: spec.mm_id,
         vma_start: spec.start.as_usize() as u64,
-        vma_len: spec.len,
-        object_start: spec.object_start,
-        object_len: spec.object_len,
+        vma_len: len,
+        object_start,
+        object_len: len,
         kind: spec.kind,
         notifier: Some(MmSpaceInvalidate::new(handle)),
     }))
@@ -195,7 +205,43 @@ pub(crate) fn build_file_vma(spec: FileVmaSpec, backing: VmBackingInfo) -> VmAre
     )
 }
 
+/// View-registration inputs for a private file mapping created outside mmap.
+///
+/// Carries the owning address-space identity, its observer, and the live
+/// invalidation handle used to register the file view.
+#[derive(Clone)]
+pub struct PrivateFileViewSpec<'a> {
+    /// Owning address-space identity.
+    pub mm_id: u64,
+    /// Observer used to mint per-view invalidation callbacks.
+    pub observer: &'a MmObserver,
+    /// Synchronous invalidation handle for the target address space.
+    pub invalidate: InvalidateHandle,
+}
+
 /// Creates a private file-backed VMA metadata record and runtime from an open file.
+///
+/// - `start`: VMA start address.
+/// - `len`: VMA byte length.
+/// - `page_size`: page size of the VMA.
+/// - `file`: backing file.
+/// - `offset`: file byte offset where the VMA begins.
+/// - `file_end`: exclusive file byte end; `None` spans the whole VMA.
+/// - `flags`: mapping protection flags.
+/// - `view`: when `Some`, registers the file view for cache invalidation; the
+///   exec loader passes a live handle so invalidation can certify completion.
+///
+/// Returns: the VMA metadata record and its runtime.
+///
+/// Errors: propagate from runtime construction.
+///
+/// Locking: takes the inode address-space views lock when registering; no
+/// address-space lock.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "CG-024-lint-exceptions: loader geometry, backing range, and view context form one \
+              installation call"
+)]
 pub fn new_file_private_vma(
     start: VirtAddr,
     len: usize,
@@ -204,8 +250,22 @@ pub fn new_file_private_vma(
     offset: u64,
     file_end: Option<u64>,
     flags: MappingFlags,
+    view: Option<PrivateFileViewSpec<'_>>,
 ) -> KResult<(VmArea, VmRuntimeRef)> {
-    let runtime = new_private_runtime(start, len, page_size, file.clone(), offset, file_end, None)?;
+    let context = view.map(|view| FileRuntimeContext {
+        mm_id: view.mm_id,
+        observer: view.observer,
+        invalidate: view.invalidate,
+    });
+    let runtime = new_private_runtime(
+        start,
+        len,
+        page_size,
+        file.clone(),
+        offset,
+        file_end,
+        context,
+    )?;
     let vma = build_file_vma(
         FileVmaSpec {
             start,
@@ -226,70 +286,4 @@ pub fn new_file_private_vma(
     Ok((vma, runtime))
 }
 
-#[unittest::mod_test]
-mod tests {
-    use alloc::sync::Arc;
-
-    use khal::paging::MappingFlags;
-    use memaddr::{PAGE_SIZE_4K, VirtAddr};
-    use memspace::{MmObserver, VmBackingKind};
-    use unittest::def_test;
-
-    use super::{FileRuntimeContext, FileVmaSpec, build_file_runtime, build_file_vma};
-    use crate::test_support::{anonymous_location, open_test_file};
-
-    const O_RDWR: u32 = 2;
-
-    #[def_test]
-    fn cached_file_sources_share_inode_owned_object_identity() {
-        let location = anonymous_location("cached-private-identity");
-        let cached = open_test_file(location.clone(), O_RDWR);
-        let reopened = open_test_file(location, O_RDWR);
-
-        assert_eq!(cached.mapping().object_id(), reopened.mapping().object_id());
-    }
-
-    #[def_test]
-    fn private_runtime_from_reopened_file_uses_inode_owned_cached_object_identity() {
-        let location = anonymous_location("reopened-private-runtime");
-        let file = open_test_file(location.clone(), O_RDWR);
-        let aspace = Arc::new(ksync::Mutex::new(
-            memspace::MmSpace::new_user_empty().expect("mm"),
-        ));
-        let observer = MmObserver::new(&aspace);
-        let invalidate = observer.invalidate_handle();
-        let runtime = build_file_runtime(
-            VirtAddr::from_usize(0x20000),
-            PAGE_SIZE_4K,
-            &file,
-            0,
-            khal::paging::PageSize::Size4K,
-            crate::FileMappingMode::Private,
-            FileRuntimeContext {
-                mm_id: aspace.lock().mm_id(),
-                observer: &observer,
-                invalidate,
-            },
-        )
-        .expect("private runtime");
-        let vma = build_file_vma(
-            FileVmaSpec {
-                start: VirtAddr::from_usize(0x20000),
-                len: PAGE_SIZE_4K,
-                page_size: khal::paging::PageSize::Size4K,
-                flags: MappingFlags::READ | MappingFlags::WRITE,
-                max_flags: MappingFlags::READ | MappingFlags::WRITE,
-                offset: 0,
-                inode: location.inode().inode(),
-                path: None,
-            },
-            runtime.backing_info(),
-        );
-
-        let expected = open_test_file(location, O_RDWR).mapping().object_id();
-        let VmBackingKind::FilePrivate { file_object, .. } = vma.backing().kind() else {
-            panic!("expected file-private backing");
-        };
-        assert_eq!(file_object, expected);
-    }
-}
+unittest::path_mod_test!(tests, "../ut-tests/runtime.rs");

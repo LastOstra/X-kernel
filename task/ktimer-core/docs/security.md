@@ -15,6 +15,11 @@ The core validates representable times and CPU bounds; it cannot verify arbitrar
 callbacks' progress, lack of unwinding, or hardware readiness.
 `TimerHandler: Sync` permits shared access, not arbitrary IRQ-context behavior.
 Synchronous cancellation is not permission to violate callback lock ordering.
+In unittest builds, `TimerHandler::on_cancel_wait_for_test` observes a Running
+retry without the owner lock. It must preserve progress, must not unwind or
+recursively cancel its timer, and cannot replace the retry or cleanup barrier.
+Its storage is the same retained handler allocation that cancellation drains.
+The observer is absent from production builds.
 
 ## Assets and External Boundaries
 
@@ -152,11 +157,11 @@ implementation; inclusion does not by itself make the named API unsafe to call.
 | `src/set.rs`: `dispatch_due` | Forward the borrowed-dispatch contract on the matching CPU. All mutation uses the owner protocol; handler/clock behavior, stable storage and unique IRQ-disabled service are platform obligations. |
 | `src/set.rs`: `reprogram_local_timer` | Call the platform programmer under the owner lock. Programmer and capture cleanup cannot allocate, sleep, unwind, invoke business callbacks or take timer/runqueue locks; merge sources and write locally before returning. Deferred writes require a new call. |
 | `src/control.rs`: `TimerControl::new`, `rearm` | Construction ties node, lock and lifetime to the running delivery; external ownership also covers any successor. Validated rearm stays on that owner, whose migration is blocked by running. |
-| `src/test_support.rs`: `with_armed_timer` | Internal stack node/handler survive exercise and synchronous drain. Driver preserves CPU/context/progress, requests hardware refresh when needed, and forbids unwinding from exercise/callback; no node escapes. |
+| `ut-tests/test_support.rs`: `with_armed_timer` | Internal stack node/handler survive exercise and synchronous drain. Driver preserves CPU/context/progress, requests hardware refresh when needed, and forbids unwinding from exercise/callback; no node escapes. |
 
-Inline test unsafe calls exercise the same node, tree and dispatch boundaries.
+Guest test unsafe calls exercise the same node, tree and dispatch boundaries.
 Their local owners must outlive every pending/running access and drain before
-assertions can end the test. SMP scenarios in `src/set.rs::tests` use local Arcs,
+assertions can end the test. SMP scenarios in `ut-tests/set_unittest.rs` use local Arcs,
 Release/Acquire handshakes and joined workers, not a global storage provider.
 Only the dispatch worker completes callback cleanup and clears running; a cancel
 observer must not do that work on its behalf.
@@ -223,8 +228,10 @@ metadata rather than production callback payloads.
 
 ## Validation and Known Limits
 
-- Inline tests in `deadline.rs`, `index.rs`, `cpu.rs`, `dispatch.rs`, `timer.rs` and
-  `set.rs` cover range checks, cache identity, state transitions and cleanup.
+- Guest tests in `ut-tests/{deadline,index,cpu,dispatch,timer,set}_unittest.rs`
+  cover range checks, cache identity, state transitions and cleanup. Their
+  `path_mod_test!` mounts preserve parent access and `cfg(unittest)`; extraction
+  does not change storage lifetimes, cleanup, or the host test entry point.
   `ktask` drives the two pinned worker scenarios and verifies CPU placement/join.
 - `benches/host/owned_checks.rs` counts actual owning-API operations after preparation
   and measures final release separately. The allocation probe includes a positive

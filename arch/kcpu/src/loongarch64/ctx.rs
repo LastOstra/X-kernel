@@ -15,6 +15,11 @@ use core::mem::offset_of;
 
 use memaddr::VirtAddr;
 
+/// `CSR_PRMD.PPLV` field mask (Previous Privilege Level).
+pub(super) const PRMD_PPLV_MASK: usize = 0x3;
+/// User privilege level; the kernel runs at PLV 0.
+pub(super) const PPLV_UMODE: usize = 0b11;
+
 /// General registers of LoongArch64.
 #[repr(C)]
 #[derive(Debug, Default, Clone, Copy)]
@@ -215,6 +220,15 @@ impl ExceptionContext {
         self.era = pc;
     }
 
+    /// Returns whether this trap interrupted user mode (PLV 3).
+    ///
+    /// `CSR_PRMD.PPLV` (Previous Privilege Level) equals [`PPLV_UMODE`], the
+    /// same privilege [`UserContext::new`](super::userspace::UserContext::new)
+    /// builds the entry frame with.
+    pub const fn user_mode(&self) -> bool {
+        self.prmd & PRMD_PPLV_MASK == PPLV_UMODE
+    }
+
     /// Gets the stack pointer.
     pub const fn sp(&self) -> usize {
         self.regs.sp
@@ -315,7 +329,6 @@ impl ExceptionContext {
 ///
 /// - Callee-saved registers
 /// - Stack pointer register
-/// - Thread pointer register (for kernel-space thread-local storage)
 /// - FP/SIMD registers
 ///
 /// On context switch, current task saves its context from CPU to memory,
@@ -329,8 +342,6 @@ pub struct TaskContext {
     pub sp: usize,
     /// loongArch need to save 10 static registers from $r22 to $r31
     pub s: [usize; 10],
-    /// Thread Pointer
-    pub tp: usize,
     /// user page table root
     pub pgdl: karch::HwPageTableRoot,
     #[cfg(feature = "fp-simd")]
@@ -339,17 +350,24 @@ pub struct TaskContext {
 }
 
 impl TaskContext {
-    /// Creates a new default context for a new task.
-    pub fn new() -> Self {
+    /// Creates a kernel-only context independent of the creator's user root.
+    ///
+    /// `kernel_root` identifies the permanent kernel address space, already
+    /// active in PGDH. It is not installed in the separate user root (PGDL),
+    /// which keeps its zero default.
+    /// Call [`Self::init`] before first execution; a boot context instead has
+    /// its execution state saved by [`Self::switch_to`] when first switched out.
+    /// User-task callers must install their own retained root through
+    /// [`Self::set_page_table_root`] before making the task runnable.
+    pub fn new_kernel(_kernel_root: karch::HwPageTableRoot) -> Self {
         Self::default()
     }
 
     /// Initializes the context for a new task, with the given entry point and
     /// kernel stack.
-    pub fn init(&mut self, entry: usize, kstack_top: VirtAddr, tls_area: VirtAddr) {
+    pub fn init(&mut self, entry: usize, kstack_top: VirtAddr) {
         self.sp = kstack_top.as_usize();
         self.ra = entry;
-        self.tp = tls_area.as_usize();
     }
 
     /// Changes the page table root in this context.
@@ -364,14 +382,22 @@ impl TaskContext {
     ///
     /// It first saves the current task's context from CPU to this place, and then
     /// restores the next task's context from `next_ctx` to CPU.
-    pub fn switch_to(&mut self, next_ctx: &Self) {
-        #[cfg(feature = "tls")]
-        {
-            self.tp = karch::read_thread_pointer();
-            // SAFETY: Writing `tp` register for TLS; per-CPU operation with interrupts
-            // off during `switch_to`.
-            unsafe { karch::write_thread_pointer(next_ctx.tp) };
-        }
+    ///
+    /// Publishes `next_task` immediately before the low-level stack switch.
+    /// This function does not acquire or release task references.
+    ///
+    /// # Safety
+    ///
+    /// Exclude normal IRQs, migration and concurrent execution of either
+    /// context. `self` must be the running context; `next_ctx` must be a
+    /// distinct, initialized context belonging to the live `next_task`.
+    /// Retain both tasks and stacks through the switch and keep the incoming
+    /// task owned while current. Release the outgoing owner on the incoming
+    /// stack, not on the suspended continuation. Local NMI observers must
+    /// finish before interrupted execution resumes.
+    pub unsafe fn switch_to(&mut self, next_ctx: &Self, next_task: *const ()) {
+        debug_assert!(!karch::local_irq_enabled());
+        debug_assert!(!next_task.is_null());
         {
             if self.pgdl != next_ctx.pgdl {
                 // SAFETY: `pgdl` value comes from `HwPageTableRoot` set via
@@ -385,6 +411,9 @@ impl TaskContext {
             self.fpu.save();
             next_ctx.fpu.restore();
         }
+        // SAFETY: the scheduler retains both tasks across publication and
+        // excludes migration; next_task belongs to the incoming context.
+        unsafe { super::set_current_task_ptr(next_task) };
         // SAFETY: Naked function that saves/restores callee-saved registers
         // (ra, s0-s8, fp, sp) and swaps stack pointers.
         unsafe { context_switch(self, next_ctx) }
@@ -396,6 +425,8 @@ impl TaskContext {
 /// Floating-point access must be enabled on this CPU. Prevent task switches
 /// while saving so all registers belong to the same task; the destination
 /// state must remain exclusively borrowed for the assembly writes.
+// SAFETY: The FP-enabled caller passes a writable FpuState in a0; the naked body only stores FP
+// registers, FCC, and FCSR before returning.
 #[cfg(feature = "fp-simd")]
 #[unsafe(naked)]
 unsafe extern "C" fn save_fp_registers(fpu: &mut FpuState) {
@@ -418,6 +449,8 @@ unsafe extern "C" fn save_fp_registers(fpu: &mut FpuState) {
 /// Floating-point access must be enabled on this CPU, and the source must
 /// contain valid saved or initial FP state. Prevent task switches and ensure
 /// no live kernel FP values depend on the registers replaced by this call.
+// SAFETY: The FP-enabled caller passes a populated FpuState in a0; the naked body only reloads
+// FP registers, FCC, and FCSR before returning.
 #[cfg(feature = "fp-simd")]
 #[unsafe(naked)]
 unsafe extern "C" fn restore_fp_registers(fpu: &FpuState) {
@@ -441,7 +474,9 @@ unsafe extern "C" fn restore_fp_registers(fpu: &FpuState) {
 /// context. The next context must contain a valid, aligned kernel stack and
 /// resume address established by `TaskContext::init` or an earlier switch.
 /// Keep both contexts and stacks live until their saved continuations finish;
-/// TLS, FP state and address-space state must already match the next task.
+/// FP state and address-space state must already match the next task.
+// SAFETY: The scheduler passes valid current and next TaskContext pointers in a0/a1; the naked
+// body only swaps LoongArch callee-saved registers, ra, and sp.
 #[unsafe(naked)]
 unsafe extern "C" fn context_switch(_current_task: &mut TaskContext, _next_task: &TaskContext) {
     naked_asm!(

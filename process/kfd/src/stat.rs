@@ -12,9 +12,9 @@ use linux_raw_sys::general::{
 };
 
 /// Kernel stat structure containing file metadata.
-#[derive(Debug, Clone, Copy)]
+#[derive(Clone, Copy, Debug)]
 pub struct Kstat {
-    /// Device identifier containing this inode.
+    /// Linux `dev_t`-encoded device number containing this inode.
     pub dev: u64,
     /// Inode number.
     pub ino: u64,
@@ -40,6 +40,20 @@ pub struct Kstat {
     pub mtime: SystemTime,
     /// Last metadata change time.
     pub ctime: SystemTime,
+}
+
+/// Projects a rendered stat buffer into the calling task's user namespace.
+///
+/// Filesystems store global IDs; `stat(2)` output shows them through the
+/// caller's ID mapping, rendering unmapped values as the overflow UID/GID
+/// (65534). Inside the initial namespace this is the identity, matching the
+/// historical behavior of every existing filesystem.
+pub fn project_into_namespace(
+    value: &mut Kstat,
+    namespace: &alloc::sync::Arc<kcred::UserNamespace>,
+) {
+    value.uid = kvfs::Kuid::from_raw(value.uid).to_inside(namespace);
+    value.gid = kvfs::Kgid::from_raw(value.gid).to_inside(namespace);
 }
 
 impl From<kvfs::Metadata> for Kstat {
@@ -126,6 +140,7 @@ impl From<Kstat> for statx {
                 __reserved: 0,
             }
         }
+        let device_number = DeviceId(value.dev);
         let mut statx = statx {
             stx_mask: STATX_BASIC_STATS,
             stx_blksize: value.blksize as _,
@@ -145,8 +160,8 @@ impl From<Kstat> for statx {
             stx_mtime: time_to_statx(&value.mtime),
             stx_rdev_major: value.rdev.major(),
             stx_rdev_minor: value.rdev.minor(),
-            stx_dev_major: (value.dev >> 32) as _,
-            stx_dev_minor: value.dev as _,
+            stx_dev_major: device_number.major(),
+            stx_dev_minor: device_number.minor(),
             stx_mnt_id: 0,
             stx_dio_mem_align: 0,
             stx_dio_offset_align: 0,
@@ -173,15 +188,4 @@ impl From<Kstat> for statx {
     }
 }
 
-#[unittest::mod_test]
-mod tests {
-    use unittest::{assert_eq, def_test};
-
-    use super::*;
-
-    #[def_test]
-    fn statx_reports_all_populated_basic_fields() {
-        let result = statx::from(Kstat::default());
-        assert_eq!(result.stx_mask & STATX_BASIC_STATS, STATX_BASIC_STATS);
-    }
-}
+unittest::path_mod_test!(tests, "../ut-tests/stat.rs");

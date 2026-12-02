@@ -2,24 +2,62 @@
 // Copyright 2025 KylinSoft Co., Ltd. <https://www.kylinos.cn/>
 // See LICENSES for license details.
 
-use alloc::{collections::BTreeMap, vec::Vec};
-use core::fmt;
+use alloc::{collections::BTreeMap, sync::Arc, vec::Vec};
+use core::{
+    fmt,
+    sync::atomic::{AtomicBool, AtomicU16, AtomicU32, AtomicU64, Ordering},
+};
 
 use ktime_types::TimestampLimits;
+#[cfg(unittest)]
+pub(crate) use unittests::allocation_test_inode;
 
 use crate::{
     BlockMapping, ChecksumTarget, CorruptKind, Ext4Error, Ext4Result, Ext4SbInfo, FilesystemBlock,
     InodeNumber, LogicalBlock, UnsupportedKind,
+    buffer::MetadataWriteAccess,
     disk::{checksum, extent as disk_extent, inode as disk_inode},
     extent::InodeMappingRoot,
     file::RegularWriteMetadata,
-    jbd2::{JournalCredits, JournalHandle},
-    superblock::replace_metadata_access_bytes,
+    jbd2::{JournalCredits, JournalHandle, RuntimeTransaction},
+    prealloc_space::InodePreallocMap,
     sync::{self, Mutex, RwLock},
 };
 
 const EXT4_ENCODED_DEV_MAJOR_MAX: u32 = 0x0fff;
 const EXT4_ENCODED_DEV_MINOR_MAX: u32 = 0x000f_ffff;
+
+fn node_flags_from_disk(flags: u32) -> kvfs::NodeFlags {
+    let mut node_flags = kvfs::NodeFlags::empty();
+    node_flags.set(
+        kvfs::NodeFlags::IMMUTABLE,
+        flags & disk_inode::EXT4_IMMUTABLE_FL != 0,
+    );
+    node_flags.set(
+        kvfs::NodeFlags::APPEND_ONLY,
+        flags & disk_inode::EXT4_APPEND_FL != 0,
+    );
+    node_flags.set(
+        kvfs::NodeFlags::NO_ATIME,
+        flags & disk_inode::EXT4_NOATIME_FL != 0,
+    );
+    node_flags
+}
+
+/// Selects the mapping-format limit without fetching the legacy limit for extents.
+/// Callers obtaining flags from a resident inode release its lock before the
+/// fallback callback, which may need mount protection.
+pub(crate) fn inode_max_file_size(
+    flags: u32,
+    extent_max_size: u64,
+    bitmap_max_size: impl FnOnce() -> u64,
+) -> u64 {
+    if flags & disk_inode::EXT4_EXTENTS_FL != 0 {
+        extent_max_size
+    } else {
+        bitmap_max_size()
+    }
+}
 
 /// Inode file type derived from `i_mode`.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -58,6 +96,17 @@ impl InodeKind {
         matches!(self, Self::Directory)
     }
 
+    pub(crate) const fn mask_flags(self, flags: u32) -> u32 {
+        const REGULAR_EXCLUDED: u32 =
+            0x0003_0000 | disk_inode::EXT4_CASEFOLD_FL | disk_inode::EXT4_PROJINHERIT_FL;
+        const OTHER_ALLOWED: u32 = 0x0000_0040 | disk_inode::EXT4_NOATIME_FL;
+        match self {
+            Self::Directory => flags,
+            Self::RegularFile => flags & !REGULAR_EXCLUDED,
+            _ => flags & OTHER_ALLOWED,
+        }
+    }
+
     const fn mode_bits(self) -> u16 {
         match self {
             Self::Fifo => disk_inode::S_IFIFO,
@@ -78,6 +127,8 @@ pub(crate) struct InodeInitialization {
     permissions: u16,
     uid: u32,
     gid: u32,
+    project_id: u32,
+    inherited_flags: u32,
     size: u64,
     block: [u8; disk_inode::INODE_BLOCK_BYTES],
     uses_extent_tree: bool,
@@ -88,12 +139,22 @@ pub(crate) struct InodeInitialization {
 
 #[allow(dead_code)]
 impl InodeInitialization {
+    pub(crate) const fn uid(self) -> u32 {
+        self.uid
+    }
+
+    pub(crate) const fn gid(self) -> u32 {
+        self.gid
+    }
+
     pub(crate) const fn regular_file(permissions: u16, uid: u32, gid: u32) -> Self {
         Self {
             kind: InodeKind::RegularFile,
             permissions,
             uid,
             gid,
+            project_id: 0,
+            inherited_flags: 0,
             size: 0,
             block: [0; disk_inode::INODE_BLOCK_BYTES],
             uses_extent_tree: false,
@@ -109,6 +170,8 @@ impl InodeInitialization {
             permissions,
             uid,
             gid,
+            project_id: 0,
+            inherited_flags: 0,
             size: 0,
             block: [0; disk_inode::INODE_BLOCK_BYTES],
             uses_extent_tree: false,
@@ -133,6 +196,8 @@ impl InodeInitialization {
             permissions: 0o777,
             uid,
             gid,
+            project_id: 0,
+            inherited_flags: 0,
             size: u64::try_from(target.len()).map_err(|_| Ext4Error::Overflow)?,
             block,
             uses_extent_tree: false,
@@ -151,6 +216,8 @@ impl InodeInitialization {
             permissions: 0o777,
             uid,
             gid,
+            project_id: 0,
+            inherited_flags: 0,
             size: u64::try_from(target_len).map_err(|_| Ext4Error::Overflow)?,
             block: [0; disk_inode::INODE_BLOCK_BYTES],
             uses_extent_tree: true,
@@ -182,6 +249,8 @@ impl InodeInitialization {
             permissions,
             uid,
             gid,
+            project_id: 0,
+            inherited_flags: 0,
             size: 0,
             block,
             uses_extent_tree: false,
@@ -195,6 +264,18 @@ impl InodeInitialization {
         self.uid = uid;
         self.gid = gid;
         self
+    }
+
+    pub(crate) fn with_parent(mut self, parent: &Ext4Inode, has_project: bool) -> Self {
+        const INHERITED: u32 = 0x6201_c4cf;
+        let flags = parent.flags() & INHERITED;
+        self.project_id = parent.inherited_project_id(has_project);
+        self.inherited_flags = self.kind.mask_flags(flags);
+        self
+    }
+
+    pub(crate) const fn project_id(self) -> u32 {
+        self.project_id
     }
 
     pub(crate) const fn with_timestamp(mut self, timestamp: Ext4Timestamp) -> Self {
@@ -442,13 +523,11 @@ pub(crate) struct EncodedTimestamp {
 /// remains owned by KVFS.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) struct Ext4InodeMetadata {
-    kind: InodeKind,
-    mode: u16,
     uid: u32,
     gid: u32,
+    project_id: u32,
     disk_size: u64,
     blocks: u64,
-    flags: u32,
     block: [u8; disk_inode::INODE_BLOCK_BYTES],
     file_acl: u64,
     extra_isize: u16,
@@ -461,12 +540,24 @@ pub(crate) struct Ext4InodeMetadata {
 }
 
 impl Ext4InodeMetadata {
+    /// Returns whether a symlink keeps its target bytes in `i_block`.
+    ///
+    /// - `kind`: resident inode kind; only symlinks can be fast symlinks.
+    /// - `flags`: raw `i_flags`; an inline-data inode is never a fast symlink.
+    /// - `filesystem_block_size`: filesystem block size in bytes.
+    /// - `has_ea_inode_feature`: whether the filesystem accounts EA blocks.
+    ///
+    /// Returns: `true` when the target is stored inline in `i_block`.
+    ///
+    /// Errors: `Overflow` when the EA block count exceeds `blocks`.
     fn is_fast_symlink(
         &self,
+        kind: InodeKind,
+        flags: u32,
         filesystem_block_size: u32,
         has_ea_inode_feature: bool,
     ) -> Ext4Result<bool> {
-        if self.kind != InodeKind::Symlink || self.flags & disk_inode::EXT4_INLINE_DATA_FL != 0 {
+        if kind != InodeKind::Symlink || flags & disk_inode::EXT4_INLINE_DATA_FL != 0 {
             return Ok(false);
         }
         let ea_blocks = if self.file_acl == 0 {
@@ -485,29 +576,37 @@ impl Ext4InodeMetadata {
         })
     }
 
-    fn from_raw(raw: disk_inode::RawInode, allow_zero_links: bool) -> Ext4Result<Self> {
+    fn from_raw(
+        raw: disk_inode::RawInode,
+        allow_zero_links: bool,
+        has_project: bool,
+    ) -> Ext4Result<DecodedInodeFields> {
         if raw.links_count() == 0 && !allow_zero_links {
             return Err(Ext4Error::Corrupt(CorruptKind::InvalidInode));
         }
         let kind = InodeKind::from_mode(raw.mode())?;
-        if raw.flags() & disk_inode::EXT4_INLINE_DATA_FL != 0 {
+        let permissions = raw.mode() & 0o7777;
+        let flags = raw.flags();
+        if flags & disk_inode::EXT4_INLINE_DATA_FL != 0 {
             return Err(Ext4Error::Unsupported(UnsupportedKind::InlineData));
         }
-        if raw.flags() & disk_inode::EXT4_ENCRYPT_FL != 0 {
+        if flags & disk_inode::EXT4_ENCRYPT_FL != 0 {
             return Err(Ext4Error::Unsupported(UnsupportedKind::EncryptedName));
         }
-        if raw.flags() & disk_inode::EXT4_CASEFOLD_FL != 0 {
+        if flags & disk_inode::EXT4_CASEFOLD_FL != 0 {
             return Err(Ext4Error::Unsupported(UnsupportedKind::CasefoldName));
         }
 
-        Ok(Self {
-            kind,
-            mode: raw.mode(),
+        let metadata = Self {
             uid: raw.uid(),
             gid: raw.gid(),
+            project_id: if has_project {
+                raw.project_id().unwrap_or(0)
+            } else {
+                0
+            },
             disk_size: raw.size(),
             blocks: raw.blocks(),
-            flags: raw.flags(),
             block: *raw.block(),
             file_acl: raw.file_acl(),
             extra_isize: raw.extra_isize(),
@@ -526,8 +625,35 @@ impl Ext4InodeMetadata {
                 raw.mtime(),
                 raw.mtime_extra(),
             ))?,
+        };
+        Ok(DecodedInodeFields {
+            kind,
+            flags,
+            permissions,
+            metadata,
         })
     }
+}
+
+/// The fields produced by one `from_raw` decode of an on-disk inode.
+///
+/// This is transient and never resident: `from_raw` is its only producer, and
+/// the caller immediately routes the four parts to their resident owners —
+/// `kind` to the immutable `Ext4Inode.kind`, `flags` to the sole-resident
+/// `Ext4Inode.flags` atomic, `permissions` to the `Ext4Inode.permissions`
+/// atomic, and `metadata` to `Ext4InodeState.metadata` — so no copy of these
+/// fields survives past the decode boundary.
+pub(crate) struct DecodedInodeFields {
+    /// File type from `i_mode`; routed to the immutable `Ext4Inode.kind`.
+    pub(crate) kind: InodeKind,
+    /// Raw `i_flags`; routed to the sole-resident `Ext4Inode.flags` atomic.
+    pub(crate) flags: u32,
+    /// POSIX permission and special bits (`i_mode & 0o7777`), type bits
+    /// excluded; routed to the `Ext4Inode.permissions` atomic.
+    pub(crate) permissions: u16,
+    /// Remaining on-disk fields without the type, flags, and permissions;
+    /// routed to `Ext4InodeState.metadata`.
+    pub(crate) metadata: Ext4InodeMetadata,
 }
 
 /// Bounded, disposable extent-status proofs for reservation preparation.
@@ -536,6 +662,8 @@ impl Ext4InodeMetadata {
 #[derive(Default)]
 struct ExtentStatusTree {
     ranges: BTreeMap<u64, ExtentStatus>,
+    /// End of the contiguous written prefix `[0, covered_prefix_end)`.
+    covered_prefix_end: u64,
 }
 
 #[derive(Clone, Copy)]
@@ -545,7 +673,7 @@ struct ExtentStatus {
     kind: ExtentStatusKind,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Eq, PartialEq)]
 enum ExtentStatusKind {
     /// Initialized storage, not a guarantee that dirty data is durable.
     Written,
@@ -576,22 +704,35 @@ impl ExtentStatusTree {
         if start >= end || self.contains_written(start, end) {
             return;
         }
+        // True when a merge or eviction removed range evidence inside the
+        // published prefix; the prefix is then recomputed instead of extended.
+        let mut prefix_lost = false;
         if let Some((&previous_start, &status)) = self.ranges.range(..=start).next_back()
             && status.kind == ExtentStatusKind::Written
             && previous_start + status.len >= start
         {
             start = previous_start;
             end = end.max(previous_start + status.len);
+            prefix_lost |= previous_start < self.covered_prefix_end;
             self.ranges.remove(&previous_start);
         }
         while let Some((&next_start, &status)) = self.ranges.range(start..=end).next() {
             end = end.max(next_start + status.len);
+            prefix_lost |= next_start < self.covered_prefix_end;
             self.ranges.remove(&next_start);
         }
-        // Eviction only causes a slow-path lookup; fragmented files must not
-        // grow an unbounded second extent index in resident inode memory.
-        if self.ranges.len() == Self::MAX_RANGES {
-            self.clear();
+        // Evict the shortest range when full, shedding the least coverage; ties
+        // drop the lowest offset (ascending iteration + min_by_key keeps the first
+        // minimum). Recency-free by design: eviction only drops a proof, never
+        // invents one, so a wrong victim costs one slow-path re-walk that
+        // re-caches the range and `has_initialized_overwrite` stays sound (it can
+        // under-report, never over-report). Clearing the whole tree instead made
+        // the randwrite benchmark re-enter the slow walk on ~half of its overwrites.
+        if self.ranges.len() >= Self::MAX_RANGES
+            && let Some((&shortest, _)) = self.ranges.iter().min_by_key(|(_, status)| status.len)
+        {
+            prefix_lost |= shortest < self.covered_prefix_end;
+            self.ranges.remove(&shortest);
         }
         self.ranges.insert(
             start,
@@ -600,19 +741,128 @@ impl ExtentStatusTree {
                 kind: ExtentStatusKind::Written,
             },
         );
+        if prefix_lost {
+            self.refresh_covered_prefix();
+        } else if start <= self.covered_prefix_end {
+            self.covered_prefix_end = self.covered_prefix_end.max(end);
+        }
+    }
+
+    /// Recomputes the contiguous written prefix after a proof was dropped.
+    ///
+    /// Returns: nothing; the stored prefix shrinks to the surviving coverage.
+    fn refresh_covered_prefix(&mut self) {
+        let mut prefix_end = 0;
+        for (&range_start, status) in &self.ranges {
+            if status.kind != ExtentStatusKind::Written || range_start > prefix_end {
+                break;
+            }
+            prefix_end = prefix_end.max(range_start.saturating_add(status.len));
+        }
+        self.covered_prefix_end = prefix_end;
+    }
+
+    /// Returns the exclusive end of the contiguous written prefix.
+    fn covered_prefix_end(&self) -> u64 {
+        self.covered_prefix_end
     }
 
     /// Drops reconstructible proofs, never delayed-allocation reservations.
     fn clear(&mut self) {
         self.ranges.clear();
+        self.covered_prefix_end = 0;
     }
+}
+
+/// Timestamp values selected for one metadata publication. A concurrent update
+/// remains dirty unless its current value is the one this publication captured.
+#[derive(Clone, Copy, Default)]
+pub(crate) struct PendingInodeTimestamps {
+    atime: Option<Ext4Timestamp>,
+    mtime: Option<Ext4Timestamp>,
+    ctime: Option<Ext4Timestamp>,
+}
+
+impl PendingInodeTimestamps {
+    /// Merges the captured dirty fields before the caller's explicit mutation.
+    pub(crate) fn encode(self, inode_bytes: &mut [u8]) -> Ext4Result<()> {
+        let raw = disk_inode::RawInode::decode(inode_bytes)?;
+        let fields = [
+            (
+                self.atime,
+                0x08,
+                disk_inode::ATIME_EXTRA_OFFSET,
+                raw.atime_extra().is_some(),
+            ),
+            (
+                self.mtime,
+                0x10,
+                disk_inode::MTIME_EXTRA_OFFSET,
+                raw.mtime_extra().is_some(),
+            ),
+            (
+                self.ctime,
+                0x0c,
+                disk_inode::CTIME_EXTRA_OFFSET,
+                raw.ctime_extra().is_some(),
+            ),
+        ];
+        for (timestamp, base, extra, has_extra) in fields {
+            if let Some(timestamp) = timestamp {
+                update_inode_timestamp_bytes(inode_bytes, base, extra, has_extra, timestamp)?;
+            }
+        }
+        Ok(())
+    }
+}
+
+#[derive(Clone)]
+pub(crate) enum InodeSyncTarget {
+    /// Resident state loaded without a pending metadata mutation.
+    Durable,
+    Transaction(Arc<RuntimeTransaction>),
+    /// A metadata publication did not supply its journal owner.
+    Untracked,
+}
+
+/// One fsync observation, captured under the inode state lock.
+pub(crate) struct InodeSyncSnapshot {
+    pub(crate) metadata: InodeSyncTarget,
+    pub(crate) generation: u64,
+    pub(crate) needs_data_barrier: bool,
+    pub(crate) needs_timestamp_staging: bool,
+}
+
+impl InodeSyncSnapshot {
+    pub(crate) fn has_durable_metadata(&self) -> bool {
+        match &self.metadata {
+            InodeSyncTarget::Durable => true,
+            InodeSyncTarget::Transaction(owner) => owner.is_committed(),
+            InodeSyncTarget::Untracked => false,
+        }
+    }
+}
+
+/// Which durability targets an inode-table publication advances.
+enum InodePublication {
+    Untracked,
+    Metadata(Arc<RuntimeTransaction>),
+    Timestamps(Arc<RuntimeTransaction>),
 }
 
 struct Ext4InodeState {
     metadata: Ext4InodeMetadata,
-    visible_size: u64,
+    sync_target: InodeSyncTarget,
+    datasync_target: InodeSyncTarget,
+    data_generation: u64,
+    is_data_durable: bool,
+    is_disk_size_deferred: bool,
+    has_dirty_atime: bool,
+    has_dirty_mtime: bool,
+    has_dirty_ctime: bool,
     delayed_extents: BTreeMap<u64, u64>,
     reserved_data_blocks: u64,
+    dquots: [Option<kquota::DquotRef>; 3],
     extent_status: ExtentStatusTree,
     is_extra_isize_expansion_disabled: bool,
     orphan: Option<OrphanLocation>,
@@ -630,8 +880,44 @@ pub(crate) enum OrphanLocation {
 }
 
 impl Ext4InodeState {
-    // Called under the inode-state lock; no nested state accessor is allowed.
-    fn has_initialized_overwrite(&self, start: u64, count: u64, block_size: u32) -> bool {
+    /// Returns whether publishing `timestamp` would change a resident write timestamp.
+    ///
+    /// - `timestamp`: coarse wall-clock sample the current operation would publish.
+    ///
+    /// Returns: `true` when `mtime` or `ctime` differs from `timestamp`; `false`
+    /// means [`publish_write_timestamps`](Self::publish_write_timestamps) would
+    /// leave both values and dirty flags untouched.
+    fn needs_write_timestamp(&self, timestamp: Ext4Timestamp) -> bool {
+        self.metadata.mtime != timestamp || self.metadata.ctime != timestamp
+    }
+
+    fn publish_write_timestamps(&mut self, timestamp: Ext4Timestamp) {
+        self.has_dirty_mtime |= self.metadata.mtime != timestamp;
+        self.has_dirty_ctime |= self.metadata.ctime != timestamp;
+        self.metadata.mtime = timestamp;
+        self.metadata.ctime = timestamp;
+    }
+
+    fn allocated_blocks_after(&self, sectors: i128, flags: u32) -> Ext4Result<u64> {
+        if flags & disk_inode::EXT4_HUGE_FILE_FL != 0 {
+            return Err(Ext4Error::Unsupported(UnsupportedKind::HugeFile));
+        }
+        i128::from(self.metadata.blocks)
+            .checked_add(sectors)
+            .and_then(|blocks| u64::try_from(blocks).ok())
+            .filter(|blocks| blocks >> 48 == 0)
+            .ok_or(Ext4Error::Overflow)
+    }
+
+    // The caller samples visible_size while holding the inode-state lock,
+    // which excludes both size publication and mapping/proof changes.
+    fn has_initialized_overwrite(
+        &self,
+        start: u64,
+        count: u64,
+        block_size: u32,
+        visible_size: u64,
+    ) -> bool {
         let Some(end) = start.checked_add(count) else {
             return false;
         };
@@ -639,7 +925,7 @@ impl Ext4InodeState {
         // the slow path's mapping and accounting validation.
         self.reserved_data_blocks == 0
             && self.delayed_extents.is_empty()
-            && end <= self.visible_size.min(self.metadata.disk_size) / u64::from(block_size)
+            && end <= visible_size.min(self.metadata.disk_size) / u64::from(block_size)
             && self.extent_status.contains_written(start, end)
     }
 
@@ -659,14 +945,6 @@ impl Ext4InodeState {
         self.metadata.gid
     }
 
-    /// Returns the VFS-visible inode size in bytes.
-    ///
-    /// No locking here: only valid while the caller already holds the inode-state
-    /// lock, e.g. inside [`Ext4Inode::with_state`] or [`Ext4Inode::update_state`].
-    pub(crate) fn size(&self) -> u64 {
-        self.visible_size
-    }
-
     /// Returns the ext4 on-disk inode size in bytes.
     ///
     /// This is the kext4 equivalent of Linux ext4's `i_disksize`. No locking
@@ -674,22 +952,6 @@ impl Ext4InodeState {
     /// inside [`Ext4Inode::with_state`] or [`Ext4Inode::update_state`].
     pub(crate) fn disk_size(&self) -> u64 {
         self.metadata.disk_size
-    }
-
-    /// Returns whether the inode carries the ext4 immutable flag.
-    ///
-    /// No locking here: only valid while the caller already holds the inode-state
-    /// lock, e.g. inside [`Ext4Inode::with_state`] or [`Ext4Inode::update_state`].
-    pub(crate) fn is_immutable(&self) -> bool {
-        self.metadata.flags & disk_inode::EXT4_IMMUTABLE_FL != 0
-    }
-
-    /// Returns whether the inode carries the ext4 append-only flag.
-    ///
-    /// No locking here: only valid while the caller already holds the inode-state
-    /// lock, e.g. inside [`Ext4Inode::with_state`] or [`Ext4Inode::update_state`].
-    pub(crate) fn is_append_only(&self) -> bool {
-        self.metadata.flags & disk_inode::EXT4_APPEND_FL != 0
     }
 }
 
@@ -731,30 +993,98 @@ pub struct Ext4InodeStat {
 /// independent reference count.
 pub struct Ext4Inode {
     number: InodeNumber,
+    /// File type decoded once at inode load, like Linux `inode->i_mode`.
+    /// The on-disk type bits never change for a resident inode, so readers
+    /// use this plain field without the inode-state lock.
+    kind: InodeKind,
+    /// POSIX permission and special (setuid/setgid/sticky) bits, i.e.
+    /// `i_mode & 0o7777`; the type bits live only in `kind`. `mode()` composes
+    /// the two into the full `i_mode` at the stat/encode boundary. The single
+    /// writer (`set_permission`) publishes with a release store and readers
+    /// load lock-free.
+    permissions: AtomicU16,
+    /// Raw ext4 `i_flags`, the sole copy (`EXT4_EXTENTS_FL`, `EXT4_INDEX_FL`, ...).
+    /// It stays in the on-disk flag domain; the VFS `NodeFlags` are projected
+    /// from it on read in `node_flags`. Format transitions publish the new
+    /// `i_block` root and flags under the same inode-state write lock, while
+    /// KVFS data/invalidate protection and mount exclusion drain mapping users.
+    flags: AtomicU32,
+    /// Runtime-only quota switch, kept out of the disk flag domain (Linux
+    /// `S_NOQUOTA`). Written by `set_noquota`, read lock-free.
+    no_quota: AtomicBool,
+    // The sole generic i_size, shared with KVFS through InodeAttributeOperations.
+    // Readers need no mapping lock. Every store after construction must hold
+    // the state write lock: sizes(), stat(), and extent-proof checks rely on
+    // that exclusion to sample i_size with the corresponding mapping state.
+    visible_size: AtomicU64,
     state: RwLock<Ext4InodeState>,
+    // Exclusive end in bytes of the file prefix whose blocks are proven
+    // allocated and initialized. Zero means no proof is published.
+    initialized_extent_end: AtomicU64,
     writeback_lock: Mutex<()>,
+    writeback_io: Arc<crate::writeback_io::InodeWritebackIo>,
+    /// Speculative prealloc spaces owned by this inode (Linux:
+    /// `i_prealloc_node`). They die with this inode object; see the
+    /// prealloc-space module for the lifecycle and locking.
+    prealloc_map: InodePreallocMap,
 }
 
 impl Ext4Inode {
-    fn new(number: InodeNumber, metadata: Ext4InodeMetadata) -> Self {
+    fn new(
+        number: InodeNumber,
+        kind: InodeKind,
+        flags: u32,
+        permissions: u16,
+        metadata: Ext4InodeMetadata,
+    ) -> Self {
         let visible_size = metadata.disk_size;
         Self {
             number,
+            kind,
+            permissions: AtomicU16::new(permissions),
+            flags: AtomicU32::new(flags),
+            no_quota: AtomicBool::new(false),
+            visible_size: AtomicU64::new(visible_size),
             state: RwLock::new(Ext4InodeState {
                 metadata,
-                visible_size,
+                sync_target: InodeSyncTarget::Untracked,
+                datasync_target: InodeSyncTarget::Untracked,
+                data_generation: 0,
+                is_data_durable: false,
+                is_disk_size_deferred: false,
+                has_dirty_atime: false,
+                has_dirty_mtime: false,
+                has_dirty_ctime: false,
                 delayed_extents: BTreeMap::new(),
                 reserved_data_blocks: 0,
+                dquots: [None, None, None],
                 extent_status: ExtentStatusTree::default(),
                 is_extra_isize_expansion_disabled: false,
                 orphan: None,
             }),
+            initialized_extent_end: AtomicU64::new(0),
             writeback_lock: Mutex::new(()),
+            writeback_io: Arc::new(crate::writeback_io::InodeWritebackIo::new()),
+            prealloc_map: InodePreallocMap::new(),
         }
     }
 
+    /// Excludes new submissions and drains existing I/O before mapping mutation.
+    /// KVFS invalidate/data protection precedes this guard. Never acquire it
+    /// under mount protection; completion needs mount access but not this guard.
     pub(crate) fn lock_writeback(&self) -> sync::MutexGuard<'_, ()> {
+        let guard = self.lock_writeback_submission();
+        self.writeback_io.drain();
+        guard
+    }
+
+    /// Serializes mapping preparation and publication, without waiting for I/O.
+    pub(crate) fn lock_writeback_submission(&self) -> sync::MutexGuard<'_, ()> {
         sync::mutex_lock(&self.writeback_lock)
+    }
+
+    pub(crate) fn writeback_io(&self) -> &Arc<crate::writeback_io::InodeWritebackIo> {
+        &self.writeback_io
     }
 
     /// Holds the inode-state read lock while running `f`, with zero cloning.
@@ -767,7 +1097,7 @@ impl Ext4Inode {
     /// The underlying `RwLock` is **not** reentrant. The closure `f` must not
     /// call any method on the same [`Ext4Inode`] that acquires the inode-state
     /// lock (e.g. [`with_state`](Self::with_state),
-    /// [`update_state`](Self::update_state), [`size`](Self::size),
+    /// [`update_state`](Self::update_state), [`sizes`](Self::sizes),
     /// [`disk_size`](Self::disk_size), [`set_size`](Self::set_size), etc.),
     /// otherwise the current thread will self-deadlock.
     ///
@@ -801,7 +1131,7 @@ impl Ext4Inode {
     /// The underlying `RwLock` is **not** reentrant. The closure `f` must not
     /// call any method on the same [`Ext4Inode`] that acquires the inode-state
     /// lock (e.g. [`with_state`](Self::with_state),
-    /// [`update_state`](Self::update_state), [`size`](Self::size),
+    /// [`update_state`](Self::update_state), [`sizes`](Self::sizes),
     /// [`disk_size`](Self::disk_size), [`set_size`](Self::set_size), etc.),
     /// otherwise the current thread will self-deadlock.
     ///
@@ -816,8 +1146,121 @@ impl Ext4Inode {
         f(&mut state)
     }
 
+    pub(crate) fn with_quota_records<R>(
+        &self,
+        f: impl FnOnce(&[Option<kquota::DquotRef>; 3]) -> R,
+    ) -> R {
+        self.with_state(|state| f(&state.dquots))
+    }
+
+    pub(crate) fn update_quota_records<R>(
+        &self,
+        f: impl FnOnce(u32, u32, u32, u64, &mut [Option<kquota::DquotRef>; 3]) -> R,
+    ) -> R {
+        self.update_state(|state| {
+            f(
+                state.metadata.uid,
+                state.metadata.gid,
+                state.metadata.project_id,
+                state.reserved_data_blocks,
+                &mut state.dquots,
+            )
+        })
+    }
+
+    pub(crate) fn update_allocated_blocks(
+        &self,
+        sectors: i128,
+        update_quota: impl FnOnce(&[Option<kquota::DquotRef>; 3]) -> Ext4Result<()>,
+    ) -> Ext4Result<()> {
+        self.update_state(|state| {
+            let blocks = state.allocated_blocks_after(sectors, self.flags())?;
+            update_quota(&state.dquots)?;
+            state.metadata.blocks = blocks;
+            Ok(())
+        })
+    }
+
+    pub(crate) fn validate_allocated_blocks(
+        &self,
+        sectors: i128,
+        validate_quota: impl FnOnce(&[Option<kquota::DquotRef>; 3]) -> Ext4Result<()>,
+    ) -> Ext4Result<()> {
+        self.with_state(|state| {
+            state.allocated_blocks_after(sectors, self.flags())?;
+            validate_quota(&state.dquots)
+        })
+    }
+
+    pub(crate) fn drop_quota_records(&self, kind: Option<kquota::QuotaType>) {
+        self.update_state(|state| {
+            for quota_type in kquota::QuotaType::ALL {
+                if kind.is_none_or(|kind| kind == quota_type) {
+                    state.dquots[quota_type as usize] = None;
+                }
+            }
+        });
+    }
+
+    /// This inode's speculative prealloc map. The lock inside is a leaf owned
+    /// by the prealloc-space module, which is also the only code that locks
+    /// it; see [`crate::prealloc_space`] for the lock order and the mutation
+    /// entries.
+    pub(crate) fn prealloc_map(&self) -> &InodePreallocMap {
+        &self.prealloc_map
+    }
+
     fn metadata_snapshot(&self) -> Ext4InodeMetadata {
         self.with_state(|state| state.metadata.clone())
+    }
+
+    pub(crate) fn sync_target(&self, intent: crate::Ext4SyncIntent) -> InodeSyncSnapshot {
+        self.with_state(|state| {
+            let target = if self.kind != InodeKind::RegularFile {
+                InodeSyncTarget::Untracked
+            } else if intent.requires_full_metadata() {
+                state.sync_target.clone()
+            } else {
+                state.datasync_target.clone()
+            };
+            let generation = state.data_generation;
+            InodeSyncSnapshot {
+                metadata: target,
+                generation,
+                needs_data_barrier: self.kind != InodeKind::RegularFile || !state.is_data_durable,
+                needs_timestamp_staging: intent.requires_full_metadata()
+                    && (state.has_dirty_atime || state.has_dirty_ctime || state.has_dirty_mtime),
+            }
+        })
+    }
+
+    #[cfg(unittest)]
+    pub(crate) fn sync_transaction(&self) -> Option<Arc<RuntimeTransaction>> {
+        match self
+            .sync_target(crate::Ext4SyncIntent::FullMetadata)
+            .metadata
+        {
+            InodeSyncTarget::Transaction(transaction) => Some(transaction),
+            _ => None,
+        }
+    }
+
+    /// A completed BIO can still reside in a volatile device cache.
+    pub(crate) fn note_data_completion(&self) {
+        self.update_state(|state| {
+            state.data_generation = state.data_generation.saturating_add(1);
+            state.is_data_durable = false;
+        });
+    }
+
+    pub(crate) fn acknowledge_data(&self, generation: u64) {
+        self.update_state(|state| {
+            // Never acknowledge completions racing a barrier. At saturation
+            // retain the conservative barrier for every subsequent sync.
+            if state.data_generation == generation && generation != u64::MAX {
+                state.is_data_durable = true;
+            }
+        });
     }
 
     fn with_metadata<T>(&self, read: impl FnOnce(&Ext4InodeMetadata) -> T) -> T {
@@ -825,34 +1268,236 @@ impl Ext4Inode {
     }
 
     fn publish_metadata(&self, metadata: Ext4InodeMetadata) -> Ext4Result<()> {
+        self.publish_metadata_with_timestamps(metadata, PendingInodeTimestamps::default(), None)
+    }
+
+    fn publish_metadata_with_timestamps(
+        &self,
+        metadata: Ext4InodeMetadata,
+        persisted: PendingInodeTimestamps,
+        transaction: Option<Arc<RuntimeTransaction>>,
+    ) -> Ext4Result<()> {
+        self.publish_metadata_and_quotas(
+            metadata,
+            persisted,
+            transaction.map_or(InodePublication::Untracked, InodePublication::Metadata),
+            None,
+        )
+    }
+
+    fn publish_metadata_and_quotas(
+        &self,
+        metadata: Ext4InodeMetadata,
+        persisted: PendingInodeTimestamps,
+        publication: InodePublication,
+        records: Option<[Option<kquota::DquotRef>; 3]>,
+    ) -> Ext4Result<()> {
         self.update_state(|state| {
-            if metadata.block != state.metadata.block
-                || metadata.flags != state.metadata.flags
-                || metadata.kind != state.metadata.kind
-                || metadata.disk_size < state.metadata.disk_size
-            {
-                state.extent_status.clear();
-            }
-            state.metadata = metadata;
+            self.publish_metadata_state(state, metadata, None, persisted, publication, records);
         });
         Ok(())
     }
 
-    /// Forgets initialized-range proofs before any extent-tree mutation,
+    fn publish_metadata_state(
+        &self,
+        state: &mut Ext4InodeState,
+        mut metadata: Ext4InodeMetadata,
+        flags: Option<u32>,
+        persisted: PendingInodeTimestamps,
+        publication: InodePublication,
+        records: Option<[Option<kquota::DquotRef>; 3]>,
+    ) {
+        // Publication without an owner invalidates older sync evidence.
+        // Xattr/recovery paths can therefore retain conservative sync until
+        // they explicitly provide the transaction covering their mutation.
+        match publication {
+            InodePublication::Untracked => {
+                state.sync_target = InodeSyncTarget::Untracked;
+                state.datasync_target = InodeSyncTarget::Untracked;
+            }
+            InodePublication::Metadata(owner) => {
+                state.sync_target = InodeSyncTarget::Transaction(owner.clone());
+                state.datasync_target = InodeSyncTarget::Transaction(owner);
+            }
+            InodePublication::Timestamps(owner) => {
+                state.sync_target = InodeSyncTarget::Transaction(owner);
+            }
+        }
+        if state.is_disk_size_deferred {
+            // A concurrent timestamp publication may decode the staged size
+            // from the same inode-table block during a writeback restart.
+            metadata.disk_size = state.metadata.disk_size;
+        }
+        let is_format_changed =
+            flags.is_some_and(|flags| (flags ^ self.flags()) & disk_inode::EXT4_EXTENTS_FL != 0);
+        if metadata.block != state.metadata.block
+            || metadata.disk_size < state.metadata.disk_size
+            || is_format_changed
+        {
+            self.clear_extent_proofs(state);
+        }
+        // Mapping/xattr publications must not restore older on-disk times
+        // over an automatic update made while metadata I/O was in flight.
+        for (current, incoming, dirty, captured) in [
+            (
+                &state.metadata.atime,
+                &mut metadata.atime,
+                &mut state.has_dirty_atime,
+                persisted.atime,
+            ),
+            (
+                &state.metadata.mtime,
+                &mut metadata.mtime,
+                &mut state.has_dirty_mtime,
+                persisted.mtime,
+            ),
+            (
+                &state.metadata.ctime,
+                &mut metadata.ctime,
+                &mut state.has_dirty_ctime,
+                persisted.ctime,
+            ),
+        ] {
+            if *dirty && captured != Some(*current) {
+                *incoming = *current;
+            } else {
+                *dirty = false;
+            }
+        }
+        state.metadata = metadata;
+        if let Some(records) = records {
+            state.dquots = records;
+        }
+        if let Some(flags) = flags {
+            // Acquire-only policy readers must observe the prepared root first.
+            self.flags.store(flags, Ordering::Release);
+        }
+    }
+
+    /// Captures dirty values without retaining inode-state protection over I/O.
+    pub(crate) fn pending_timestamps(&self) -> PendingInodeTimestamps {
+        self.with_state(|state| PendingInodeTimestamps {
+            atime: state.has_dirty_atime.then_some(state.metadata.atime),
+            mtime: state.has_dirty_mtime.then_some(state.metadata.mtime),
+            ctime: state.has_dirty_ctime.then_some(state.metadata.ctime),
+        })
+    }
+
+    /// Returns whether an automatic attribute update still needs staging.
+    pub(crate) fn has_dirty_timestamps(&self) -> bool {
+        self.with_state(|state| {
+            state.has_dirty_atime || state.has_dirty_mtime || state.has_dirty_ctime
+        })
+    }
+
+    /// Forgets initialized-range and sync-target proofs before extent mutation,
     /// including mutations of external leaves that leave the inode root intact.
     /// The caller holds exclusive mount access through `&mut Ext4SbInfo`.
-    pub(crate) fn invalidate_extent_status(&self) {
-        self.update_state(|state| state.extent_status.clear());
+    pub(crate) fn invalidate_extent_status(&self, owner: Option<Arc<RuntimeTransaction>>) {
+        self.update_state(|state| {
+            self.clear_extent_proofs(state);
+            let target = owner.map_or(InodeSyncTarget::Untracked, InodeSyncTarget::Transaction);
+            state.sync_target = target.clone();
+            state.datasync_target = target;
+        });
+    }
+
+    /// Drops the inode's reconstructible extent proofs and the published
+    /// initialized-prefix summary in one step.
+    ///
+    /// - `state`: the inode state; the caller holds the inode-state write lock.
+    ///
+    /// Returns: nothing.
+    ///
+    /// Locking: caller must hold the inode-state write lock.
+    fn clear_extent_proofs(&self, state: &mut Ext4InodeState) {
+        state.extent_status.clear();
+        self.initialized_extent_end.store(0, Ordering::Release);
+    }
+
+    /// Publishes the lock-free initialized-prefix proof when the extent-status
+    /// tree currently proves a contiguous written prefix.
+    ///
+    /// - `state`: the inode state; the caller holds the inode-state write lock.
+    /// - `block_size`: filesystem block size in bytes.
+    ///
+    /// Returns: nothing; the published end only grows.
+    ///
+    /// Locking: caller must hold the inode-state write lock. Evicting a proof
+    /// never revokes an already published prefix because eviction does not
+    /// change the mapping; only [`clear_extent_proofs`](Self::clear_extent_proofs)
+    /// resets it.
+    fn publish_initialized_extent_end(&self, state: &Ext4InodeState, block_size: u32) {
+        let block_size = u64::from(block_size);
+        if block_size == 0 {
+            return;
+        }
+        let Some(proven_end) = state
+            .extent_status
+            .covered_prefix_end()
+            .checked_mul(block_size)
+        else {
+            // Overflow would over-report the proof; withhold it instead.
+            return;
+        };
+        if proven_end != 0 {
+            self.initialized_extent_end
+                .fetch_max(proven_end, Ordering::AcqRel);
+        }
     }
 
     #[cfg(unittest)]
-    fn cache_initialized_blocks(&self, start: u64, end: u64) {
-        self.update_state(|state| state.extent_status.cache_written(start, end));
+    pub(crate) fn cache_initialized_blocks(&self, start: u64, end: u64) {
+        // Unit-test inode fixtures use 4 KiB blocks.
+        const BLOCK_SIZE: u32 = 4096;
+        self.update_state(|state| {
+            state.extent_status.cache_written(start, end);
+            self.publish_initialized_extent_end(state, BLOCK_SIZE);
+        });
     }
 
     #[cfg(unittest)]
     fn has_initialized_overwrite(&self, start: u64, count: u64, block_size: u32) -> bool {
-        self.with_state(|state| state.has_initialized_overwrite(start, count, block_size))
+        self.with_state(|state| {
+            state.has_initialized_overwrite(start, count, block_size, self.size())
+        })
+    }
+
+    /// Shared data admission holds EOF stable. A miss repeats preparation under
+    /// exclusive protection to allocate blocks or publish a fresh timestamp.
+    pub(crate) fn can_overwrite_cached_block(
+        &self,
+        logical: LogicalBlock,
+        block_size: u32,
+        timestamp: Ext4Timestamp,
+    ) -> bool {
+        self.with_state(|state| {
+            !state.needs_write_timestamp(timestamp)
+                && state.has_initialized_overwrite(logical.get(), 1, block_size, self.size())
+        })
+    }
+
+    /// Checks whether a buffered write needs no mapping lookup or reservation.
+    ///
+    /// The caller holds KVFS data or invalidate protection against truncate and fallocate,
+    /// and checks journal/mount writability separately. The inode-state guard
+    /// observes mapping invalidation and size changes together. Misses retain
+    /// the mount-protected reservation path, including partial EOF blocks.
+    pub(crate) fn check_initialized_overwrite(
+        &self,
+        start: LogicalBlock,
+        count: u64,
+        block_size: u32,
+        has_huge_file: bool,
+    ) -> Ext4Result<bool> {
+        self.with_state(|state| {
+            regular_file_mutation_supported(self.kind, self.flags(), has_huge_file)?;
+            if !self.has_extents() {
+                crate::extent::legacy_direct_block_pointers(&state.metadata.block)?;
+                return Ok(false);
+            }
+            Ok(state.has_initialized_overwrite(start.get(), count, block_size, self.size()))
+        })
     }
 
     pub(crate) fn orphan_location(&self) -> Option<OrphanLocation> {
@@ -877,19 +1522,76 @@ impl Ext4Inode {
         });
     }
 
+    /// Returns whether the on-disk immutable flag is set, without decoding the
+    /// full behavior-flag set.
+    ///
+    /// Returns: `true` when `EXT4_IMMUTABLE_FL` is set in the published flags.
+    ///
+    /// Locking: lock-free; reads the `flags` atomic.
+    pub(crate) fn immutable_flag(&self) -> bool {
+        self.flags.load(Ordering::Acquire) & disk_inode::EXT4_IMMUTABLE_FL != 0
+    }
+
+    /// Composes the VFS `NodeFlags`: disk-projected bits derived on read from
+    /// the raw `flags` atomic, plus the runtime-only `NO_QUOTA`.
+    ///
+    /// Returns: the inode's VFS node flags; disk bits are re-derived each call,
+    /// so no cached projection can drift from `flags`.
+    ///
+    /// Locking: lock-free; reads the `flags` and `no_quota` atoms, which are
+    /// independent facts and not a single snapshot.
+    pub(crate) fn node_flags(&self) -> kvfs::NodeFlags {
+        let mut node_flags = node_flags_from_disk(self.flags.load(Ordering::Acquire));
+        if self.no_quota.load(Ordering::Acquire) {
+            node_flags.insert(kvfs::NodeFlags::NO_QUOTA);
+        }
+        node_flags
+    }
+
+    /// Sets the runtime-only quota bypass flag, like Linux setting or clearing
+    /// `S_NOQUOTA` on the VFS inode.
+    ///
+    /// - `enabled`: whether quota accounting is bypassed for this inode.
+    ///
+    /// Returns: nothing.
+    ///
+    /// Locking: lock-free; readers use an acquire load.
+    pub(crate) fn set_noquota(&self, enabled: bool) {
+        self.no_quota.store(enabled, Ordering::Release);
+    }
+
+    /// Returns whether quota accounting is bypassed for this inode.
+    ///
+    /// Returns: `true` when the runtime-only `NO_QUOTA` flag is set.
+    ///
+    /// Locking: lock-free; reads the `no_quota` atomic.
+    pub(crate) fn is_noquota(&self) -> bool {
+        self.no_quota.load(Ordering::Acquire)
+    }
+
     /// Returns this inode's number.
     pub fn number(&self) -> InodeNumber {
         self.number
     }
 
     /// Returns this inode's kind.
+    ///
+    /// Returns: the file type decoded when the inode was loaded.
+    ///
+    /// Locking: lock-free; the type bits are immutable for a resident inode.
     pub fn kind(&self) -> InodeKind {
-        self.with_metadata(|metadata| metadata.kind)
+        self.kind
     }
 
     /// Returns the raw Linux mode bits.
+    ///
+    /// Returns: the full `i_mode`, composed from the immutable type bits and
+    /// the current permission bits.
+    ///
+    /// Locking: lock-free; reads the immutable `kind` and the `permissions`
+    /// atomic.
     pub fn mode(&self) -> u16 {
-        self.with_metadata(|metadata| metadata.mode)
+        self.kind.mode_bits() | self.permissions.load(Ordering::Acquire)
     }
 
     /// Returns the inode owner's user ID.
@@ -916,23 +1618,66 @@ impl Ext4Inode {
         self.with_state(|state| state.disk_size())
     }
 
-    /// Returns the VFS-visible inode size in bytes.
-    pub fn size(&self) -> u64 {
-        self.with_state(|state| state.size())
+    /// Stage a split writeback's inode-table size before stopping its handle,
+    /// but expose the larger resident disk size only after the transaction is
+    /// durable. The caller excludes truncation and other same-inode publishers
+    /// of file size through the writeback metadata and drain protocol.
+    pub(crate) fn commit_writeback_size<R>(
+        &self,
+        size: u64,
+        commit: impl FnOnce() -> (R, bool),
+    ) -> R {
+        self.update_state(|state| {
+            debug_assert!(!state.is_disk_size_deferred);
+            state.is_disk_size_deferred = true;
+        });
+        let (result, durable) = commit();
+        self.update_state(|state| {
+            state.is_disk_size_deferred = false;
+            if durable {
+                state.metadata.disk_size = size;
+            }
+        });
+        result
     }
 
-    /// Returns the `(visible_size, disk_size)` pair under one state lock.
+    /// Returns the VFS-visible inode size in bytes.
+    ///
+    /// Like Linux `i_size_read`, this does not acquire the mapping-state lock.
+    /// Acquire makes changes preceding the observed size publication visible.
+    /// This scalar read does not stabilize the size or the backing mappings;
+    /// callers needing that exclusion must hold the VFS data/invalidate locks.
+    pub fn size(&self) -> u64 {
+        self.visible_size.load(Ordering::Acquire)
+    }
+
+    /// Samples `(visible_size, disk_size)` while excluding both size writers.
+    ///
+    /// The two sizes can legitimately differ during writeback or truncate;
+    /// this snapshot does not combine their separate publication phases.
     pub fn sizes(&self) -> (u64, u64) {
-        self.with_state(|state| (state.size(), state.disk_size()))
+        self.with_state(|state| (self.size(), state.disk_size()))
     }
 
     /// Updates the VFS-visible inode size without changing `i_disksize`.
+    ///
+    /// This is size publication, not a write or truncate transaction. For a
+    /// resident regular file, KVFS calls it at the `write_end_set_size` or
+    /// `truncate_setsize` ordering point with the inode data lock held; truncate
+    /// also holds the mapping invalidate lock. Cache preparation, PTE teardown,
+    /// and backing-block cleanup remain the responsibility of those paths.
+    /// Non-regular inode mutations additionally require mount exclusion.
+    ///
+    /// This method always takes the state write lock, including when mount
+    /// exclusion is held. That lock keeps shrink and extent-proof invalidation
+    /// atomic with respect to mapping-state readers. Release publishes earlier
+    /// changes to lockless size readers without providing cache/mapping exclusion.
     pub fn set_size(&self, size: u64) {
         self.update_state(|state| {
-            if size < state.visible_size {
-                state.extent_status.clear();
+            if size < self.size() {
+                self.clear_extent_proofs(state);
             }
-            state.visible_size = size;
+            self.visible_size.store(size, Ordering::Release);
         });
     }
 
@@ -941,12 +1686,12 @@ impl Ext4Inode {
         self.with_state(|state| {
             let metadata = &state.metadata;
             Ext4InodeStat {
-                mode: metadata.mode,
+                mode: self.mode(),
                 uid: metadata.uid,
                 gid: metadata.gid,
-                size: state.visible_size,
+                size: self.size(),
                 blocks: metadata.blocks,
-                rdev: device_id_from_metadata(metadata),
+                rdev: device_id_from_metadata(self.kind, metadata),
                 links_count: metadata.links_count,
                 atime: metadata.atime,
                 ctime: metadata.ctime,
@@ -955,12 +1700,30 @@ impl Ext4Inode {
         })
     }
 
-    /// Updates permission bits in the single resident inode state.
+    pub(crate) fn project_id(&self) -> u32 {
+        self.with_metadata(|metadata| metadata.project_id)
+    }
+
+    pub(crate) fn inherited_project_id(&self, has_project: bool) -> u32 {
+        if has_project && self.flags() & disk_inode::EXT4_PROJINHERIT_FL != 0 {
+            self.project_id()
+        } else {
+            0
+        }
+    }
+
+    /// Sets the POSIX permission and special bits, like Linux `chmod` updating
+    /// only `i_mode` below the type mask.
+    ///
+    /// - `permission`: new `i_mode` bits; type bits are ignored (`& 0o7777`).
+    ///
+    /// Returns: nothing.
+    ///
+    /// Locking: lock-free; readers use an acquire load. The stored value never
+    /// carries type bits, so the immutable `kind` cannot be diverged.
     pub fn set_permission(&self, permission: u16) {
-        self.update_state(|state| {
-            state.metadata.mode =
-                (state.metadata.mode & disk_inode::S_IFMT) | (permission & !disk_inode::S_IFMT);
-        });
+        self.permissions
+            .store(permission & 0o7777, Ordering::Release);
     }
 
     /// Updates the owner in the single resident inode state.
@@ -992,19 +1755,85 @@ impl Ext4Inode {
         });
     }
 
-    /// Updates the access time in the single resident inode state.
+    /// Updates the resident access time and marks changed values for writeback.
     pub fn set_atime(&self, atime: Ext4Timestamp) {
-        self.update_state(|state| state.metadata.atime = atime);
+        self.update_state(|state| {
+            state.has_dirty_atime |= state.metadata.atime != atime;
+            state.metadata.atime = atime;
+        });
     }
 
-    /// Updates the modification time in the single resident inode state.
+    /// Updates the resident modification time and marks changes for writeback.
     pub fn set_mtime(&self, mtime: Ext4Timestamp) {
-        self.update_state(|state| state.metadata.mtime = mtime);
+        self.update_state(|state| {
+            state.has_dirty_mtime |= state.metadata.mtime != mtime;
+            state.metadata.mtime = mtime;
+        });
     }
 
-    /// Updates the status-change time in the single resident inode state.
+    /// Updates the resident status-change time and marks changes for writeback.
     pub fn set_ctime(&self, ctime: Ext4Timestamp) {
-        self.update_state(|state| state.metadata.ctime = ctime);
+        self.update_state(|state| {
+            state.has_dirty_ctime |= state.metadata.ctime != ctime;
+            state.metadata.ctime = ctime;
+        });
+    }
+
+    /// Updates automatic write timestamps together, returning whether this is a
+    /// regular inode. Other inode kinds keep their journaled update path.
+    pub(crate) fn update_regular_write_timestamps(&self, timestamp: Ext4Timestamp) -> bool {
+        self.update_state(|state| {
+            if self.kind != InodeKind::RegularFile {
+                return false;
+            }
+            state.publish_write_timestamps(timestamp);
+            true
+        })
+    }
+
+    /// Clips a regular buffered write and publishes its automatic timestamps.
+    ///
+    /// The caller holds KVFS data protection and has checked mount/journal
+    /// writability. `None` means the nonempty write starts at or beyond the
+    /// limit; rejected and empty requests leave timestamps unchanged.
+    ///
+    /// The clip reads only atomically published flags and caller-supplied
+    /// limits, so it runs without the state lock. Linux likewise separates the
+    /// two duties and skips timestamp work when nothing changed
+    /// (`need_cmtime_update`): the resident pair is compared in the read
+    /// section and the write section runs only when the sampled timestamp
+    /// differs. Repeated writes inside one coarse clock interval therefore
+    /// never enter the write section.
+    ///
+    /// The comparison is stable across the two sections for the writers that
+    /// can change a resident write timestamp: buffered writes
+    /// that publish timestamps (`write_iter_with_prepare`), `set_times`, `fallocate`, truncate and
+    /// xattr hold the inode data lock exclusively, and writable faults hold it
+    /// shared. Metadata paths outside that lock (chmod/chown ctime auto-fill,
+    /// quota flag updates, unlink) can publish a different value; when they
+    /// interleave, skipping keeps the value they published instead of
+    /// overwriting it with this write's older sample.
+    pub(crate) fn prepare_buffered_write(
+        &self,
+        offset: u64,
+        count: usize,
+        extent_max_size: u64,
+        bitmap_max_size: u64,
+        timestamp: Ext4Timestamp,
+    ) -> Option<usize> {
+        debug_assert_eq!(self.kind, InodeKind::RegularFile);
+        if count == 0 {
+            return Some(0);
+        }
+        let max_size = inode_max_file_size(self.flags(), extent_max_size, || bitmap_max_size);
+        if offset >= max_size {
+            return None;
+        }
+        let remaining = usize::try_from(max_size - offset).unwrap_or(usize::MAX);
+        if self.with_state(|state| state.needs_write_timestamp(timestamp)) {
+            self.update_state(|state| state.publish_write_timestamps(timestamp));
+        }
+        Some(count.min(remaining))
     }
 
     /// Updates generic allocated-block accounting in the resident inode.
@@ -1034,30 +1863,86 @@ impl Ext4Inode {
         self.with_metadata(|metadata| metadata.blocks)
     }
 
+    pub(crate) fn blocks_with_delalloc(&self, block_size: u64) -> Ext4Result<u64> {
+        self.with_state(|state| {
+            state
+                .reserved_data_blocks
+                .checked_mul(block_size / 512)
+                .and_then(|reserved| state.metadata.blocks.checked_add(reserved))
+                .ok_or(Ext4Error::Overflow)
+        })
+    }
+
     /// Returns the raw ext4 inode flags.
+    ///
+    /// Returns: `i_flags` published by the last [`set_flags`](Self::set_flags).
+    ///
+    /// Locking: lock-free; the single writer publishes under the inode-state
+    /// write lock and readers use an acquire load.
     pub fn flags(&self) -> u32 {
-        self.with_metadata(|metadata| metadata.flags)
+        self.flags.load(Ordering::Acquire)
+    }
+
+    /// Rejects a mapping-format change through ordinary flag publication.
+    /// A format transition must publish the corresponding root through
+    /// `update_inode_mapping_metadata` under mapping exclusion.
+    ///
+    /// - `flags`: candidate `i_flags`; non-format bits may differ freely.
+    ///
+    /// Returns: nothing when the update keeps the mapping format.
+    ///
+    /// Errors: `Corrupt` when `EXT4_EXTENTS_FL` would change without coordinated
+    /// publication of its mapping root.
+    ///
+    /// Locking: lock-free; reads the `flags` atomic.
+    pub(crate) fn ensure_flags_publishable(&self, flags: u32) -> Ext4Result<()> {
+        if (flags ^ self.flags.load(Ordering::Acquire)) & disk_inode::EXT4_EXTENTS_FL != 0 {
+            return Err(Ext4Error::Corrupt(CorruptKind::InvalidInode));
+        }
+        Ok(())
+    }
+
+    /// Publishes the inode's raw `i_flags` after an on-disk flags update.
+    ///
+    /// - `flags`: the new `i_flags` written to disk; the mapping-format bit
+    ///   `EXT4_EXTENTS_FL` must equal the resident value.
+    ///
+    /// Returns: nothing.
+    ///
+    /// Errors: `Corrupt` when `EXT4_EXTENTS_FL` changes. Format transitions
+    /// require the coordinated mapping-root publisher instead of this setter.
+    ///
+    /// Locking: caller must not hold the inode-state lock; this takes the write
+    /// lock internally.
+    pub(crate) fn set_flags(&self, flags: u32) -> Ext4Result<()> {
+        self.update_state(|_state| {
+            self.ensure_flags_publishable(flags)?;
+            self.flags.store(flags, Ordering::Release);
+            Ok(())
+        })
     }
 
     /// Returns whether the inode carries the ext4 immutable flag.
+    ///
+    /// Returns: `true` when `EXT4_IMMUTABLE_FL` is set.
+    ///
+    /// Locking: lock-free; reads the published `i_flags` atomic.
     pub fn is_immutable(&self) -> bool {
-        self.with_state(|state| state.is_immutable())
+        self.immutable_flag()
     }
 
     /// Returns whether the inode carries the ext4 append-only flag.
+    ///
+    /// Returns: `true` when `EXT4_APPEND_FL` is set.
+    ///
+    /// Locking: lock-free; reads the published `i_flags` atomic.
     pub fn is_append_only(&self) -> bool {
-        self.with_state(|state| state.is_append_only())
-    }
-
-    /// Returns the ext4 inode attribute flags `(is_immutable, is_append_only)`
-    /// under one state lock.
-    pub fn inode_attr_flags(&self) -> (bool, bool) {
-        self.with_state(|state| (state.is_immutable(), state.is_append_only()))
+        self.flags() & disk_inode::EXT4_APPEND_FL != 0
     }
 
     pub(crate) fn mapping_root(&self) -> InodeMappingRoot {
         self.with_metadata(|metadata| InodeMappingRoot {
-            inode_flags: metadata.flags,
+            inode_flags: self.flags(),
             bytes: metadata.block,
             generation: metadata.generation,
         })
@@ -1065,6 +1950,18 @@ impl Ext4Inode {
 
     pub(crate) fn file_acl_block(&self) -> u64 {
         self.with_metadata(|metadata| metadata.file_acl)
+    }
+
+    /// Returns whether this inode stores any extended attributes.
+    ///
+    /// Either an external attribute block or an inline attribute area can hold
+    /// `security.capability`, so the VFS keeps the `S_NOSEC`-style fast path
+    /// disabled for both. The inline area is a fixed slice of the inode body
+    /// and is never empty, so presence follows its ibody magic instead.
+    pub(crate) fn has_extended_attributes(&self) -> bool {
+        self.with_metadata(|metadata| {
+            metadata.file_acl != 0 || crate::xattr::inline_xattrs_present(&metadata.inline_xattr)
+        })
     }
 
     pub(crate) fn extra_isize(&self) -> u16 {
@@ -1123,9 +2020,11 @@ impl Ext4Inode {
     /// Linux `ext4_can_truncate`: classification is independent of which
     /// on-disk mapping formats this implementation can currently mutate.
     pub(crate) fn can_truncate(&self, block_size: u32, has_ea_inode: bool) -> Ext4Result<bool> {
-        self.with_metadata(|metadata| match metadata.kind {
+        self.with_metadata(|metadata| match self.kind {
             InodeKind::RegularFile | InodeKind::Directory => Ok(true),
-            InodeKind::Symlink => Ok(!metadata.is_fast_symlink(block_size, has_ea_inode)?),
+            InodeKind::Symlink => {
+                Ok(!metadata.is_fast_symlink(self.kind, self.flags(), block_size, has_ea_inode)?)
+            }
             _ => Ok(false),
         })
     }
@@ -1136,17 +2035,23 @@ impl Ext4Inode {
         has_ea_inode_feature: bool,
     ) -> Ext4Result<Option<Vec<u8>>> {
         let metadata = self.metadata_snapshot();
-        if metadata.kind != InodeKind::Symlink {
+        if self.kind != InodeKind::Symlink {
             return Err(Ext4Error::Unsupported(UnsupportedKind::InodeKind));
         }
-        if metadata.flags & disk_inode::EXT4_INLINE_DATA_FL != 0 {
+        let flags = self.flags();
+        if flags & disk_inode::EXT4_INLINE_DATA_FL != 0 {
             return Err(Ext4Error::Unsupported(UnsupportedKind::InlineData));
         }
-        if metadata.flags & disk_inode::EXT4_ENCRYPT_FL != 0 {
+        if flags & disk_inode::EXT4_ENCRYPT_FL != 0 {
             return Err(Ext4Error::Unsupported(UnsupportedKind::EncryptedName));
         }
 
-        let is_fast = metadata.is_fast_symlink(filesystem_block_size, has_ea_inode_feature)?;
+        let is_fast = metadata.is_fast_symlink(
+            self.kind,
+            flags,
+            filesystem_block_size,
+            has_ea_inode_feature,
+        )?;
         if is_fast {
             Ok(Some(
                 Self::validate_fast_symlink_target(&metadata)?.to_vec(),
@@ -1178,7 +2083,7 @@ impl Ext4Inode {
 
     /// Returns the device number encoded in a character or block device inode.
     pub fn device_id(&self) -> Option<Ext4DeviceId> {
-        self.with_metadata(device_id_from_metadata)
+        self.with_metadata(|metadata| device_id_from_metadata(self.kind, metadata))
     }
 
     /// Returns whether this inode uses the ext4 extent-tree format.
@@ -1201,7 +2106,12 @@ impl Ext4Inode {
 
     #[cfg(unittest)]
     fn insert_unreserved_delalloc_extents(&self, extents: &[(u64, u64)]) -> Ext4Result<u64> {
-        self.update_state(|state| insert_unreserved_delalloc_extents_in_state(state, extents))
+        self.update_state(|state| {
+            let new_total = validate_unreserved_delalloc_extents_in_state(state, extents)?;
+            let inserted = new_total - state.reserved_data_blocks;
+            insert_unreserved_delalloc_extents_in_state(state, extents, new_total);
+            Ok(inserted)
+        })
     }
 
     /// Reserves unallocated blocks in one logical range for delayed allocation.
@@ -1214,6 +2124,13 @@ impl Ext4Inode {
     /// inodes no longer serialize. Per-inode reservations and the mount-wide
     /// aggregate are updated as one ext4-owned invariant; already allocated
     /// or already reserved subranges consume no additional reservation.
+    /// Extent and counter validation precede quota and mount admission, so
+    /// publishing admitted reservations cannot return an insertion error.
+    ///
+    /// Returns: the logical block ranges this call newly reserved, in ascending
+    /// order. Subranges already covered by a reservation, or proven inside the
+    /// initialized extent prefix, are not listed: the caller may only cancel
+    /// what it owns.
     ///
     /// # Locking
     ///
@@ -1232,33 +2149,62 @@ impl Ext4Inode {
         reason = "CG-029-shallow-control-flow: TODO(cg): legacy delayed-allocation reservation; \
                   move the per-extent mapping walk and hole coalescing into a helper"
     )]
-    pub(crate) fn reserve_delalloc_range(
+    pub(crate) fn reserve_delalloc_range_into(
         &self,
         sb: &Ext4SbInfo,
         start: LogicalBlock,
         block_count: u64,
-    ) -> Ext4Result<()> {
+    ) -> Ext4Result<Vec<(u64, u64)>> {
         let end = start
             .get()
             .checked_add(block_count)
             .ok_or(Ext4Error::Overflow)?;
+        // The whole range lies inside the prefix proven allocated and
+        // initialized, so the slow path below would only re-prove it and return
+        // without reserving: its mapping walk finds every block `Mapped` (never a
+        // hole), leaves `reserved_data_blocks` unchanged, and returns `Ok(())`.
+        // A published prefix also implies the slow path already passed the
+        // regular-file extent-mutation admission check, and `kind` plus
+        // `EXT4_EXTENTS_FL` are immutable. This bypass deliberately does not
+        // repeat the bookkeeping self-check (`reserved_data_blocks >
+        // delalloc_reserved_blocks`); that defensive guard still runs for every
+        // range that misses the prefix.
+        let block_size = u64::from(sb.layout().block_size());
+        if let Some(range_end_bytes) = end.checked_mul(block_size)
+            && range_end_bytes != 0
+            && range_end_bytes <= self.initialized_extent_end.load(Ordering::Acquire)
+        {
+            return Ok(Vec::new());
+        }
         self.update_state(|state| {
-            regular_file_extent_mutation_supported(
-                state.metadata.kind,
-                state.metadata.flags,
+            regular_file_mutation_supported(
+                self.kind,
+                self.flags(),
                 sb.superblock().features().has_huge_file(),
             )?;
-            if state.has_initialized_overwrite(start.get(), block_count, sb.layout().block_size()) {
-                return Ok(());
+            if !self.has_extents() {
+                crate::extent::legacy_direct_block_pointers(&state.metadata.block)?;
+                if end > crate::extent::LEGACY_DIRECT_BLOCKS {
+                    return Err(Ext4Error::Unsupported(UnsupportedKind::NonExtentInode));
+                }
+            }
+            if state.has_initialized_overwrite(
+                start.get(),
+                block_count,
+                sb.layout().block_size(),
+                self.size(),
+            ) {
+                self.publish_initialized_extent_end(state, sb.layout().block_size());
+                return Ok(Vec::new());
             }
             if state.reserved_data_blocks > sb.delalloc_reserved_blocks() {
                 return Err(Ext4Error::InvalidDelayedAllocationState);
             }
             if block_count == 0 {
-                return Ok(());
+                return Ok(Vec::new());
             }
             let root = InodeMappingRoot {
-                inode_flags: state.metadata.flags,
+                inode_flags: self.flags(),
                 bytes: state.metadata.block,
                 generation: state.metadata.generation,
             };
@@ -1297,23 +2243,16 @@ impl Ext4Inode {
                     logical = next;
                 }
             }
+            self.publish_initialized_extent_end(state, sb.layout().block_size());
 
-            let reserved = holes
-                .iter()
-                .try_fold(0u64, |total, (hole_start, hole_end)| {
-                    total
-                        .checked_add(
-                            hole_end
-                                .checked_sub(*hole_start)
-                                .ok_or(Ext4Error::Overflow)?,
-                        )
-                        .ok_or(Ext4Error::Overflow)
-                })?;
+            let new_reserved_data_blocks =
+                validate_unreserved_delalloc_extents_in_state(state, &holes)?;
+            let reserved = new_reserved_data_blocks - state.reserved_data_blocks;
             // An empty reservation skips mount-wide accounting entirely: the
             // mutex pair guards the aggregate against concurrent reserves, not
             // an empty range against itself.
             if reserved == 0 {
-                return Ok(());
+                return Ok(Vec::new());
             }
             // Check-then-act admission stays inside one critical section so the
             // capacity check sees the same snapshot that the accumulation
@@ -1321,7 +2260,8 @@ impl Ext4Inode {
             // stale free/reserved view and over-reserve the mount-wide total,
             // starving later writes and underreporting statfs. Lock order stays
             // allocator then delalloc, matching statfs.
-            {
+            sb.reserve_quota_space(&state.dquots, reserved)?;
+            let admission = (|| {
                 let allocator = sync::mutex_lock(&sb.allocator);
                 let mut delalloc_reserved_blocks = sync::mutex_lock(&sb.delalloc_reserved_blocks);
                 let blocks_available = allocator
@@ -1334,27 +2274,50 @@ impl Ext4Inode {
                 *delalloc_reserved_blocks = delalloc_reserved_blocks
                     .checked_add(reserved)
                     .ok_or(Ext4Error::Overflow)?;
+                Ok(())
+            })();
+            if let Err(error) = admission {
+                if let Err(cleanup_error) = sb.release_quota_reservation(&state.dquots, reserved) {
+                    error!(
+                        "KExt4 delayed reservation rollback after {error:?} failed: \
+                         {cleanup_error:?}"
+                    );
+                }
+                return Err(error);
             }
-            let inserted_blocks = insert_unreserved_delalloc_extents_in_state(state, &holes)?;
-            assert_eq!(
-                inserted_blocks, reserved,
-                "validated delayed-allocation holes must preserve their block count"
-            );
-            Ok(())
+            insert_unreserved_delalloc_extents_in_state(state, &holes, new_reserved_data_blocks);
+            Ok(holes)
+        })
+    }
+
+    pub(crate) fn reserved_delalloc_in_range(
+        &self,
+        start: LogicalBlock,
+        count: u64,
+    ) -> Ext4Result<u64> {
+        let end = start.get().checked_add(count).ok_or(Ext4Error::Overflow)?;
+        self.with_state(|state| {
+            Ok(overlapping_delalloc_extents(state, start.get(), end)
+                .map(|(first, last)| last.min(end) - first.max(start.get()))
+                .sum())
         })
     }
 
     fn remove_delalloc_extent(&self, start: u64, end: u64) -> Ext4Result<u64> {
+        self.remove_delalloc_extent_with(start, end, |_, _| Ok(()))
+    }
+
+    fn remove_delalloc_extent_with(
+        &self,
+        start: u64,
+        end: u64,
+        before_remove: impl FnOnce(&mut Ext4InodeState, u64) -> Ext4Result<()>,
+    ) -> Ext4Result<u64> {
         if start >= end {
             return Ok(0);
         }
         self.update_state(|state| -> Ext4Result<u64> {
-            let overlapping = state
-                .delayed_extents
-                .range(..end)
-                .filter(|(extent_start, extent_end)| **extent_end > start && **extent_start < end)
-                .map(|(&extent_start, &extent_end)| (extent_start, extent_end))
-                .collect::<Vec<_>>();
+            let overlapping = overlapping_delalloc_extents(state, start, end).collect::<Vec<_>>();
             let released = overlapping.iter().try_fold(
                 0u64,
                 |total, &(extent_start, extent_end)| -> Ext4Result<u64> {
@@ -1373,6 +2336,7 @@ impl Ext4Inode {
                 .reserved_data_blocks
                 .checked_sub(released)
                 .ok_or(Ext4Error::InvalidDelayedAllocationState)?;
+            before_remove(state, released)?;
 
             for (extent_start, extent_end) in overlapping {
                 state.delayed_extents.remove(&extent_start);
@@ -1403,7 +2367,7 @@ impl Ext4Inode {
         })
     }
 
-    fn reserved_data_blocks(&self) -> u64 {
+    pub(crate) fn reserved_data_blocks(&self) -> u64 {
         self.with_state(|state| state.reserved_data_blocks)
     }
 
@@ -1435,6 +2399,7 @@ impl fmt::Debug for Ext4Inode {
         formatter
             .debug_struct("Ext4Inode")
             .field("number", &self.number())
+            .field("flags", &self.flags())
             .field("metadata", &self.metadata_snapshot())
             .finish_non_exhaustive()
     }
@@ -1444,6 +2409,25 @@ impl fmt::Debug for Ext4Inode {
 /// by delayed-allocation reservations, in ascending order; an empty result
 /// means the whole range is already reserved. Operates on the borrowed state
 /// directly — the caller already holds the inode-state lock.
+fn overlapping_delalloc_extents(
+    state: &Ext4InodeState,
+    start: u64,
+    end: u64,
+) -> impl Iterator<Item = (u64, u64)> + '_ {
+    let covering = state
+        .delayed_extents
+        .range(..start)
+        .next_back()
+        .filter(|(_, last)| **last > start)
+        .map(|(&first, &last)| (first, last));
+    covering.into_iter().chain(
+        state
+            .delayed_extents
+            .range(start..end)
+            .map(|(&first, &last)| (first, last)),
+    )
+}
+
 fn unreserved_delalloc_extents_in_state(
     state: &Ext4InodeState,
     start: u64,
@@ -1451,7 +2435,7 @@ fn unreserved_delalloc_extents_in_state(
 ) -> Vec<(u64, u64)> {
     let mut extents = Vec::new();
     let mut cursor = start;
-    for (&extent_start, &extent_end) in state.delayed_extents.range(..end) {
+    for (extent_start, extent_end) in overlapping_delalloc_extents(state, start, end) {
         if extent_end <= cursor {
             continue;
         }
@@ -1469,8 +2453,8 @@ fn unreserved_delalloc_extents_in_state(
     extents
 }
 
-fn insert_unreserved_delalloc_extents_in_state(
-    state: &mut Ext4InodeState,
+fn validate_unreserved_delalloc_extents_in_state(
+    state: &Ext4InodeState,
     extents: &[(u64, u64)],
 ) -> Ext4Result<u64> {
     let mut previous_end = None;
@@ -1500,11 +2484,17 @@ fn insert_unreserved_delalloc_extents_in_state(
                 .ok_or(Ext4Error::Overflow)
         },
     )?;
-    let new_reserved_data_blocks = state
+    state
         .reserved_data_blocks
         .checked_add(newly_reserved)
-        .ok_or(Ext4Error::Overflow)?;
+        .ok_or(Ext4Error::Overflow)
+}
 
+fn insert_unreserved_delalloc_extents_in_state(
+    state: &mut Ext4InodeState,
+    extents: &[(u64, u64)],
+    new_reserved_data_blocks: u64,
+) {
     for &(extent_start, extent_end) in extents {
         let left = state
             .delayed_extents
@@ -1522,24 +2512,20 @@ fn insert_unreserved_delalloc_extents_in_state(
             .insert(merged_start, right.unwrap_or(extent_end));
     }
     state.reserved_data_blocks = new_reserved_data_blocks;
-    Ok(newly_reserved)
 }
 
-/// Shared admission rule for mutating regular-file extent mappings.
+/// Shared scalar admission rule for regular-file mapping mutations.
 ///
 /// Called both outside the inode-state lock (VFS entry checks) and inside it
 /// (`reserve_delalloc_range` reads the fields directly from the state), so
 /// the check takes values instead of an inode to stay lock-free.
-pub(crate) fn regular_file_extent_mutation_supported(
+pub(crate) fn regular_file_mutation_supported(
     kind: InodeKind,
     inode_flags: u32,
     has_huge_file_feature: bool,
 ) -> Ext4Result<()> {
     if kind != InodeKind::RegularFile {
         return Err(Ext4Error::Unsupported(UnsupportedKind::InodeKind));
-    }
-    if inode_flags & disk_inode::EXT4_EXTENTS_FL == 0 {
-        return Err(Ext4Error::Unsupported(UnsupportedKind::NonExtentInode));
     }
     if inode_flags & disk_inode::EXT4_HUGE_FILE_FL != 0 {
         if !has_huge_file_feature {
@@ -1550,8 +2536,8 @@ pub(crate) fn regular_file_extent_mutation_supported(
     Ok(())
 }
 
-fn device_id_from_metadata(metadata: &Ext4InodeMetadata) -> Option<Ext4DeviceId> {
-    if metadata.kind != InodeKind::CharacterDevice && metadata.kind != InodeKind::BlockDevice {
+fn device_id_from_metadata(kind: InodeKind, metadata: &Ext4InodeMetadata) -> Option<Ext4DeviceId> {
+    if kind != InodeKind::CharacterDevice && kind != InodeKind::BlockDevice {
         return None;
     }
 
@@ -1598,7 +2584,7 @@ fn ensure_ext4_device_id_representable(device: Ext4DeviceId) -> Ext4Result<()> {
     Ok(())
 }
 
-impl Ext4SbInfo {
+impl Ext4SbInfo<'_> {
     /// Returns an inline fast-symlink target, or `None` for a block-mapped target.
     pub(crate) fn fast_symlink_target(&self, inode: &Ext4Inode) -> Ext4Result<Option<Vec<u8>>> {
         inode.fast_symlink_target(
@@ -1696,8 +2682,28 @@ impl Ext4SbInfo {
         allow_zero_links: bool,
         validate_block_root: bool,
     ) -> Ext4Result<Ext4Inode> {
-        let metadata = Ext4InodeMetadata::from_raw(raw, allow_zero_links)?;
-        let inode = Ext4Inode::new(number, metadata);
+        let DecodedInodeFields {
+            kind,
+            flags,
+            permissions,
+            metadata,
+        } = Ext4InodeMetadata::from_raw(
+            raw,
+            allow_zero_links,
+            self.superblock().features().has_project(),
+        )?;
+        let inode = Ext4Inode::new(number, kind, flags, permissions, metadata);
+        if kind == InodeKind::RegularFile {
+            let running = self
+                .journal
+                .as_ref()
+                .and_then(|journal| journal.latest_metadata_owner());
+            let target = running.map_or(InodeSyncTarget::Durable, InodeSyncTarget::Transaction);
+            inode.update_state(|state| {
+                state.sync_target = target.clone();
+                state.datasync_target = target;
+            });
+        }
         if validate_block_root {
             self.validate_inode_block_root(&inode)?;
         }
@@ -1732,7 +2738,7 @@ impl Ext4SbInfo {
 
     /// Reserves unallocated blocks in one logical range for delayed allocation.
     ///
-    /// Delegates to [`Ext4Inode::reserve_delalloc_range`], which serializes
+    /// Delegates to [`Ext4Inode::reserve_delalloc_range_into`], which serializes
     /// the reserve sequence on the per-inode state lock instead of a
     /// mount-wide lock; callers are expected to hold only a shared mount
     /// guard.
@@ -1740,17 +2746,23 @@ impl Ext4SbInfo {
     /// in-file overwrites reuse them while no delayed reservations remain.
     /// Extent mutations and size shrink invalidate the cached ranges.
     ///
+    /// Returns: the logical block ranges newly reserved by this call; empty when
+    /// the range was already reserved or proven initialized. A buffered write
+    /// threads this list into its completion so cancellation cannot release
+    /// reservations owned by earlier writes.
+    ///
     /// # Errors
     ///
-    /// Returns an extent-validation, overflow, accounting, or no-space error
-    /// without publishing a partial mount reservation.
-    pub(crate) fn reserve_delalloc_range(
+    /// Returns an aborted-journal, extent-validation, overflow, accounting,
+    /// or no-space error without publishing a partial mount reservation.
+    pub(crate) fn reserve_delalloc_range_into(
         &self,
         inode: &Ext4Inode,
         start: LogicalBlock,
         block_count: u64,
-    ) -> Ext4Result<()> {
-        inode.reserve_delalloc_range(self, start, block_count)
+    ) -> Ext4Result<Vec<(u64, u64)>> {
+        self.ensure_writable()?;
+        inode.reserve_delalloc_range_into(self, start, block_count)
     }
 
     /// Releases delayed-allocation reservations overlapping a logical range.
@@ -1774,6 +2786,31 @@ impl Ext4SbInfo {
         *delalloc_reserved_blocks = delalloc_reserved_blocks
             .checked_sub(released)
             .ok_or(Ext4Error::InvalidDelayedAllocationState)?;
+        drop(delalloc_reserved_blocks);
+        inode.with_quota_records(|records| self.release_quota_reservation(records, released))
+    }
+
+    /// Removes reservations already converted into physical allocation.
+    pub(crate) fn consume_delalloc_range(
+        &self,
+        inode: &Ext4Inode,
+        start: LogicalBlock,
+        count: u64,
+    ) -> Ext4Result<()> {
+        let end = start.get().checked_add(count).ok_or(Ext4Error::Overflow)?;
+        let released = inode.remove_delalloc_extent_with(start.get(), end, |state, released| {
+            if released != 0 {
+                let sectors = i128::from(released) * i128::from(self.layout().block_size() / 512);
+                let blocks = state.allocated_blocks_after(sectors, inode.flags())?;
+                self.claim_quota_reservation(inode, &state.dquots, released)?;
+                state.metadata.blocks = blocks;
+            }
+            Ok(())
+        })?;
+        let mut reserved = sync::mutex_lock(&self.delalloc_reserved_blocks);
+        *reserved = reserved
+            .checked_sub(released)
+            .ok_or(Ext4Error::InvalidDelayedAllocationState)?;
         Ok(())
     }
 
@@ -1793,7 +2830,8 @@ impl Ext4SbInfo {
         *delalloc_reserved_blocks = delalloc_reserved_blocks
             .checked_sub(released)
             .ok_or(Ext4Error::InvalidDelayedAllocationState)?;
-        Ok(())
+        drop(delalloc_reserved_blocks);
+        inode.with_quota_records(|records| self.release_quota_reservation(records, released))
     }
 
     /// Releases every delayed-allocation reservation owned by an inode.
@@ -1808,7 +2846,8 @@ impl Ext4SbInfo {
         *delalloc_reserved_blocks = delalloc_reserved_blocks
             .checked_sub(released)
             .ok_or(Ext4Error::InvalidDelayedAllocationState)?;
-        Ok(())
+        drop(delalloc_reserved_blocks);
+        inode.with_quota_records(|records| self.release_quota_reservation(records, released))
     }
 
     pub(crate) fn publish_inode_metadata(
@@ -1819,7 +2858,17 @@ impl Ext4SbInfo {
         inode.publish_metadata(metadata)
     }
 
-    fn is_public_inode_number(&self, number: InodeNumber) -> bool {
+    /// Acknowledges only timestamp values included in the prepared inode entry.
+    pub(crate) fn publish_inode_metadata_with_timestamps(
+        &self,
+        inode: &Ext4Inode,
+        metadata: Ext4InodeMetadata,
+        timestamps: PendingInodeTimestamps,
+    ) -> Ext4Result<()> {
+        inode.publish_metadata_with_timestamps(metadata, timestamps, None)
+    }
+
+    pub(crate) fn is_public_inode_number(&self, number: InodeNumber) -> bool {
         !self.is_special_inode_number(number)
             && (number.get() == disk_inode::EXT4_ROOT_INO
                 || number.get() >= self.superblock().first_inode())
@@ -1827,7 +2876,8 @@ impl Ext4SbInfo {
 
     pub(crate) fn is_special_inode_number(&self, number: InodeNumber) -> bool {
         let inode = number.get();
-        (inode != disk_inode::EXT4_ROOT_INO && inode < self.superblock().first_inode())
+        self.is_quota_inode(number)
+            || (inode != disk_inode::EXT4_ROOT_INO && inode < self.superblock().first_inode())
             || self
                 .superblock()
                 .orphan_file_inode()
@@ -1906,7 +2956,7 @@ impl Ext4SbInfo {
         block_bytes: &mut [u8],
         number: InodeNumber,
         update: impl FnOnce(&mut [u8]) -> Ext4Result<()>,
-    ) -> Ext4Result<Ext4InodeMetadata> {
+    ) -> Ext4Result<DecodedInodeFields> {
         self.update_inode_table_entry_inner(block_bytes, number, true, update)
     }
 
@@ -1915,12 +2965,15 @@ impl Ext4SbInfo {
         block_bytes: &mut [u8],
         inode: &Ext4Inode,
         update: impl FnOnce(&mut [u8]) -> Ext4Result<()>,
-    ) -> Ext4Result<Ext4InodeMetadata> {
+    ) -> Ext4Result<DecodedInodeFields> {
         self.update_inode_table_entry_inner(
             block_bytes,
             inode.number(),
             inode.links_count() == 0,
-            update,
+            |bytes| {
+                update_inode_blocks_bytes(bytes, inode.blocks())?;
+                update(bytes)
+            },
         )
     }
 
@@ -1930,7 +2983,7 @@ impl Ext4SbInfo {
         number: InodeNumber,
         allow_zero_links: bool,
         update: impl FnOnce(&mut [u8]) -> Ext4Result<()>,
-    ) -> Ext4Result<Ext4InodeMetadata> {
+    ) -> Ext4Result<DecodedInodeFields> {
         let location = self.inode_location(number)?;
         let inode_bytes = inode_entry_mut(block_bytes, location)?;
         let raw = disk_inode::RawInode::decode(inode_bytes)?;
@@ -1945,24 +2998,69 @@ impl Ext4SbInfo {
             self.superblock().checksum_seed(),
         )?;
         let raw = disk_inode::RawInode::decode(inode_bytes)?;
-        Ext4InodeMetadata::from_raw(raw, allow_zero_links)
+        Ext4InodeMetadata::from_raw(
+            raw,
+            allow_zero_links,
+            self.superblock().features().has_project(),
+        )
+    }
+
+    /// Publishes only the prepared inode entry, preserving neighboring inodes
+    /// in the latest version of the shared inode-table block.
+    ///
+    /// Callers serialize changes to the target inode and validate/encode its
+    /// entry before requesting write access. The slot mutex serializes this
+    /// merge with other inode publications and journal snapshots.
+    pub(crate) fn replace_inode_table_entry(
+        &self,
+        access: &MetadataWriteAccess,
+        number: InodeNumber,
+        prepared: &[u8],
+    ) -> Ext4Result<()> {
+        let location = self.inode_location(number)?;
+        let end = location
+            .byte_offset
+            .checked_add(location.inode_size)
+            .ok_or(Ext4Error::Overflow)?;
+        let entry = prepared
+            .get(location.byte_offset..end)
+            .ok_or(Ext4Error::OutOfBounds)?;
+        access.update_bytes(|_, current| {
+            inode_entry_mut(current, location)?.copy_from_slice(entry);
+            Ok(())
+        })
     }
 
     /// Persists one ordinary inode metadata change after best-effort expansion
     /// of the inode's extra fields.
     ///
-    /// Xattr mutation and zero-link eviction intentionally use the lower-level
-    /// table-entry helpers so their inode writes cannot recurse into xattr
-    /// migration. All other referenced-inode dirty paths should use this
-    /// entry point, matching Linux `__ext4_mark_inode_dirty()`.
+    /// Xattr mutation and zero-link eviction use lower-level table-entry
+    /// helpers so they do not recurse into migration. Owner changes expand
+    /// first, then transfer the resulting complete allocation to the new owner.
+    ///
+    /// The `update` closure must not change `i_flags`: its sole resident owner is
+    /// the [`Ext4Inode::flags`] atomic, which only `set_flags` publishes, and this
+    /// path does not synchronize it. Flag changes must go through
+    /// [`update_inode_flags_timestamps_metadata`](Self::update_inode_flags_timestamps_metadata).
     pub(crate) fn update_dirty_inode_metadata(
-        &mut self,
+        &self,
         inode: &Ext4Inode,
         handle: &mut JournalHandle<'_>,
         update: impl FnOnce(&Self, &mut [u8]) -> Ext4Result<()>,
     ) -> Ext4Result<()> {
+        self.update_inode_table_metadata(inode, handle, false, update)
+    }
+
+    fn update_inode_table_metadata(
+        &self,
+        inode: &Ext4Inode,
+        handle: &mut JournalHandle<'_>,
+        timestamps_only: bool,
+        update: impl FnOnce(&Self, &mut [u8]) -> Ext4Result<()>,
+    ) -> Ext4Result<()> {
         self.try_expand_inode_extra_isize(inode, handle)?;
 
+        let timestamps = inode.pending_timestamps();
         let inode_table_block = self.inode_table_entry_block(inode.number())?;
         let mut inode_table_bytes = self
             .read_metadata_block(inode_table_block)?
@@ -1971,15 +3069,43 @@ impl Ext4SbInfo {
         let updated_inode = self.update_referenced_inode_table_entry(
             &mut inode_table_bytes,
             inode,
-            |inode_bytes| update(self, inode_bytes),
+            |inode_bytes| {
+                timestamps.encode(inode_bytes)?;
+                update(self, inode_bytes)
+            },
         )?;
         let inode_table_access = self.metadata_io.write_access(inode_table_block, handle)?;
-        replace_metadata_access_bytes(&inode_table_access, inode_table_bytes)?;
-        self.publish_inode_metadata(inode, updated_inode)
+        self.replace_inode_table_entry(&inode_table_access, inode.number(), &inode_table_bytes)?;
+        let transaction = handle.transaction()?;
+        let publication = if timestamps_only {
+            InodePublication::Timestamps(transaction)
+        } else {
+            InodePublication::Metadata(transaction)
+        };
+        inode.publish_metadata_and_quotas(updated_inode.metadata, timestamps, publication, None)
+    }
+
+    /// Stages automatic timestamps once per inode writeback, not per write.
+    /// Failed staging leaves the resident values dirty for retry.
+    pub(crate) fn write_inode_timestamps(&mut self, inode: &Ext4Inode) -> Ext4Result<()> {
+        if !inode.has_dirty_timestamps() {
+            return Ok(());
+        }
+        self.initialize_inode_quotas(inode)?;
+        let credits = JournalCredits::new(2);
+        let credits = self.quota_metadata_credits(credits);
+        let journal = self.metadata_journal_for_allocation(
+            credits,
+            crate::journal::RecoveryFlagPolicy::ClearAfterCheckpoint,
+            self.inode_extra_isize_allocation_blocks(inode),
+        )?;
+        let mut handle = journal.begin(credits)?;
+        let result = self.update_inode_table_metadata(inode, &mut handle, true, |_, _| Ok(()));
+        self.complete_metadata_mutation(handle, result)
     }
 
     pub(crate) fn update_regular_inode_write_metadata(
-        &mut self,
+        &self,
         inode: &Ext4Inode,
         new_disk_size: u64,
         metadata: RegularWriteMetadata,
@@ -2010,7 +3136,7 @@ impl Ext4SbInfo {
     }
 
     pub(crate) fn update_regular_inode_size_metadata(
-        &mut self,
+        &self,
         inode: &Ext4Inode,
         new_disk_size: u64,
         metadata: RegularWriteMetadata,
@@ -2044,7 +3170,7 @@ impl Ext4SbInfo {
     }
 
     pub(crate) fn update_inode_size_metadata(
-        &mut self,
+        &self,
         inode: &Ext4Inode,
         size: u64,
         timestamp: Ext4Timestamp,
@@ -2059,7 +3185,7 @@ impl Ext4SbInfo {
     }
 
     pub(crate) fn update_inode_timestamps_metadata(
-        &mut self,
+        &self,
         inode: &Ext4Inode,
         timestamp: Ext4Timestamp,
         handle: &mut JournalHandle<'_>,
@@ -2070,7 +3196,7 @@ impl Ext4SbInfo {
     }
 
     pub(crate) fn update_inode_ctime_metadata(
-        &mut self,
+        &self,
         inode: &Ext4Inode,
         timestamp: Ext4Timestamp,
         handle: &mut JournalHandle<'_>,
@@ -2078,6 +3204,15 @@ impl Ext4SbInfo {
         self.update_dirty_inode_metadata(inode, handle, |_filesystem, inode_bytes| {
             update_inode_ctime_bytes(inode_bytes, timestamp)
         })
+    }
+
+    /// Upper bound for optional external-xattr allocation while dirtying an inode.
+    pub(crate) fn inode_extra_isize_allocation_blocks(&self, inode: &Ext4Inode) -> u64 {
+        let extra_isize = self
+            .superblock()
+            .want_extra_isize()
+            .max(self.superblock().min_extra_isize());
+        u64::from(!inode.is_extra_isize_expansion_disabled() && inode.extra_isize() < extra_isize)
     }
 
     /// Applies a journaled inode metadata update.
@@ -2090,10 +3225,16 @@ impl Ext4SbInfo {
             return Ok(());
         }
 
+        self.initialize_inode_quotas(inode)?;
+        if let Some((uid, gid)) = update.owner {
+            self.initialize_owner_quotas(uid, gid, inode.project_id())?;
+        }
         let credits = JournalCredits::new(2);
-        let journal = self.metadata_journal_for_mutation(
+        let credits = self.quota_metadata_credits(credits);
+        let journal = self.metadata_journal_for_allocation(
             credits,
             crate::journal::RecoveryFlagPolicy::ClearAfterCheckpoint,
+            self.inode_extra_isize_allocation_blocks(inode),
         )?;
         let mut handle = journal.begin(credits)?;
         let result = self.update_inode_metadata_in_transaction(inode, update, &mut handle);
@@ -2101,65 +3242,239 @@ impl Ext4SbInfo {
     }
 
     fn update_inode_metadata_in_transaction(
-        &mut self,
+        &self,
         inode: &Ext4Inode,
         update: Ext4InodeMetadataUpdate,
         handle: &mut JournalHandle<'_>,
     ) -> Ext4Result<()> {
-        self.update_dirty_inode_metadata(inode, handle, |_filesystem, inode_bytes| {
-            let raw = disk_inode::RawInode::decode(inode_bytes)?;
-            if let Some(mode) = update.mode {
-                put_u16(inode_bytes, 0x00, (raw.mode() & disk_inode::S_IFMT) | mode)?;
-            }
-            if let Some((uid, gid)) = update.owner {
-                put_u16(inode_bytes, 0x02, uid as u16)?;
-                put_u16(inode_bytes, 0x18, gid as u16)?;
-                put_u16(inode_bytes, 0x78, (uid >> 16) as u16)?;
-                put_u16(inode_bytes, 0x7a, (gid >> 16) as u16)?;
-            }
-            if let Some(atime) = update.atime {
+        self.try_expand_inode_extra_isize(inode, handle)?;
+        let timestamps = inode.pending_timestamps();
+        let block = self.inode_table_entry_block(inode.number())?;
+        let mut bytes = self.read_metadata_block(block)?.as_ref().to_vec();
+        let permission = update.mode;
+        let decoded =
+            self.update_referenced_inode_table_entry(&mut bytes, inode, |inode_bytes| {
+                timestamps.encode(inode_bytes)?;
+                let raw = disk_inode::RawInode::decode(inode_bytes)?;
+                if let Some(mode) = permission {
+                    put_u16(inode_bytes, 0x00, (raw.mode() & disk_inode::S_IFMT) | mode)?;
+                }
+                if let Some((uid, gid)) = update.owner {
+                    put_u16(inode_bytes, 0x02, uid as u16)?;
+                    put_u16(inode_bytes, 0x18, gid as u16)?;
+                    put_u16(inode_bytes, 0x78, (uid >> 16) as u16)?;
+                    put_u16(inode_bytes, 0x7a, (gid >> 16) as u16)?;
+                }
+                if let Some(atime) = update.atime {
+                    update_inode_timestamp_bytes(
+                        inode_bytes,
+                        0x08,
+                        disk_inode::ATIME_EXTRA_OFFSET,
+                        raw.atime_extra().is_some(),
+                        atime,
+                    )?;
+                }
+                if let Some(mtime) = update.mtime {
+                    update_inode_timestamp_bytes(
+                        inode_bytes,
+                        0x10,
+                        disk_inode::MTIME_EXTRA_OFFSET,
+                        raw.mtime_extra().is_some(),
+                        mtime,
+                    )?;
+                }
                 update_inode_timestamp_bytes(
                     inode_bytes,
-                    0x08,
-                    disk_inode::ATIME_EXTRA_OFFSET,
-                    raw.atime_extra().is_some(),
-                    atime,
-                )?;
+                    0x0c,
+                    disk_inode::CTIME_EXTRA_OFFSET,
+                    raw.ctime_extra().is_some(),
+                    update.ctime,
+                )
+            })?;
+        let records = if let Some((uid, gid)) = update.owner {
+            self.transfer_inode_quotas(inode, uid, gid, inode.project_id(), handle)?
+        } else {
+            None
+        };
+        let access = self.metadata_io.write_access(block, handle)?;
+        self.replace_inode_table_entry(&access, inode.number(), &bytes)?;
+        inode.publish_metadata_and_quotas(
+            decoded.metadata,
+            timestamps,
+            if update.mode.is_none() && update.owner.is_none() {
+                InodePublication::Timestamps(handle.transaction()?)
+            } else {
+                InodePublication::Metadata(handle.transaction()?)
+            },
+            records,
+        )?;
+        if let Some(permission) = permission {
+            inode.set_permission(permission);
+        }
+        Ok(())
+    }
+
+    pub(crate) fn set_inode_project_id(
+        &mut self,
+        inode: &Ext4Inode,
+        project_id: u32,
+        timestamp: Ext4Timestamp,
+    ) -> Ext4Result<()> {
+        if !self.superblock().features().has_project() {
+            return if project_id == 0 {
+                Ok(())
+            } else {
+                Err(Ext4Error::Unsupported(UnsupportedKind::ProjectId))
+            };
+        }
+        if project_id == inode.project_id() {
+            return Ok(());
+        }
+        if project_id == u32::MAX {
+            return Err(Ext4Error::Quota(kerrno::LinuxError::EINVAL));
+        }
+        if self.is_quota_inode(inode.number()) || inode.is_noquota() {
+            return Err(Ext4Error::Quota(kerrno::LinuxError::EPERM));
+        }
+
+        self.initialize_inode_quotas(inode)?;
+        if !initialized_inode_extra_field_fits(inode.extra_isize(), disk_inode::PROJID_OFFSET) {
+            let credits = self.quota_metadata_credits(JournalCredits::new(2));
+            let journal = self.metadata_journal_for_allocation(
+                credits,
+                crate::journal::RecoveryFlagPolicy::ClearAfterCheckpoint,
+                self.inode_extra_isize_allocation_blocks(inode),
+            )?;
+            let mut handle = journal.begin(credits)?;
+            let result = self.try_expand_inode_extra_isize(inode, &mut handle);
+            self.complete_metadata_mutation(handle, result)?;
+            if !initialized_inode_extra_field_fits(inode.extra_isize(), disk_inode::PROJID_OFFSET) {
+                return Err(Ext4Error::Unsupported(UnsupportedKind::ProjectId));
             }
-            if let Some(mtime) = update.mtime {
-                update_inode_timestamp_bytes(
-                    inode_bytes,
-                    0x10,
-                    disk_inode::MTIME_EXTRA_OFFSET,
-                    raw.mtime_extra().is_some(),
-                    mtime,
-                )?;
-            }
-            update_inode_timestamp_bytes(
-                inode_bytes,
-                0x0c,
-                disk_inode::CTIME_EXTRA_OFFSET,
-                raw.ctime_extra().is_some(),
-                update.ctime,
+        }
+
+        let stat = inode.stat();
+        self.initialize_owner_quotas(stat.uid, stat.gid, project_id)?;
+        let credits = self.quota_metadata_credits(JournalCredits::new(2));
+        let journal = self.metadata_journal_for_allocation(
+            credits,
+            crate::journal::RecoveryFlagPolicy::ClearAfterCheckpoint,
+            0,
+        )?;
+        let mut handle = journal.begin(credits)?;
+        let result = (|| {
+            let timestamps = inode.pending_timestamps();
+            let block = self.inode_table_entry_block(inode.number())?;
+            let mut bytes = self.read_metadata_block(block)?.as_ref().to_vec();
+            let decoded = self.update_referenced_inode_table_entry(&mut bytes, inode, |bytes| {
+                timestamps.encode(bytes)?;
+                put_u32(bytes, disk_inode::PROJID_OFFSET, project_id)?;
+                update_inode_ctime_bytes(bytes, timestamp)
+            })?;
+            let records =
+                self.transfer_inode_quotas(inode, stat.uid, stat.gid, project_id, &mut handle)?;
+            let access = self.metadata_io.write_access(block, &mut handle)?;
+            self.replace_inode_table_entry(&access, inode.number(), &bytes)?;
+            inode.publish_metadata_and_quotas(
+                decoded.metadata,
+                timestamps,
+                InodePublication::Metadata(handle.transaction()?),
+                records,
             )
-        })
+        })();
+        self.complete_metadata_mutation(handle, result)
+    }
+
+    pub(crate) fn set_inode_user_flags(
+        &mut self,
+        inode: &Ext4Inode,
+        flags: u32,
+        timestamp: Ext4Timestamp,
+    ) -> Ext4Result<()> {
+        if self.is_quota_inode(inode.number()) || inode.is_noquota() {
+            return Err(Ext4Error::Quota(kerrno::LinuxError::EPERM));
+        }
+        inode.ensure_flags_publishable(flags)?;
+        self.initialize_inode_quotas(inode)?;
+        let credits = self.quota_metadata_credits(JournalCredits::new(2));
+        let journal = self.metadata_journal_for_allocation(
+            credits,
+            crate::journal::RecoveryFlagPolicy::ClearAfterCheckpoint,
+            self.inode_extra_isize_allocation_blocks(inode),
+        )?;
+        let mut handle = journal.begin(credits)?;
+        let result = self.update_inode_mapping_metadata(
+            inode,
+            flags,
+            &inode.raw_i_block(),
+            Some(timestamp),
+            &mut handle,
+        );
+        self.complete_metadata_mutation(handle, result)
+    }
+
+    /// Publishes the disk root and its format selector as one resident state.
+    /// The caller has validated the candidate and holds mount mutation exclusion;
+    /// live format changes additionally hold KVFS data/invalidate protection.
+    pub(crate) fn update_inode_mapping_metadata(
+        &self,
+        inode: &Ext4Inode,
+        flags: u32,
+        root: &[u8; disk_inode::INODE_BLOCK_BYTES],
+        timestamp: Option<Ext4Timestamp>,
+        handle: &mut JournalHandle<'_>,
+    ) -> Ext4Result<()> {
+        self.try_expand_inode_extra_isize(inode, handle)?;
+        let persisted = inode.pending_timestamps();
+        let table_block = self.inode_table_entry_block(inode.number())?;
+        let mut table = self.read_metadata_block(table_block)?.as_ref().to_vec();
+        let decoded = self.update_referenced_inode_table_entry(&mut table, inode, |bytes| {
+            persisted.encode(bytes)?;
+            put_u32(bytes, 0x20, flags)?;
+            bytes[disk_inode::I_BLOCK_OFFSET
+                ..disk_inode::I_BLOCK_OFFSET + disk_inode::INODE_BLOCK_BYTES]
+                .copy_from_slice(root);
+            if let Some(timestamp) = timestamp {
+                update_inode_ctime_bytes(bytes, timestamp)?;
+            }
+            Ok(())
+        })?;
+        let access = self.metadata_io.write_access(table_block, handle)?;
+        self.replace_inode_table_entry(&access, inode.number(), &table)?;
+        let transaction = handle.transaction()?;
+        inode.update_state(|state| {
+            inode.publish_metadata_state(
+                state,
+                decoded.metadata,
+                Some(flags),
+                persisted,
+                InodePublication::Metadata(transaction),
+                None,
+            );
+        });
+        Ok(())
     }
 
     pub(crate) fn update_inode_flags_timestamps_metadata(
-        &mut self,
+        &self,
         inode: &Ext4Inode,
         flags: u32,
         timestamp: Ext4Timestamp,
         handle: &mut JournalHandle<'_>,
     ) -> Ext4Result<()> {
+        // Reject a mapping-format change before touching the on-disk entry, so a
+        // rejected update cannot leave the journal carrying flags the resident
+        // atomic refuses to adopt.
+        inode.ensure_flags_publishable(flags)?;
         self.update_dirty_inode_metadata(inode, handle, |_filesystem, inode_bytes| {
             put_u32(inode_bytes, 0x20, flags)?;
             update_inode_ctime_mtime_bytes(inode_bytes, timestamp)
-        })
+        })?;
+        inode.set_flags(flags)
     }
 
     pub(crate) fn update_inode_links_count_metadata(
-        &mut self,
+        &self,
         inode: &Ext4Inode,
         links_count: u16,
         timestamp: Ext4Timestamp,
@@ -2172,7 +3487,7 @@ impl Ext4SbInfo {
     }
 
     pub(crate) fn update_inode_links_count_ctime_metadata(
-        &mut self,
+        &self,
         inode: &Ext4Inode,
         links_count: u16,
         timestamp: Ext4Timestamp,
@@ -2191,6 +3506,7 @@ impl Ext4SbInfo {
         timestamp: Ext4Timestamp,
         handle: &mut JournalHandle<'_>,
     ) -> Ext4Result<()> {
+        let timestamps = inode.pending_timestamps();
         let inode_table_block = self.inode_table_entry_block(inode.number())?;
         let mut inode_table_bytes = self
             .read_metadata_block(inode_table_block)?
@@ -2200,6 +3516,8 @@ impl Ext4SbInfo {
             &mut inode_table_bytes,
             inode.number(),
             |inode_bytes| {
+                update_inode_blocks_bytes(inode_bytes, inode.blocks())?;
+                timestamps.encode(inode_bytes)?;
                 put_u16(inode_bytes, 0x1a, 0)?;
                 if let Some(size) = size {
                     update_inode_size_bytes(inode_bytes, size)?;
@@ -2208,22 +3526,45 @@ impl Ext4SbInfo {
             },
         )?;
         let inode_table_access = self.metadata_io.write_access(inode_table_block, handle)?;
-        replace_metadata_access_bytes(&inode_table_access, inode_table_bytes)?;
-        self.publish_inode_metadata(inode, updated_inode)
+        self.replace_inode_table_entry(&inode_table_access, inode.number(), &inode_table_bytes)?;
+        inode.publish_metadata_with_timestamps(
+            updated_inode.metadata,
+            timestamps,
+            Some(handle.transaction()?),
+        )
     }
 
     pub(crate) fn update_inode_blocks_metadata(
-        &mut self,
+        &self,
         inode: &Ext4Inode,
-        blocks: u64,
         handle: &mut JournalHandle<'_>,
     ) -> Ext4Result<()> {
-        self.update_dirty_inode_metadata(inode, handle, |_filesystem, inode_bytes| {
-            update_inode_blocks_bytes(inode_bytes, blocks)
-        })
+        self.update_dirty_inode_metadata(inode, handle, |_filesystem, _inode_bytes| Ok(()))
     }
 
+    /// Stages this resident inode's orphan link without acknowledging dirty times.
     pub(crate) fn update_inode_orphan_next(
+        &self,
+        inode: &Ext4Inode,
+        next: Option<InodeNumber>,
+        handle: &mut JournalHandle<'_>,
+    ) -> Ext4Result<()> {
+        let transaction = handle.transaction()?;
+        self.update_orphan_chain_link(inode.number(), next, handle)?;
+        inode.update_state(|state| {
+            state.sync_target = InodeSyncTarget::Transaction(transaction.clone());
+            state.datasync_target = InodeSyncTarget::Transaction(transaction);
+        });
+        Ok(())
+    }
+
+    /// Updates recovery-chain bookkeeping in the caller's transaction.
+    /// A predecessor splice belongs to the removal transaction. It changes no
+    /// file attributes or mappings and need not advance that predecessor's fsync
+    /// target. If the transaction is not committed,
+    /// recovery sees the old link and the still-allocated removed inode together.
+    /// Updates to the operation's resident inode use `update_inode_orphan_next`.
+    pub(crate) fn update_orphan_chain_link(
         &self,
         inode: InodeNumber,
         next: Option<InodeNumber>,
@@ -2241,7 +3582,7 @@ impl Ext4SbInfo {
             |inode_bytes| put_u32(inode_bytes, disk_inode::DTIME_OFFSET, next),
         )?;
         let inode_table_access = self.metadata_io.write_access(inode_table_block, handle)?;
-        replace_metadata_access_bytes(&inode_table_access, inode_table_bytes)?;
+        self.replace_inode_table_entry(&inode_table_access, inode, &inode_table_bytes)?;
         Ok(())
     }
 
@@ -2306,7 +3647,7 @@ struct InodeLocation {
     inode_size: usize,
 }
 
-impl Ext4SbInfo {
+impl Ext4SbInfo<'_> {
     fn inode_location(&self, number: InodeNumber) -> Ext4Result<InodeLocation> {
         let inode_number = number.get();
         if inode_number == 0 || inode_number > self.superblock().inodes_count() {
@@ -2451,6 +3792,11 @@ fn encode_initialized_inode(
     if output.len() >= disk_inode::EXTRA_ISIZE_OFFSET + 2 {
         put_u16(output, disk_inode::EXTRA_ISIZE_OFFSET, extra_isize)?;
     }
+    if initialized_inode_extra_field_fits(extra_isize, disk_inode::PROJID_OFFSET) {
+        put_u32(output, disk_inode::PROJID_OFFSET, initialization.project_id)?;
+    } else if initialization.project_id != 0 {
+        return Err(Ext4Error::Unsupported(UnsupportedKind::ProjectId));
+    }
     update_inode_checksum(output, number, has_metadata_checksum, checksum_seed)
 }
 
@@ -2471,11 +3817,12 @@ fn initialized_inode_flags(
     if uses_extent_tree && !has_extents_feature {
         return Err(Ext4Error::Unsupported(UnsupportedKind::NonExtentInode));
     }
-    Ok(if uses_extent_tree {
-        disk_inode::EXT4_EXTENTS_FL
-    } else {
-        0
-    })
+    Ok(initialization.inherited_flags
+        | if uses_extent_tree {
+            disk_inode::EXT4_EXTENTS_FL
+        } else {
+            0
+        })
 }
 
 fn update_inode_checksum(
@@ -2536,7 +3883,7 @@ fn update_inode_size_bytes(output: &mut [u8], size: u64) -> Ext4Result<()> {
     put_u32(output, 0x6c, (size >> 32) as u32)
 }
 
-fn update_inode_blocks_bytes(output: &mut [u8], blocks: u64) -> Ext4Result<()> {
+pub(crate) fn update_inode_blocks_bytes(output: &mut [u8], blocks: u64) -> Ext4Result<()> {
     if blocks >> 48 != 0 {
         return Err(Ext4Error::Overflow);
     }
@@ -2678,892 +4025,15 @@ fn inode_checksum(
     }
 }
 
-#[unittest::mod_test]
-mod tests {
-    use unittest::def_test;
+unittest::path_mod_test!(tests, "../ut-tests/inode/tests.rs");
 
-    use super::{
-        EncodedTimestamp, Ext4DeviceId, Ext4Inode, Ext4InodeMetadata, Ext4Timestamp,
-        InodeInitialization, InodeKind, RawTimestampFields, disk_inode,
-    };
-    use crate::{CorruptKind, Ext4Error, InodeNumber, UnsupportedKind};
-
-    const BLOCK_SIZE: u32 = 4096;
-
-    #[def_test]
-    fn exposes_immutable_and_append_only_inode_flags() {
-        let inode = symlink_inode(
-            9,
-            0,
-            disk_inode::EXT4_IMMUTABLE_FL | disk_inode::EXT4_APPEND_FL,
-            0,
-            fast_symlink_block(b"hello.txt"),
-        );
-
-        assert!(inode.is_immutable());
-        assert!(inode.is_append_only());
-    }
-
-    #[def_test]
-    fn classifies_fast_symlink_by_data_blocks_not_size_only() {
-        let block = fast_symlink_block(b"hello.txt");
-        let inode = symlink_inode(9, 0, 0, 0, block);
-
-        let storage = inode
-            .fast_symlink_target(BLOCK_SIZE, false)
-            .expect("classify symlink storage");
-
-        assert_eq!(storage.as_deref(), Some(b"hello.txt".as_slice()));
-    }
-
-    #[def_test]
-    fn classifies_short_block_mapped_symlink_as_block_mapped() {
-        let inode = symlink_inode(9, 8, disk_inode::EXT4_EXTENTS_FL, 0, [0; 60]);
-
-        let storage = inode
-            .fast_symlink_target(BLOCK_SIZE, false)
-            .expect("classify symlink storage");
-
-        assert_eq!(storage, None);
-    }
-
-    #[def_test]
-    fn excludes_xattr_blocks_from_fast_symlink_data_blocks() {
-        let block = fast_symlink_block(b"hello.txt");
-        let inode = symlink_inode(9, 8, 0, 42, block);
-
-        let storage = inode
-            .fast_symlink_target(BLOCK_SIZE, false)
-            .expect("classify symlink storage");
-
-        assert_eq!(storage.as_deref(), Some(b"hello.txt".as_slice()));
-    }
-
-    #[def_test]
-    fn classifies_symlink_with_filesystem_ea_inode_feature_not_inode_flag() {
-        let block = fast_symlink_block(b"hello.txt");
-        let inode = symlink_inode(9, 8, 0, 0, block);
-
-        let storage = inode
-            .fast_symlink_target(BLOCK_SIZE, true)
-            .expect("classify symlink storage");
-
-        assert_eq!(storage.as_deref(), Some(b"hello.txt".as_slice()));
-    }
-
-    #[def_test]
-    fn ignores_inode_ea_inode_flag_when_filesystem_feature_is_absent() {
-        let inode = symlink_inode(9, 8, disk_inode::EXT4_EA_INODE_FL, 0, [0; 60]);
-
-        let storage = inode
-            .fast_symlink_target(BLOCK_SIZE, false)
-            .expect("classify symlink storage");
-
-        assert_eq!(storage, None);
-    }
-
-    #[def_test]
-    fn rejects_zero_length_fast_symlink() {
-        let inode = symlink_inode(0, 0, 0, 0, fast_symlink_block(b"hello.txt"));
-
-        assert_eq!(
-            inode.fast_symlink_target(BLOCK_SIZE, false),
-            Err(Ext4Error::Corrupt(CorruptKind::InvalidInode))
-        );
-    }
-
-    #[def_test]
-    fn rejects_fast_symlink_size_that_reaches_past_i_block() {
-        let inode = symlink_inode(60, 0, 0, 0, [b'a'; disk_inode::INODE_BLOCK_BYTES]);
-
-        assert_eq!(
-            inode.fast_symlink_target(BLOCK_SIZE, false),
-            Err(Ext4Error::Corrupt(CorruptKind::InvalidInode))
-        );
-    }
-
-    #[def_test]
-    fn rejects_fast_symlink_without_nul_terminator_at_size() {
-        let mut block = [b'a'; disk_inode::INODE_BLOCK_BYTES];
-        block[..9].copy_from_slice(b"hello.txt");
-        let inode = symlink_inode(9, 0, 0, 0, block);
-
-        assert_eq!(
-            inode.fast_symlink_target(BLOCK_SIZE, false),
-            Err(Ext4Error::Corrupt(CorruptKind::InvalidInode))
-        );
-    }
-
-    #[def_test]
-    fn rejects_fast_symlink_with_embedded_nul_before_size() {
-        let mut block = fast_symlink_block(b"hello.txt");
-        block[4] = 0;
-        let inode = symlink_inode(9, 0, 0, 0, block);
-
-        assert_eq!(
-            inode.fast_symlink_target(BLOCK_SIZE, false),
-            Err(Ext4Error::Corrupt(CorruptKind::InvalidInode))
-        );
-    }
-
-    #[def_test]
-    fn decodes_old_device_id_from_i_block_zero() {
-        let mut block = [0; disk_inode::INODE_BLOCK_BYTES];
-        put_u32(&mut block, 0, (12 << 8) | 34);
-        let inode = special_inode(InodeKind::CharacterDevice, disk_inode::S_IFCHR, block);
-
-        let device = inode.device_id().expect("character device has rdev");
-
-        assert_eq!(device.major(), 12);
-        assert_eq!(device.minor(), 34);
-    }
-
-    #[def_test]
-    fn decodes_new_device_id_from_i_block_one() {
-        let mut block = [0; disk_inode::INODE_BLOCK_BYTES];
-        put_u32(&mut block, 4, encode_new_device_id(0xabc, 0xdef0));
-        let inode = special_inode(InodeKind::BlockDevice, disk_inode::S_IFBLK, block);
-
-        let device = inode.device_id().expect("block device has rdev");
-
-        assert_eq!(device.major(), 0xabc);
-        assert_eq!(device.minor(), 0xdef0);
-    }
-
-    #[def_test]
-    fn rejects_device_id_outside_ext4_new_encoding() {
-        assert_eq!(
-            Ext4DeviceId::new_checked(0x1000, 0),
-            Err(Ext4Error::Unsupported(UnsupportedKind::DeviceId))
-        );
-        assert_eq!(
-            Ext4DeviceId::new_checked(0, 0x0010_0000),
-            Err(Ext4Error::Unsupported(UnsupportedKind::DeviceId))
-        );
-        assert!(Ext4DeviceId::new_checked(0x0fff, 0x000f_ffff).is_ok());
-    }
-
-    #[def_test]
-    fn special_inode_initialization_rejects_unencodable_device_id() {
-        assert_eq!(
-            InodeInitialization::special(
-                InodeKind::CharacterDevice,
-                0o666,
-                Some(Ext4DeviceId::new(0x1000, 0)),
-                0,
-                0,
-            ),
-            Err(Ext4Error::Unsupported(UnsupportedKind::DeviceId))
-        );
-    }
-    #[def_test]
-    fn decodes_signed_timestamp_without_extra_epoch() {
-        let timestamp =
-            Ext4Timestamp::try_from(timestamp_fields(0xffff_ffff, None)).expect("decode timestamp");
-
-        assert_eq!(timestamp, Ext4Timestamp::new(-1, 0));
-    }
-
-    #[def_test]
-    fn decodes_timestamp_with_extra_epoch_and_nanoseconds() {
-        let timestamp =
-            Ext4Timestamp::try_from(timestamp_fields(0x8000_0000, Some((123_456_789 << 2) | 1)))
-                .expect("decode timestamp");
-
-        assert_eq!(timestamp, Ext4Timestamp::new(2_147_483_648, 123_456_789));
-    }
-
-    #[def_test]
-    fn rejects_timestamp_with_invalid_nanoseconds() {
-        assert_eq!(
-            Ext4Timestamp::try_from(timestamp_fields(0, Some(1_000_000_000 << 2))),
-            Err(Ext4Error::Corrupt(CorruptKind::InvalidInode))
-        );
-    }
-
-    #[def_test]
-    fn encodes_timestamp_without_extra_field() {
-        let encoded = Ext4Timestamp::new(-1, 0)
-            .encode(false)
-            .expect("encode timestamp");
-
-        assert_eq!(
-            encoded,
-            EncodedTimestamp {
-                base_seconds: 0xffff_ffff,
-                extra: None,
-            }
-        );
-    }
-
-    #[def_test]
-    fn truncates_nanoseconds_without_extra_timestamp_field() {
-        let encoded = Ext4Timestamp::new(1, 1)
-            .encode(false)
-            .expect("encode legacy timestamp");
-
-        assert_eq!(
-            encoded,
-            EncodedTimestamp {
-                base_seconds: 1,
-                extra: None,
-            }
-        );
-    }
-
-    #[def_test]
-    fn clamps_seconds_without_extra_timestamp_field() {
-        let encoded = Ext4Timestamp::new(i64::MAX, 0)
-            .encode(false)
-            .expect("encode legacy timestamp");
-
-        assert_eq!(
-            encoded,
-            EncodedTimestamp {
-                base_seconds: i32::MAX as u32,
-                extra: None,
-            }
-        );
-    }
-
-    #[def_test]
-    fn encodes_timestamp_with_extra_epoch_and_nanoseconds() {
-        let encoded = Ext4Timestamp::new(2_147_483_648, 123_456_789)
-            .encode(true)
-            .expect("encode timestamp");
-
-        assert_eq!(
-            encoded,
-            EncodedTimestamp {
-                base_seconds: 0x8000_0000,
-                extra: Some((123_456_789 << 2) | 1),
-            }
-        );
-    }
-
-    fn symlink_inode(
-        size: u64,
-        blocks: u64,
-        flags: u32,
-        file_acl: u64,
-        block: [u8; disk_inode::INODE_BLOCK_BYTES],
-    ) -> Ext4Inode {
-        test_inode(Ext4InodeMetadata {
-            kind: InodeKind::Symlink,
-            mode: disk_inode::S_IFLNK,
-            uid: 0,
-            gid: 0,
-            disk_size: size,
-            blocks,
-            flags,
-            block,
-            file_acl,
-            extra_isize: 0,
-            inline_xattr: alloc::vec::Vec::new(),
-            generation: 0,
-            links_count: 1,
-            atime: timestamp(0, 0),
-            ctime: timestamp(0, 0),
-            mtime: timestamp(0, 0),
-        })
-    }
-
-    fn special_inode(
-        kind: InodeKind,
-        mode: u16,
-        block: [u8; disk_inode::INODE_BLOCK_BYTES],
-    ) -> Ext4Inode {
-        test_inode(Ext4InodeMetadata {
-            kind,
-            mode,
-            uid: 0,
-            gid: 0,
-            disk_size: 0,
-            blocks: 0,
-            flags: 0,
-            block,
-            file_acl: 0,
-            extra_isize: 0,
-            inline_xattr: alloc::vec::Vec::new(),
-            generation: 0,
-            links_count: 1,
-            atime: timestamp(0, 0),
-            ctime: timestamp(0, 0),
-            mtime: timestamp(0, 0),
-        })
-    }
-
-    fn test_inode(metadata: Ext4InodeMetadata) -> Ext4Inode {
-        Ext4Inode::new(InodeNumber::new(12), metadata)
-    }
-
-    fn regular_inode_metadata() -> Ext4InodeMetadata {
-        Ext4InodeMetadata {
-            kind: InodeKind::RegularFile,
-            mode: disk_inode::S_IFREG | 0o644,
-            uid: 0,
-            gid: 0,
-            disk_size: 0,
-            blocks: 0,
-            flags: disk_inode::EXT4_EXTENTS_FL,
-            block: [0; disk_inode::INODE_BLOCK_BYTES],
-            file_acl: 0,
-            extra_isize: 0,
-            inline_xattr: alloc::vec::Vec::new(),
-            generation: 1,
-            links_count: 1,
-            atime: timestamp(0, 0),
-            ctime: timestamp(0, 0),
-            mtime: timestamp(0, 0),
-        }
-    }
-
-    #[def_test]
-    fn extra_isize_expansion_failure_state_is_resident_and_resettable() {
-        let inode = test_inode(regular_inode_metadata());
-        assert!(!inode.is_extra_isize_expansion_disabled());
-
-        inode.disable_extra_isize_expansion();
-        let mut updated = regular_inode_metadata();
-        updated.extra_isize = 16;
-        inode.publish_metadata(updated).unwrap();
-        assert!(inode.is_extra_isize_expansion_disabled());
-
-        inode.enable_extra_isize_expansion();
-        assert!(!inode.is_extra_isize_expansion_disabled());
-    }
-
-    #[def_test]
-    fn delayed_allocation_extents_merge_split_and_count_blocks() {
-        let inode = test_inode(regular_inode_metadata());
-        assert_eq!(
-            inode.insert_unreserved_delalloc_extents(&[(3, 8)]).unwrap(),
-            5
-        );
-        assert_eq!(
-            inode
-                .insert_unreserved_delalloc_extents(&[(10, 12)])
-                .unwrap(),
-            2
-        );
-        assert_eq!(
-            inode
-                .insert_unreserved_delalloc_extents(&[(8, 10)])
-                .unwrap(),
-            2
-        );
-        assert_eq!(inode.remove_delalloc_extent(5, 10).unwrap(), 5);
-        assert_eq!(
-            inode.unreserved_delalloc_extents(0, 13),
-            alloc::vec![(0, 3), (5, 10), (12, 13)]
-        );
-        assert_eq!(inode.remove_delalloc_from(4).unwrap(), 3);
-        assert_eq!(inode.clear_delalloc_reservations(), 1);
-        assert!(!inode.has_delalloc_reservations());
-    }
-
-    const fn timestamp(seconds: i64, nanos: u32) -> Ext4Timestamp {
-        Ext4Timestamp::new(seconds, nanos)
-    }
-
-    const fn timestamp_fields(base_seconds: u32, extra: Option<u32>) -> RawTimestampFields {
-        RawTimestampFields::new(base_seconds, extra)
-    }
-
-    fn fast_symlink_block(target: &[u8]) -> [u8; disk_inode::INODE_BLOCK_BYTES] {
-        let mut block = [0; disk_inode::INODE_BLOCK_BYTES];
-        block[..target.len()].copy_from_slice(target);
-        block
-    }
-
-    fn encode_new_device_id(major: u32, minor: u32) -> u32 {
-        (minor & 0xff) | (major << 8) | ((minor & !0xff) << 12)
-    }
-
-    fn put_u32(bytes: &mut [u8], offset: usize, value: u32) {
-        bytes[offset..offset + 4].copy_from_slice(&value.to_le_bytes());
-    }
-}
-
-/// QEMU unittest variants of the inode-state lock tests.
+unittest::path_mod_test!(/// QEMU unittest variants of the inode-state lock tests.
 ///
 /// These run under `make UNITTEST=y UNITTEST_CRATE=kext4 run` (kernel build,
 /// `target_os = "none"`), so they use the `unittest` assertion macros and,
 /// for the concurrency cases, the kernel scheduler (`ktask`) and
 /// synchronization primitives (`ksync`) instead of `std::thread`.
-#[unittest::mod_test]
-mod unittests {
-    use alloc::vec::Vec;
-
-    use unittest::{assert, assert_eq, def_test};
-
-    use super::*;
-
-    #[def_test]
-    fn extent_status_merges_written_ranges_at_maximum_block_boundary() {
-        let mut cache = ExtentStatusTree::default();
-        cache.cache_written(u64::MAX - 2, u64::MAX);
-        cache.cache_written(u64::MAX - 6, u64::MAX - 4);
-        assert!(!cache.contains_written(u64::MAX - 6, u64::MAX));
-        cache.cache_written(u64::MAX - 5, u64::MAX - 1);
-        assert!(cache.contains_written(u64::MAX - 6, u64::MAX));
-        assert_eq!(cache.ranges.len(), 1);
-        assert_eq!(cache.ranges[&(u64::MAX - 6)].len, 6);
-        cache.cache_written(0, u64::MAX);
-        assert!(cache.contains_written(0, u64::MAX));
-        assert_eq!(cache.ranges[&0].len, u64::MAX);
-        cache.cache_written(9, 8);
-        cache.cache_written(u64::MAX, u64::MAX);
-        assert_eq!(cache.ranges.len(), 1);
-    }
-
-    #[def_test]
-    fn initialized_ranges_cover_random_overwrites_without_bridging_holes() {
-        let mut metadata = regular_inode_metadata();
-        metadata.disk_size = 8 * 4096;
-        let inode = test_inode(metadata);
-        inode.cache_initialized_blocks(0, 3);
-        inode.cache_initialized_blocks(4, 8);
-        for block in [7, 1, 4, 0, 6, 2, 5] {
-            assert!(inode.has_initialized_overwrite(block, 1, 4096));
-        }
-        assert!(!inode.has_initialized_overwrite(3, 1, 4096));
-        assert!(!inode.has_initialized_overwrite(2, 3, 4096));
-        inode.cache_initialized_blocks(3, 4);
-        assert!(inode.has_initialized_overwrite(0, 8, 4096));
-    }
-
-    #[def_test]
-    fn initialized_overwrites_exclude_extensions_and_pending_reservations() {
-        let mut metadata = regular_inode_metadata();
-        metadata.disk_size = 2 * 4096 + 1;
-        let inode = test_inode(metadata);
-        inode.cache_initialized_blocks(0, 8);
-        assert!(inode.has_initialized_overwrite(0, 2, 4096));
-        assert!(!inode.has_initialized_overwrite(2, 1, 4096));
-        assert!(!inode.has_initialized_overwrite(0, 0, 4096));
-        assert!(!inode.has_initialized_overwrite(u64::MAX, 2, 4096));
-        inode.set_size(8 * 4096);
-        assert!(!inode.has_initialized_overwrite(2, 1, 4096));
-        inode.insert_unreserved_delalloc_extents(&[(6, 7)]).unwrap();
-        assert!(!inode.has_initialized_overwrite(0, 1, 4096));
-        inode.remove_delalloc_from(6).unwrap();
-        assert!(inode.has_initialized_overwrite(0, 1, 4096));
-    }
-
-    #[def_test]
-    fn initialized_overwrites_are_invalidated_by_shrink_and_mapping_changes() {
-        let mut metadata = regular_inode_metadata();
-        metadata.disk_size = 4 * 4096;
-        let inode = test_inode(metadata);
-        inode.cache_initialized_blocks(0, 4);
-        inode.set_size(4096);
-        inode.set_size(4 * 4096);
-        assert!(!inode.has_initialized_overwrite(0, 1, 4096));
-
-        inode.cache_initialized_blocks(0, 4);
-        inode.invalidate_extent_status();
-        assert!(!inode.has_initialized_overwrite(0, 1, 4096));
-
-        inode.cache_initialized_blocks(0, 4);
-        let mut metadata = inode.metadata_snapshot();
-        metadata.block[0] = 1;
-        inode.publish_metadata(metadata).unwrap();
-        assert!(!inode.has_initialized_overwrite(0, 1, 4096));
-
-        inode.cache_initialized_blocks(0, 4);
-        let mut metadata = inode.metadata_snapshot();
-        metadata.disk_size = 4096;
-        inode.publish_metadata(metadata).unwrap();
-        assert!(!inode.has_initialized_overwrite(0, 1, 4096));
-    }
-
-    #[def_test]
-    fn initialized_overwrites_survive_timestamp_updates() {
-        let mut metadata = regular_inode_metadata();
-        metadata.disk_size = 4 * 4096;
-        let inode = test_inode(metadata);
-        inode.cache_initialized_blocks(0, 4);
-        let mut metadata = inode.metadata_snapshot();
-        metadata.mtime = timestamp(123, 0);
-        inode.publish_metadata(metadata).unwrap();
-        assert!(inode.has_initialized_overwrite(0, 4, 4096));
-    }
-
-    #[def_test]
-    fn initialized_range_cache_is_bounded_and_eviction_requires_revalidation() {
-        let mut cache = ExtentStatusTree::default();
-        for index in 0..ExtentStatusTree::MAX_RANGES as u64 {
-            cache.cache_written(index * 2, index * 2 + 1);
-        }
-        assert!(cache.contains_written(0, 1));
-        let last = ExtentStatusTree::MAX_RANGES as u64 * 2;
-        cache.cache_written(last, last + 1);
-        assert!(!cache.contains_written(0, 1));
-        assert!(cache.contains_written(last, last + 1));
-        assert!(cache.ranges.len() <= ExtentStatusTree::MAX_RANGES);
-        cache.cache_written(0, 1);
-        assert!(cache.contains_written(0, 1));
-    }
-
-    fn test_inode(metadata: Ext4InodeMetadata) -> Ext4Inode {
-        Ext4Inode::new(InodeNumber::new(12), metadata)
-    }
-
-    fn regular_inode_metadata() -> Ext4InodeMetadata {
-        Ext4InodeMetadata {
-            kind: InodeKind::RegularFile,
-            mode: disk_inode::S_IFREG | 0o644,
-            uid: 0,
-            gid: 0,
-            disk_size: 0,
-            blocks: 0,
-            flags: disk_inode::EXT4_EXTENTS_FL,
-            block: [0; disk_inode::INODE_BLOCK_BYTES],
-            file_acl: 0,
-            extra_isize: 0,
-            inline_xattr: alloc::vec::Vec::new(),
-            generation: 1,
-            links_count: 1,
-            atime: timestamp(0, 0),
-            ctime: timestamp(0, 0),
-            mtime: timestamp(0, 0),
-        }
-    }
-
-    const fn timestamp(seconds: i64, nanos: u32) -> Ext4Timestamp {
-        Ext4Timestamp::new(seconds, nanos)
-    }
-
-    #[def_test]
-    fn orphan_truncation_classifies_inode_kind_and_symlink_storage() {
-        for (kind, expected) in [
-            (InodeKind::RegularFile, true),
-            (InodeKind::Directory, true),
-            (InodeKind::Fifo, false),
-            (InodeKind::Socket, false),
-            (InodeKind::CharacterDevice, false),
-            (InodeKind::BlockDevice, false),
-        ] {
-            let mut metadata = regular_inode_metadata();
-            metadata.kind = kind;
-            assert_eq!(test_inode(metadata).can_truncate(4096, false), Ok(expected));
-        }
-        let mut metadata = regular_inode_metadata();
-        metadata.kind = InodeKind::Symlink;
-        metadata.disk_size = 9;
-        metadata.file_acl = 1;
-        metadata.blocks = 8;
-        let inode = test_inode(metadata);
-        assert_eq!(inode.can_truncate(4096, false), Ok(false));
-        inode.update_state(|state| state.metadata.blocks += 8);
-        assert_eq!(inode.can_truncate(4096, false), Ok(true));
-        assert_eq!(inode.can_truncate(4096, true), Ok(false));
-    }
-
-    #[def_test]
-    fn timestamp_limits_track_inode_extra_field_capacity() {
-        let legacy = timestamp_limits_for_inode_size(128);
-        assert_eq!(legacy.granularity_ns(), ktime_types::NANOS_PER_SEC as u32);
-        assert_eq!(legacy.minimum_seconds(), i32::MIN as i64);
-        assert_eq!(legacy.maximum_seconds(), i32::MAX as i64);
-
-        let extended = timestamp_limits_for_inode_size(256);
-        assert_eq!(extended.granularity_ns(), 1);
-        assert_eq!(extended.minimum_seconds(), i32::MIN as i64);
-        assert_eq!(extended.maximum_seconds(), 15_032_385_535);
-    }
-
-    #[def_test]
-    fn initialized_extended_inode_preserves_epoch_and_nanoseconds() {
-        let timestamp = Ext4Timestamp::new(2_147_483_648, 123_456_789);
-        let mut bytes = [0; 256];
-        encode_initialized_inode(
-            &mut bytes,
-            InodeNumber::new(11),
-            InodeInitialization::regular_file(0o644, 1000, 1001).with_timestamp(timestamp),
-            32,
-            false,
-            false,
-            0,
-        )
-        .unwrap();
-
-        let metadata =
-            Ext4InodeMetadata::from_raw(disk_inode::RawInode::decode(&bytes).unwrap(), false)
-                .unwrap();
-        assert_eq!(metadata.atime, timestamp);
-        assert_eq!(metadata.ctime, timestamp);
-        assert_eq!(metadata.mtime, timestamp);
-    }
-
-    #[def_test]
-    fn initialized_legacy_inode_clamps_post_2038_timestamp() {
-        let mut bytes = [0; disk_inode::GOOD_OLD_INODE_SIZE];
-        encode_initialized_inode(
-            &mut bytes,
-            InodeNumber::new(11),
-            InodeInitialization::regular_file(0o644, 1000, 1001)
-                .with_timestamp(Ext4Timestamp::new(2_147_483_648, 123_456_789)),
-            0,
-            false,
-            false,
-            0,
-        )
-        .unwrap();
-
-        let metadata =
-            Ext4InodeMetadata::from_raw(disk_inode::RawInode::decode(&bytes).unwrap(), false)
-                .unwrap();
-        let maximum = Ext4Timestamp::new(i32::MAX as i64, 0);
-        assert_eq!(metadata.atime, maximum);
-        assert_eq!(metadata.ctime, maximum);
-        assert_eq!(metadata.mtime, maximum);
-    }
-
-    #[def_test]
-    fn with_state_exposes_consistent_size_pair_and_passes_result_through() {
-        let inode = test_inode(regular_inode_metadata());
-        inode.update_state(|state| {
-            state.visible_size = 4096;
-            state.metadata.disk_size = 2048;
-        });
-
-        let (size, disk_size) = inode.with_state(|state| (state.size(), state.disk_size()));
-
-        assert_eq!(size, 4096);
-        assert_eq!(disk_size, 2048);
-    }
-
-    #[def_test]
-    fn inode_state_accessors_reflect_metadata_fields() {
-        let mut metadata = regular_inode_metadata();
-        metadata.uid = 7;
-        metadata.gid = 9;
-        metadata.flags = disk_inode::EXT4_IMMUTABLE_FL | disk_inode::EXT4_APPEND_FL;
-        let inode = test_inode(metadata);
-
-        inode.update_state(|state| {
-            state.visible_size = 100;
-            state.metadata.disk_size = 200;
-        });
-
-        let (uid, gid, size, disk_size, immutable, append_only) = inode.with_state(|state| {
-            (
-                state.uid(),
-                state.gid(),
-                state.size(),
-                state.disk_size(),
-                state.is_immutable(),
-                state.is_append_only(),
-            )
-        });
-        assert_eq!(uid, 7);
-        assert_eq!(gid, 9);
-        assert_eq!(size, 100);
-        assert_eq!(disk_size, 200);
-        assert!(immutable);
-        assert!(append_only);
-    }
-
-    #[def_test]
-    fn update_state_publishes_mutation_to_later_readers() {
-        let inode = test_inode(regular_inode_metadata());
-
-        inode.update_state(|state| {
-            state.visible_size = 1234;
-            state.metadata.disk_size = 5678;
-        });
-        inode.update_state(|state| state.metadata.uid = 42);
-
-        let (size, disk_size, uid) =
-            inode.with_state(|state| (state.size(), state.disk_size(), state.uid()));
-        assert_eq!(size, 1234);
-        assert_eq!(disk_size, 5678);
-        assert_eq!(uid, 42);
-    }
-
-    /// The three tests below exercise real `RwLock` behavior and therefore
-    /// need the kernel scheduler (`ktask`) and kernel sync primitives
-    /// (`ksync`), which only exist when building for the kernel
-    /// (`target_os = "none"`). `make UNITTEST=y` builds exactly that target.
-    #[cfg(target_os = "none")]
-    mod concurrent {
-        use alloc::sync::Arc;
-        use core::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-
-        use ksync::Semaphore;
-        use ktask::spawn;
-        use unittest::{assert, assert_eq, def_test};
-
-        use super::*;
-
-        #[def_test]
-        fn with_state_allows_concurrent_readers() {
-            const READER_COUNT: usize = 4;
-
-            let inode = Arc::new(test_inode(regular_inode_metadata()));
-            let gate = Arc::new(Semaphore::new(0));
-            let entered = Arc::new(AtomicUsize::new(0));
-            let max_active_readers = Arc::new(AtomicUsize::new(0));
-            let release_all = Arc::new(AtomicBool::new(false));
-
-            let mut readers = Vec::new();
-            for _ in 0..READER_COUNT {
-                let inode = Arc::clone(&inode);
-                let gate = Arc::clone(&gate);
-                let entered = Arc::clone(&entered);
-                let max_active_readers = Arc::clone(&max_active_readers);
-                let release_all = Arc::clone(&release_all);
-                readers.push(spawn(move || {
-                    gate.acquire();
-                    inode.with_state(|_state| {
-                        let active = entered.fetch_add(1, Ordering::SeqCst) + 1;
-                        max_active_readers.fetch_max(active, Ordering::SeqCst);
-                        // Stay inside the read lock, spinning with a yield,
-                        // until the main thread has observed that several
-                        // readers hold the shared lock at the same time. This
-                        // deterministically proves concurrent readers. Never
-                        // block (deschedule) while holding the lock: a reader
-                        // parked in a semaphore `block_on` races the
-                        // Running -> Blocked transition against a cross-CPU
-                        // wake, which can strand it in Blocked forever and
-                        // hang the test (observed on SMP builds).
-                        while !release_all.load(Ordering::Acquire) {
-                            core::hint::spin_loop();
-                            ktask::yield_now();
-                        }
-                    });
-                }));
-            }
-            for _ in 0..READER_COUNT {
-                gate.release();
-            }
-            // Wait until every reader is inside `with_state` and at least two
-            // of them hold the read lock at once, then let all of them leave.
-            while entered.load(Ordering::Acquire) < READER_COUNT
-                || max_active_readers.load(Ordering::Acquire) < 2
-            {
-                ktask::yield_now();
-            }
-            release_all.store(true, Ordering::Release);
-            for reader in readers {
-                reader.join();
-            }
-
-            assert_eq!(entered.load(Ordering::SeqCst), READER_COUNT);
-            assert!(
-                max_active_readers.load(Ordering::SeqCst) > 1,
-                "with_state must admit concurrent readers"
-            );
-        }
-
-        #[def_test]
-        fn update_state_serializes_concurrent_writers() {
-            const WRITER_COUNT: usize = 4;
-
-            let inode = Arc::new(test_inode(regular_inode_metadata()));
-            let gate = Arc::new(Semaphore::new(0));
-            let active_writers = Arc::new(AtomicUsize::new(0));
-            let max_active_writers = Arc::new(AtomicUsize::new(0));
-
-            let mut writers = Vec::new();
-            for _ in 0..WRITER_COUNT {
-                let inode = Arc::clone(&inode);
-                let gate = Arc::clone(&gate);
-                let active_writers = Arc::clone(&active_writers);
-                let max_active_writers = Arc::clone(&max_active_writers);
-                writers.push(spawn(move || {
-                    gate.acquire();
-                    inode.update_state(|state| {
-                        state.visible_size += 1;
-                        let active = active_writers.fetch_add(1, Ordering::SeqCst) + 1;
-                        max_active_writers.fetch_max(active, Ordering::SeqCst);
-                        ktask::yield_now();
-                        active_writers.fetch_sub(1, Ordering::SeqCst);
-                    });
-                }));
-            }
-            for _ in 0..WRITER_COUNT {
-                gate.release();
-            }
-            for writer in writers {
-                writer.join();
-            }
-
-            assert_eq!(
-                max_active_writers.load(Ordering::SeqCst),
-                1,
-                "update_state must be write-exclusive"
-            );
-            assert_eq!(
-                inode.size(),
-                WRITER_COUNT as u64,
-                "serialized writers must not lose updates"
-            );
-        }
-
-        #[def_test]
-        fn with_state_never_tears_paired_size_update() {
-            const WRITER_COUNT: usize = 1;
-            const READER_COUNT: usize = 3;
-            const ITERATIONS: u64 = 10_000;
-
-            let inode = Arc::new(test_inode(regular_inode_metadata()));
-            let gate = Arc::new(Semaphore::new(0));
-            let generation = Arc::new(AtomicU64::new(0));
-            let torn = Arc::new(AtomicBool::new(false));
-
-            let mut workers = Vec::new();
-            for _ in 0..WRITER_COUNT {
-                let inode = Arc::clone(&inode);
-                let gate = Arc::clone(&gate);
-                let generation = Arc::clone(&generation);
-                workers.push(spawn(move || {
-                    gate.acquire();
-                    for _ in 0..ITERATIONS {
-                        let generation = generation.fetch_add(1, Ordering::SeqCst) + 1;
-                        // Truncate/writeback publish visible_size and disk_size
-                        // as one paired update; a reader inside with_state must
-                        // never observe a torn (size, disk_size) combination.
-                        inode.update_state(|state| {
-                            state.visible_size = generation;
-                            state.metadata.disk_size = generation;
-                        });
-                    }
-                }));
-            }
-            for _ in 0..READER_COUNT {
-                let inode = Arc::clone(&inode);
-                let gate = Arc::clone(&gate);
-                let torn = Arc::clone(&torn);
-                workers.push(spawn(move || {
-                    gate.acquire();
-                    for _ in 0..ITERATIONS {
-                        inode.with_state(|state| {
-                            if state.size() != state.disk_size() {
-                                torn.store(true, Ordering::SeqCst);
-                            }
-                        });
-                    }
-                }));
-            }
-
-            for _ in 0..(WRITER_COUNT + READER_COUNT) {
-                gate.release();
-            }
-            for worker in workers {
-                worker.join();
-            }
-
-            assert!(
-                !torn.load(Ordering::SeqCst),
-                "with_state must never expose a torn (size, disk_size) pair"
-            );
-            assert_eq!(generation.load(Ordering::SeqCst), ITERATIONS);
-        }
-    }
-}
+ mod unittests, "../ut-tests/inode/unittests.rs");
 
 #[cfg(unittest)]
-mod component_tests;
+unittest::path_mod_test!(component_tests, "../ut-tests/inode/component_tests.rs");

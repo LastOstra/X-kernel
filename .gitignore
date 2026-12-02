@@ -81,3 +81,6 @@ CLAUDE.md
 # Disk image backups such as disk.img.bak-fio; the `*.img` rule above does not
 # match them because the filename no longer ends in `.img`.
 *.img.*
+
+# Local validation and scratch data; keep on disk but never track.
+/.scratch/

@@ -10,16 +10,17 @@ use alloc::{
 use core::sync::atomic::{AtomicUsize, Ordering};
 
 use fs_context::FsStruct;
-use kcred::Cred;
+use kcred::{Cred, UserNamespace};
 use kerrno::{KError, KResult};
 use khal::paging::MappingFlags;
 use ksignal::api::ProcessSignalManager;
 use ksync::{Mutex, MutexGuard};
-use ktime_types::TimeSpan;
-use ktimer::{PosixTimerCreateNotify, TimerDelivery};
+use ktime_types::{TaskCputime, TimeSpan};
+use ktimer::{PosixTimerConfig, PosixTimerCreateNotify, TimerDelivery};
 use memaddr::VirtAddr;
 use memspace::{
-    InvalidateHandle, MmObserver, MmSpace, MremapSource, process_lifetime::MmUserHandle,
+    InvalidateHandle, MmObserver, MmSpace, MremapSource, MsyncPolicy, PageFaultOutcome,
+    process_lifetime::MmUserHandle,
 };
 use posix_types::ITimerType;
 
@@ -55,6 +56,26 @@ impl LiveAddressSpace {
     /// Locks the live address space.
     pub fn lock(&self) -> MutexGuard<'_, MmSpace> {
         self.mm_user.address_space().lock()
+    }
+
+    /// Synchronizes shared file mappings on the captured live MM.
+    ///
+    /// Requires sleepable task context without MM or provider locks. The active
+    /// MM user survives persistence waits, which release MM serialization.
+    /// Returns validation, unmapped-range or filesystem errors.
+    pub fn msync_range(&self, start: VirtAddr, size: usize, policy: MsyncPolicy) -> KResult {
+        self.mm_user.msync_range(start, size, policy)
+    }
+
+    /// Resolves a fault on the captured MM, waiting without holding its mutex.
+    ///
+    /// Requires sleepable task context with IRQs/preemption enabled and no MM,
+    /// non-sleepable or backing-provider lock. Temporary admission failures are
+    /// waited out before fresh VMA and policy checks. COW conflict outcomes are
+    /// returned to the caller's operation retry; permanent failures retain their
+    /// classification. Exception handlers use the raw locked MM entry instead.
+    pub fn resolve_page_fault(&self, address: VirtAddr, flags: MappingFlags) -> PageFaultOutcome {
+        self.mm_user.resolve_page_fault(address, flags)
     }
 
     /// Runs a mapping operation while holding the live mm user capability.
@@ -110,22 +131,23 @@ impl LiveAddressSpaceMappingGuard<'_> {
         self.guard.invalidate_handle(self.owner)
     }
 
-    /// Installs a relocated mapping snapshot using this live owner.
+    /// Relocates a mapping snapshot transactionally using this live owner.
     ///
     /// # Errors
     ///
     /// Forwards the validation/allocation errors of
-    /// `memspace::MmSpace::map_relocated_snapshot` for the supplied mapping snapshot,
-    /// address, byte size and permissions.
-    pub fn map_relocated_snapshot(
+    /// `memspace::MmSpace::relocate_mapping` for the supplied mapping snapshot,
+    /// address, byte size and replacement policy. Fixed replacement removes
+    /// the target and discarded source tail before destination preparation.
+    pub fn relocate_mapping(
         &mut self,
         snapshot: &MremapSource,
         new_start: VirtAddr,
         new_size: usize,
-        new_flags: MappingFlags,
+        replace_target: bool,
     ) -> KResult {
         self.guard
-            .map_relocated_snapshot(snapshot, new_start, new_size, new_flags, self.owner)
+            .relocate_mapping(snapshot, new_start, new_size, replace_target, self.owner)
     }
 }
 
@@ -136,6 +158,10 @@ pub struct ProcessExecUpdate {
     failure_hits: Option<Arc<AtomicUsize>>,
     pub(super) exe_path: String,
     pub(super) cmdline: Arc<Vec<String>>,
+    /// Opened backing executable file, exposed through `/proc/<pid>/exe`.
+    pub(super) exe_file: Option<Arc<kvfs::VfsFile>>,
+    /// Auxiliary vector, exposed through `/proc/<pid>/auxv`.
+    pub(super) auxv: Vec<u8>,
     #[cfg(feature = "tee")]
     pub(super) ta_head_bytes: Vec<u8>,
 }
@@ -148,6 +174,8 @@ impl ProcessExecUpdate {
             failure_hits: None,
             exe_path,
             cmdline,
+            exe_file: None,
+            auxv: Vec::new(),
             #[cfg(feature = "tee")]
             ta_head_bytes: Vec::new(),
         }
@@ -157,6 +185,18 @@ impl ProcessExecUpdate {
     #[cfg(unittest)]
     pub fn with_failure_probe(mut self, hits: Arc<AtomicUsize>) -> Self {
         self.failure_hits = Some(hits);
+        self
+    }
+
+    /// Installs the opened backing executable file for `/proc/<pid>/exe`.
+    pub fn with_exe_file(mut self, exe_file: Arc<kvfs::VfsFile>) -> Self {
+        self.exe_file = Some(exe_file);
+        self
+    }
+
+    /// Installs the auxiliary vector for `/proc/<pid>/auxv`.
+    pub fn with_auxv(mut self, auxv: Vec<u8>) -> Self {
+        self.auxv = auxv;
         self
     }
 
@@ -171,7 +211,56 @@ impl ProcessExecUpdate {
 impl Process {
     /// Records a weak reference to the runtime owned by this process.
     pub(crate) fn set_runtime_ref(&self, runtime: &Arc<ProcessRuntime>) {
+        if let Some(nsproxy) = runtime.nsproxy() {
+            let mut retained = self.retained_nsproxy.lock();
+            let previous = retained.take();
+            *retained = Some(nsproxy);
+            drop(retained);
+            drop(previous);
+        }
         *self.runtime_ref.lock() = Some(Arc::downgrade(runtime));
+    }
+
+    /// Returns the namespace owner retained through the zombie window.
+    pub(crate) fn retained_nsproxy(&self) -> Option<Arc<kns::NsProxy>> {
+        self.retained_nsproxy.lock().clone()
+    }
+
+    /// Replaces the retained namespace owner after a namespace switch.
+    pub(crate) fn set_retained_nsproxy(&self, nsproxy: Option<Arc<kns::NsProxy>>) {
+        let mut retained = self.retained_nsproxy.lock();
+        let previous = retained.take();
+        *retained = nsproxy;
+        drop(retained);
+        drop(previous);
+    }
+
+    /// Takes the retained namespace owner out of the lock for teardown.
+    fn take_retained_nsproxy(&self) -> Option<Arc<kns::NsProxy>> {
+        self.retained_nsproxy.lock().take()
+    }
+
+    /// Returns the current task's IPC namespace while its owner is attached.
+    ///
+    /// Mount-time companion of [`crate::current_cred`]: filesystems keyed by
+    /// namespace state (the mqueue per-IPC-namespace tree) resolve the caller's
+    /// namespace the same way they resolve their credentials.
+    ///
+    /// Requires a current user-process thread (the namespace owner); may
+    /// sleep; must not run in IRQ context; callable without the caller
+    /// holding spinlocks.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`KError::NoSuchProcess`] when the current task is not a user
+    /// thread (a kernel task has no namespace owner) or when the runtime or
+    /// namespace owner has been released. Never panics.
+    pub fn current_ipc_ns() -> KResult<Arc<kns::IpcNamespace>> {
+        // `current_may_uninit()` so an uninitialized current task reports
+        // `NoSuchProcess` instead of panicking.
+        let task = ktask::current_may_uninit().ok_or(KError::NoSuchProcess)?;
+        let thread = task.try_as_thread().ok_or(KError::NoSuchProcess)?;
+        thread.process().ipc_ns()
     }
 
     /// Returns the process runtime while a strong owner still exists.
@@ -210,7 +299,50 @@ impl Process {
     /// Returns [`KError::NoSuchProcess`] when the runtime or namespace owner
     /// has been released.
     pub fn uts_ns(&self) -> KResult<Arc<kns::UtsNamespace>> {
-        self.runtime()?.uts_ns().ok_or(KError::NoSuchProcess)
+        Ok(self.nsproxy()?.uts_ns().clone())
+    }
+
+    /// Returns the process namespace bundle while the runtime remains attached.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`KError::NoSuchProcess`] when the runtime or namespace owner
+    /// has been released.
+    pub fn nsproxy(&self) -> KResult<Arc<kns::NsProxy>> {
+        if let Some(nsproxy) = self.retained_nsproxy() {
+            return Ok(nsproxy);
+        }
+        self.runtime()?.nsproxy().ok_or(KError::NoSuchProcess)
+    }
+
+    /// Returns the process IPC namespace identity while its owner is attached.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`KError::NoSuchProcess`] when the runtime or namespace owner
+    /// has been released.
+    pub fn ipc_ns(&self) -> KResult<Arc<kns::IpcNamespace>> {
+        Ok(self.nsproxy()?.ipc_ns().clone())
+    }
+
+    /// Returns the process network namespace identity while its owner is attached.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`KError::NoSuchProcess`] when the runtime or namespace owner
+    /// has been released.
+    pub fn net_ns(&self) -> KResult<Arc<kns::NetNamespace>> {
+        Ok(self.nsproxy()?.net_ns().clone())
+    }
+
+    /// Returns the PID namespace used for future children of this process.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`KError::NoSuchProcess`] when the runtime or namespace owner
+    /// has been released.
+    pub fn pid_ns_for_children(&self) -> KResult<Arc<kns::PidNamespace>> {
+        Ok(self.nsproxy()?.pid_ns_for_children().clone())
     }
 
     /// Returns the process mount namespace while its namespace owner is attached.
@@ -220,10 +352,7 @@ impl Process {
     /// Returns [`KError::NoSuchProcess`] when the runtime or namespace owner
     /// has been released.
     pub fn mnt_ns(&self) -> KResult<Arc<kns::MntNamespace>> {
-        self.runtime()?
-            .nsproxy()
-            .map(|nsproxy| nsproxy.mnt_ns().clone())
-            .ok_or(KError::NoSuchProcess)
+        Ok(self.nsproxy()?.mnt_ns().clone())
     }
 
     /// Returns the process cgroup namespace while runtime remains attached.
@@ -233,10 +362,154 @@ impl Process {
     /// Returns `KError::NoSuchProcess` when the runtime or the required namespace/mm
     /// owner has been detached.
     pub fn cgroup_ns(&self) -> KResult<Arc<kns::CgroupNamespace>> {
-        self.runtime()?
-            .nsproxy()
-            .map(|nsproxy| nsproxy.cgroup_ns().clone())
-            .ok_or(KError::NoSuchProcess)
+        Ok(self.nsproxy()?.cgroup_ns().clone())
+    }
+
+    /// Returns whether this process's `fs_struct` has another process owner.
+    ///
+    /// Threads of the same process always share the filesystem context, and a
+    /// `CLONE_FS` child shares it across processes. Both cases must prevent an
+    /// `unshare(CLONE_NEWNS)` without `CLONE_FS` from silently detaching the
+    /// caller while its filesystem context remains shared.
+    pub fn fs_is_shared(&self) -> bool {
+        self.threads().len() > 1 || self.fs_is_shared_across_processes().unwrap_or(true)
+    }
+
+    /// Returns whether another process owns this process's filesystem context.
+    ///
+    /// Linux's `check_unsafe_exec()` compares `fs->users` with the number of
+    /// threads in the current thread group. X-Kernel counts process owners in
+    /// [`FsStruct`], not tasks: all threads of a thread group share one owner,
+    /// while every `CLONE_FS` process adds another. Thus a count greater than
+    /// one means the context is shared across a process boundary, which is
+    /// exactly the condition that sets `LSM_UNSAFE_SHARE`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`KError::NoSuchProcess`] when the filesystem context has
+    /// already been released.
+    pub fn fs_is_shared_across_processes(&self) -> KResult<bool> {
+        Ok(self.fs_context()?.lock().process_user_count() > 1)
+    }
+
+    /// Applies a validated [`kns::PreparedUnshare`] bundle to this process.
+    ///
+    /// Unshare preparation has already performed authorization and combination
+    /// checks; this only installs the precomputed namespace bundle and
+    /// optionally replaces the filesystem context (`NEWNS`/`CLONE_FS`). A new
+    /// user namespace is committed together with the bundle: switching only
+    /// the namespace would leave the task's capability sets attached to its
+    /// former user namespace until some later credential change. The
+    /// `CLONE_FILES` descriptor-table detach is thread-owned state: the syscall
+    /// adapter commits it on the calling thread after this bundle install, so
+    /// sibling threads keep their own bindings.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`KError::NoSuchProcess`] when the runtime is gone.
+    pub fn apply_prepared_unshare(&self, prepared: kns::PreparedUnshare) -> KResult<()> {
+        let runtime = self.runtime()?;
+        let user_ns = prepared.user_ns().cloned();
+        let (nsproxy, new_fs, _) = prepared.into_parts();
+        if let Some(user_ns) = user_ns {
+            let thread = crate::current_user_thread();
+            let cred = thread.prepare_creds().with_user_namespace(user_ns);
+            thread.commit_creds(cred);
+        }
+        runtime.set_nsproxy(nsproxy);
+        if let Some(new_fs) = new_fs {
+            runtime.set_fs_context(Arc::new(Mutex::new(new_fs)));
+        }
+        Ok(())
+    }
+
+    /// Enters the namespaces of `new_proxy`, installing the credential
+    /// transition for a user-namespace switch and retargeting the filesystem
+    /// root/pwd for a mount-namespace switch.
+    ///
+    /// `user_ns` is present exactly when `setns(2)` requested `CLONE_NEWUSER`.
+    /// The matching credential is committed together with the namespace
+    /// bundle; leaving the old credential in place would keep capability
+    /// checks attached to the caller's former user namespace.
+    ///
+    /// `target_mnt` retargets the fs context so `CLONE_NEWNS` setns also
+    /// switches the VFS view. A time-namespace switch freezes the target's
+    /// offsets once the caller is committed to it, mirroring `timens_commit`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`KError::NoSuchProcess`] when the runtime is gone, or the
+    /// filesystem-context retarget error when the mount namespace's visible
+    /// root is not a directory. Nothing is committed when an error is
+    /// returned: the retarget is drafted on a snapshot before the bundle
+    /// install.
+    ///
+    /// # Examples
+    ///
+    /// The `kns` prepare/validate phase runs first; this commit installs the
+    /// already-validated result. For `setns(2)` on a mount-namespace fd, the
+    /// commit also retargets root/pwd into the target namespace:
+    ///
+    /// ```no_run
+    /// # fn enter_mount_ns(
+    /// #     process: &kprocess::Process,
+    /// #     nsfd: alloc::sync::Arc<kns::NsFd>,
+    /// # ) -> kerrno::KResult<()> {
+    /// // The syscall layer authorized the switch before reaching this commit.
+    /// let target_mnt = match &*nsfd {
+    ///     kns::NsFd::Mnt(ns) => Some(ns.clone()),
+    ///     _ => None,
+    /// };
+    /// let new_proxy = process
+    ///     .nsproxy()?
+    ///     .with_namespace(&nsfd)
+    ///     .expect("kind was validated before the commit");
+    /// process.apply_setns(new_proxy, None, target_mnt)?;
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub fn apply_setns(
+        &self,
+        new_proxy: Arc<kns::NsProxy>,
+        user_ns: Option<Arc<UserNamespace>>,
+        target_mnt: Option<Arc<kns::MntNamespace>>,
+    ) -> KResult<()> {
+        let runtime = self.runtime()?;
+        let old_proxy = runtime.nsproxy().ok_or(KError::NoSuchProcess)?;
+        let is_time_switch = !Arc::ptr_eq(old_proxy.time_ns(), new_proxy.time_ns());
+        // The filesystem retarget is the only fallible step, so it is drafted
+        // against a snapshot before anything is committed: a failed
+        // `CLONE_NEWNS` switch must leave the namespace bundle and the fs
+        // context exactly as they were.
+        let new_fs = match target_mnt {
+            Some(mnt_ns) => {
+                let current_fs = runtime.fs_context().ok_or(KError::NoSuchProcess)?;
+                // `setns` installs a new private fs context, so it must not
+                // inherit an exclusive-exec marker from the context it leaves.
+                let mut fs = current_fs.lock().clone_for_process();
+                // kvfs::Path carries dentry/mount identity rather than a comparable
+                // value, so the fs root and pwd are both retargeted to the target
+                // namespace's visible root. This mirrors the same-namespace reentry
+                // case that bind-mounted sandbox namespaces exercise.
+                let root = mnt_ns.visible_root_path();
+                fs.replace_root_and_pwd(root.clone(), root)?;
+                Some(fs)
+            }
+            None => None,
+        };
+        if let Some(user_ns) = user_ns {
+            let thread = crate::current_user_thread();
+            let cred = thread.prepare_creds().with_user_namespace(user_ns);
+            thread.commit_creds(cred);
+        }
+        if let Some(fs) = new_fs {
+            runtime.set_fs_context(Arc::new(Mutex::new(fs)));
+        }
+        if is_time_switch {
+            new_proxy.time_ns().freeze_offsets();
+        }
+        runtime.set_nsproxy(new_proxy);
+        Ok(())
     }
 
     /// Returns a live address-space capability while runtime remains attached.
@@ -248,6 +521,21 @@ impl Process {
     pub fn address_space(&self) -> KResult<LiveAddressSpace> {
         self.runtime()
             .and_then(|runtime| runtime.address_space().ok_or(KError::NoSuchProcess))
+    }
+
+    /// Returns the total size of the process's mapped virtual memory in bytes.
+    ///
+    /// This is the sum of all VMA lengths, matching Linux `mm->total_vm`-based
+    /// `vsize`, not the span of the address-space window. The address space is
+    /// locked once and sampled atomically with respect to mapping changes.
+    ///
+    /// Returns `None` when the process no longer has a live address space, such
+    /// as a zombie awaiting reclamation. This intentionally models Linux's
+    /// `mm == NULL` state rather than treating the absent MM as an error.
+    pub fn virtual_memory_size(&self) -> Option<u64> {
+        self.address_space()
+            .ok()
+            .map(|aspace| aspace.lock().mapped_size())
     }
 
     /// Returns the pinned address-space object for teardown-state observation.
@@ -297,17 +585,48 @@ impl Process {
             .map(|runtime| runtime.signal_manager().clone())
     }
 
-    /// Returns a stable objective credential snapshot for one published thread.
+    /// Returns the process dumpable flag (`PR_GET_DUMPABLE`).
     ///
     /// # Errors
     ///
-    /// Returns `KError::NoSuchProcess` when the process has no published thread
-    /// from which to take an objective credential snapshot.
+    /// Returns `KError::NoSuchProcess` when the process runtime is gone; a
+    /// caller that needs `ptrace`-style access must treat that as non-dumpable.
+    pub fn dumpable(&self) -> KResult<i32> {
+        Ok(self.runtime()?.dumpable())
+    }
+
+    /// Sets the process dumpable flag (`PR_SET_DUMPABLE`).
+    ///
+    /// # Errors
+    ///
+    /// Returns `KError::NoSuchProcess` when the process runtime is gone.
+    pub fn set_dumpable(&self, value: i32) -> KResult<()> {
+        self.runtime()?.set_dumpable(value);
+        Ok(())
+    }
+
+    /// Returns a stable objective credential snapshot of the thread group.
+    ///
+    /// The retained leader credential is preferred, so a process whose leader
+    /// has exited but whose membership is not yet reaped still has an
+    /// authorization identity. Otherwise the snapshot comes from one published
+    /// thread.
+    ///
+    /// # Errors
+    ///
+    /// Returns `KError::NoSuchProcess` when neither a retained leader
+    /// credential nor a published thread is available.
     pub fn credentials_snapshot(&self) -> KResult<Arc<Cred>> {
-        self.thread_tasks()
-            .into_iter()
-            .next()
-            .map(|task| task.as_thread().real_cred())
+        // Prefer the retained zombie-leader credential: Linux resolves the
+        // thread-group ID through the leader even after sibling threads have
+        // replaced it in live-task lookup. Otherwise use a published thread.
+        self.exited_leader_cred()
+            .or_else(|| {
+                self.thread_tasks()
+                    .into_iter()
+                    .next()
+                    .map(|task| task.as_thread().real_cred())
+            })
             .ok_or(KError::NoSuchProcess)
     }
 
@@ -321,6 +640,12 @@ impl Process {
         self.runtime().map(|runtime| runtime.exe_path())
     }
 
+    /// Returns the opened backing executable file, if any, while runtime
+    /// remains attached. `/proc/<pid>/exe` follows to this file.
+    pub fn exe_file(&self) -> KResult<Option<Arc<kvfs::VfsFile>>> {
+        self.runtime().map(|runtime| runtime.exe_file())
+    }
+
     /// Returns the current command line while runtime remains attached.
     ///
     /// # Errors
@@ -329,6 +654,16 @@ impl Process {
     /// be upgraded.
     pub fn cmdline(&self) -> KResult<Arc<Vec<String>>> {
         self.runtime().map(|runtime| runtime.cmdline())
+    }
+
+    /// Returns the saved auxiliary vector while runtime remains attached.
+    ///
+    /// # Errors
+    ///
+    /// Returns `KError::NoSuchProcess` when the weak process runtime can no longer
+    /// be upgraded.
+    pub fn auxv(&self) -> KResult<Arc<Vec<u8>>> {
+        self.runtime().map(|runtime| runtime.auxv())
     }
 
     /// Returns the current process umask while runtime remains attached.
@@ -386,31 +721,98 @@ impl Process {
     /// teardown reaches directly without this wrapper. Read-only timer
     /// queries deliberately bypass this helper to avoid the gate rescan.
     ///
+    /// `seed_sample` is the group CPU-time sample the caller walked *before*
+    /// taking the manager lock; on a rising edge the gate publication seeds the
+    /// running accumulator from it before arming (see
+    /// [`Process::publish_cpu_timer_gate`]). Callers that cannot produce a
+    /// rising edge pass a sample the publication then ignores: disarm/delete
+    /// pass a zero sample, while an already-armed poll reuses the accumulator
+    /// snapshot it took for the pass.
+    ///
     /// The armed-poll path performs one extra runtime lookup on top of the
     /// gate check; that path only runs while CPU timers exist.
     fn with_timer_manager_mut<R>(
         &self,
+        seed_sample: TaskCputime,
         f: impl FnOnce(&mut ktimer::ProcessTimerManager) -> KResult<R>,
     ) -> KResult<R> {
         let runtime = self.runtime()?;
         let mut manager = runtime.timer_manager().lock();
         let result = f(&mut manager);
-        runtime.set_cpu_timers_armed(manager.any_cpu_timer_armed());
+        // Derive AND publish the gate inside the manager lock, atomic with the
+        // mutation, so a concurrent arm/disarm cannot interleave a stale gate
+        // write. On a rising edge publish_cpu_timer_gate seeds the accumulator
+        // from `seed_sample` before storing armed (Linux seed-before-active).
+        // The caller walked `seed_sample` before taking this lock: the
+        // membership lock must precede, never nest inside, the manager mutex.
+        self.publish_cpu_timer_gate(
+            manager.any_cpu_timer_armed(),
+            manager.cpu_timer_nextevt(),
+            seed_sample,
+        );
+        drop(manager);
         result
     }
 
     /// Creates a POSIX timer while runtime remains attached.
     ///
+    /// Pins the runtime and reserves notifying-timer storage outside the manager
+    /// lock, then consumes the configuration under that lock. Requires a
+    /// sleepable, reclaim-safe task context without locks needed by reclaim,
+    /// IRQ/preemption exclusion or non-sleepable RCU scopes.
+    /// Rejected admission retains the configuration until after the manager
+    /// lock is released, then maps the rejection back to its original error.
+    ///
     /// # Errors
     ///
-    /// Returns `KError::NoSuchProcess` when runtime is gone and forwards the
-    /// matching `ktimer::ProcessTimerManager::create_posix_timer` error contract.
+    /// Returns `KError::NoSuchProcess` when runtime or a requested target task
+    /// is gone. InvalidInput covers a wrong-process/exited target and invalid
+    /// configuration or exhausted manager identity space. Runtime lookup precedes
+    /// target capture and configuration validation. Target capture holds no
+    /// timer-manager lock and allocates no target owner. NoMemory from record
+    /// reservation returns before any timer ID is published. SIGEV_NONE skips
+    /// reservation; timer-map and alarm allocations retain their existing policy.
     pub fn create_posix_timer(
         &self,
         clock_id: i32,
         notify: PosixTimerCreateNotify,
     ) -> KResult<i32> {
-        self.with_timer_manager_mut(|manager| manager.create_posix_timer(clock_id, notify))
+        let runtime = self.runtime()?;
+        let origin = Arc::downgrade(&runtime);
+        let target = match notify {
+            PosixTimerCreateNotify::Signal {
+                target_tid: Some(tid),
+                ..
+            } => {
+                let task = crate::lookup::task(tid)?;
+                let thread = task.try_as_thread().ok_or(KError::InvalidInput)?;
+                if !core::ptr::eq(thread.process().as_ref(), self) {
+                    return Err(KError::InvalidInput);
+                }
+                thread
+                    .signal_manager()
+                    .timer_target()
+                    .ok_or(KError::InvalidInput)?
+            }
+            _ => ksignal::TimerSignalTarget::process(Arc::downgrade(runtime.signal_manager())),
+        };
+        let config = PosixTimerConfig::new(clock_id, notify, origin, target)?;
+        let result = {
+            let mut manager = runtime.timer_manager().lock();
+            let result = manager.create_posix_timer(config);
+            // Creation admits a disarmed timer, so it never raises the gate;
+            // the seed sample is unused. Publish under the lock regardless.
+            self.publish_cpu_timer_gate(
+                manager.any_cpu_timer_armed(),
+                manager.cpu_timer_nextevt(),
+                TaskCputime::default(),
+            );
+            result
+        };
+        result.map_err(|rejected| {
+            let (error, _config) = rejected.into_parts();
+            error
+        })
     }
 
     /// Returns the current POSIX timer state while runtime remains attached.
@@ -420,12 +822,12 @@ impl Process {
     /// Returns `KError::NoSuchProcess` when runtime is gone and forwards the
     /// matching `ktimer::ProcessTimerManager::get_posix_timer` error contract.
     pub fn get_posix_timer(&self, timer_id: i32) -> KResult<(TimeSpan, TimeSpan)> {
-        let (process_utime, process_stime) = self.process_cpu_times();
+        let process_sched_runtime = self.process_cpu_time();
         self.runtime().and_then(|runtime| {
             runtime
                 .timer_manager()
                 .lock()
-                .get_posix_timer(timer_id, process_utime, process_stime)
+                .get_posix_timer(timer_id, process_sched_runtime)
         })
     }
 
@@ -442,17 +844,14 @@ impl Process {
         interval: TimeSpan,
         value: TimeSpan,
     ) -> KResult<((TimeSpan, TimeSpan), Option<TimerDelivery>)> {
-        let (process_utime, process_stime) = self.process_cpu_times();
-        self.with_timer_manager_mut(|manager| {
-            manager.set_posix_timer(
-                timer_id,
-                absolute,
-                interval,
-                value,
-                process_utime,
-                process_stime,
-            )
+        // Walk the group sample before the manager lock: it both feeds the
+        // SCHED deadline and seeds the accumulator on a rising edge.
+        let sample = self.cpu_timer_group_sample();
+        let process_sched_runtime = TimeSpan::from_nanos(sample.sum_exec_runtime);
+        self.with_timer_manager_mut(sample, |manager| {
+            manager.set_posix_timer(timer_id, absolute, interval, value, process_sched_runtime)
         })
+        .map(|update| update.finish())
     }
 
     /// Deletes a POSIX timer while runtime remains attached.
@@ -462,7 +861,12 @@ impl Process {
     /// Returns `KError::NoSuchProcess` when runtime is gone and forwards the
     /// matching `ktimer::ProcessTimerManager::delete_posix_timer` error contract.
     pub fn delete_posix_timer(&self, timer_id: i32) -> KResult<()> {
-        self.with_timer_manager_mut(|manager| manager.delete_posix_timer(timer_id))
+        // Deleting a timer only ever disarms: no rising edge, zero seed sample.
+        let retired = self.with_timer_manager_mut(TaskCputime::default(), |manager| {
+            manager.delete_posix_timer(timer_id)
+        })?;
+        drop(retired);
+        Ok(())
     }
 
     /// Returns the POSIX timer overrun count while runtime remains attached.
@@ -487,12 +891,12 @@ impl Process {
     /// Returns `KError::NoSuchProcess` when the weak process runtime can no longer
     /// be upgraded.
     pub fn get_itimer(&self, timer_type: ITimerType) -> KResult<(TimeSpan, TimeSpan)> {
-        let (process_utime, process_stime) = self.process_cpu_times();
+        let sample = self.cpu_timer_group_sample();
         self.runtime().map(|runtime| {
             runtime
                 .timer_manager()
                 .lock()
-                .get_itimer(timer_type, process_utime, process_stime)
+                .get_itimer(timer_type, sample)
         })
     }
 
@@ -508,15 +912,9 @@ impl Process {
         interval: TimeSpan,
         remaining: TimeSpan,
     ) -> KResult<(TimeSpan, TimeSpan)> {
-        let (process_utime, process_stime) = self.process_cpu_times();
-        self.with_timer_manager_mut(|manager| {
-            Ok(manager.set_itimer(
-                timer_type,
-                interval,
-                remaining,
-                process_utime,
-                process_stime,
-            ))
+        let sample = self.cpu_timer_group_sample();
+        self.with_timer_manager_mut(sample, |manager| {
+            Ok(manager.set_itimer(timer_type, interval, remaining, sample))
         })
     }
 
@@ -528,30 +926,26 @@ impl Process {
 
     /// Polls CPU-driven timers while runtime remains attached.
     ///
-    /// Gated by [`ProcessRuntime::cpu_timers_armed`]: processes without any
-    /// CPU-time timer skip the process-wide CPU-time sampling, which is the
-    /// dominant fixed cost of this poll. The gate is re-derived from the
-    /// timer manager after every real poll so one-shot expiry and interval
-    /// exhaustion clear it without an explicit disarm call.
+    /// One raw [`TaskCputime`](ktime_types::TaskCputime) snapshot feeds every
+    /// timer in the pass: like Linux `posix-cpu-timers`, expiry never consumes
+    /// the adjusted split, and all clocks share a single time base. The snapshot
+    /// is the running group accumulator, sampled lock-free exactly as Linux
+    /// `check_process_timers` does once group accounting is active — no
+    /// membership walk and no re-sync, because every tick and scheduler commit
+    /// already feeds the accumulator while armed.
+    ///
+    /// The periodic tick requests coalesced user-return work only on a plausible
+    /// expiry. Recheck the armed gate here so a concurrent disarm can avoid
+    /// sampling. The timer manager re-derives it after each poll, including
+    /// one-shot expiry.
     pub(crate) fn poll_cpu_timers(&self) -> KResult<Vec<TimerDelivery>> {
-        let runtime = self.runtime()?;
-        if !runtime.cpu_timers_armed() {
+        if !self.cpu_timers_armed() {
             return Ok(Vec::new());
         }
-        let (process_utime, process_stime) = self.process_cpu_times();
-        self.with_timer_manager_mut(|manager| {
-            Ok(manager.poll_cpu_timers(process_utime, process_stime))
-        })
-    }
-
-    /// Updates POSIX timer signal accounting when a timer signal is dequeued.
-    pub(crate) fn on_timer_signal_dequeued(&self, timer_id: i32, signal_seq: u32) -> KResult<bool> {
-        self.runtime().map(|runtime| {
-            runtime
-                .timer_manager()
-                .lock()
-                .on_timer_signal_dequeued(timer_id, signal_seq)
-        })
+        let sample = self.cpu_timer_sample();
+        // An armed poll only ever expires/disarms: no rising edge, so the seed
+        // sample is unused; reuse the accumulator snapshot taken for the pass.
+        self.with_timer_manager_mut(sample, |manager| Ok(manager.poll_cpu_timers(sample)))
     }
 
     /// Updates the current executable metadata snapshot.
@@ -560,24 +954,27 @@ impl Process {
         &self,
         exe_path: String,
         cmdline: Arc<Vec<String>>,
+        exe_file: Option<Arc<kvfs::VfsFile>>,
+        auxv: Vec<u8>,
     ) -> KResult<()> {
         self.runtime()
-            .map(|runtime| runtime.set_exec_metadata(exe_path, cmdline))
+            .map(|runtime| runtime.set_exec_metadata(exe_path, cmdline, exe_file, auxv))
     }
 
     /// Applies the process-shared post-exec state transition.
     /// The new MM binding already owns its initialized heap marker; this update
     /// does not reset or replace it.
     ///
+    /// The caller commits the exec parent contract separately, immediately
+    /// after the old thread group becomes un-resumable, so a later failure here
+    /// cannot roll that contract back.
+    ///
     /// # Errors
     ///
-    /// Returns `KError::NoSuchProcess` for an unreachable runtime and forwards
-    /// `kresources::ProcessResources::close_cloexec_files` errors. Earlier
-    /// signal and timer updates are not rolled back on that error; executable
-    /// metadata is published only after cleanup succeeds.
+    /// Returns `KError::NoSuchProcess` for an unreachable runtime.
     /// In unittest builds, a selected request may return `NoMemory` after
     /// publication; this exercises the caller's fatal policy, not rollback.
-    pub fn apply_exec_update(&self, update: ProcessExecUpdate) -> KResult<()> {
+    pub(crate) fn apply_exec_update(&self, update: ProcessExecUpdate) -> KResult<()> {
         let runtime = self.runtime()?;
 
         #[cfg(feature = "tee")]
@@ -586,12 +983,16 @@ impl Process {
         });
         runtime.reset_signal_actions()?;
         runtime.clear_posix_timers();
-        runtime.resources().close_cloexec_files()?;
         #[cfg(feature = "tipc")]
         runtime.with_tipc_handles(|handles| handles.write().uctx_handle_close_all());
         #[cfg(feature = "tee")]
         runtime.clear_tee_runtime_private();
-        runtime.set_exec_metadata(update.exe_path, update.cmdline);
+        runtime.set_exec_metadata(
+            update.exe_path,
+            update.cmdline,
+            update.exe_file,
+            update.auxv,
+        );
         #[cfg(unittest)]
         if let Some(hits) = update.failure_hits {
             hits.fetch_add(1, Ordering::Relaxed);
@@ -631,17 +1032,6 @@ impl Process {
         self.runtime().map(|runtime| runtime.clear_posix_timers())
     }
 
-    /// Releases this process's file descriptor table owner.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`KError::NoSuchProcess`] when the process runtime is no longer
-    /// reachable.
-    pub fn exit_files(&self) -> KResult<()> {
-        self.runtime()?.resources().exit_files();
-        Ok(())
-    }
-
     /// Releases this process's filesystem context owner.
     ///
     /// # Errors
@@ -660,18 +1050,13 @@ impl Process {
     /// Returns [`KError::NoSuchProcess`] when the process runtime is no longer
     /// reachable.
     pub fn exit_namespaces(&self) -> KResult<()> {
-        self.runtime()?.exit_namespaces();
+        // Drop the retained owner (and run nsproxy teardown) outside the lock.
+        let nsproxy = self.take_retained_nsproxy();
+        drop(nsproxy);
+        if let Some(runtime) = self.runtime_ref() {
+            runtime.exit_namespaces();
+        }
         Ok(())
-    }
-
-    /// Closes all process file descriptors marked `FD_CLOEXEC`.
-    ///
-    /// # Errors
-    ///
-    /// Returns `KError::NoSuchProcess` for an unreachable runtime and forwards
-    /// `kresources::ProcessResources::close_cloexec_files` errors.
-    pub fn close_cloexec_files(&self) -> KResult<()> {
-        self.runtime()?.resources().close_cloexec_files()
     }
 
     /// Closes every TIPC handle owned by this process.
@@ -741,23 +1126,19 @@ impl Process {
         self.runtime().map(|runtime| runtime.with_tipc_handles(f))
     }
 
-    /// Returns sampled user and system CPU time.
+    /// Returns the group's adjusted user and system CPU time.
+    ///
+    /// Samples the raw dead totals plus live members under the membership
+    /// consistency domain, then scales the split against the group's scheduler
+    /// runtime with the group `prev_cputime`, guaranteeing `utime + stime ==
+    /// runtime` and a monotonic split. This is the source for `times`,
+    /// `getrusage(RUSAGE_SELF)` and wait; CPU-timer expiry instead consumes
+    /// the raw sample directly, like Linux `posix-cpu-timers`.
     pub fn process_cpu_times(&self) -> (TimeSpan, TimeSpan) {
-        let (utime, stime) = self.exited_thread_time();
-        self.thread_tasks()
-            .into_iter()
-            .fold((utime, stime), |(utime, stime), task| {
-                let (thread_utime, thread_stime) = task.as_thread().sample_cpu_time();
-                (
-                    utime.saturating_add(thread_utime),
-                    stime.saturating_add(thread_stime),
-                )
-            })
-    }
-
-    /// Returns the total sampled CPU time.
-    pub fn process_cpu_time(&self) -> TimeSpan {
-        let (utime, stime) = self.process_cpu_times();
-        utime.saturating_add(stime)
+        let sample = self.thread_group_cputime();
+        let (utime, stime) =
+            self.group_prev_cputime
+                .adjust(sample.utime, sample.stime, sample.sum_exec_runtime);
+        (TimeSpan::from_nanos(utime), TimeSpan::from_nanos(stime))
     }
 }

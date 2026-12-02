@@ -4,7 +4,7 @@
 
 //! VFS permission request and DAC checks.
 
-use kcred::Cred;
+use kcred::{CAP_DAC_OVERRIDE, CAP_DAC_READ_SEARCH, Cred};
 use kerrno::{KError, KResult};
 
 use crate::{Metadata, NodePermission, NodeType, VfsInode};
@@ -30,15 +30,67 @@ bitflags::bitflags! {
     }
 }
 
+/// Linux `capable_wrt_inode_uidgid()`.
+///
+/// The capability is checked in the caller's user namespace and only counts
+/// when the inode's global uid/gid are both mapped into that namespace. There
+/// is deliberately no fallback to the inode's `s_user_ns`: Linux
+/// `privileged_wrt_inode_uidgid()` fails for an unmapped ID.
+pub(crate) fn capable_wrt_inode_uidgid(
+    cred: &Cred,
+    _inode_ns: &kcred::UserNamespace,
+    metadata: &Metadata,
+    cap: u32,
+) -> bool {
+    capable_wrt_inode_ids(cred, metadata.uid, metadata.gid, cap)
+}
+
+/// The uid/gid form of [`capable_wrt_inode_uidgid`], for callers that already
+/// have the inode IDs without a full `Metadata` value.
+pub(crate) fn capable_wrt_inode_ids(cred: &Cred, uid: u32, gid: u32, cap: u32) -> bool {
+    let caller_ns = cred.user_ns();
+    caller_ns.map_uid_from_initial(uid).is_some()
+        && caller_ns.map_gid_from_initial(gid).is_some()
+        && cred.has_cap_in(caller_ns, cap)
+}
+
+/// The uid-only form used by Linux `inode_owner_or_capable()`.
+///
+/// The owner test is a uid comparison, and the capability fallback only
+/// requires the inode's uid to be mapped into the caller's user namespace; an
+/// unmapped gid does not participate. `O_NOATIME` uses this rule, while the
+/// DAC checks keep the gid-mapped [`capable_wrt_inode_ids`] form.
+pub(crate) fn capable_wrt_inode_uid(cred: &Cred, uid: u32, cap: u32) -> bool {
+    let caller_ns = cred.user_ns();
+    caller_ns.map_uid_from_initial(uid).is_some() && cred.has_cap_in(caller_ns, cap)
+}
+
 /// Applies the generic DAC permission policy to an inode.
 ///
 /// Filesystems that do not override [`crate::InodeOperations::permission`]
 /// reach this implementation.
 pub fn generic_permission(inode: &VfsInode, permission: Permission, cred: &Cred) -> KResult<()> {
-    check_dac_permission(&inode.metadata(), permission, cred)
+    // Linux `capable_wrt_inode_uidgid()` checks the capability in the caller's
+    // user namespace and additionally requires the inode's uid/gid to be
+    // mapped there.
+    let inode_ns = inode
+        .super_block()
+        .map(|super_block| super_block.user_ns())
+        .unwrap_or_else(|_| kcred::initial_user_namespace());
+    check_dac_permission_in(&inode.metadata(), permission, cred, &inode_ns)
 }
 
+#[cfg(unittest)]
 fn check_dac_permission(metadata: &Metadata, permission: Permission, cred: &Cred) -> KResult<()> {
+    check_dac_permission_in(metadata, permission, cred, &kcred::initial_user_namespace())
+}
+
+fn check_dac_permission_in(
+    metadata: &Metadata,
+    permission: Permission,
+    cred: &Cred,
+    user_ns: &kcred::UserNamespace,
+) -> KResult<()> {
     let permission = permission
         .intersection(Permission::MAY_READ | Permission::MAY_WRITE | Permission::MAY_EXEC);
     let mode = metadata.mode.permission();
@@ -46,19 +98,40 @@ fn check_dac_permission(metadata: &Metadata, permission: Permission, cred: &Cred
         return Ok(());
     }
 
-    if cred.fsuid() == 0 {
-        if permission.contains(Permission::MAY_EXEC)
-            && metadata.mode.node_type() != NodeType::Directory
-            && !has_any_exec_bit(metadata)
-        {
-            return Err(KError::PermissionDenied);
-        }
+    // A regular file without any execute bit remains non-executable even for
+    // `CAP_DAC_OVERRIDE`/`CAP_DAC_READ_SEARCH`; Linux rejects that case before
+    // considering either capability.
+    if permission.contains(Permission::MAY_EXEC)
+        && metadata.mode.node_type() != NodeType::Directory
+        && !has_any_exec_bit(metadata)
+    {
+        return Err(KError::PermissionDenied);
+    }
+
+    if capable_wrt_inode_uidgid(cred, user_ns, metadata, CAP_DAC_OVERRIDE) {
         return Ok(());
     }
 
+    if capable_wrt_inode_uidgid(cred, user_ns, metadata, CAP_DAC_READ_SEARCH) {
+        let readable = Permission::MAY_READ
+            | if metadata.mode.node_type() == NodeType::Directory {
+                Permission::MAY_EXEC
+            } else {
+                Permission::empty()
+            };
+        if permission.difference(readable).is_empty() {
+            return Ok(());
+        }
+    }
+
+    let in_group = cred.fsgid() == metadata.gid
+        || cred
+            .supplementary_groups()
+            .binary_search(&metadata.gid)
+            .is_ok();
     let is_allowed = if cred.fsuid() == metadata.uid {
         owner_allows(mode, permission)
-    } else if cred.in_group(metadata.gid) {
+    } else if in_group {
         group_allows(mode, permission)
     } else {
         other_allows(mode, permission)
@@ -137,193 +210,4 @@ fn allows(
         && (!permission.contains(Permission::MAY_EXEC) || mode.contains(exec_bit))
 }
 
-#[unittest::mod_test]
-mod tests {
-    use alloc::vec::Vec;
-
-    use kcred::Cred;
-    use ktime_types::SystemTime;
-    use unittest::def_test;
-
-    use super::{Permission, check_dac_permission};
-    use crate::{DeviceId, Metadata, NodePermission, NodeType, Umode};
-
-    fn creds(uid: u32, gid: u32, groups: &[u32]) -> Cred {
-        let mut cred = Cred::new(uid, gid);
-        cred.set_supplementary_groups(Vec::from(groups));
-        cred
-    }
-
-    fn meta(uid: u32, gid: u32, mode: u16) -> Metadata {
-        Metadata {
-            device: 0,
-            inode: 1,
-            nlink: 1,
-            mode: Umode::new(
-                NodeType::RegularFile,
-                NodePermission::from_bits_truncate(mode),
-            ),
-            uid,
-            gid,
-            size: 0,
-            block_size: 512,
-            blocks: 1,
-            rdev: DeviceId::default(),
-            atime: SystemTime::UNIX_EPOCH,
-            mtime: SystemTime::UNIX_EPOCH,
-            ctime: SystemTime::UNIX_EPOCH,
-        }
-    }
-
-    #[def_test]
-    fn test_owner_read_allowed() {
-        let m = meta(1000, 1000, 0o400);
-        assert!(check_dac_permission(&m, Permission::MAY_READ, &creds(1000, 2000, &[])).is_ok());
-    }
-
-    #[def_test]
-    fn test_owner_read_denied_when_bit_clear() {
-        let m = meta(1000, 1000, 0o000);
-        assert!(check_dac_permission(&m, Permission::MAY_READ, &creds(1000, 2000, &[])).is_err());
-    }
-
-    #[def_test]
-    fn test_owner_write_allowed() {
-        let m = meta(1000, 1000, 0o200);
-        assert!(check_dac_permission(&m, Permission::MAY_WRITE, &creds(1000, 2000, &[])).is_ok());
-    }
-
-    #[def_test]
-    fn test_owner_exec_allowed() {
-        let m = meta(1000, 1000, 0o100);
-        assert!(check_dac_permission(&m, Permission::MAY_EXEC, &creds(1000, 2000, &[])).is_ok());
-    }
-
-    #[def_test]
-    fn test_group_read_allowed_via_gid() {
-        let m = meta(0, 2000, 0o040);
-        assert!(check_dac_permission(&m, Permission::MAY_READ, &creds(1000, 2000, &[])).is_ok());
-    }
-
-    #[def_test]
-    fn test_group_read_allowed_via_supplementary() {
-        let m = meta(0, 3000, 0o040);
-        assert!(
-            check_dac_permission(&m, Permission::MAY_READ, &creds(1000, 2000, &[3000])).is_ok()
-        );
-    }
-
-    #[def_test]
-    fn test_group_read_denied_when_not_member() {
-        let m = meta(0, 3000, 0o040);
-        assert!(check_dac_permission(&m, Permission::MAY_READ, &creds(1000, 2000, &[])).is_err());
-    }
-
-    #[def_test]
-    fn test_other_read_allowed() {
-        let m = meta(0, 0, 0o004);
-        assert!(check_dac_permission(&m, Permission::MAY_READ, &creds(1000, 2000, &[])).is_ok());
-    }
-
-    #[def_test]
-    fn test_other_write_denied_when_bit_clear() {
-        let m = meta(0, 0, 0o004);
-        assert!(check_dac_permission(&m, Permission::MAY_WRITE, &creds(1000, 2000, &[])).is_err());
-    }
-
-    #[def_test]
-    fn test_root_read_bypasses_zero_mode() {
-        let m = meta(1000, 1000, 0o000);
-        assert!(check_dac_permission(&m, Permission::MAY_READ, &creds(0, 0, &[])).is_ok());
-    }
-
-    #[def_test]
-    fn test_root_write_bypasses_zero_mode() {
-        let m = meta(1000, 1000, 0o000);
-        assert!(check_dac_permission(&m, Permission::MAY_WRITE, &creds(0, 0, &[])).is_ok());
-    }
-
-    #[def_test]
-    fn test_root_exec_denied_when_no_exec_bit() {
-        let m = meta(1000, 1000, 0o666);
-        assert!(check_dac_permission(&m, Permission::MAY_EXEC, &creds(0, 0, &[])).is_err());
-    }
-
-    #[def_test]
-    fn test_root_dir_search_bypasses_missing_exec_bit() {
-        let mut m = meta(1000, 1000, 0o000);
-        m.mode = m.mode.with_node_type(NodeType::Directory);
-        assert!(check_dac_permission(&m, Permission::MAY_EXEC, &creds(0, 0, &[])).is_ok());
-    }
-
-    #[def_test]
-    fn test_root_exec_allowed_when_any_exec_bit_set() {
-        let m = meta(1000, 1000, 0o711);
-        assert!(check_dac_permission(&m, Permission::MAY_EXEC, &creds(0, 0, &[])).is_ok());
-    }
-
-    #[def_test]
-    fn test_owner_rw_allowed() {
-        let m = meta(1000, 1000, 0o600);
-        assert!(
-            check_dac_permission(
-                &m,
-                Permission::MAY_READ | Permission::MAY_WRITE,
-                &creds(1000, 2000, &[])
-            )
-            .is_ok()
-        );
-    }
-
-    #[def_test]
-    fn test_empty_request_always_allowed() {
-        let m = meta(1000, 1000, 0o000);
-        assert!(check_dac_permission(&m, Permission::empty(), &creds(1000, 2000, &[])).is_ok());
-    }
-
-    #[def_test]
-    fn test_group_write_allowed_via_gid() {
-        let m = meta(0, 2000, 0o020);
-        assert!(check_dac_permission(&m, Permission::MAY_WRITE, &creds(1000, 2000, &[])).is_ok());
-    }
-
-    #[def_test]
-    fn test_group_exec_allowed_via_supplementary() {
-        let m = meta(0, 3000, 0o010);
-        assert!(
-            check_dac_permission(&m, Permission::MAY_EXEC, &creds(1000, 2000, &[3000])).is_ok()
-        );
-    }
-
-    #[def_test]
-    fn test_other_exec_allowed() {
-        let m = meta(0, 0, 0o001);
-        assert!(check_dac_permission(&m, Permission::MAY_EXEC, &creds(1000, 2000, &[])).is_ok());
-    }
-
-    #[def_test]
-    fn test_other_exec_denied_when_bit_clear() {
-        let m = meta(0, 0, 0o006);
-        assert!(check_dac_permission(&m, Permission::MAY_EXEC, &creds(1000, 2000, &[])).is_err());
-    }
-
-    #[def_test]
-    fn test_dir_search_allowed_for_owner() {
-        let mut m = meta(1000, 1000, 0o100);
-        m.mode = m.mode.with_node_type(NodeType::Directory);
-        assert!(check_dac_permission(&m, Permission::MAY_EXEC, &creds(1000, 2000, &[])).is_ok());
-    }
-
-    #[def_test]
-    fn test_dir_search_denied_when_exec_bit_clear() {
-        let mut m = meta(1000, 1000, 0o600);
-        m.mode = m.mode.with_node_type(NodeType::Directory);
-        assert!(check_dac_permission(&m, Permission::MAY_EXEC, &creds(1000, 2000, &[])).is_err());
-    }
-
-    #[def_test]
-    fn test_owner_bits_used_when_uid_matches_even_if_group_denies() {
-        let m = meta(1000, 1000, 0o040);
-        assert!(check_dac_permission(&m, Permission::MAY_READ, &creds(1000, 1000, &[])).is_err());
-    }
-}
+unittest::path_mod_test!(tests, "../ut-tests/permission.rs");

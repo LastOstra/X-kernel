@@ -21,11 +21,21 @@ after copying.
 | `load_string_with_max_len`/`load_bytes_with_max_len` | NUL-terminated user buffer | Bound enforced (`max_len + 1` probed bytes); `OutOfRange`/`InvalidInput` on overrun, UTF-8 checked only by the string variants. |
 | `IoVectorBuf::from_iovecs` | copied descriptors | ≤ 1024 segments, non-negative lengths, checked total sum; rejects before any user I/O. |
 | `FdSet::read_from_user` | bitmap + `nfds` | Bits ≥ `nfds` cleared after copy; `nfds ≥ FD_SETSIZE` accepted unchanged (Linux behavior); null pointer means absent. |
-| `check_sigset_size` | `pselect6` size word | Must equal 8; otherwise error. |
+| `check_sigset_size` | `pselect6` size word | Must be 0 or 8; otherwise `InvalidInput`. Zero is accepted here; syscall-specific requirements belong to the adapter. |
 | `TimeSpanLike`/`SystemTimeLike` conversions | ABI time fields | Subsecond range validated; unrepresentable results are `InvalidInput`; pre-epoch realtime deadlines rejected. |
 | IPC/fs/process/task POD carriers | ABI structs by value | Copy traits only; field semantics (e.g. permissions in `IpcPerm`, `rusage` counters) are validated by their owners. |
 
 ## Unsafe inventory and invariants
+
+`load_vm_kbox_with_flags` reserves exactly the requested number of elements
+before accessing user memory. Layout overflow and invalid flags return
+InvalidInput; allocation failure returns NoMemory without copying. Failed
+copies discard uninitialized storage. Successful conversion requires every
+byte to have been initialized by osvm and T: UserRead; empty and ZST payloads
+need no byte writes. This does not imply atomic snapshots or syscall limits.
+Tests inject reservation failure and length mismatch and cover empty payloads,
+overflow and invalid flags. TEE integration tests exercise actual user copying
+and fault translation through the public API.
 
 All unsafe sites carry inline `SAFETY:` justifications.
 
@@ -34,9 +44,9 @@ All unsafe sites carry inline `SAFETY:` justifications.
 | `ptr.rs` `UserRead`/`UserWrite` trait defs and impls | unsafe traits | implementers must guarantee any user bit pattern is a valid initialized `T` (read) / fully initialized byte representation including padding (write); audited for scalars, arrays, raw pointers, `UserPtr`, and the listed POD `linux_raw_sys` structs |
 | `ptr.rs` `as_uninit_bytes`/`spare_as_uninit_bytes` | byte-view of `MaybeUninit` | `MaybeUninit<T>` may always be viewed as an equally sized uninit byte slice |
 | `ptr.rs` `write_vm_slice` | byte-view of a live slice | same allocation and length; layout-preserving reinterpretation |
-| `ptr.rs` `read_vm`/`load_vm_vec`/`load_bytes_with_max_len` | `assume_init` | exactly the copied bytes were initialized by the preceding `osvm` call; `T: UserRead`/element-by-element init makes them valid |
+| `ptr.rs` `read_vm`/`load_bytes_with_max_len` (`assume_init`), `load_vm_vec` (`Vec::set_len`) | `assume_init` / `set_len` | exactly the copied bytes were initialized by the preceding `osvm` call; `T: UserRead`/element-by-element init makes them valid |
 | `ptr.rs` `bytemuck::Zeroable`/`AnyBitPattern` for `UserPtr` | auto-trait override | `repr(transparent)` over a raw pointer; all bit patterns are plain addresses |
-| domain modules `unsafe impl User{Read,Write}` | trait attachment | each listed `linux_raw_sys` struct is plain-old-data with explicit ABI fields (no implicit padding for write side) |
+| domain modules `unsafe impl User{Read,Write}` | trait attachment | each listed carrier is plain-old-data with explicit ABI fields and no implicit padding on the write side; this includes `linux_raw_sys` structs and the locally defined `CapUserData` |
 
 The crate never dereferences a user pointer itself; every access goes through
 `osvm`, whose provider owns the fault-checked copy.
@@ -53,6 +63,7 @@ The crate never dereferences a user pointer itself; every access goes through
 | T-06 | iovec count/length abuse | Medium | > 1024 segments, negative `iov_len`, total overflow | rejected in `from_iovecs` before any user-memory I/O |
 | T-07 | Time-field abuse (negative nsec, pre-epoch deadlines) | Low | malformed `timespec`/`timeval` | subsecond range checked in every conversion; `try_into_realtime_deadline` rejects pre-epoch |
 | T-08 | `nfds` beyond `FD_SETSIZE` accepted | Low | `select` with huge `nfds` | matches Linux semantics (bits above `nfds` cleared, oversized `nfds` leaves carrier unchanged); adapters document their own fd-limit policy |
+| T-09 | Signal union member leaves upper bytes uninitialized | High | A `sigval_t` integer arm or short `siginfo_t` payload is copied as the entire union | `k_sigval` and `k_sigevent` do not implement `UserWrite`. `k_siginfo` seals its raw field and its unsafe raw constructor requires every byte initialized; `ksignal::SignalInfo::empty` zeroes the complete record and its timer constructor sets the full-width `sigval` pointer arm. Its `into_bytes` path preserves all 128 initialized bytes for the signal frame. |
 
 ## Failure handling and FMEA
 
@@ -94,3 +105,20 @@ and converts without inspection beyond UTF-8 checks and logs nothing.
 - Adapters must cap `len` before `load_vm_vec` and prefer bounded string loads.
 - New ABI carriers belong in the domain modules with a `SAFETY` comment, not as
   ad-hoc reinterprets in adapters.
+
+## Quota carriers
+
+Quota ABI carriers contain integer fields and fixed-size integer arrays.
+Implicit alignment gaps are represented by explicit initialized padding fields
+before deriving UserRead/UserWrite. Conversions initialize output from explicit
+values or zero defaults; user-provided masks, IDs, units and numeric ranges
+remain the responsibility of the quota syscall adapter and accounting core.
+
+
+## Faultable file-read destinations
+
+The nofault sink validates user addresses through `osvm`, advances only by bytes
+copied, and preserves a prefix when a following segment is invalid. Prefaulting
+never dereferences descriptors as user memory, mutates destination bytes, or pins
+a mapping. The caller invokes it outside the source folio lock and retries with
+another protected copy. Empty segments are skipped without user access.

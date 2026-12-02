@@ -19,14 +19,17 @@ use kspin::{SpinNoIrq, static_lock};
 use ktime_types::{MonotonicInstant, TimeSpan};
 #[cfg(not(unittest))]
 use lazyinit::LazyInit;
+#[cfg(unittest)]
+use net as driver_net;
 
 use crate::{
     buf::{PacketBuf, PacketOwner},
     consts::ETHERNET_MAX_PENDING_PACKETS,
     device::{
         IF_OPER_DOWN, IF_OPER_UP, LINK_FLAG_BROADCAST, LINK_FLAG_LOWER_UP, LINK_FLAG_MULTICAST,
-        LINK_FLAG_RUNNING, LINK_FLAG_UP, LinkKind, LinkSendSnapshot, LinkSnapshot, NeighborState,
-        NeighborUpdate, NetDevice as NetDeviceOps,
+        LINK_FLAG_RUNNING, LINK_FLAG_UP, LinkKind, LinkSendSnapshot, LinkSnapshot, NeighborEvent,
+        NeighborSnapshot, NeighborState, NeighborUpdate, NetDevice as NetDeviceOps, NetDeviceId,
+        RxPoll,
     },
     ip::{IpAddress, Ipv4Cidr},
     packet,
@@ -258,11 +261,35 @@ fn run_net_rx_softirq() {
     }
 }
 
-/// ARP table entry mapping an IP address to a MAC address.
+/// ARP table entry for one IPv4 address.
+///
+/// An entry without a hardware address is incomplete and owns the probe
+/// schedule.  A valid entry keeps its hardware address when it ages out, as
+/// Linux does: expiry downgrades it to `STALE` and the next probe or use
+/// refreshes it.  Treating expiry as a fresh `INCOMPLETE` entry would discard a
+/// still-usable binding and emit a state transition the kernel never makes.
 struct ArpNeighbor {
-    hardware_address: MacAddress,
-    /// When this entry expires (TTL = 300s).
+    hardware_address: Option<MacAddress>,
+    /// Whether the control plane installed this entry as permanent.
+    permanent: bool,
+    /// Whether a valid dynamic entry was learned without asserting
+    /// reachability.
+    stale: bool,
+    /// Whether resolution exhausted its solicitation budget.  Linux keeps the
+    /// entry as `NUD_FAILED` (without exposing the cached link address) and
+    /// restarts resolution if traffic arrives again.
+    failed: bool,
+    /// Last accepted ARP update, used to retain the first binding for
+    /// Linux's one-second ARP locktime.
+    updated_at: MonotonicInstant,
+    /// When this dynamic entry expires (TTL = 300s).
     expires_at: MonotonicInstant,
+    /// Solicitation attempts made for an incomplete entry.
+    probes: u8,
+    /// Next solicitation deadline while resolution is in progress.
+    next_probe_at: Option<MonotonicInstant>,
+    /// Source address retained for unresolved-neighbor retries.
+    probe_source: Option<crate::ip::Ipv4Address>,
 }
 
 /// Queued IP packet awaiting ARP resolution.
@@ -272,6 +299,17 @@ struct PendingTxPacket {
     packet: PacketBuf,
 }
 
+/// Inputs to data-plane ARP learning for one accepted packet.
+struct ArpLearnUpdate {
+    ifindex: i32,
+    source_ip: IpAddress,
+    source_hardware_addr: MacAddress,
+    state: NeighborState,
+    is_garp: bool,
+    request_to_local: bool,
+    now: MonotonicInstant,
+}
+
 /// Ethernet device backed by a driver-provided NIC.
 pub(crate) struct EthernetDevice {
     name: String,
@@ -279,15 +317,25 @@ pub(crate) struct EthernetDevice {
     mtu: usize,
     operstate: u8,
     inner: ClassDevice<NetDeviceImpl>,
-    neighbors: HashMap<IpAddress, Option<ArpNeighbor>>,
+    neighbors: HashMap<IpAddress, ArpNeighbor>,
+    /// Earliest time at which the whole neighbor table may be scanned for
+    /// expiry or retry work again.
+    next_neighbor_scan: Option<MonotonicInstant>,
     assigned_ipv4_addrs: Vec<Ipv4Cidr>,
     local_ipv4_addrs: Vec<Ipv4Cidr>,
 
     pending_tx: VecDeque<PendingTxPacket>,
+    /// Neighbor changes caused by ARP traffic or resolution, owned by the
+    /// Router until it publishes them after releasing the device lock.
+    pending_neighbor_events: Vec<NeighborEvent>,
     rx_source: Option<Arc<NetRxPollSource>>,
 }
 
 impl EthernetDevice {
+    const NEIGHBOR_LOCKTIME: TimeSpan = TimeSpan::from_secs(1);
+    /// Linux ARP uses three multicast solicitations, one second apart.
+    const NEIGHBOR_MAX_PROBES: u8 = 3;
+    const NEIGHBOR_RETRANS: TimeSpan = TimeSpan::from_secs(1);
     const NEIGHBOR_TTL: TimeSpan = TimeSpan::from_secs(300);
 
     /// Create a new Ethernet device wrapper.
@@ -324,9 +372,11 @@ impl EthernetDevice {
             operstate: IF_OPER_UP,
             inner,
             neighbors: HashMap::new(),
+            next_neighbor_scan: None,
             assigned_ipv4_addrs: Vec::new(),
             local_ipv4_addrs: Vec::new(),
             pending_tx: VecDeque::with_capacity(ETHERNET_MAX_PENDING_PACKETS),
+            pending_neighbor_events: Vec::new(),
             rx_source,
         }
     }
@@ -441,27 +491,40 @@ impl EthernetDevice {
             EtherType::Ipv4 => {
                 return Some(packet_buf);
             }
-            EtherType::Arp => self.handle_arp_packet(ifindex, frame.payload(), timestamp),
+            EtherType::Arp => self.handle_arp_packet(
+                ifindex,
+                frame.payload(),
+                timestamp,
+                dst_addr == self.mac_addr(),
+            ),
             _ => {}
         }
 
         None
     }
 
-    fn send_arp_request(
+    fn arp_source_address(&self) -> Option<crate::ip::Ipv4Address> {
+        self.assigned_ipv4_addrs
+            .first()
+            .map(|cidr| cidr.address())
+            .or_else(|| self.local_ipv4_addrs.first().map(|cidr| cidr.address()))
+    }
+
+    /// Emits one ARP request without changing neighbor state.
+    fn emit_arp_request(
         &mut self,
         ifindex: i32,
         target_ip: IpAddress,
         source_addr: crate::ip::Ipv4Address,
-    ) {
+    ) -> bool {
         let IpAddress::Ipv4(target_ipv4) = target_ip else {
             warn!("IPv6 address ARP is not supported: {}", target_ip);
-            return;
+            return false;
         };
-        if source_addr.is_unspecified() {
-            warn!("Cannot resolve ARP from an unspecified IPv4 source");
-            return;
-        }
+        // Linux `arp_solicit()` falls back to `inet_select_addr()` and still
+        // emits a request when no usable local address exists, using 0.0.0.0
+        // as the sender protocol address.  Such a probe is valid and must
+        // consume the solicitation budget instead of spinning on a timer.
         debug!("Requesting ARP for {}", target_ipv4);
 
         let arp_packet = ArpIpv4Packet {
@@ -471,7 +534,6 @@ impl EthernetDevice {
             target_hardware_addr: MacAddress::BROADCAST,
             target_protocol_addr: target_ipv4,
         };
-
         self.send_to(
             ifindex,
             MacAddress::BROADCAST,
@@ -482,11 +544,430 @@ impl EthernetDevice {
             },
             EtherType::Arp,
         );
-
-        self.neighbors.insert(target_ip, None);
+        true
     }
 
-    fn handle_arp_packet(&mut self, ifindex: i32, payload: &[u8], now: MonotonicInstant) {
+    /// Starts resolution for a missing or failed entry and publishes its
+    /// `INCOMPLETE` transition.  The entry stays in the table while probes are
+    /// retried.
+    fn start_neighbor_resolution(
+        &mut self,
+        ifindex: i32,
+        target_ip: IpAddress,
+        source_addr: crate::ip::Ipv4Address,
+        now: MonotonicInstant,
+    ) {
+        let before = self.neighbor_state(target_ip);
+        if !matches!(before, None | Some(NeighborState::Failed)) {
+            return;
+        }
+        if !self.emit_arp_request(ifindex, target_ip, source_addr) {
+            return;
+        }
+        if let Some(neighbor) = self.neighbors.get_mut(&target_ip) {
+            // A failed entry keeps its old binding only for diagnostics.  A
+            // new resolution must not send data to it before ARP confirms it.
+            neighbor.hardware_address = None;
+            neighbor.stale = false;
+            neighbor.failed = false;
+            neighbor.updated_at = now;
+            neighbor.expires_at = now + Self::NEIGHBOR_TTL;
+            neighbor.probes = 1;
+            neighbor.next_probe_at = Some(now + Self::NEIGHBOR_RETRANS);
+            neighbor.probe_source = Some(source_addr);
+        } else {
+            self.neighbors.insert(
+                target_ip,
+                ArpNeighbor {
+                    hardware_address: None,
+                    permanent: false,
+                    stale: false,
+                    failed: false,
+                    updated_at: now,
+                    expires_at: now + Self::NEIGHBOR_TTL,
+                    probes: 1,
+                    next_probe_at: Some(now + Self::NEIGHBOR_RETRANS),
+                    probe_source: Some(source_addr),
+                },
+            );
+        }
+        self.record_neighbor_change(ifindex, target_ip, before, NeighborState::Incomplete);
+    }
+
+    /// Sends one probe for an unresolved entry and advances its retry
+    /// deadline.  Exhausting the budget publishes `NUD_FAILED` and keeps the
+    /// entry for a later retry, matching Linux's `neigh_timer_handler()`.
+    fn probe_incomplete_neighbor(
+        &mut self,
+        ifindex: i32,
+        target_ip: IpAddress,
+        now: MonotonicInstant,
+    ) {
+        let should_probe = self.neighbors.get(&target_ip).is_some_and(|neighbor| {
+            neighbor.hardware_address.is_none()
+                && neighbor
+                    .next_probe_at
+                    .is_some_and(|deadline| deadline <= now)
+        });
+        if !should_probe {
+            return;
+        }
+        let probes = self
+            .neighbors
+            .get(&target_ip)
+            .map(|neighbor| neighbor.probes)
+            .unwrap_or(Self::NEIGHBOR_MAX_PROBES);
+        if probes >= Self::NEIGHBOR_MAX_PROBES {
+            self.fail_neighbor(ifindex, target_ip, now);
+            return;
+        }
+        let source_addr = self
+            .neighbors
+            .get(&target_ip)
+            .and_then(|neighbor| neighbor.probe_source)
+            .or_else(|| self.arp_source_address())
+            .unwrap_or(crate::ip::Ipv4Address::UNSPECIFIED);
+        // Linux increments `neigh->probes` after `solicit()` whether or not
+        // the transmit path accepted the request.  Do the same so an
+        // unserviceable probe still exhausts its budget and reaches FAILED.
+        let _emitted = self.emit_arp_request(ifindex, target_ip, source_addr);
+        if let Some(neighbor) = self.neighbors.get_mut(&target_ip) {
+            neighbor.probes = neighbor.probes.saturating_add(1);
+            neighbor.next_probe_at = Some(now + Self::NEIGHBOR_RETRANS);
+        }
+    }
+
+    /// Sends one probe for an aged but still valid binding.  The old hardware
+    /// address remains in use while the probe is outstanding.
+    fn probe_valid_neighbor(
+        &mut self,
+        ifindex: i32,
+        dst: IpAddress,
+        source_addr: crate::ip::Ipv4Address,
+        now: MonotonicInstant,
+    ) {
+        let should_probe = self.neighbors.get(&dst).is_some_and(|neighbor| {
+            neighbor.hardware_address.is_some()
+                && neighbor.stale
+                && !neighbor.failed
+                && !neighbor.permanent
+                && neighbor.next_probe_at.is_none()
+        });
+        if !should_probe {
+            return;
+        }
+        let _emitted = self.emit_arp_request(ifindex, dst, source_addr);
+        if let Some(neighbor) = self.neighbors.get_mut(&dst) {
+            neighbor.probes = 1;
+            neighbor.next_probe_at = Some(now + Self::NEIGHBOR_RETRANS);
+        }
+    }
+
+    /// Marks an entry `NUD_FAILED` after its solicitation budget is spent.
+    ///
+    /// Linux retains the entry (and publishes `RTM_NEWNEIGH` with
+    /// `NUD_FAILED`) instead of deleting it.  The cached link address is no
+    /// longer valid and is not exposed, but the entry keeps enough identity to
+    /// restart resolution in place when traffic arrives again.  The normal
+    /// expiry timer garbage-collects it after the neighbor TTL.
+    fn fail_neighbor(&mut self, ifindex: i32, dst: IpAddress, now: MonotonicInstant) {
+        let before = self.neighbor_state(dst);
+        let Some(neighbor) = self.neighbors.get_mut(&dst) else {
+            return;
+        };
+        if matches!(before, Some(NeighborState::Failed)) {
+            return;
+        }
+        neighbor.failed = true;
+        neighbor.stale = false;
+        neighbor.expires_at = now + Self::NEIGHBOR_TTL;
+        neighbor.next_probe_at = None;
+        neighbor.probes = Self::NEIGHBOR_MAX_PROBES;
+        neighbor.probe_source = None;
+        self.pending_tx.retain(|pending| pending.next_hop != dst);
+        self.record_neighbor_change(ifindex, dst, before, NeighborState::Failed);
+    }
+
+    /// Ages a valid dynamic entry in place.  The binding remains usable and
+    /// only the externally visible state changes to `STALE`.
+    fn expire_valid_neighbor(
+        &mut self,
+        ifindex: i32,
+        dst: IpAddress,
+        now: MonotonicInstant,
+    ) -> Option<MacAddress> {
+        let before = self.neighbor_state(dst);
+        let neighbor = self.neighbors.get_mut(&dst)?;
+        if neighbor.permanent || neighbor.hardware_address.is_none() {
+            return neighbor.hardware_address;
+        }
+        let hardware_address = neighbor.hardware_address;
+        if neighbor.expires_at > now {
+            return hardware_address;
+        }
+        neighbor.stale = true;
+        neighbor.updated_at = now;
+        neighbor.expires_at = now + Self::NEIGHBOR_TTL;
+        neighbor.probes = 0;
+        neighbor.next_probe_at = None;
+        self.record_neighbor_change(
+            ifindex,
+            dst,
+            before,
+            NeighborState::Stale {
+                hardware_addr: hardware_address.expect("checked valid entry").0,
+            },
+        );
+        hardware_address
+    }
+
+    /// Runs neighbor expiry and unresolved-retry timers.  Called from the
+    /// device poll path even when no frame arrived, because probe retries and
+    /// failure are time-driven.
+    ///
+    /// Both timer kinds have one-second granularity, so scanning at most once
+    /// per retransmit interval avoids rebuilding the key snapshot for every
+    /// received frame.  Remote ARP traffic influences the table size, so
+    /// timer housekeeping must not multiply the cost of the receive path.
+    fn process_neighbor_timers(&mut self, ifindex: i32, now: MonotonicInstant) {
+        if self.neighbors.is_empty() {
+            return;
+        }
+        if self
+            .next_neighbor_scan
+            .is_some_and(|deadline| now < deadline)
+        {
+            return;
+        }
+        self.next_neighbor_scan = Some(now + Self::NEIGHBOR_RETRANS);
+        let destinations: Vec<IpAddress> = self.neighbors.keys().copied().collect();
+        for dst in destinations {
+            let Some(neighbor) = self.neighbors.get(&dst) else {
+                continue;
+            };
+            if neighbor.failed {
+                // `NUD_FAILED` has no probe timer.  Reclaim it once its TTL
+                // expires; Linux's GC does the same for unreferenced failed
+                // entries.
+                if neighbor.expires_at <= now {
+                    let before = self.neighbor_state(dst);
+                    self.neighbors.remove(&dst);
+                    if let Some(before) = before {
+                        self.record_neighbor_removal(ifindex, dst, before);
+                    }
+                }
+                continue;
+            }
+            let is_incomplete = neighbor.hardware_address.is_none();
+            if is_incomplete {
+                self.probe_incomplete_neighbor(ifindex, dst, now);
+                continue;
+            }
+            if self.expire_valid_neighbor(ifindex, dst, now).is_none() {
+                continue;
+            }
+            let probe_due = self.neighbors.get(&dst).is_some_and(|neighbor| {
+                neighbor
+                    .next_probe_at
+                    .is_some_and(|deadline| deadline <= now)
+            });
+            if !probe_due {
+                continue;
+            }
+            let probes = self
+                .neighbors
+                .get(&dst)
+                .map(|neighbor| neighbor.probes)
+                .unwrap_or(Self::NEIGHBOR_MAX_PROBES);
+            if probes >= Self::NEIGHBOR_MAX_PROBES {
+                self.fail_neighbor(ifindex, dst, now);
+                continue;
+            }
+            let source_addr = self
+                .arp_source_address()
+                .unwrap_or(crate::ip::Ipv4Address::UNSPECIFIED);
+            // As in `neigh_probe()`, the request consumes a probe even when
+            // the device cannot transmit it.
+            let _emitted = self.emit_arp_request(ifindex, dst, source_addr);
+            if let Some(neighbor) = self.neighbors.get_mut(&dst) {
+                neighbor.probes = neighbor.probes.saturating_add(1);
+                neighbor.next_probe_at = Some(now + Self::NEIGHBOR_RETRANS);
+            }
+        }
+    }
+
+    /// Queues a data-plane neighbor transition when it changes externally
+    /// visible state.  Control-plane updates are reported by the Router.
+    fn record_neighbor_change(
+        &mut self,
+        ifindex: i32,
+        dst: IpAddress,
+        before: Option<NeighborState>,
+        after: NeighborState,
+    ) {
+        if before == Some(after) {
+            return;
+        }
+        let Some(dev) = NetDeviceId::new(ifindex) else {
+            warn!("Ignoring neighbor change on invalid ifindex {ifindex}");
+            return;
+        };
+        self.pending_neighbor_events
+            .push(NeighborEvent::Added(NeighborSnapshot {
+                dev,
+                dst,
+                state: after,
+            }));
+    }
+
+    fn record_neighbor_removal(&mut self, ifindex: i32, dst: IpAddress, state: NeighborState) {
+        let Some(dev) = NetDeviceId::new(ifindex) else {
+            warn!("Ignoring neighbor removal on invalid ifindex {ifindex}");
+            return;
+        };
+        self.pending_neighbor_events
+            .push(NeighborEvent::Removed(NeighborSnapshot { dev, dst, state }));
+    }
+
+    /// Applies data-plane ARP learning.
+    ///
+    /// Linux updates an existing entry for any accepted ARP packet but creates
+    /// entries only for requests addressed to a local address (or when
+    /// `arp_accept` is enabled, which this stack does not expose).  A different
+    /// hardware address is accepted only after the one-second locktime or when
+    /// the packet is a valid gratuitous ARP / request to a local address.
+    /// Identical updates do not refresh the locktime or publish an event.
+    fn learn_arp_neighbor(&mut self, update: ArpLearnUpdate) {
+        let ArpLearnUpdate {
+            ifindex,
+            source_ip,
+            source_hardware_addr,
+            state,
+            is_garp,
+            request_to_local,
+            now,
+        } = update;
+        let before = self.neighbor_state(source_ip);
+        if matches!(before, Some(NeighborState::Permanent { .. })) {
+            return;
+        }
+        let exists = before.is_some();
+        if !exists && !request_to_local {
+            return;
+        }
+
+        let old_hardware_addr = before.and_then(NeighborState::hardware_addr);
+        // `__neigh_update()` applies the LOCKTIME/OVERRIDE check only while
+        // the old entry is valid.  An INCOMPLETE entry has no binding to
+        // protect, so a reply that resolves it is accepted even inside the
+        // lock window.
+        let old_is_valid = matches!(
+            before,
+            Some(
+                NeighborState::Reachable { .. }
+                    | NeighborState::Stale { .. }
+                    | NeighborState::Permanent { .. }
+            )
+        );
+        let locktime_expired = self
+            .neighbors
+            .get(&source_ip)
+            .is_some_and(|neighbor| now > neighbor.updated_at + Self::NEIGHBOR_LOCKTIME);
+        // `arp_process()` computes the override bit from LOCKTIME or GARP, and
+        // `neigh_event_ns()` always passes `NEIGH_UPDATE_F_OVERRIDE` for a
+        // request addressed to a local address.
+        let override_locktime = is_garp || request_to_local || locktime_expired;
+        if old_hardware_addr == Some(source_hardware_addr.0) {
+            let Some(neighbor) = self.neighbors.get_mut(&source_ip) else {
+                return;
+            };
+            let previous_state = before.expect("existing entry");
+            // `__neigh_update()` preserves an existing valid state when the
+            // new state is STALE and the link-layer address is unchanged.
+            let effective_state = if matches!(state, NeighborState::Stale { .. })
+                && matches!(
+                    previous_state,
+                    NeighborState::Reachable { .. } | NeighborState::Stale { .. }
+                ) {
+                previous_state
+            } else {
+                state
+            };
+            // A no-op update neither moves the LOCKTIME window nor emits a
+            // notification.  Linux still refreshes `confirmed` for any
+            // incoming connected state, which extends the REACHABLE
+            // lifetime without changing the stored binding.
+            if effective_state == previous_state {
+                if neighbor_state_is_connected(state) {
+                    neighbor.expires_at = now + Self::NEIGHBOR_TTL;
+                }
+                return;
+            }
+            neighbor.hardware_address = Some(source_hardware_addr);
+            neighbor.stale = matches!(effective_state, NeighborState::Stale { .. });
+            neighbor.failed = false;
+            neighbor.updated_at = now;
+            neighbor.expires_at = now + Self::NEIGHBOR_TTL;
+            neighbor.probes = 0;
+            neighbor.next_probe_at = None;
+            self.record_neighbor_change(ifindex, source_ip, Some(previous_state), effective_state);
+            return;
+        }
+        if old_is_valid && !override_locktime {
+            return;
+        }
+
+        self.neighbors.insert(
+            source_ip,
+            ArpNeighbor {
+                hardware_address: Some(source_hardware_addr),
+                permanent: false,
+                stale: matches!(state, NeighborState::Stale { .. }),
+                failed: false,
+                updated_at: now,
+                expires_at: now + Self::NEIGHBOR_TTL,
+                probes: 0,
+                next_probe_at: None,
+                probe_source: None,
+            },
+        );
+        self.record_neighbor_change(ifindex, source_ip, before, state);
+    }
+
+    /// Sends queued packets whose next hop has a usable binding.  Incomplete
+    /// entries remain queued; their timer either resolves them or removes the
+    /// entry and drops the packets explicitly.
+    fn drain_pending_tx(&mut self, ifindex: i32, now: MonotonicInstant) {
+        let mut kept_packets = Vec::with_capacity(ETHERNET_MAX_PENDING_PACKETS);
+        for _ in 0..ETHERNET_MAX_PENDING_PACKETS {
+            let Some(pending) = self.pending_tx.pop_front() else {
+                break;
+            };
+            let hardware_address = self.expire_valid_neighbor(ifindex, pending.next_hop, now);
+            match hardware_address {
+                Some(hardware_address) => {
+                    self.send_ipv4_packet_to(ifindex, hardware_address, &pending.packet)
+                }
+                None => kept_packets.push(pending),
+            }
+        }
+
+        for pending in kept_packets {
+            if self.pending_tx.len() >= ETHERNET_MAX_PENDING_PACKETS {
+                warn!("Pending packets buffer is full, dropping packet");
+            } else {
+                self.pending_tx.push_back(pending);
+            }
+        }
+    }
+
+    fn handle_arp_packet(
+        &mut self,
+        ifindex: i32,
+        payload: &[u8],
+        now: MonotonicInstant,
+        is_packet_to_host: bool,
+    ) {
         let Some(packet) = ArpIpv4Packet::parse(payload) else {
             debug!("Dropping malformed ARP packet");
             return;
@@ -499,101 +980,121 @@ impl EthernetDevice {
             target_hardware_addr,
             target_protocol_addr,
         } = packet;
-        let is_unicast_mac =
-            target_hardware_addr != MacAddress::ZERO && !target_hardware_addr.is_broadcast();
-        if is_unicast_mac && self.mac_addr() != target_hardware_addr {
-            return;
-        }
 
         if let ArpOperation::Unknown(_) = operation {
             return;
         }
-
-        if !source_hardware_addr.is_unicast()
-            || source_protocol_addr.is_broadcast()
-            || source_protocol_addr.is_multicast()
-            || source_protocol_addr.is_unspecified()
-        {
+        if !source_hardware_addr.is_unicast() {
             return;
         }
-        if !self
+        if target_protocol_addr.is_multicast() || target_protocol_addr.octets()[0] == 127 {
+            return;
+        }
+
+        let request_to_local = matches!(operation, ArpOperation::Request)
+            && self
+                .local_ipv4_addrs
+                .iter()
+                .any(|addr| addr.address() == target_protocol_addr);
+
+        // RFC 2131 duplicate-address-detection requests use a zero sender
+        // address.  Linux replies when the target is local but never caches
+        // the sender.
+        if source_protocol_addr.is_unspecified() {
+            if request_to_local {
+                self.send_arp_reply(
+                    ifindex,
+                    target_protocol_addr,
+                    source_hardware_addr,
+                    source_protocol_addr,
+                );
+            }
+            return;
+        }
+        if source_protocol_addr.is_broadcast() || source_protocol_addr.is_multicast() {
+            return;
+        }
+
+        trace!("ARP: {} -> {}", source_protocol_addr, source_hardware_addr);
+        let source_ip = IpAddress::Ipv4(source_protocol_addr);
+        let source_is_local = self
             .local_ipv4_addrs
             .iter()
-            .any(|addr| addr.address() == target_protocol_addr)
-        {
-            return;
-        }
-
-        debug!("ARP: {} -> {}", source_protocol_addr, source_hardware_addr);
-        self.neighbors.insert(
-            IpAddress::Ipv4(source_protocol_addr),
-            Some(ArpNeighbor {
-                hardware_address: source_hardware_addr,
-                expires_at: now + Self::NEIGHBOR_TTL,
-            }),
-        );
-
-        if let ArpOperation::Request = operation {
-            let response = ArpIpv4Packet {
-                operation: ArpOperation::Reply,
-                source_hardware_addr: self.mac_addr(),
-                source_protocol_addr: target_protocol_addr,
-                target_hardware_addr: source_hardware_addr,
-                target_protocol_addr: source_protocol_addr,
+            .any(|addr| addr.address() == source_protocol_addr);
+        // `arp_is_garp()` also requires the source address to classify as
+        // RTN_UNICAST.  The stack has no separate address-type lookup here, so
+        // reject the non-unicast cases represented by assigned prefixes.
+        let source_is_directed_broadcast = self
+            .local_ipv4_addrs
+            .iter()
+            .any(|cidr| cidr.is_directed_broadcast(source_protocol_addr));
+        let is_garp = target_protocol_addr == source_protocol_addr
+            && !source_is_local
+            && source_protocol_addr.is_unicast()
+            && !source_is_directed_broadcast
+            && match operation {
+                ArpOperation::Reply => target_hardware_addr == source_hardware_addr,
+                ArpOperation::Request => true,
+                ArpOperation::Unknown(_) => false,
             };
+        // Broadcast replies and request packets do not assert reachability.
+        // Only a reply delivered directly to this device's Ethernet address is
+        // `PACKET_HOST`.
+        let state = if matches!(operation, ArpOperation::Reply) && is_packet_to_host {
+            NeighborState::Reachable {
+                hardware_addr: source_hardware_addr.0,
+            }
+        } else {
+            NeighborState::Stale {
+                hardware_addr: source_hardware_addr.0,
+            }
+        };
+        self.learn_arp_neighbor(ArpLearnUpdate {
+            ifindex,
+            source_ip,
+            source_hardware_addr,
+            state,
+            is_garp,
+            request_to_local,
+            now,
+        });
 
-            self.send_to(
+        if request_to_local {
+            self.send_arp_reply(
                 ifindex,
+                target_protocol_addr,
                 source_hardware_addr,
-                ArpIpv4Packet::LEN,
-                |buf| {
-                    let emit_result = response.emit(buf);
-                    debug_assert!(emit_result.is_some());
-                },
-                EtherType::Arp,
+                source_protocol_addr,
             );
         }
 
-        enum PendingAction {
-            Send(MacAddress),
-            Keep,
-            Refresh,
-        }
+        self.drain_pending_tx(ifindex, now);
+    }
 
-        let mut kept_packets = Vec::with_capacity(ETHERNET_MAX_PENDING_PACKETS);
-        for _ in 0..ETHERNET_MAX_PENDING_PACKETS {
-            let Some(pending) = self.pending_tx.pop_front() else {
-                break;
-            };
-
-            let action = match self.neighbors.get(&pending.next_hop) {
-                Some(Some(neighbor)) if neighbor.expires_at > now => {
-                    PendingAction::Send(neighbor.hardware_address)
-                }
-                Some(Some(_)) => PendingAction::Refresh,
-                _ => PendingAction::Keep,
-            };
-
-            match action {
-                PendingAction::Send(hardware_address) => {
-                    self.send_ipv4_packet_to(ifindex, hardware_address, &pending.packet)
-                }
-                PendingAction::Keep => kept_packets.push(pending),
-                PendingAction::Refresh => {
-                    self.neighbors.remove(&pending.next_hop);
-                    self.send_arp_request(ifindex, pending.next_hop, pending.source_addr);
-                    kept_packets.push(pending);
-                }
-            }
-        }
-
-        for pending in kept_packets {
-            if self.pending_tx.len() >= ETHERNET_MAX_PENDING_PACKETS {
-                warn!("Pending packets buffer is full, dropping packet");
-            } else {
-                self.pending_tx.push_back(pending);
-            }
-        }
+    fn send_arp_reply(
+        &mut self,
+        ifindex: i32,
+        local_protocol_addr: crate::ip::Ipv4Address,
+        target_hardware_addr: MacAddress,
+        target_protocol_addr: crate::ip::Ipv4Address,
+    ) {
+        let response = ArpIpv4Packet {
+            operation: ArpOperation::Reply,
+            source_hardware_addr: self.mac_addr(),
+            source_protocol_addr: local_protocol_addr,
+            target_hardware_addr,
+            target_protocol_addr,
+        };
+        self.send_to(
+            ifindex,
+            target_hardware_addr,
+            ArpIpv4Packet::LEN,
+            |buf| {
+                let emit_result = response.emit(buf);
+                debug_assert!(emit_result.is_some());
+            },
+            EtherType::Arp,
+        );
     }
 }
 
@@ -635,31 +1136,67 @@ impl NetDeviceOps for EthernetDevice {
         }
     }
 
+    #[cfg(unittest)]
     fn device_id(&self) -> Option<kdevice::DeviceId> {
         Some(self.inner.id())
     }
 
-    fn poll_rx(&mut self, ifindex: i32, timestamp: MonotonicInstant) -> KResult<Option<PacketBuf>> {
+    fn publication_id(&self) -> Option<kdevice::PublicationId> {
+        Some(self.inner.publication_id())
+    }
+
+    fn poll_rx(&mut self, ifindex: i32, timestamp: MonotonicInstant) -> KResult<RxPoll> {
         if !self.is_link_up() {
-            return Ok(None);
+            return Ok(RxPoll::Empty);
         }
-        loop {
-            let rx_buf: NetBufHandle = match self.inner.recv() {
-                Ok(buf) => buf,
-                Err(DriverError::WouldBlock) => return Ok(None),
-                Err(err) => return Err(map_dev_err(err)),
-            };
-            trace!("RECV {} bytes: {:02X?}", rx_buf.len(), rx_buf.data());
-            let packet = self.handle_rx_frame(ifindex, rx_buf.data(), timestamp);
-            self.inner.recycle_rx(rx_buf).map_err(map_dev_err)?;
-            if packet.is_some() {
-                return Ok(packet);
-            }
-        }
+        // Neighbor probes and expiry are time-driven.  They must advance even
+        // when the NIC has no receive work, otherwise an unresolved entry can
+        // stay pending forever and a valid entry never transitions to STALE.
+        self.process_neighbor_timers(ifindex, timestamp);
+        let rx_buf: NetBufHandle = match self.inner.recv() {
+            Ok(buf) => buf,
+            Err(DriverError::WouldBlock) => return Ok(RxPoll::Empty),
+            Err(err) => return Err(map_dev_err(err)),
+        };
+        trace!("RECV {} bytes: {:02X?}", rx_buf.len(), rx_buf.data());
+        let packet = self.handle_rx_frame(ifindex, rx_buf.data(), timestamp);
+        self.inner.recycle_rx(rx_buf).map_err(map_dev_err)?;
+        Ok(RxPoll::Consumed(
+            packet.map(super::net_rx::RxPacket::Network),
+        ))
     }
 
     fn has_rx_work(&self) -> bool {
-        self.inner.can_rx()
+        // `poll_rx` refuses to consume while the link is administratively
+        // down. Reporting queued frames as work in that state makes the
+        // poller requeue itself forever without making progress, so keep the
+        // buffered frames for when the link returns instead.
+        self.is_link_up() && self.inner.can_rx()
+    }
+
+    fn next_neighbor_deadline(&self) -> Option<MonotonicInstant> {
+        // `poll_rx` deliberately freezes neighbor state while the link is
+        // administratively down. Reporting a deadline that the poll path
+        // cannot service would leave the Service timer permanently expired
+        // and spin the poller until the link comes back.
+        if !self.is_link_up() || self.neighbors.is_empty() {
+            return None;
+        }
+        let state_deadline = self
+            .neighbors
+            .values()
+            .filter(|neighbor| !neighbor.permanent)
+            .flat_map(|neighbor| [neighbor.next_probe_at, Some(neighbor.expires_at)])
+            .flatten()
+            .min()?;
+        // `process_neighbor_timers` deliberately coalesces scans.  A state
+        // deadline earlier than the next permitted scan cannot make progress,
+        // so report the later instant to avoid an immediate-wakeup loop.  A
+        // table with no state deadline needs no scan at all.
+        Some(
+            self.next_neighbor_scan
+                .map_or(state_deadline, |scan| scan.max(state_deadline)),
+        )
     }
 
     fn send_ip_packet(
@@ -705,19 +1242,43 @@ impl NetDeviceOps for EthernetDevice {
             return false;
         }
 
-        let need_request = match self.neighbors.get(&next_hop) {
-            Some(Some(neighbor)) if neighbor.expires_at > timestamp => {
-                self.send_ipv4_packet_to(ifindex, neighbor.hardware_address, &packet);
+        let neighbor = self.neighbors.get(&next_hop).map(|neighbor| {
+            (
+                neighbor.hardware_address,
+                neighbor.expires_at,
+                neighbor.permanent,
+                neighbor.stale,
+                neighbor.failed,
+            )
+        });
+        match neighbor {
+            Some((_hardware_address, _, _, _, true)) => {
+                // `NUD_FAILED` is not a usable binding.  Linux moves it back
+                // to INCOMPLETE and starts a fresh solicitation on the next
+                // packet, retaining the entry instead of reporting a
+                // neighbour deletion.
+                self.start_neighbor_resolution(ifindex, next_hop, source_addr, timestamp);
+            }
+            Some((Some(hardware_address), expires_at, permanent, stale, false)) => {
+                // Expiry demotes the entry to STALE but keeps the cached
+                // address usable.  Traffic must revalidate that address; the
+                // timer also retries an outstanding probe, so only start one
+                // when no retry is already scheduled.
+                let expired = !permanent && expires_at <= timestamp;
+                if expired {
+                    self.expire_valid_neighbor(ifindex, next_hop, timestamp);
+                }
+                if stale || expired {
+                    self.probe_valid_neighbor(ifindex, next_hop, source_addr, timestamp);
+                }
+                self.send_ipv4_packet_to(ifindex, hardware_address, &packet);
                 return false;
             }
-            Some(Some(_)) => true,
-            // Request already sent
-            Some(None) => false,
-            None => true,
-        };
-        // Only send ARP request if we haven't already requested it
-        if need_request {
-            self.send_arp_request(ifindex, next_hop, source_addr);
+            Some((None, ..)) => {
+                // Resolution is already in progress; its retry timer owns the
+                // next solicitation.
+            }
+            None => self.start_neighbor_resolution(ifindex, next_hop, source_addr, timestamp),
         }
         if self.pending_tx.len() >= ETHERNET_MAX_PENDING_PACKETS {
             warn!("Pending packets buffer is full, dropping packet");
@@ -786,26 +1347,172 @@ impl NetDeviceOps for EthernetDevice {
         Self::remove_pending_packets_with_source(&mut self.pending_tx, addr);
     }
 
-    fn apply_neighbor_update(&mut self, update: NeighborUpdate) -> Result<(), LinuxError> {
+    fn apply_neighbor_update(
+        &mut self,
+        update: NeighborUpdate,
+        can_override: bool,
+    ) -> Result<(), LinuxError> {
         if !matches!(update.dst, IpAddress::Ipv4(_)) {
             return Err(LinuxError::EAFNOSUPPORT);
         }
-        let neighbor = match update.state {
-            NeighborState::Incomplete => None,
-            NeighborState::Permanent { hardware_addr } => Some(ArpNeighbor {
-                hardware_address: MacAddress(hardware_addr),
+        let ifindex = update.dev.ifindex();
+        let old_state = self.neighbor_state(update.dst);
+        let old_usable = old_state.is_some_and(|state| state.hardware_addr().is_some());
+        if !can_override
+            && let (Some(old), Some(new)) = (
+                old_state.and_then(NeighborState::hardware_addr),
+                update.state.hardware_addr(),
+            )
+            && old != new
+        {
+            // Linux `__neigh_update` leaves an existing valid entry untouched
+            // when the request proposes a different address without
+            // `NEIGH_UPDATE_F_OVERRIDE`; it succeeds without a notification.
+            return Ok(());
+        }
+
+        // `__neigh_update` refreshes `confirmed` for an incoming connected
+        // state even when the stored state and link-layer address do not
+        // change.  That extends the entry's usable lifetime without moving
+        // `updated`, probing the peer, or publishing a notification.
+        if old_state == Some(update.state) {
+            if neighbor_state_is_connected(update.state)
+                && let Some(neighbor) = self.neighbors.get_mut(&update.dst)
+            {
+                neighbor.expires_at = khal::time::monotonic_time() + Self::NEIGHBOR_TTL;
+            }
+            return Ok(());
+        }
+
+        // A plain NUD_STALE update that carries the current address does not
+        // demote a reachable entry; Linux keeps the stronger existing state.
+        let new_state = if !can_override
+            && !matches!(old_state, Some(NeighborState::Permanent { .. }))
+            && let (Some(old), NeighborState::Stale { hardware_addr }) = (
+                old_state.and_then(NeighborState::hardware_addr),
+                update.state,
+            )
+            && old == hardware_addr
+        {
+            old_state.expect("matched an existing state")
+        } else {
+            update.state
+        };
+        if old_state == Some(new_state) {
+            return Ok(());
+        }
+
+        let now = khal::time::monotonic_time();
+        let neighbor = match new_state {
+            NeighborState::Incomplete => ArpNeighbor {
+                hardware_address: None,
+                permanent: false,
+                stale: false,
+                failed: false,
+                updated_at: now,
+                expires_at: now + Self::NEIGHBOR_TTL,
+                probes: 0,
+                // An administrative INCOMPLETE entry starts probing on the
+                // next poll, using the device's current IPv4 source.
+                next_probe_at: Some(now),
+                probe_source: None,
+            },
+            NeighborState::Reachable { hardware_addr } | NeighborState::Stale { hardware_addr } => {
+                ArpNeighbor {
+                    hardware_address: Some(MacAddress(hardware_addr)),
+                    permanent: false,
+                    stale: matches!(new_state, NeighborState::Stale { .. }),
+                    failed: false,
+                    updated_at: now,
+                    expires_at: now + Self::NEIGHBOR_TTL,
+                    probes: 0,
+                    next_probe_at: None,
+                    probe_source: None,
+                }
+            }
+            NeighborState::Failed => return Err(LinuxError::EOPNOTSUPP),
+            NeighborState::Permanent { hardware_addr } => ArpNeighbor {
+                hardware_address: Some(MacAddress(hardware_addr)),
+                permanent: true,
+                stale: false,
+                failed: false,
+                updated_at: now,
                 expires_at: MonotonicInstant::from_span_since_origin(TimeSpan::from_secs(
                     u64::MAX / 2,
                 )),
-            }),
+                probes: 0,
+                next_probe_at: None,
+                probe_source: None,
+            },
         };
+        let new_usable = neighbor.hardware_address.is_some();
         self.neighbors.insert(update.dst, neighbor);
+        // A new control-plane entry can need immediate work, such as the first
+        // probe of an administrative INCOMPLETE entry.  Do not let an earlier
+        // scan-coalescing deadline delay it.
+        self.next_neighbor_scan = None;
+        // Linux `__neigh_update()` reinjects the ARP queue only when the entry
+        // made the transition from invalid to valid.  A binding replacement
+        // for an already-usable neighbor leaves queued packets alone.
+        if !old_usable && new_usable {
+            self.drain_pending_tx(ifindex, now);
+        }
         Ok(())
     }
 
     fn has_neighbor(&self, dst: IpAddress) -> bool {
         self.neighbors.contains_key(&dst)
     }
+
+    fn neighbor_state(&self, dst: IpAddress) -> Option<NeighborState> {
+        let neighbor = self.neighbors.get(&dst)?;
+        if neighbor.failed {
+            return Some(NeighborState::Failed);
+        }
+        let Some(hardware_address) = neighbor.hardware_address else {
+            return Some(NeighborState::Incomplete);
+        };
+        let hardware_addr = hardware_address.0;
+        if neighbor.permanent {
+            Some(NeighborState::Permanent { hardware_addr })
+        } else if neighbor.stale {
+            Some(NeighborState::Stale { hardware_addr })
+        } else {
+            Some(NeighborState::Reachable { hardware_addr })
+        }
+    }
+
+    fn neighbor_snapshots(&self, dev: NetDeviceId) -> Vec<NeighborSnapshot> {
+        self.neighbors
+            .keys()
+            .map(|dst| NeighborSnapshot {
+                dev,
+                dst: *dst,
+                state: self
+                    .neighbor_state(*dst)
+                    .expect("snapshot keys come from the same neighbor table"),
+            })
+            .collect()
+    }
+
+    fn remove_neighbor(&mut self, dst: IpAddress) -> bool {
+        let removed = self.neighbors.remove(&dst).is_some();
+        if removed {
+            self.pending_tx.retain(|pending| pending.next_hop != dst);
+        }
+        removed
+    }
+
+    fn take_neighbor_events(&mut self) -> Vec<NeighborEvent> {
+        core::mem::take(&mut self.pending_neighbor_events)
+    }
+}
+
+fn neighbor_state_is_connected(state: NeighborState) -> bool {
+    matches!(
+        state,
+        NeighborState::Reachable { .. } | NeighborState::Stale { .. }
+    )
 }
 
 impl EthernetDevice {
@@ -839,231 +1546,6 @@ fn map_dev_err(err: DriverError) -> KError {
     }
 }
 
-#[unittest::mod_test]
-mod tests {
-    use alloc::{boxed::Box, vec, vec::Vec};
-    use core::{
-        sync::atomic::{AtomicUsize, Ordering},
-        task::{RawWaker, RawWakerVTable, Waker},
-    };
+unittest::path_mod_test!(rx_budget_tests, "../../ut-tests/ethernet_rx_budget.rs");
 
-    use unittest::{assert_eq, def_test};
-
-    use super::*;
-
-    /// # Safety
-    ///
-    /// `data` must be the aligned pointer to a live static `AtomicUsize`
-    /// installed by `make_waker`. It must remain valid for every cloned waker;
-    /// these callbacks borrow the counter and never reclaim its allocation.
-    unsafe fn waker_clone(data: *const ()) -> RawWaker {
-        RawWaker::new(data, &WAKER_VTABLE)
-    }
-
-    /// # Safety
-    ///
-    /// `data` must be the aligned pointer to a live static `AtomicUsize`
-    /// installed by `make_waker`. It must remain valid for every cloned waker;
-    /// these callbacks borrow the counter and never reclaim its allocation.
-    unsafe fn waker_wake(data: *const ()) {
-        // SAFETY: test wakers install a leaked, aligned `AtomicUsize` pointer.
-        let counter = unsafe { &*(data as *const AtomicUsize) };
-        counter.fetch_add(1, Ordering::SeqCst);
-    }
-
-    /// # Safety
-    ///
-    /// `data` must be the aligned pointer to a live static `AtomicUsize`
-    /// installed by `make_waker`. It must remain valid for every cloned waker;
-    /// these callbacks borrow the counter and never reclaim its allocation.
-    unsafe fn waker_wake_by_ref(data: *const ()) {
-        // SAFETY: test wakers install a leaked, aligned `AtomicUsize` pointer.
-        let counter = unsafe { &*(data as *const AtomicUsize) };
-        counter.fetch_add(1, Ordering::SeqCst);
-    }
-
-    /// # Safety
-    ///
-    /// `data` must be the aligned pointer to a live static `AtomicUsize`
-    /// installed by `make_waker`. It must remain valid for every cloned waker;
-    /// these callbacks borrow the counter and never reclaim its allocation.
-    unsafe fn waker_drop(_data: *const ()) {}
-
-    static WAKER_VTABLE: RawWakerVTable =
-        RawWakerVTable::new(waker_clone, waker_wake, waker_wake_by_ref, waker_drop);
-
-    fn new_counter() -> &'static AtomicUsize {
-        Box::leak(Box::new(AtomicUsize::new(0)))
-    }
-
-    fn make_waker(counter: &'static AtomicUsize) -> Waker {
-        let raw = RawWaker::new(counter as *const _ as *const (), &WAKER_VTABLE);
-        // SAFETY: the raw waker data pointer is the leaked `AtomicUsize` above
-        // and the vtable only performs atomic increments on that allocation.
-        unsafe { Waker::from_raw(raw) }
-    }
-
-    fn pending_packet(source: crate::ip::Ipv4Address) -> PacketBuf {
-        let mut bytes = vec![0; 20];
-        bytes[0] = 0x45;
-        let packet_len = bytes.len() as u16;
-        bytes[2..4].copy_from_slice(&packet_len.to_be_bytes());
-        bytes[12..16].copy_from_slice(&source.octets());
-        bytes[16..20].copy_from_slice(&[198, 51, 100, 1]);
-        PacketBuf::from_ip_packet_vec(1, bytes, PacketOwner::DeviceTx)
-    }
-
-    #[def_test]
-    fn remove_pending_packets_with_deleted_source() {
-        let deleted = crate::ip::Ipv4Address::new(192, 0, 2, 7);
-        let retained = crate::ip::Ipv4Address::new(192, 0, 2, 8);
-        let mut pending = VecDeque::from([
-            PendingTxPacket {
-                next_hop: IpAddress::Ipv4(crate::ip::Ipv4Address::new(198, 51, 100, 1)),
-                source_addr: deleted,
-                packet: pending_packet(deleted),
-            },
-            PendingTxPacket {
-                next_hop: IpAddress::Ipv4(crate::ip::Ipv4Address::new(198, 51, 100, 2)),
-                source_addr: retained,
-                packet: pending_packet(retained),
-            },
-        ]);
-
-        EthernetDevice::remove_pending_packets_with_source(&mut pending, deleted);
-
-        assert_eq!(pending.len(), 1);
-        assert_eq!(pending.front().unwrap().source_addr, retained);
-    }
-
-    #[def_test]
-    fn limited_broadcast_accepts_unspecified_ipv4_source() {
-        assert!(is_ipv4_source_usable_for_egress(
-            IpAddress::Ipv4(crate::ip::Ipv4Address::BROADCAST),
-            crate::ip::Ipv4Address::UNSPECIFIED,
-            &[],
-        ));
-        assert!(!is_ipv4_source_usable_for_egress(
-            IpAddress::Ipv4(crate::ip::Ipv4Address::new(192, 0, 2, 1)),
-            crate::ip::Ipv4Address::UNSPECIFIED,
-            &[],
-        ));
-    }
-
-    fn test_source(sources: &mut NetRxSources, id: usize) -> Arc<NetRxPollSource> {
-        let source = Arc::new(NetRxPollSource::new(id));
-        sources.push(source.clone());
-        source
-    }
-
-    fn collect_and_wake_test_sources(sources: &mut NetRxSources) -> (usize, bool) {
-        let mut wake_batch: [Option<PollSet>; NET_RX_SOFTIRQ_BATCH] =
-            core::array::from_fn(|_| None);
-        let result = sources.collect_scheduled_fallback_batch(&mut wake_batch);
-        for waiters in wake_batch.into_iter().flatten() {
-            waiters.wake();
-        }
-        result
-    }
-
-    #[def_test(serial)]
-    fn test_net_rx_softirq_wakes_only_pending_sources() {
-        let mut sources = NetRxSources::new();
-        let pending_id = NEXT_NET_RX_SOURCE_ID.fetch_add(1, Ordering::Relaxed);
-        let idle_id = NEXT_NET_RX_SOURCE_ID.fetch_add(1, Ordering::Relaxed);
-        let pending_source = test_source(&mut sources, pending_id);
-        let idle_source = test_source(&mut sources, idle_id);
-        let pending_counter = new_counter();
-        let idle_counter = new_counter();
-        let pending_registration = pending_source
-            .waiters()
-            .register(&make_waker(pending_counter))
-            .unwrap();
-        let idle_registration = idle_source
-            .waiters()
-            .register(&make_waker(idle_counter))
-            .unwrap();
-
-        pending_source.pending.store(true, Ordering::Release);
-        assert_eq!(collect_and_wake_test_sources(&mut sources), (1, false));
-
-        assert_eq!(pending_counter.load(Ordering::SeqCst), 1);
-        assert_eq!(idle_counter.load(Ordering::SeqCst), 0);
-
-        drop(pending_registration);
-        drop(idle_registration);
-    }
-
-    #[def_test(serial)]
-    fn test_net_rx_softirq_round_robin_cursor_reaches_sources_after_batch() {
-        let mut local_sources = NetRxSources::new();
-        let mut sources = Vec::new();
-        let mut counters = Vec::new();
-        let mut registrations = Vec::new();
-        for _ in 0..(NET_RX_SOFTIRQ_BATCH + 2) {
-            let id = NEXT_NET_RX_SOURCE_ID.fetch_add(1, Ordering::Relaxed);
-            let source = test_source(&mut local_sources, id);
-            let counter = new_counter();
-            registrations.push(source.waiters().register(&make_waker(counter)).unwrap());
-            counters.push(counter);
-            sources.push(source);
-        }
-
-        for source in &sources {
-            source.pending.store(true, Ordering::Release);
-        }
-
-        assert_eq!(
-            collect_and_wake_test_sources(&mut local_sources),
-            (NET_RX_SOFTIRQ_BATCH, true)
-        );
-        assert_eq!(
-            collect_and_wake_test_sources(&mut local_sources),
-            (2, false)
-        );
-
-        for counter in &counters {
-            assert_eq!(counter.load(Ordering::SeqCst), 1);
-        }
-
-        drop(registrations);
-    }
-
-    #[def_test(serial)]
-    fn test_net_rx_softirq_full_batch_without_remaining_pending_does_not_defer() {
-        let mut local_sources = NetRxSources::new();
-        let mut sources = Vec::new();
-        let mut counters = Vec::new();
-        let mut registrations = Vec::new();
-        for _ in 0..(NET_RX_SOFTIRQ_BATCH + 2) {
-            let id = NEXT_NET_RX_SOURCE_ID.fetch_add(1, Ordering::Relaxed);
-            let source = test_source(&mut local_sources, id);
-            let counter = new_counter();
-            registrations.push(source.waiters().register(&make_waker(counter)).unwrap());
-            counters.push(counter);
-            sources.push(source);
-        }
-
-        for source in sources.iter().take(NET_RX_SOFTIRQ_BATCH) {
-            source.pending.store(true, Ordering::Release);
-        }
-
-        assert_eq!(
-            collect_and_wake_test_sources(&mut local_sources),
-            (NET_RX_SOFTIRQ_BATCH, false)
-        );
-        assert_eq!(
-            collect_and_wake_test_sources(&mut local_sources),
-            (0, false)
-        );
-
-        for counter in counters.iter().take(NET_RX_SOFTIRQ_BATCH) {
-            assert_eq!(counter.load(Ordering::SeqCst), 1);
-        }
-        for counter in counters.iter().skip(NET_RX_SOFTIRQ_BATCH) {
-            assert_eq!(counter.load(Ordering::SeqCst), 0);
-        }
-
-        drop(registrations);
-    }
-}
+unittest::path_mod_test!(tests, "../../ut-tests/device/ethernet/tests.rs");

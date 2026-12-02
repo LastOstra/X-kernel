@@ -32,15 +32,37 @@ extern crate log;
 mod block_completion;
 #[cfg(feature = "block")]
 mod block_completion_dispatch;
-#[cfg(feature = "block")]
-mod block_irq;
-#[cfg(all(unittest, feature = "virtio-blk"))]
-#[path = "tests/block_requests.rs"]
-mod block_request_tests;
+mod deferred;
+#[cfg(feature = "virtio-blk")]
+unittest::path_mod_test!(
+    block_requests_unittest,
+    "../ut-tests/block_requests_unittest.rs"
+);
+// These regressions spawn real kernel tasks. They must not ride on a concrete
+// driver feature such as `block` (which happens to enable `ktask`/`ksync`) or
+// on `char` alone: the dedicated `unittest-threads` feature is the explicit
+// contract that the task-layer dependencies are present.
+unittest::path_mod_test!(
+    #[cfg(all(feature = "char", feature = "unittest-threads"))]
+    mod binding_reference_class,
+    "../ut-tests/binding_reference_class.rs"
+);
+unittest::path_mod_test!(
+    #[cfg(feature = "unittest-threads")]
+    mod deferred_probe,
+    "../ut-tests/deferred_probe.rs"
+);
+unittest::path_mod_test!(
+    #[cfg(feature = "unittest-threads")]
+    mod topology_unittest,
+    "../ut-tests/topology_unittest.rs"
+);
 mod bus;
 pub mod driver_registry;
 mod enumeration;
+mod firmware_dma;
 mod manager;
+pub mod power;
 mod resource;
 #[cfg(feature = "hwrng")]
 pub mod rng_completion;
@@ -101,13 +123,13 @@ fn first_mmio_resource(
 
 #[cfg(any(feature = "ahci", feature = "sdmmc", feature = "ixgbe"))]
 fn iomap_first_mmio(
-    device: &kdevice::DeviceObject,
+    ctx: &kdevice::ProbeContext<'_>,
     name: &'static str,
 ) -> driver_base::DriverResult<(core::ptr::NonNull<u8>, usize)> {
     use resource::DeviceResourceExt as _;
 
-    let mmio = first_mmio_resource(device)?;
-    let ptr = device.devm_iomap(mmio, name)?;
+    let mmio = first_mmio_resource(ctx.device().as_ref())?;
+    let ptr = ctx.devm_iomap(mmio, name)?;
     Ok((ptr, mmio.size))
 }
 
@@ -124,6 +146,10 @@ fn iomap_first_mmio(
 /// Must be called after platform `early_driver_init` has brought up timer,
 /// IRQ, and boot-console infrastructure.
 pub fn init_drivers() {
+    #[cfg(feature = "block")]
+    block::init_io_clock(resource::resource_provider());
+    #[cfg(feature = "block")]
+    block::completion::init_wait_provider(&block_completion::HostBlockWaitProvider);
     info!("Initialize device drivers...");
 
     #[cfg(feature = "block")]
@@ -131,6 +157,11 @@ pub fn init_drivers() {
 
     // Initialize global object/metadata stores before any device is activated.
     kdevice::init_device_registry();
+
+    // The executor must exist before discovery so the first binding success can
+    // drain any request deferred during early boot. This context is sleepable
+    // because late-init has already brought up kworkng.
+    deferred::init();
 
     let _registry = discover_unified();
 

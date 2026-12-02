@@ -45,6 +45,7 @@ use crate::{
     FaultContext, FaultInput, ForkCloneTarget, MsyncPolicy, PageFaultOutcome, VmArea, VmAreaSet,
     VmBackingKind,
     backend::{FaultCompletionResult, map_paging_err, pages_in},
+    commit::{self, CommitCharge},
     cpu_residency::{MmCpuResidency, MmCpuResidencyRef},
     lifetime::{MmUserHandle, MmUserLifetime},
     vma::VmRuntimeRef,
@@ -66,7 +67,7 @@ unsafe fn page_table_user_cpu_mask(ctx: NonNull<()>) -> kcpu_id_map::KCpuMask {
     residency.snapshot()
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
 struct PendingInvalidateId(u64);
 
 #[derive(Default)]
@@ -83,7 +84,7 @@ static NEXT_MM_ID: AtomicU64 = AtomicU64::new(1);
 /// Private words are scoped by address-space identity and virtual address.
 /// Shared words are scoped by backing object, page index, and byte offset
 /// within that page.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub enum FutexBacking {
     /// A word whose identity is local to one address space.
     Private {
@@ -157,7 +158,9 @@ impl InvalidateSink {
 #[derive(Clone)]
 pub struct InvalidateHandle {
     sink: Weak<InvalidateSink>,
-    aspace: Weak<Mutex<MmSpace>>,
+    /// `None` for a deferred handle that only enqueues; `Some` for a handle
+    /// that may apply synchronously while its address space is alive.
+    aspace: Option<Weak<Mutex<MmSpace>>>,
 }
 
 impl InvalidateHandle {
@@ -169,9 +172,15 @@ impl InvalidateHandle {
         true
     }
 
+    /// Removes matching PTEs and completes TLB invalidation if the MM is idle.
+    /// A destroyed MM has no remaining mappings and is already complete; a
+    /// deferred handle only enqueues and never reports synchronous completion.
     pub fn try_apply(&self, request: &ObjectInvalidateRequest) -> KResult<bool> {
-        let Some(aspace) = self.aspace.upgrade() else {
+        let Some(aspace) = self.aspace.as_ref() else {
             return Ok(false);
+        };
+        let Some(aspace) = aspace.upgrade() else {
+            return Ok(true);
         };
         let Some(mut aspace) = aspace.try_lock() else {
             return Ok(false);
@@ -203,6 +212,7 @@ impl InvalidateHandle {
 /// handle remains encapsulated inside `memspace`.
 pub struct MremapSource {
     vma: VmArea,
+    range: VirtAddrRange,
 }
 
 impl MremapSource {
@@ -219,6 +229,33 @@ impl MremapSource {
     /// Returns the source mapping's maximum protection flags.
     pub fn max_flags(&self) -> MappingFlags {
         self.vma.max_flags()
+    }
+
+    /// Prepares a fresh DONTUNMAP source with the inherited commitment policy.
+    ///
+    /// Call before transferring the original mapping so rejected admission
+    /// leaves the source intact. Installation acquires the actual VMA charge.
+    ///
+    /// # Errors
+    ///
+    /// Returns `KError::NoMemory` when retaining the source would add a
+    /// commitment larger than managed RAM.
+    pub fn fresh_mapping(&self, size: usize, runtime: &VmRuntimeRef) -> KResult<VmArea> {
+        let vma = VmArea::new(
+            self.range.start,
+            size,
+            self.flags(),
+            self.max_flags(),
+            runtime.backing_info(),
+            0,
+            None,
+        )
+        .with_noreserve(self.vma.is_noreserve())
+        .with_accounted(self.vma.is_accounted());
+        if vma.is_accounted() || vma.needs_commitment(vma.flags()) {
+            commit::check_memory_commitment(size)?;
+        }
+        Ok(vma)
     }
 
     /// Returns the end address of the source VMA.
@@ -246,14 +283,14 @@ impl MmSpace {
     pub fn invalidate_handle(&self, aspace: &Arc<Mutex<MmSpace>>) -> InvalidateHandle {
         InvalidateHandle {
             sink: Arc::downgrade(&self.invalidate_sink),
-            aspace: Arc::downgrade(aspace),
+            aspace: Some(Arc::downgrade(aspace)),
         }
     }
 
     pub(crate) fn deferred_invalidate_handle(&self) -> InvalidateHandle {
         InvalidateHandle {
             sink: Arc::downgrade(&self.invalidate_sink),
-            aspace: Weak::new(),
+            aspace: None,
         }
     }
 
@@ -306,14 +343,13 @@ impl MmSpace {
             (VmBackingKind::FilePrivate { anon_object, .. }, object @ VmObjectId::Anon(_))
                 if anon_object == object =>
             {
-                Some(addr.as_usize().saturating_sub(vma.start().as_usize()) as u64)
+                vma.private_anon_offset_for(addr)
             }
             _ => None,
         }
     }
 
     fn overlap_matches_invalidate(
-        &self,
         vma: &VmArea,
         overlap: VirtAddrRange,
         request: &ObjectInvalidateRequest,
@@ -331,29 +367,38 @@ impl MmSpace {
         Self::request_offset_for(vma, request.object(), overlap.start) == Some(expected_offset)
     }
 
-    fn zap_present_ranges(&mut self, ranges: Vec<(VirtAddrRange, PageSize)>) -> KResult<()> {
-        let mut modify = self.pgtbl.modify();
-        let mut result = Ok(());
-        'outer: for (range, page_size) in ranges {
-            let iter = match pages_in(range, page_size) {
-                Ok(iter) => iter,
-                Err(err) => {
-                    result = Err(err);
-                    break;
-                }
-            };
-            for vaddr in iter {
+    fn zap_present_range(
+        pgtbl: &mut PageTable,
+        range: VirtAddrRange,
+        page_size: PageSize,
+        runtime: Option<&VmRuntimeRef>,
+    ) -> KResult<()> {
+        let mut cleared_pages = 0;
+        let mut first_error = None;
+        {
+            let mut modify = pgtbl.modify();
+            for vaddr in pages_in(range, page_size)? {
                 match modify.unmap(vaddr) {
-                    Ok(_) | Err(PagingError::NotMapped) => {}
+                    Ok(_) | Err(PagingError::NotMapped) => cleared_pages += 1,
                     Err(err) => {
-                        result = Err(map_paging_err(err));
-                        break 'outer;
+                        first_error = Some(map_paging_err(err));
+                        break;
                     }
                 }
             }
+            modify.finish();
         }
-        modify.finish();
-        result
+
+        if let Some(runtime) = runtime {
+            for vaddr in pages_in(range, page_size)?.take(cleared_pages) {
+                runtime.on_invalidate_complete(VirtAddrRange::from_start_size(
+                    vaddr,
+                    page_size as usize,
+                ));
+            }
+        }
+
+        first_error.map_or(Ok(()), Err)
     }
 
     fn apply_invalidate_request(&mut self, request: &ObjectInvalidateRequest) -> KResult<()> {
@@ -366,23 +411,25 @@ impl MmSpace {
             hit.vma_len(),
         );
 
-        let overlaps = self
-            .vmas
-            .collect_overlapping(range)
-            .into_iter()
-            .filter_map(|vma| {
-                let overlap = VirtAddrRange::new(
-                    VirtAddr::from_usize(hit.vma_start() as usize).max(vma.start()),
-                    range.end.min(vma.end()),
-                );
-                if overlap.is_empty() || !self.overlap_matches_invalidate(&vma, overlap, request) {
-                    return None;
-                }
-                Some((overlap, vma.backing().page_size()))
-            })
-            .collect::<Vec<_>>();
-
-        self.zap_present_ranges(overlaps)
+        // The set stays stable while zapping, so borrow the overlapping VMAs
+        // and act on each in place (the `remove_mapping_range` model) instead
+        // of snapshotting them into a vector sized by the mapping count.
+        for vma in self.vmas.overlapping(range) {
+            let overlap = VirtAddrRange::new(
+                VirtAddr::from_usize(hit.vma_start() as usize).max(vma.start()),
+                range.end.min(vma.end()),
+            );
+            if overlap.is_empty() || !Self::overlap_matches_invalidate(vma, overlap, request) {
+                continue;
+            }
+            Self::zap_present_range(
+                &mut self.pgtbl,
+                overlap,
+                vma.backing().page_size(),
+                vma.runtime(),
+            )?;
+        }
+        Ok(())
     }
 
     fn drain_pending_invalidations(&mut self) {
@@ -441,41 +488,76 @@ impl MmSpace {
         outcome.is_resolved() || outcome.is_retryable()
     }
 
-    fn install_runtime_mapping(&mut self, mut vma: VmArea, runtime: VmRuntimeRef) -> KResult {
-        runtime.map(vma.range(), vma.flags(), &mut self.pgtbl.modify())?;
+    fn charge_vma(vma: &mut VmArea) -> KResult<CommitCharge> {
+        if vma.is_accounted() || vma.needs_commitment(vma.flags()) {
+            let charge = CommitCharge::new(vma.size())?;
+            vma.set_accounted(true);
+            Ok(charge)
+        } else {
+            Ok(CommitCharge::default())
+        }
+    }
+
+    fn install_runtime_mapping(
+        &mut self,
+        mut vma: VmArea,
+        runtime: VmRuntimeRef,
+        is_new: bool,
+        charge: CommitCharge,
+    ) -> KResult {
+        // Refuse an overlapping range before the page table is touched and
+        // before object views are registered, so a rejected mapping leaves no
+        // partial state behind. Callers reach this from syscall paths (`brk`,
+        // `mmap`, `mremap`), where an overlap depends on the address-space
+        // state a user process drove it into, so it is a recoverable error and
+        // not a kernel invariant worth panicking over.
+        if self.vmas.overlaps(vma.range()) {
+            return Err(KError::AlreadyExists);
+        }
+        if is_new {
+            runtime.map(vma.range(), vma.flags(), &mut self.pgtbl.modify())?;
+        } else {
+            runtime.open(vma.range(), vma.flags())?;
+        }
         vma.set_runtime(runtime.register_object_views(
             self.mm_id,
             self.deferred_invalidate_handle(),
             &vma,
         ));
         self.vmas.insert(vma);
+        charge.commit();
         Ok(())
     }
 
     fn remove_mapping_range(&mut self, start: VirtAddr, size: usize) -> KResult {
         let range = VirtAddrRange::from_start_size(start, size);
-        let overlapped_vmas = self.vmas.collect_overlapping(range);
-        let operations = overlapped_vmas
-            .iter()
-            .map(|vma| {
-                let overlap = VirtAddrRange::new(start.max(vma.start()), range.end.min(vma.end()));
-                let runtime = vma.runtime().cloned().ok_or(KError::BadAddress)?;
-                Ok((overlap, runtime))
-            })
-            .collect::<KResult<Vec<_>>>()?;
+        // The VMA set stays in place until `vmas.unmap` below, so every pass
+        // can borrow the overlapping VMAs instead of snapshotting them into a
+        // vector sized by the number of mappings. A VMA without a runtime
+        // object would leave the range half torn down, so runtimes are
+        // resolved before the page table is touched.
+        for vma in self.vmas.overlapping(range) {
+            vma.runtime().ok_or(KError::BadAddress)?;
+        }
         {
             let mut modify = self.pgtbl.modify();
-            for (overlap, runtime) in &operations {
-                runtime.unmap(*overlap, &mut modify)?;
+            for vma in self.vmas.overlapping(range) {
+                let overlap = VirtAddrRange::new(start.max(vma.start()), range.end.min(vma.end()));
+                vma.runtime()
+                    .ok_or(KError::BadAddress)?
+                    .unmap(overlap, &mut modify)?;
             }
             modify.finish();
         }
-        self.vmas.unmap(start, size);
-        Ok(())
-    }
-
-    fn remove_mapping_metadata(&mut self, start: VirtAddr, size: usize) -> KResult {
-        self.validate_region(start, size)?;
+        for vma in self.vmas.overlapping(range) {
+            let overlap = VirtAddrRange::new(start.max(vma.start()), range.end.min(vma.end()));
+            vma.runtime()
+                .ok_or(KError::BadAddress)?
+                .on_invalidate_complete(overlap);
+            if vma.is_accounted() {
+                commit::uncharge(overlap.size());
+            }
+        }
         self.vmas.unmap(start, size);
         Ok(())
     }
@@ -490,12 +572,20 @@ impl MmSpace {
         if self.vmas.overlaps(VirtAddrRange::new(current_end, new_end)) {
             return Err(KError::AlreadyExists);
         }
-        runtime.map(
-            VirtAddrRange::from_start_size(current_end, additional),
-            vma.flags(),
-            &mut self.pgtbl.modify(),
-        )?;
+        let charge = if vma.is_accounted() {
+            CommitCharge::new(additional)?
+        } else {
+            CommitCharge::default()
+        };
+        let extension = VirtAddrRange::from_start_size(current_end, additional);
+        match &runtime {
+            VmRuntimeRef::FileShared(_) | VmRuntimeRef::FilePrivate(_) => {
+                runtime.open(extension, vma.flags())?;
+            }
+            _ => runtime.map(extension, vma.flags(), &mut self.pgtbl.modify())?,
+        }
         self.vmas.extend(start, additional);
+        charge.commit();
         Ok(())
     }
 
@@ -506,48 +596,71 @@ impl MmSpace {
         flags: MappingFlags,
     ) -> KResult {
         let range = VirtAddrRange::from_start_size(start, size);
-        let overlapped_vmas = self.vmas.collect_overlapping(range);
-        let operations = overlapped_vmas
-            .iter()
-            .map(|vma| {
-                let protect_range =
-                    VirtAddrRange::new(start.max(vma.start()), range.end.min(vma.end()));
-                let runtime = vma.runtime().cloned().ok_or(KError::BadAddress)?;
-                Ok((protect_range, runtime))
-            })
-            .collect::<KResult<Vec<_>>>()?;
-        {
-            let mut modify = self.pgtbl.modify();
-            for (protect_range, runtime) in &operations {
-                let pte_flags = runtime.on_protect(*protect_range, flags, &mut modify)?;
-                modify
-                    .protect_region(protect_range.start, protect_range.size(), pte_flags)
-                    .map_err(crate::backend::map_paging_err)?;
+        // `protect`/`account_range` reshape the set, so re-look up each VMA by
+        // cursor (Linux `mprotect_fixup` walks the maple tree in place) rather
+        // than snapshotting the overlapping VMAs.
+        let mut cursor = start;
+        while cursor < range.end {
+            let vma = self
+                .vmas
+                .find_at_or_after(cursor)
+                .ok_or(KError::BadAddress)?;
+            let protect_range =
+                VirtAddrRange::new(cursor.max(vma.start()), range.end.min(vma.end()));
+            let runtime = vma.runtime().cloned().ok_or(KError::BadAddress)?;
+            let page_size = vma.backing().page_size();
+            let needs_charge = !vma.is_accounted() && vma.needs_commitment(flags);
+            let charge = if needs_charge {
+                CommitCharge::new(protect_range.size())?
+            } else {
+                CommitCharge::default()
+            };
+            let pte_flags = {
+                let mut modify = self.pgtbl.modify();
+                let result = runtime.on_protect(protect_range, flags, &mut modify);
+                modify.finish();
+                result?
+            };
+            if pte_flags.is_empty() {
+                Self::zap_present_range(&mut self.pgtbl, protect_range, page_size, Some(&runtime))?;
+            } else {
+                let mut modify = self.pgtbl.modify();
+                let result =
+                    modify.protect_region(protect_range.start, protect_range.size(), pte_flags);
+                modify.finish();
+                result.map_err(crate::backend::map_paging_err)?;
             }
-            modify.finish();
+            self.vmas
+                .protect(protect_range.start, protect_range.size(), flags);
+            if needs_charge {
+                self.vmas.account_range(protect_range);
+            }
+            charge.commit();
+            cursor = protect_range.end;
         }
-        self.vmas.protect(start, size, flags);
         Ok(())
     }
 
     fn clear_all_mappings(&mut self) {
-        let vmas = self.vmas.iter().cloned().collect::<Vec<_>>();
-        let operations = vmas
-            .iter()
-            .map(|vma| {
-                let runtime = vma.runtime().cloned().ok_or(KError::BadAddress)?;
-                Ok((vma.range(), runtime))
-            })
-            .collect::<KResult<Vec<_>>>()
-            .expect("runtime entry must exist for every VMA");
+        // The VMA set remains stable until after TLB completion, so teardown
+        // can walk it directly without allocating under memory pressure.
         {
             let mut modify = self.pgtbl.modify();
-            for (range, runtime) in &operations {
-                runtime
-                    .unmap(*range, &mut modify)
+            for vma in self.vmas.iter() {
+                vma.runtime()
+                    .expect("runtime entry must exist for every VMA")
+                    .unmap(vma.range(), &mut modify)
                     .expect("backend clear must succeed");
             }
             modify.finish();
+        }
+        for vma in self.vmas.iter() {
+            vma.runtime()
+                .expect("runtime entry must exist for every VMA")
+                .on_invalidate_complete(vma.range());
+            if vma.is_accounted() {
+                commit::uncharge(vma.size());
+            }
         }
         self.vmas.clear();
     }
@@ -819,6 +932,11 @@ impl MmSpace {
         self.vmas.find(vaddr)
     }
 
+    pub(crate) fn fault_retry_runtime(&self, address: VirtAddr) -> Option<VmRuntimeRef> {
+        self.find_vma(address)
+            .and_then(|vma| self.runtime_for_vma(vma))
+    }
+
     fn runtime_for_vma(&self, vma: &VmArea) -> Option<VmRuntimeRef> {
         let runtime = vma.runtime()?.clone();
         if runtime.backing_info() != vma.backing() {
@@ -838,67 +956,28 @@ impl MmSpace {
         Some(vma.clone())
     }
 
-    fn clone_vmas<'a>(&self, vmas: impl IntoIterator<Item = &'a VmArea>) -> KResult<Vec<VmArea>> {
-        vmas.into_iter()
-            .map(|vma| {
-                self.clone_vma_for_runtime(vma).ok_or_else(|| {
-                    warn!("could not clone VMA metadata at {:?}", vma.start());
-                    KError::BadAddress
-                })
-            })
-            .collect()
-    }
-
-    fn covering_vmas_in_range(&self, range: VirtAddrRange) -> KResult<Vec<VmArea>> {
+    /// Validates that `range` lies in this address space and is fully covered,
+    /// without cloning the covered VMAs: callers borrow [`VmAreaSet::overlapping`]
+    /// and walk in place, as Linux walks the maple tree.
+    fn require_covered(&self, range: VirtAddrRange) -> KResult {
         if range.is_empty() {
-            return Ok(Vec::new());
+            return Ok(());
         }
         if !self.range.contains(range.start) || self.range.end < range.end {
             return Err(KError::NoMemory);
         }
-        let overlapped_vmas = self.vmas.collect_overlapping(range);
-        let mut cursor = range.start;
-        for vma in &overlapped_vmas {
-            if vma.start() > cursor {
-                return Err(KError::NoMemory);
-            }
-            cursor = vma.end();
-            if cursor >= range.end {
-                return Ok(overlapped_vmas);
-            }
+        // The hole verdict has a single implementation
+        // (`VmAreaSet::is_fully_covered`).
+        if !self.vmas.is_fully_covered(range) {
+            return Err(KError::NoMemory);
         }
-        Err(KError::NoMemory)
-    }
-
-    fn snapshot_vmas_in_range(
-        &self,
-        start: VirtAddr,
-        size: usize,
-    ) -> KResult<Vec<(VmArea, VirtAddrRange)>> {
-        self.validate_region(start, size)?;
-        let end = start + size;
-        let mut overlaps = Vec::new();
-        let overlapped_vmas = self.covering_vmas_in_range(VirtAddrRange::new(start, end))?;
-        let mut cursor = start;
-        for vma in &overlapped_vmas {
-            overlaps.push(VirtAddrRange::new(
-                cursor.max(vma.start()),
-                vma.end().min(end),
-            ));
-            cursor = vma.end();
-        }
-
-        let vmas = self.clone_vmas(overlapped_vmas.iter())?;
-        Ok(vmas.into_iter().zip(overlaps).collect())
-    }
-
-    fn clone_all_vmas(&self) -> KResult<Vec<VmArea>> {
-        self.clone_vmas(self.vmas.iter())
+        Ok(())
     }
 
     fn relocated_mapping_from_snapshot(
         &self,
         vma: &VmArea,
+        source_range: VirtAddrRange,
         new_start: VirtAddr,
         new_size: usize,
         new_flags: MappingFlags,
@@ -908,7 +987,14 @@ impl MmSpace {
         let invalidate = Some(self.invalidate_handle(aspace));
         Ok((
             vma.relocated(new_start, new_size, new_flags),
-            runtime.relocate_for_mremap(new_start, self.mm_id(), aspace, invalidate)?,
+            runtime.relocate_for_mremap(
+                source_range,
+                new_start,
+                new_size,
+                self.mm_id(),
+                aspace,
+                invalidate,
+            )?,
         ))
     }
 
@@ -928,7 +1014,10 @@ impl MmSpace {
         if !vma.backing().page_size().is_aligned(addr.as_usize()) {
             return Err(KError::InvalidInput);
         }
-        Ok(MremapSource { vma })
+        Ok(MremapSource {
+            vma,
+            range: VirtAddrRange::from_start_size(addr, old_size),
+        })
     }
 
     /// Finds a destination range suitable for relocating a mapping.
@@ -1016,6 +1105,77 @@ impl MmSpace {
         self.map_runtime_vma(vma, false, runtime)
     }
 
+    /// Installs raw kernel PTEs before returning their synchronous completion.
+    pub(crate) fn map_kernel_linear(
+        &mut self,
+        start_vaddr: VirtAddr,
+        start_paddr: PhysAddr,
+        size: usize,
+        flags: MappingFlags,
+    ) -> KResult {
+        self.validate_region(start_vaddr, size)?;
+        if size == 0
+            || !start_paddr.is_aligned_4k()
+            || start_paddr.checked_add(size).is_none()
+            || flags.is_empty()
+        {
+            return Err(KError::InvalidInput);
+        }
+        let range = VirtAddrRange::from_start_size(start_vaddr, size);
+        if self.vmas.overlaps(range) {
+            return Err(KError::AlreadyExists);
+        }
+        let offset = start_vaddr.as_usize().wrapping_sub(start_paddr.as_usize()) as isize;
+        let runtime = VmRuntimeRef::new_linear(offset);
+        let mut vma = VmArea::new(
+            start_vaddr,
+            size,
+            flags,
+            Self::kernel_linear_max_flags(flags),
+            runtime.backing_info(),
+            0,
+            None,
+        );
+        vma.set_runtime(runtime);
+        // Reserve VA even on partial PTE installation failure. A later device
+        // probe must not mistake an installed prefix for a reusable hole.
+        self.vmas.insert(vma);
+        let mut edit = self.pgtbl.modify();
+        let result = edit
+            .map_region_raw(
+                start_vaddr,
+                |address| PhysAddr::from(address.as_usize().wrapping_sub(offset as usize)),
+                size,
+                flags,
+                false,
+            )
+            .map_err(map_paging_err);
+        edit.finish();
+        result
+    }
+
+    pub(crate) fn unmap_kernel_linear(&mut self, start: VirtAddr, size_bytes: usize) -> KResult {
+        self.validate_region(start, size_bytes)?;
+        let range = VirtAddrRange::from_start_size(start, size_bytes);
+        self.require_covered(range)?;
+        if size_bytes == 0
+            || self
+                .vmas
+                .overlapping(range)
+                .any(|vma| vma.backing().kind() != VmBackingKind::Linear)
+        {
+            return Err(KError::InvalidInput);
+        }
+        let mut edit = self.pgtbl.modify();
+        let result = edit
+            .unmap_sparse_region(start, size_bytes, PageSize::Size4K)
+            .map_err(map_paging_err);
+        edit.finish();
+        result?;
+        self.vmas.unmap(start, size_bytes);
+        Ok(())
+    }
+
     /// Map a region using the provided runtime execution reference and flags.
     pub fn map(
         &mut self,
@@ -1065,7 +1225,18 @@ impl MmSpace {
         self.map_runtime_vma(vma, populate, runtime)
     }
 
-    /// Map a region using an explicit VMA metadata record and runtime reference.
+    /// Maps explicit VMA metadata and acquires its private commitment.
+    ///
+    /// Private writable mappings use default overcommit admission unless the
+    /// VMA carries `MAP_NORESERVE`. Backing remains lazy unless `populate` is
+    /// requested. Failed population removes the new mapping and its charge.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`KError::AlreadyExists`] if the range overlaps an installed VMA,
+    /// before editing page tables or registering object views for the incoming
+    /// mapping. Returns [`KError::NoMemory`] if the new commitment exceeds
+    /// managed RAM. Also propagates invalid-range and runtime mapping errors.
     pub fn map_runtime_vma(
         &mut self,
         vma: VmArea,
@@ -1077,35 +1248,139 @@ impl MmSpace {
         let size = vma.size();
         let flags = vma.flags();
         self.validate_region(start, size)?;
-        self.install_runtime_mapping(vma, runtime)?;
-        if populate {
-            self.populate_area(start, size, flags)?;
+        let mut vma = vma;
+        let charge = Self::charge_vma(&mut vma)?;
+        self.install_runtime_mapping(vma, runtime, true, charge)?;
+        if populate && let Err(err) = self.populate_area(start, size, flags) {
+            let vma = self
+                .vmas
+                .find(start)
+                .expect("new mapping remains installed");
+            let runtime = vma.runtime().cloned().expect("new mapping has a runtime");
+            let is_accounted = vma.is_accounted();
+            {
+                let mut modify = self.pgtbl.modify();
+                runtime.unmap(vma.range(), &mut modify)?;
+                modify.finish();
+            }
+            runtime.on_invalidate_complete(VirtAddrRange::from_start_size(start, size));
+            self.vmas.unmap(start, size);
+            if is_accounted {
+                commit::uncharge(size);
+            }
+            return Err(err);
         }
         Ok(())
     }
 
-    /// Installs a relocated copy of an existing mapping snapshot.
+    /// Relocates the retained part of an existing mapping snapshot.
     ///
-    /// This keeps `mremap`-style relocation on the `MmSpace -> VmArea`
-    /// construction path instead of open-coding `relocated VMA + relocated
-    /// backend` assembly in upper layers.
-    pub fn map_relocated_snapshot(
+    /// Fixed replacement removes the destination and discarded source tail
+    /// before preparing the move. Those removals persist if later preparation
+    /// fails. Source permissions are inherited; file registration uses open()
+    /// without repeating new-map admission.
+    ///
+    /// All destination PTEs are prepared before retained source PTEs are removed.
+    /// Failure clears newly prepared destination PTEs and retires destination
+    /// registrations; retained source PTEs and backing remain intact. Successful
+    /// retirement transfers the retained source commitment with its metadata.
+    /// Only growth acquires a new commitment and can fail admission with
+    /// [`KError::NoMemory`]; failure releases that newly reserved growth.
+    pub fn relocate_mapping(
         &mut self,
         snapshot: &MremapSource,
         new_start: VirtAddr,
         new_size: usize,
-        new_flags: MappingFlags,
+        replace_target: bool,
         owner: &Arc<Mutex<MmSpace>>,
     ) -> KResult {
         self.drain_pending_invalidations();
-        let (vma, runtime) = self.relocated_mapping_from_snapshot(
+        self.validate_region(new_start, new_size)?;
+        let move_size = snapshot.range.size().min(new_size);
+        let source_range = VirtAddrRange::from_start_size(snapshot.range.start, move_size);
+        self.validate_region(source_range.start, source_range.size())?;
+        let target_range = VirtAddrRange::from_start_size(new_start, new_size);
+        if snapshot.range.overlaps(target_range) {
+            return Err(KError::InvalidInput);
+        }
+        let charge = if snapshot.vma.is_accounted() {
+            CommitCharge::new(new_size.saturating_sub(snapshot.range.size()))?
+        } else {
+            CommitCharge::default()
+        };
+        // Fixed replacement discards the target first, then shrinks the source.
+        // Re-resolve the source after those edits because unmapping may split it.
+        let replacement_source;
+        let snapshot = if replace_target {
+            self.unmap(new_start, new_size)?;
+            if new_size < snapshot.range.size() {
+                self.unmap(
+                    snapshot.range.start + new_size,
+                    snapshot.range.size() - new_size,
+                )?;
+            }
+            replacement_source = self.resolve_mremap_source(snapshot.range.start, move_size)?;
+            &replacement_source
+        } else {
+            snapshot
+        };
+        // Resolve every fallible source-metadata operation before publishing
+        // the destination. Retirement cannot fail after PTE transfer commits.
+        self.require_covered(source_range)?;
+        let retirement = self
+            .vmas
+            .overlapping(source_range)
+            .map(|vma| {
+                let overlap = VirtAddrRange::new(
+                    source_range.start.max(vma.start()),
+                    source_range.end.min(vma.end()),
+                );
+                let runtime = vma.runtime().cloned().ok_or(KError::BadAddress)?;
+                Ok((overlap, runtime))
+            })
+            .collect::<KResult<Vec<_>>>()?;
+        let (mut vma, runtime) = self.relocated_mapping_from_snapshot(
             &snapshot.vma,
+            snapshot.range,
             new_start,
             new_size,
-            new_flags,
+            snapshot.flags(),
             owner,
         )?;
-        self.install_runtime_mapping(vma, runtime)
+        if !replace_target && self.vmas.overlaps(vma.range()) {
+            return Err(KError::AlreadyExists);
+        }
+        match &runtime {
+            VmRuntimeRef::FileShared(_) | VmRuntimeRef::FilePrivate(_) => {
+                runtime.open(vma.range(), vma.flags())?;
+            }
+            VmRuntimeRef::AnonShared(_) => {}
+            _ => runtime.map(vma.range(), vma.flags(), &mut self.pgtbl.modify())?,
+        }
+        let target_runtime =
+            runtime.register_object_views(self.mm_id, self.deferred_invalidate_handle(), &vma);
+        vma.set_runtime(target_runtime.clone());
+        self.vmas.insert(vma);
+        if let Err(err) = self.move_pages(
+            source_range.start,
+            new_start,
+            move_size,
+            snapshot.page_size(),
+        ) {
+            // move_pages has removed only its newly installed destination PTEs
+            // and finalized TLBs. Ordinary unmap would also detach anonymous
+            // slots still owned by the source runtime, so drop only metadata.
+            target_runtime.on_mapping_retired(target_range);
+            self.vmas.unmap(new_start, new_size);
+            return Err(err);
+        }
+        for (range, runtime) in retirement {
+            runtime.on_invalidate_complete(range);
+            runtime.on_mapping_retired(range);
+        }
+        self.vmas.unmap(source_range.start, source_range.size());
+        charge.commit();
+        Ok(())
     }
 
     /// Populates the area with physical frames, returning false if the area
@@ -1119,22 +1394,26 @@ impl MmSpace {
         self.drain_pending_invalidations();
         self.validate_region(start, size)?;
         let end = start + size;
-        let overlapped_vmas = self.covering_vmas_in_range(VirtAddrRange::new(start, end))?;
+        let range = VirtAddrRange::new(start, end);
+        self.require_covered(range)?;
+        // handle_fault needs the whole address space mutably, so re-look up
+        // each VMA by cursor and clone just that one (the fault path already
+        // clones per fault) instead of snapshotting every covered VMA.
         let mut cursor = start;
-
-        for vma in overlapped_vmas {
-            let range = VirtAddrRange::new(cursor.max(vma.start()), vma.end().min(end));
-            for vaddr in pages_in(range, vma.backing().page_size())? {
+        while cursor < end {
+            let vma = self
+                .vmas
+                .find_at_or_after(cursor)
+                .cloned()
+                .ok_or(KError::NoMemory)?;
+            let vma_range = VirtAddrRange::new(cursor.max(vma.start()), vma.end().min(end));
+            for vaddr in pages_in(vma_range, vma.backing().page_size())? {
                 let outcome = vma.handle_fault(self, FaultContext::new(vaddr, access_flags));
                 Self::page_fault_outcome_to_error(outcome)?;
             }
             cursor = vma.end();
             assert!(cursor.is_aligned_4k());
-            if cursor >= end {
-                break;
-            }
         }
-
         Ok(())
     }
 
@@ -1148,29 +1427,26 @@ impl MmSpace {
         self.remove_mapping_range(start, size)
     }
 
-    /// Removes VMA metadata for a range whose PTEs and backing ownership have
-    /// already been transferred elsewhere.
-    pub fn drop_mapping_metadata(&mut self, start: VirtAddr, size: usize) -> KResult {
-        self.drain_pending_invalidations();
-        self.remove_mapping_metadata(start, size)
-    }
-
     /// Drops present PTEs in the specified range while keeping VMA metadata.
     ///
     /// The backing object zaps affected PTEs but the VMA remains so subsequent
     /// faults can re-evaluate current object state after truncate or invalidate.
     pub fn invalidate_present(&mut self, start: VirtAddr, size: usize) -> KResult {
         self.drain_pending_invalidations();
-        let overlaps = self
-            .snapshot_vmas_in_range(start, size)?
-            .into_iter()
-            .collect::<Vec<_>>();
-        let operations = overlaps
-            .iter()
-            .map(|(vma, overlap)| Ok((*overlap, vma.backing().page_size())))
-            .collect::<KResult<Vec<_>>>()?;
-
-        self.zap_present_ranges(operations)
+        self.validate_region(start, size)?;
+        let range = VirtAddrRange::from_start_size(start, size);
+        self.require_covered(range)?;
+        for vma in self.vmas.overlapping(range) {
+            let overlap = VirtAddrRange::new(start.max(vma.start()), range.end.min(vma.end()));
+            let runtime = vma.runtime().ok_or(KError::BadAddress)?;
+            Self::zap_present_range(
+                &mut self.pgtbl,
+                overlap,
+                vma.backing().page_size(),
+                Some(runtime),
+            )?;
+        }
+        Ok(())
     }
 
     /// To process data in this area with the given function.
@@ -1241,21 +1517,89 @@ impl MmSpace {
         })
     }
 
-    /// Updates mapping within the specified virtual address range.
+    /// Updates mapping permissions within the specified virtual address range.
     ///
-    /// Returns an error if the address range is out of the address space or not
-    /// aligned.
+    /// Granting WRITE to an unaccounted private mapping acquires a commitment
+    /// unless it carries `MAP_NORESERVE`. Removing WRITE retains that promise
+    /// until unmap. Earlier VMA changes remain effective if a later VMA fails.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error for unmapped, out-of-bounds or unaligned ranges,
+    /// disallowed permissions, runtime errors, or a new commitment exceeding
+    /// managed RAM (`KError::NoMemory`).
+    /// An error may follow partial PTE changes: the caller must retain raw
+    /// backing and must not claim the new protection is complete. Required TLB
+    /// invalidation completes synchronously before this method returns.
     pub fn protect(&mut self, start: VirtAddr, size: usize, flags: MappingFlags) -> KResult {
         self.drain_pending_invalidations();
         self.validate_region(start, size)?;
-        let overlapped_vmas =
-            self.covering_vmas_in_range(VirtAddrRange::from_start_size(start, size))?;
-        for vma in &overlapped_vmas {
-            if !vma.allows_protection(flags) {
-                return Err(KError::PermissionDenied);
-            }
+        let range = VirtAddrRange::from_start_size(start, size);
+        self.require_covered(range)?;
+        if self
+            .vmas
+            .overlapping(range)
+            .any(|vma| !vma.allows_protection(flags))
+        {
+            return Err(KError::PermissionDenied);
         }
         self.protect_mapping_range(start, size, flags)
+    }
+
+    /// Changes raw kernel mappings while their PageRef or MMIO owner retains
+    /// backing through synchronous invalidation under the caller's task mutex.
+    pub(crate) fn protect_kernel_linear(
+        &mut self,
+        start: VirtAddr,
+        size: usize,
+        flags: MappingFlags,
+    ) -> KResult {
+        self.validate_region(start, size)?;
+        if size == 0 || flags.is_empty() {
+            return Err(KError::InvalidInput);
+        }
+        let range = VirtAddrRange::from_start_size(start, size);
+        self.require_covered(range)?;
+        if self.vmas.overlapping(range).any(|vma| {
+            vma.backing().kind() != VmBackingKind::Linear || !vma.allows_protection(flags)
+        }) {
+            return Err(KError::PermissionDenied);
+        }
+        let mut edit = self.pgtbl.modify();
+        let result = edit
+            .protect_region(start, size, flags)
+            .map_err(map_paging_err);
+        edit.finish();
+        result?;
+        self.vmas.protect(start, size, flags);
+        Ok(())
+    }
+
+    /// Requires every byte of `[start, start + size)` to be backed by a
+    /// mapping.
+    ///
+    /// Linux `madvise_walk_vmas()` ignores holes while walking but fails the
+    /// whole request with `ENOMEM` when the range covers unmapped addresses —
+    /// including for the purely advisory behaviors. Callers that only inspect
+    /// coverage (no per-VMA action) use this check instead of the discard path.
+    ///
+    /// # Errors
+    ///
+    /// Returns `KError::NoMemory` when the range leaves this address space or
+    /// any part of it is unmapped, and `KError::InvalidInput` when it is not
+    /// 4 KiB aligned.
+    pub fn require_fully_mapped(&self, start: VirtAddr, size: usize) -> KResult {
+        self.validate_region(start, size)?;
+        // Coverage-only check: no per-VMA action follows, so walk the tree
+        // without cloning the covered VMAs (the madvise hint path runs on
+        // bulk memory advice).
+        if !self
+            .vmas
+            .is_fully_covered(VirtAddrRange::from_start_size(start, size))
+        {
+            return Err(KError::NoMemory);
+        }
+        Ok(())
     }
 
     /// Applies a `MADV_DONTNEED`-style discard hint through object-side
@@ -1264,10 +1608,13 @@ impl MmSpace {
         self.drain_pending_invalidations();
         self.validate_region(start, size)?;
         let range = VirtAddrRange::from_start_size(start, size);
-        let overlapped_vmas = self.covering_vmas_in_range(range)?;
+        self.require_covered(range)?;
         let mut handled = false;
+        // Borrow the overlapping VMAs while holding the page-table modify guard
+        // (disjoint fields): Linux `madvise` walks the maple tree in place with
+        // no VMA snapshot, so a fragmented heap cannot OOM-panic the guest here.
         let mut pgtbl = self.pgtbl.modify();
-        for vma in overlapped_vmas {
+        for vma in self.vmas.overlapping(range) {
             let overlap = VirtAddrRange::new(start.max(vma.start()), range.end.min(vma.end()));
             if overlap.is_empty() {
                 continue;
@@ -1275,7 +1622,7 @@ impl MmSpace {
             let Some(runtime) = vma.runtime() else {
                 continue;
             };
-            handled |= runtime.madvise_dontneed(&vma, overlap, &mut pgtbl)?;
+            handled |= runtime.madvise_dontneed(vma, overlap, &mut pgtbl)?;
         }
         pgtbl.finish();
         drop(pgtbl);
@@ -1285,53 +1632,80 @@ impl MmSpace {
         Ok(())
     }
 
-    /// Synchronizes file-backed shared mappings intersecting `start..start+size`.
+    /// Walks shared file mappings while releasing MM serialization for persistence.
     ///
-    /// This mirrors Linux `msync()` range walking: holes are recorded as an
-    /// address error, but later VMAs in the range are still processed unless a
-    /// stronger runtime/provider error occurs.
-    pub fn msync_range(&mut self, start: VirtAddr, size: usize, policy: MsyncPolicy) -> KResult {
-        self.drain_pending_invalidations();
-        self.validate_region(start, size)?;
-        if size == 0 {
-            return Ok(());
-        }
-
-        let range = VirtAddrRange::from_start_size(start, size);
-        let overlapped_vmas = self.vmas.collect_overlapping(range);
+    /// The caller retains an active MM user throughout this sleepable operation.
+    /// Only the current file runtime and its byte range survive an unlock; every
+    /// subsequent VMA is looked up anew, as in Linux `mm/msync.c`. Holes yield
+    /// ENOMEM after processing later mappings, unless a persistence error wins.
+    pub(crate) fn msync_range(
+        address_space: &Mutex<Self>,
+        start: VirtAddr,
+        size: usize,
+        policy: MsyncPolicy,
+    ) -> KResult {
+        let mut aspace = address_space.lock();
+        aspace.drain_pending_invalidations();
+        aspace.validate_region(start, size)?;
+        let end = start + size;
         let mut cursor = start;
-        let mut saw_hole = overlapped_vmas.is_empty();
+        let mut saw_hole = false;
 
-        for vma in overlapped_vmas {
+        while cursor < end {
+            let Some(vma) = aspace.vmas.find_at_or_after(cursor) else {
+                return Err(KError::NoMemory);
+            };
             if vma.start() > cursor {
+                // Linux returns immediately for plain MS_ASYNC at a hole.
+                if policy.is_async() && !policy.has_invalidate() {
+                    return Err(KError::NoMemory);
+                }
                 saw_hole = true;
+                cursor = vma.start();
+                if cursor >= end {
+                    break;
+                }
             }
-            let overlap = VirtAddrRange::new(cursor.max(vma.start()), range.end.min(vma.end()));
-            if !overlap.is_empty() {
-                // TODO: when mlock is implemented, check VM_LOCKED and
-                // return EBUSY for MS_INVALIDATE as Linux does.
-                let runtime = self.runtime_for_vma(&vma).ok_or(KError::BadAddress)?;
-                runtime.msync(&vma, overlap, policy)?;
-            }
-            cursor = cursor.max(vma.end());
-            if cursor >= range.end {
-                break;
+            let overlap_end = end.min(vma.end());
+            // TODO: when mlock is implemented, check VM_LOCKED and
+            // return EBUSY for MS_INVALIDATE as Linux does.
+            if policy.is_sync()
+                && let VmRuntimeRef::FileShared(runtime) =
+                    aspace.runtime_for_vma(vma).ok_or(KError::BadAddress)?
+            {
+                let file_start = vma.file_offset_for(cursor).ok_or(KError::InvalidInput)?;
+                let file_end = file_start
+                    .checked_add((overlap_end - cursor) as u64)
+                    .ok_or(KError::InvalidInput)?;
+                cursor = overlap_end;
+                drop(aspace);
+                let result = runtime.msync(file_start..file_end);
+                // Final file release can wait for writeback, just like fsync.
+                drop(runtime);
+                result?;
+                if cursor == end {
+                    break;
+                }
+                aspace = address_space.lock();
+                aspace.drain_pending_invalidations();
+            } else {
+                cursor = overlap_end;
             }
         }
 
-        if cursor < range.end {
-            saw_hole = true;
-        }
         if saw_hole {
-            return Err(KError::NoMemory);
+            Err(KError::NoMemory)
+        } else {
+            Ok(())
         }
-        Ok(())
     }
 
     /// Extend an existing memory area in place.
     ///
     /// Returns an error if the extension would exceed address space bounds
-    /// or overlap with another mapping.
+    /// or overlap with another mapping. An accounted mapping admits only the
+    /// additional commitment; growth larger than managed RAM returns
+    /// [`KError::NoMemory`] without extending the original VMA.
     pub fn extend_area(&mut self, start: VirtAddr, additional: usize) -> KResult {
         self.drain_pending_invalidations();
         // Validate the extension range [area.end, area.end + additional),
@@ -1348,9 +1722,11 @@ impl MmSpace {
 
     /// Move page table entries from src to dst within the same address space.
     ///
-    /// For each mapped page in `[src, src+size)`, queries the PTE, maps it at
-    /// the corresponding dst address, and unmaps from src. Unmapped (lazy)
-    /// pages are skipped and will be demand-paged at the new location.
+    /// Prepares every destination PTE while keeping all source PTEs intact.
+    /// A preparation failure removes only this call's destination PTEs and
+    /// completes TLB invalidation. Once preparation succeeds, source removal
+    /// cannot allocate or fail: the exclusive page-table guard still holds the
+    /// entries just queried. Unmapped (lazy) pages are skipped.
     pub fn move_pages(
         &mut self,
         src: VirtAddr,
@@ -1358,20 +1734,49 @@ impl MmSpace {
         size: usize,
         page_size: PageSize,
     ) -> KResult {
+        self.validate_region(src, size)?;
+        self.validate_region(dst, size)?;
         let range = VirtAddrRange::from_start_size(src, size);
+        if src < dst + size && dst < range.end {
+            return Err(KError::InvalidInput);
+        }
+        let pages = crate::backend::pages_in(range, page_size)?;
+        let mut prepared = Vec::new();
         let mut modify = self.pgtbl.modify();
-        for vaddr in crate::backend::pages_in(range, page_size)? {
-            let dst_vaddr = dst + (vaddr - src);
-            if let Ok((paddr, flags, _)) = modify.query(vaddr) {
+        let result = (|| {
+            for vaddr in pages {
+                let (_, _, source_page_size) = match modify.query(vaddr) {
+                    Ok(entry) => entry,
+                    Err(PagingError::NotMapped) => continue,
+                    Err(err) => return Err(map_paging_err(err)),
+                };
+                if source_page_size != page_size {
+                    return Err(KError::InvalidInput);
+                }
+                // Lazy holes need no rollback slot. Reserve before publishing
+                // this destination so even ledger allocation failure can undo
+                // every earlier destination without touching the source.
+                prepared.try_reserve(1).map_err(|_| KError::NoMemory)?;
                 modify
-                    .map(dst_vaddr, paddr, page_size, flags)
-                    .map_err(|_| KError::NoMemory)?;
-                // Safe: we just confirmed the mapping exists via query(), and we
-                // hold exclusive access to the page table through the modify guard.
-                modify
-                    .unmap(vaddr)
-                    .expect("unmap must succeed after successful query");
+                    .map_existing(vaddr, dst + (vaddr - src))
+                    .map_err(map_paging_err)?;
+                prepared.push(vaddr);
             }
+            Ok(())
+        })();
+        if let Err(err) = result {
+            for vaddr in prepared {
+                modify
+                    .unmap(dst + (vaddr - src))
+                    .expect("prepared destination PTE remains under exclusive page-table access");
+            }
+            modify.finish();
+            return Err(err);
+        }
+        for vaddr in prepared {
+            modify
+                .unmap(vaddr)
+                .expect("source PTE remains under exclusive page-table access");
         }
         modify.finish();
         Ok(())
@@ -1396,15 +1801,12 @@ impl MmSpace {
         let Some(range) = VirtAddrRange::try_from_start_size(start, size) else {
             return false;
         };
-        let Ok(overlapped_vmas) = self.covering_vmas_in_range(range) else {
+        if self.require_covered(range).is_err() {
             return false;
-        };
-        for vma in overlapped_vmas {
-            if !vma.flags().contains(access_flags) {
-                return false;
-            }
         }
-        true
+        self.vmas
+            .overlapping(range)
+            .all(|vma| vma.flags().contains(access_flags))
     }
 
     fn finish_backend_fault(
@@ -1416,7 +1818,7 @@ impl MmSpace {
         match result {
             Ok(mut completion) => {
                 if let Some(cb) = completion.take_post_action() {
-                    cb(self);
+                    cb.call(self);
                 }
                 if completion.is_cow_conflict_retry() {
                     return PageFaultOutcome::CowConflictRetry;
@@ -1452,17 +1854,8 @@ impl MmSpace {
             Ok(completion) => self.finish_backend_fault(vaddr, flags, Ok(completion)),
             Err(err) => match KErrorKind::try_from(err.canonicalize()) {
                 Ok(KErrorKind::NoMemory) => PageFaultOutcome::OutOfMemory,
-                Ok(
-                    KErrorKind::BadAddress
-                    | KErrorKind::InvalidData
-                    | KErrorKind::InvalidInput
-                    | KErrorKind::Io
-                    | KErrorKind::UnexpectedEof,
-                ) => PageFaultOutcome::BusError,
-                _ => {
-                    warn!("Failed to populate file-backed pages for {vaddr:?} ({flags:?}): {err}");
-                    PageFaultOutcome::Failed
-                }
+                Ok(KErrorKind::WouldBlock) => PageFaultOutcome::Retry,
+                _ => PageFaultOutcome::BusError,
             },
         }
     }
@@ -1553,7 +1946,9 @@ impl MmSpace {
     /// Handles a typed page-fault request.
     ///
     /// The dispatch consults explicit VMA metadata first and lets the VMA
-    /// choose the fault policy before a runtime materializes pages.
+    /// choose the fault policy before a runtime materializes pages. IRQs must
+    /// be enabled: pending invalidations and permission changes can require
+    /// synchronous shootdown even when the fault itself needs no I/O wait.
     pub fn handle_fault_input(&mut self, input: FaultInput) -> PageFaultOutcome {
         self.drain_pending_invalidations();
         let vaddr = input.address();
@@ -1583,7 +1978,14 @@ impl MmSpace {
     ///
     /// This method creates a new empty address space with the same base and
     /// size, then iterates over all memory areas in the original address
-    /// space to copy or share their mappings into the new one.
+    /// space to copy or share their mappings into the new one. Each inherited
+    /// accounted VMA acquires its own commitment before preparing its runtime.
+    /// Failed cloning releases the partially constructed child's charges.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`KError::NoMemory`] if an inherited commitment exceeds managed
+    /// RAM or allocation fails, and propagates runtime/page-table errors.
     pub fn try_clone(&mut self) -> KResult<Arc<Mutex<Self>>> {
         self.drain_pending_invalidations();
         let new_aspace = Arc::new(Mutex::new(Self::new_empty_user(self.base(), self.size())?));
@@ -1592,16 +1994,21 @@ impl MmSpace {
         let mut guard = new_aspace.lock();
         guard.copy_kernel_mappings()?;
 
-        let vmas = self.clone_all_vmas()?;
-        let operations = vmas
-            .iter()
-            .map(|vma| {
-                let runtime = self.runtime_for_vma(vma).ok_or(KError::BadAddress)?;
-                Ok((vma.clone(), runtime))
-            })
-            .collect::<KResult<Vec<_>>>()?;
+        // Resolve every parent VMA before either page table is touched, so a
+        // VMA whose runtime handle drifted from its backing description fails
+        // the fork instead of leaving a half prepared parent.
+        for vma in self.vmas.iter() {
+            self.runtime_for_vma(vma).ok_or(KError::BadAddress)?;
+        }
         let mut self_modify = self.pgtbl.modify();
-        for (vma_meta, runtime) in &operations {
+        // Inherit by walking the parent VMA set in place; it is not modified
+        // here, so no vector sized by the number of mappings is needed. The
+        // runtime comes from the borrowed VMA because `self_modify` already
+        // borrows the parent page table.
+        for vma_meta in self.vmas.iter() {
+            let runtime = vma_meta.runtime().ok_or(KError::BadAddress)?;
+            let mut child_vma = vma_meta.clone();
+            let charge = Self::charge_vma(&mut child_vma)?;
             let invalidate = Some(guard.invalidate_handle(&new_aspace_clone));
             let new_mm_id = guard.mm_id();
             let new_runtime = {
@@ -1618,12 +2025,12 @@ impl MmSpace {
                     },
                 )?
             };
-            let vma = vma_meta
+            let vma = child_vma
                 .relocated(vma_meta.start(), vma_meta.size(), vma_meta.flags())
                 .with_backing(new_runtime.backing_info());
 
             let aspace = guard.deref_mut();
-            aspace.install_runtime_mapping(vma, new_runtime)?;
+            aspace.install_runtime_mapping(vma, new_runtime, false, charge)?;
         }
         drop(guard);
 
@@ -1633,6 +2040,15 @@ impl MmSpace {
     /// Returns VMA views with explicit backing descriptions.
     pub fn vmas(&self) -> impl Iterator<Item = &VmArea> {
         self.vmas.iter()
+    }
+
+    /// Returns the total virtual size of all VMAs in bytes.
+    ///
+    /// This is the user-visible mapping footprint (the `/proc/[pid]/stat`
+    /// `vsize` metric), not [`Self::size`], which is the fixed span of the
+    /// address-space window.
+    pub fn mapped_size(&self) -> u64 {
+        self.vmas().map(|vma| vma.size() as u64).sum()
     }
 }
 
@@ -1652,462 +2068,4 @@ impl Drop for MmSpace {
     }
 }
 
-#[unittest::mod_test]
-mod tests {
-    use alloc::sync::Arc;
-
-    use khal::{
-        paging::{MappingFlags, PageSize, PagingError},
-        trap::PageFaultFlags,
-    };
-    use ksync::Mutex;
-    use memaddr::{PAGE_SIZE_4K, VirtAddr};
-    use unittest::def_test;
-    use vmobj::{
-        FileObjectId, MappingView, MappingViewId, MappingViewKind, MappingViewRange,
-        ObjectInvalidateRequest, ObjectViewHit, VmObjectId,
-    };
-
-    use super::*;
-    use crate::{PageFaultOutcome, vma::VmRuntimeRef};
-
-    fn new_test_aspace() -> AddrSpace {
-        AddrSpace::new_empty_kernel(VirtAddr::from(0x1000usize), PAGE_SIZE_4K * 64)
-            .expect("test address space should be constructible")
-    }
-
-    fn map_shared(
-        aspace: &mut AddrSpace,
-        start: usize,
-        size: usize,
-        flags: MappingFlags,
-    ) -> VmRuntimeRef {
-        let start = VirtAddr::from(start);
-        let backend = VmRuntimeRef::new_anon_shared(start, size, PageSize::Size4K)
-            .expect("shared backend allocation should succeed");
-        aspace
-            .map(start, size, flags, false, backend.clone())
-            .expect("mapping should succeed");
-        backend
-    }
-
-    fn sample_request() -> ObjectInvalidateRequest {
-        let view = MappingView::new(
-            MappingViewId::from_raw(1),
-            7,
-            MappingViewRange {
-                vma_start: 0x4000,
-                vma_len: PAGE_SIZE_4K,
-                object_start: 0,
-                object_len: PAGE_SIZE_4K,
-            },
-            MappingViewKind::Shared,
-        );
-        ObjectInvalidateRequest::new(
-            VmObjectId::File(FileObjectId::from_raw(11)),
-            ObjectViewHit::new(view, 0, PAGE_SIZE_4K),
-        )
-    }
-
-    #[def_test]
-    fn futex_backing_uses_mm_identity_for_private_mappings() {
-        let start = VirtAddr::from_usize(0x4000);
-        let flags = MappingFlags::READ | MappingFlags::WRITE;
-        let mut first =
-            MmSpace::new_empty_user(start, PAGE_SIZE_4K * 2).expect("allocate first address space");
-        first
-            .map(
-                start,
-                PAGE_SIZE_4K,
-                flags,
-                false,
-                VmRuntimeRef::new_anon_private(start, PageSize::Size4K),
-            )
-            .expect("map private futex page");
-        let second = MmSpace::new_empty_user(start, PAGE_SIZE_4K * 2)
-            .expect("allocate second address space");
-
-        assert_eq!(
-            first
-                .resolve_futex_backing(start.as_usize())
-                .expect("resolve private futex"),
-            FutexBacking::Private {
-                mm_id: first.mm_id(),
-                address: start.as_usize(),
-            }
-        );
-        assert_ne!(first.mm_id(), second.mm_id());
-    }
-
-    #[def_test]
-    fn futex_backing_preserves_shared_object_offset_after_vma_trim() {
-        let mut aspace = new_test_aspace();
-        let start = VirtAddr::from_usize(0x5000);
-        map_shared(
-            &mut aspace,
-            start.as_usize(),
-            PAGE_SIZE_4K * 3,
-            MappingFlags::READ | MappingFlags::WRITE,
-        );
-
-        let address = start.as_usize() + PAGE_SIZE_4K * 2 + 4;
-        let before = aspace
-            .resolve_futex_backing(address)
-            .expect("resolve shared futex before trim");
-        aspace
-            .unmap(start, PAGE_SIZE_4K)
-            .expect("trim first mapping page");
-        let after = aspace
-            .resolve_futex_backing(address)
-            .expect("resolve shared futex after trim");
-
-        assert_eq!(before, after);
-        assert!(matches!(
-            after,
-            FutexBacking::Shared {
-                page_index: 2,
-                offset_in_page: 4,
-                ..
-            }
-        ));
-    }
-
-    #[def_test]
-    fn futex_backing_rejects_unaligned_or_unmapped_addresses() {
-        let aspace = new_test_aspace();
-        assert!(matches!(
-            aspace.resolve_futex_backing(0x4001),
-            Err(KError::InvalidInput)
-        ));
-        assert!(matches!(
-            aspace.resolve_futex_backing(0x4000),
-            Err(KError::BadAddress)
-        ));
-    }
-
-    #[def_test]
-    fn invalidate_sink_removes_exact_enqueued_request() {
-        let sink = InvalidateSink::default();
-        let req = sample_request();
-
-        let first = sink.enqueue(req.clone());
-        let second = sink.enqueue(req.clone());
-
-        assert!(sink.remove(second));
-
-        let (remaining_id, remaining_req) = sink.pop_front().expect("first request must remain");
-        assert_eq!(remaining_id, first);
-        assert_eq!(remaining_req, req);
-        assert!(sink.pop_front().is_none());
-    }
-
-    #[def_test]
-    fn fault_adapter_treats_retry_outcomes_as_handled() {
-        assert!(MmSpace::page_fault_outcome_is_handled(
-            PageFaultOutcome::Resolved
-        ));
-        assert!(MmSpace::page_fault_outcome_is_handled(
-            PageFaultOutcome::Retry
-        ));
-        assert!(MmSpace::page_fault_outcome_is_handled(
-            PageFaultOutcome::CowConflictRetry
-        ));
-        assert!(!MmSpace::page_fault_outcome_is_handled(
-            PageFaultOutcome::AccessDenied
-        ));
-    }
-
-    #[def_test]
-    fn madvise_dontneed_requires_fully_mapped_range() {
-        let start = VirtAddr::from_usize(0x4000);
-        let flags = MappingFlags::READ | MappingFlags::WRITE;
-        let mut aspace =
-            MmSpace::new_empty_user(start, PAGE_SIZE_4K * 4).expect("allocate test address space");
-        aspace
-            .map(
-                start,
-                PAGE_SIZE_4K,
-                flags,
-                false,
-                VmRuntimeRef::new_anon_private(start, khal::paging::PageSize::Size4K),
-            )
-            .expect("map first page");
-        aspace
-            .map(
-                start + PAGE_SIZE_4K * 2,
-                PAGE_SIZE_4K,
-                flags,
-                false,
-                VmRuntimeRef::new_anon_private(
-                    start + PAGE_SIZE_4K * 2,
-                    khal::paging::PageSize::Size4K,
-                ),
-            )
-            .expect("map third page");
-        assert!(
-            aspace
-                .handle_page_fault(start, PageFaultFlags::WRITE)
-                .is_resolved()
-        );
-
-        assert!(
-            aspace.madvise_dontneed(start, PAGE_SIZE_4K * 3).is_err(),
-            "range with an unmapped gap must not be partially discarded"
-        );
-        assert!(
-            aspace.pgtbl.modify().query(start).is_ok(),
-            "failed MADV_DONTNEED must leave existing PTEs intact"
-        );
-    }
-
-    #[def_test]
-    fn test_mmap_resolve_addr_honors_fixed_and_no_replace_policies() {
-        let mut aspace = new_test_aspace();
-        map_shared(
-            &mut aspace,
-            0x5000,
-            PAGE_SIZE_4K * 2,
-            MappingFlags::READ | MappingFlags::WRITE,
-        );
-
-        let any = aspace
-            .mmap_resolve_addr(
-                VirtAddr::from(0x5000usize),
-                PAGE_SIZE_4K,
-                PAGE_SIZE_4K,
-                AddrPolicy::Any,
-            )
-            .expect("allocator should find another free gap");
-        assert_ne!(any, VirtAddr::from(0x5000usize));
-        assert!(aspace.contains_range(any, PAGE_SIZE_4K));
-
-        let err = aspace
-            .mmap_resolve_addr(
-                VirtAddr::from(0x5000usize),
-                PAGE_SIZE_4K,
-                PAGE_SIZE_4K,
-                AddrPolicy::FixedNoReplace,
-            )
-            .expect_err("occupied fixed-no-replace mapping must fail");
-        assert!(matches!(err, KError::AlreadyExists));
-
-        let fixed = aspace
-            .mmap_resolve_addr(
-                VirtAddr::from(0x5000usize),
-                PAGE_SIZE_4K,
-                PAGE_SIZE_4K,
-                AddrPolicy::Fixed,
-            )
-            .expect("fixed mappings should unmap and reuse the requested address");
-        assert_eq!(fixed, VirtAddr::from(0x5000usize));
-        assert!(aspace.find_vma(VirtAddr::from(0x5000usize)).is_none());
-        assert!(aspace.find_vma(VirtAddr::from(0x6000usize)).is_some());
-    }
-
-    #[def_test]
-    fn test_map_protect_and_access_checks_follow_permissions() {
-        let mut aspace = new_test_aspace();
-        let start = VirtAddr::from(0x9000usize);
-
-        map_shared(
-            &mut aspace,
-            start.as_usize(),
-            PAGE_SIZE_4K * 2,
-            MappingFlags::READ | MappingFlags::WRITE,
-        );
-
-        assert!(aspace.can_access_range(start, PAGE_SIZE_4K * 2, MappingFlags::READ));
-        assert!(aspace.can_access_range(start, PAGE_SIZE_4K * 2, MappingFlags::WRITE));
-        assert!(!aspace.can_access_range(start, PAGE_SIZE_4K * 2, MappingFlags::EXECUTE));
-
-        aspace
-            .protect(start, PAGE_SIZE_4K * 2, MappingFlags::READ)
-            .expect("protection update should succeed");
-
-        assert!(aspace.can_access_range(start, PAGE_SIZE_4K * 2, MappingFlags::READ));
-        assert!(!aspace.can_access_range(start, PAGE_SIZE_4K * 2, MappingFlags::WRITE));
-    }
-
-    #[def_test]
-    fn test_extend_area_grows_existing_mapping_and_rejects_missing_start() {
-        let mut aspace = new_test_aspace();
-        let start = VirtAddr::from(0xd000usize);
-        map_shared(
-            &mut aspace,
-            start.as_usize(),
-            PAGE_SIZE_4K,
-            MappingFlags::READ,
-        );
-
-        aspace
-            .extend_area(start, PAGE_SIZE_4K)
-            .expect("adjacent free space should allow extension");
-
-        let area = aspace
-            .find_vma(start)
-            .expect("extended area should remain discoverable");
-        assert_eq!(area.size(), PAGE_SIZE_4K * 2);
-
-        let err = aspace
-            .extend_area(VirtAddr::from(0x20000usize), PAGE_SIZE_4K)
-            .expect_err("extending a missing area must fail");
-        assert!(matches!(err, KError::NoMemory));
-    }
-
-    #[def_test]
-    fn test_move_pages_preserves_contents_and_clears_source_mapping() {
-        let mut aspace = new_test_aspace();
-        let src = VirtAddr::from(0x11000usize);
-        let dst = VirtAddr::from(0x15000usize);
-        map_shared(
-            &mut aspace,
-            src.as_usize(),
-            PAGE_SIZE_4K,
-            MappingFlags::READ | MappingFlags::WRITE,
-        );
-
-        let payload = [1_u8, 2, 3, 4, 5];
-        aspace
-            .write(src + 37, &payload)
-            .expect("mapped page should accept writes");
-
-        aspace
-            .move_pages(src, dst, PAGE_SIZE_4K, PageSize::Size4K)
-            .expect("moving pages within one address space should succeed");
-
-        let mut buf = [0_u8; 5];
-        aspace
-            .read(dst + 37, &mut buf)
-            .expect("moved mapping should stay readable");
-        assert_eq!(buf, payload);
-
-        let err = aspace
-            .read(src + 37, &mut buf)
-            .expect_err("source mapping should be removed after move");
-        assert!(matches!(err, KError::BadAddress));
-    }
-
-    #[def_test]
-    fn map_with_max_flags_allows_protection_raise_within_may_permissions() {
-        let start = VirtAddr::from_usize(0x4000);
-        let current = MappingFlags::USER;
-        let max = MappingFlags::USER | MappingFlags::READ | MappingFlags::WRITE;
-        let raised = MappingFlags::USER | MappingFlags::READ | MappingFlags::WRITE;
-        let mut aspace =
-            MmSpace::new_empty_user(start, PAGE_SIZE_4K * 2).expect("allocate test address space");
-
-        aspace
-            .map_with_max_flags(
-                start,
-                PAGE_SIZE_4K,
-                current,
-                max,
-                false,
-                VmRuntimeRef::new_anon_private(start, khal::paging::PageSize::Size4K),
-            )
-            .expect("map prot-none-style private region");
-
-        aspace
-            .protect(start, PAGE_SIZE_4K, raised)
-            .expect("mprotect should allow permissions inside max flags");
-        assert!(aspace.can_access_range(start, PAGE_SIZE_4K, raised));
-    }
-
-    #[def_test]
-    fn relocated_private_mapping_keeps_object_contents_after_source_metadata_drop() {
-        let start = VirtAddr::from_usize(0x4000);
-        let target = VirtAddr::from_usize(0x10000);
-        let flags = MappingFlags::READ | MappingFlags::WRITE | MappingFlags::USER;
-        let len = PAGE_SIZE_4K * 2;
-        let aspace = Arc::new(Mutex::new(
-            MmSpace::new_empty_user(start, PAGE_SIZE_4K * 32)
-                .expect("allocate relocation test address space"),
-        ));
-
-        let mut mm = aspace.lock();
-        mm.map(
-            start,
-            len,
-            flags,
-            false,
-            VmRuntimeRef::new_anon_private(start, khal::paging::PageSize::Size4K),
-        )
-        .expect("map private source");
-        mm.populate_area(start, PAGE_SIZE_4K, flags)
-            .expect("populate source page");
-        mm.write(start, b"abc").expect("seed source contents");
-
-        let source = mm
-            .resolve_mremap_source(start, len)
-            .expect("resolve relocation source");
-        mm.map_relocated_snapshot(&source, target, len, flags, &aspace)
-            .expect("install relocated snapshot");
-        mm.move_pages(start, target, len, khal::paging::PageSize::Size4K)
-            .expect("move present pages");
-        mm.drop_mapping_metadata(start, len)
-            .expect("retire old metadata");
-
-        assert!(!mm.can_access_range(start, PAGE_SIZE_4K, flags));
-
-        mm.invalidate_present(target, PAGE_SIZE_4K)
-            .expect("drop present destination PTE");
-        mm.populate_area(target, PAGE_SIZE_4K, flags)
-            .expect("refault destination page");
-
-        let mut buf = [0u8; 3];
-        mm.read(target, &mut buf)
-            .expect("read relocated contents after refault");
-        assert_eq!(&buf, b"abc");
-    }
-
-    #[def_test]
-    fn mm_pin_does_not_keep_user_mappings_alive_after_last_user_release() {
-        let start = VirtAddr::from_usize(0x4000);
-        let aspace = Arc::new(Mutex::new(
-            MmSpace::new_empty_user(start, PAGE_SIZE_4K * 2).expect("allocate test address space"),
-        ));
-        let user = MmSpace::acquire_user(aspace.clone()).expect("new mm should accept user");
-        let pin = user.pin();
-
-        assert!(pin.is_user_alive());
-        assert!(
-            user.release_and_clear_if_last(),
-            "last active user should tear down mappings"
-        );
-        assert!(
-            pin.try_upgrade_user().is_none(),
-            "object pin must not resurrect a torn-down user address space"
-        );
-        let pinned_mm_id = pin.address_space().lock().mm_id();
-        let original_mm_id = aspace.lock().mm_id();
-        assert_eq!(
-            pinned_mm_id, original_mm_id,
-            "pin should still keep the mm object observable"
-        );
-    }
-
-    #[def_test]
-    fn clear_tolerates_zapped_linear_mapping() {
-        let start = VirtAddr::from_usize(0x4000);
-        let flags = MappingFlags::READ | MappingFlags::EXECUTE | MappingFlags::USER;
-        let frame =
-            crate::backend::alloc_frame(true, PageSize::Size4K).expect("allocate linear frame");
-        let mut aspace =
-            MmSpace::new_empty_user(start, PAGE_SIZE_4K * 2).expect("allocate test address space");
-
-        aspace
-            .map_linear(start, frame, PAGE_SIZE_4K, flags)
-            .expect("map linear page");
-        assert!(aspace.page_table().query(start).is_ok());
-        aspace
-            .invalidate_present(start, PAGE_SIZE_4K)
-            .expect("zap linear page while retaining VMA metadata");
-        assert_eq!(
-            aspace.page_table().query(start),
-            Err(PagingError::NotMapped)
-        );
-
-        aspace.clear();
-        crate::backend::dealloc_frame(frame, PageSize::Size4K);
-    }
-}
+unittest::path_mod_test!(tests, "../ut-tests/aspace.rs");

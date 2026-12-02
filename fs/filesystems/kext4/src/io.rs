@@ -2,8 +2,9 @@
 // Copyright 2025 KylinSoft Co., Ltd. <https://www.kylinos.cn/>
 // See LICENSES for license details.
 
-use alloc::{sync::Arc, vec};
+use alloc::{sync::Arc, vec, vec::Vec};
 
+#[cfg(unittest)]
 use block::BlockDeviceOperations;
 
 use crate::{
@@ -11,49 +12,40 @@ use crate::{
     jbd2::{JournalReplayBlockWriter, JournalTargetBlock},
 };
 
-/// Adapts device blocks to the ext4 filesystem block address space.
+/// Validates ext4 filesystem ranges and submits them as sector-addressed bios.
 pub(crate) struct FilesystemDevice {
-    device: Arc<dyn BlockDeviceOperations>,
-    device_block_size: usize,
+    device: Arc<block::BlockDevice>,
     filesystem_block_size: usize,
-    blocks_per_filesystem_block: u64,
     filesystem_blocks: u64,
 }
 
 impl FilesystemDevice {
     pub(crate) fn open(
-        device: Arc<dyn BlockDeviceOperations>,
+        device: Arc<block::BlockDevice>,
         filesystem_block_size: usize,
         filesystem_blocks: u64,
     ) -> Ext4Result<Self> {
         let device_block_size = device.block_size();
-        if device_block_size == 0
-            || !device_block_size.is_power_of_two()
-            || !filesystem_block_size.is_multiple_of(device_block_size)
-        {
+        if filesystem_block_size == 0 || !filesystem_block_size.is_multiple_of(device_block_size) {
             return Err(Ext4Error::InvalidDeviceBlockSize(device_block_size));
         }
 
-        let blocks_per_filesystem_block = u64::try_from(filesystem_block_size / device_block_size)
-            .map_err(|_| Ext4Error::Overflow)?;
-        let required_device_blocks = filesystem_blocks
-            .checked_mul(blocks_per_filesystem_block)
+        let filesystem_bytes = filesystem_blocks
+            .checked_mul(filesystem_block_size as u64)
             .ok_or(Ext4Error::Overflow)?;
-        if required_device_blocks > device.num_blocks() {
+        if filesystem_bytes > device.size() {
             return Err(Ext4Error::OutOfBounds);
         }
 
         Ok(Self {
             device,
-            device_block_size,
             filesystem_block_size,
-            blocks_per_filesystem_block,
             filesystem_blocks,
         })
     }
 
     pub(crate) fn read_bytes(
-        device: &dyn BlockDeviceOperations,
+        device: &Arc<block::BlockDevice>,
         byte_offset: u64,
         output: &mut [u8],
     ) -> Ext4Result<()> {
@@ -62,20 +54,20 @@ impl FilesystemDevice {
         }
 
         let device_block_size = device.block_size();
-        if device_block_size == 0 || !device_block_size.is_power_of_two() {
-            return Err(Ext4Error::InvalidDeviceBlockSize(device_block_size));
-        }
         let block_size = u64::try_from(device_block_size).map_err(|_| Ext4Error::Overflow)?;
         let output_len = u64::try_from(output.len()).map_err(|_| Ext4Error::Overflow)?;
         let end = byte_offset
             .checked_add(output_len)
             .ok_or(Ext4Error::Overflow)?;
-        let capacity = device
-            .num_blocks()
-            .checked_mul(block_size)
-            .ok_or(Ext4Error::Overflow)?;
+        let capacity = device.size();
         if end > capacity {
             return Err(Ext4Error::OutOfBounds);
+        }
+
+        if byte_offset.is_multiple_of(block_size) && output.len().is_multiple_of(device_block_size)
+        {
+            device.read_sectors(byte_offset / u64::from(block::SECTOR_SIZE), output)?;
+            return Ok(());
         }
 
         let first_block = byte_offset / block_size;
@@ -106,36 +98,53 @@ impl FilesystemDevice {
         self.filesystem_block_size
     }
 
+    /// Submits complete filesystem blocks in their original memory owners.
+    /// The callback runs after device access ends and must not sleep. Before
+    /// submission, a geometry error drops the owners and returns the error.
+    pub(crate) fn submit_read(
+        &self,
+        start: FilesystemBlock,
+        vectors: Vec<block::BioVec>,
+        end_io: impl FnOnce(block::DriverResult, Vec<block::BioVec>) + Send + 'static,
+    ) -> Ext4Result<()> {
+        let len = vectors.iter().try_fold(0usize, |len, vector| {
+            len.checked_add(vector.bytes().len())
+                .ok_or(Ext4Error::Overflow)
+        })?;
+        if len == 0 || !len.is_multiple_of(self.filesystem_block_size) {
+            return Err(Ext4Error::InvalidBufferLength {
+                expected: self.filesystem_block_size,
+                actual: len,
+            });
+        }
+        let blocks = (len / self.filesystem_block_size) as u64;
+        if start.get().checked_add(blocks).ok_or(Ext4Error::Overflow)? > self.filesystem_blocks {
+            return Err(Ext4Error::OutOfBounds);
+        }
+        // Bio sectors are device-view relative 512-byte units. The block core
+        // applies a partition offset once, independently of filesystem geometry.
+        let sector = start
+            .get()
+            .checked_mul((self.filesystem_block_size / block::SECTOR_SIZE as usize) as u64)
+            .ok_or(Ext4Error::Overflow)?;
+        self.device.submit_bio(block::Bio::new(
+            self.device.clone(),
+            sector,
+            block::BioOperation::Read,
+            vectors,
+            end_io,
+        ));
+        Ok(())
+    }
+
     pub(crate) fn read_blocks(
         &self,
         start: FilesystemBlock,
         block_count: u32,
         output: &mut [u8],
     ) -> Ext4Result<()> {
-        let expected = usize::try_from(block_count)
-            .map_err(|_| Ext4Error::Overflow)?
-            .checked_mul(self.filesystem_block_size)
-            .ok_or(Ext4Error::Overflow)?;
-        if output.len() != expected {
-            return Err(Ext4Error::InvalidBufferLength {
-                expected,
-                actual: output.len(),
-            });
-        }
-
-        let end = start
-            .get()
-            .checked_add(u64::from(block_count))
-            .ok_or(Ext4Error::Overflow)?;
-        if end > self.filesystem_blocks {
-            return Err(Ext4Error::OutOfBounds);
-        }
-
-        let device_block = start
-            .get()
-            .checked_mul(self.blocks_per_filesystem_block)
-            .ok_or(Ext4Error::Overflow)?;
-        self.device.read_block(device_block, output)?;
+        let sector = self.validate_blocks(start, u64::from(block_count), output.len())?;
+        self.device.read_sectors(sector, output)?;
         Ok(())
     }
 
@@ -146,65 +155,90 @@ impl FilesystemDevice {
         block_count: u32,
         input: &[u8],
     ) -> Ext4Result<()> {
+        let sector = self.validate_blocks(start, u64::from(block_count), input.len())?;
+        self.device.write_sectors(sector, input)?;
+        Ok(())
+    }
+
+    /// Checks filesystem bounds; queue geometry and media bounds belong to block core.
+    fn validate_blocks(
+        &self,
+        start: FilesystemBlock,
+        block_count: u64,
+        length_bytes: usize,
+    ) -> Ext4Result<u64> {
         let expected = usize::try_from(block_count)
             .map_err(|_| Ext4Error::Overflow)?
             .checked_mul(self.filesystem_block_size)
             .ok_or(Ext4Error::Overflow)?;
-        if input.len() != expected {
+        if length_bytes != expected {
             return Err(Ext4Error::InvalidBufferLength {
                 expected,
-                actual: input.len(),
+                actual: length_bytes,
             });
         }
-
         let end = start
             .get()
-            .checked_add(u64::from(block_count))
+            .checked_add(block_count)
             .ok_or(Ext4Error::Overflow)?;
         if end > self.filesystem_blocks {
             return Err(Ext4Error::OutOfBounds);
         }
-
-        let device_block = start
+        start
             .get()
-            .checked_mul(self.blocks_per_filesystem_block)
-            .ok_or(Ext4Error::Overflow)?;
-        let device_block_count = u64::from(block_count)
-            .checked_mul(self.blocks_per_filesystem_block)
-            .ok_or(Ext4Error::Overflow)?;
-        self.write_contiguous_device_blocks(device_block, device_block_count, input)?;
-        Ok(())
+            .checked_mul((self.filesystem_block_size / block::SECTOR_SIZE as usize) as u64)
+            .ok_or(Ext4Error::Overflow)
+    }
+
+    /// Prepares an owned, block-aligned write without submitting it.
+    /// BIO addresses are always 512-byte sectors, independent of device blocks.
+    pub(crate) fn prepare_owned_write(
+        &self,
+        start: FilesystemBlock,
+        input: alloc::boxed::Box<[u8]>,
+        complete: impl FnOnce(block::DriverResult, alloc::vec::Vec<block::BioVec>) + Send + 'static,
+    ) -> Ext4Result<block::Bio> {
+        let sector = self.owned_write_sector(start, input.len())?;
+        Ok(block::Bio::new(
+            self.device.clone(),
+            sector,
+            block::BioOperation::Write,
+            vec![block::BioVec::new(input)],
+            complete,
+        ))
+    }
+
+    /// Prepares a task-bound result owner for synchronous, pipelined writeback.
+    pub(crate) fn prepare_waited_write(
+        &self,
+        start: FilesystemBlock,
+        input: alloc::boxed::Box<[u8]>,
+    ) -> Ext4Result<(block::Bio, block::completion::BioWait)> {
+        let sector = self.owned_write_sector(start, input.len())?;
+        block::completion::BioWait::prepare(
+            self.device.clone(),
+            sector,
+            block::BioOperation::Write,
+            vec![block::BioVec::new(input)],
+        )
+        .map_err(|(error, _)| Ext4Error::Device(error))
+    }
+
+    fn owned_write_sector(&self, start: FilesystemBlock, input_len: usize) -> Ext4Result<u64> {
+        if input_len == 0 || !input_len.is_multiple_of(self.filesystem_block_size) {
+            return Err(Ext4Error::OutOfBounds);
+        }
+        let blocks = (input_len / self.filesystem_block_size) as u64;
+        self.validate_blocks(start, blocks, input_len)
+    }
+
+    pub(crate) fn submit_owned_write(&self, bio: block::Bio) {
+        self.device.submit_bio(bio);
     }
 
     /// Flushes pending device writes.
     pub(crate) fn flush(&self) -> Ext4Result<()> {
         self.device.flush().map_err(Ext4Error::Device)
-    }
-
-    fn write_contiguous_device_blocks(
-        &self,
-        start: u64,
-        block_count: u64,
-        input: &[u8],
-    ) -> Ext4Result<()> {
-        let expected = usize::try_from(block_count)
-            .map_err(|_| Ext4Error::Overflow)?
-            .checked_mul(self.device_block_size)
-            .ok_or(Ext4Error::Overflow)?;
-        if input.len() != expected {
-            return Err(Ext4Error::InvalidBufferLength {
-                expected,
-                actual: input.len(),
-            });
-        }
-        let end = start.checked_add(block_count).ok_or(Ext4Error::Overflow)?;
-        if end > self.device.num_blocks() {
-            return Err(Ext4Error::OutOfBounds);
-        }
-
-        self.device
-            .write_block(start, input)
-            .map_err(Ext4Error::Device)
     }
 }
 
@@ -218,135 +252,29 @@ impl JournalReplayBlockWriter for FilesystemDevice {
     }
 }
 
-#[unittest::mod_test]
-mod tests {
-    use alloc::vec::Vec;
-
-    use block::{Device, DeviceKind, DriverError, DriverResult};
-    use unittest::def_test;
-
-    use super::*;
-    use crate::sync::Mutex;
-
-    const DEVICE_BLOCK_SIZE: usize = 512;
-
-    struct MemoryBlockDevice {
-        bytes: Mutex<Vec<u8>>,
-        write_lengths: Mutex<Vec<usize>>,
-        is_flushed: Mutex<bool>,
-    }
-
-    impl MemoryBlockDevice {
-        fn new(device_blocks: usize) -> Self {
-            Self {
-                bytes: Mutex::new(vec![0; device_blocks * DEVICE_BLOCK_SIZE]),
-                write_lengths: Mutex::new(Vec::new()),
-                is_flushed: Mutex::new(false),
-            }
-        }
-    }
-
-    impl Device for MemoryBlockDevice {
-        fn name(&self) -> &str {
-            "kext4-memory-block-device"
-        }
-
-        fn device_kind(&self) -> DeviceKind {
-            DeviceKind::Block
-        }
-    }
-
-    impl BlockDeviceOperations for MemoryBlockDevice {
-        fn num_blocks(&self) -> u64 {
-            (self.bytes.lock().len() / DEVICE_BLOCK_SIZE) as u64
-        }
-
-        fn block_size(&self) -> usize {
-            DEVICE_BLOCK_SIZE
-        }
-
-        fn read_block(&self, block_id: u64, output: &mut [u8]) -> DriverResult {
-            let start = usize::try_from(block_id)
-                .map_err(|_| DriverError::InvalidInput)?
-                .checked_mul(DEVICE_BLOCK_SIZE)
-                .ok_or(DriverError::InvalidInput)?;
-            let end = start
-                .checked_add(output.len())
-                .ok_or(DriverError::InvalidInput)?;
-            output.copy_from_slice(
-                self.bytes
-                    .lock()
-                    .get(start..end)
-                    .ok_or(DriverError::InvalidInput)?,
-            );
-            Ok(())
-        }
-
-        fn write_block(&self, block_id: u64, input: &[u8]) -> DriverResult {
-            self.write_lengths.lock().push(input.len());
-            let start = usize::try_from(block_id)
-                .map_err(|_| DriverError::InvalidInput)?
-                .checked_mul(DEVICE_BLOCK_SIZE)
-                .ok_or(DriverError::InvalidInput)?;
-            let end = start
-                .checked_add(input.len())
-                .ok_or(DriverError::InvalidInput)?;
-            self.bytes
-                .lock()
-                .get_mut(start..end)
-                .ok_or(DriverError::InvalidInput)?
-                .copy_from_slice(input);
-            Ok(())
-        }
-
-        fn flush(&self) -> DriverResult {
-            *self.is_flushed.lock() = true;
-            Ok(())
-        }
-    }
-
-    #[def_test]
-    fn writes_filesystem_blocks_through_device_block_mapping() {
-        let device = Arc::new(MemoryBlockDevice::new(8));
-        let filesystem = FilesystemDevice::open(device.clone(), 1024, 4).unwrap();
-        let input = vec![0x5a; 1024];
-
-        filesystem
-            .write_contiguous_blocks(FilesystemBlock::new(2), 1, &input)
-            .unwrap();
-
-        let bytes = device.bytes.lock();
-        assert_eq!(&bytes[2048..3072], input.as_slice());
-        assert_eq!(device.write_lengths.lock().as_slice(), &[1024]);
-    }
-
-    #[def_test]
-    fn rejects_partial_contiguous_filesystem_block_write() {
-        let device = Arc::new(MemoryBlockDevice::new(8));
-        let filesystem = FilesystemDevice::open(device, 1024, 4).unwrap();
-
-        assert_eq!(
-            filesystem.write_contiguous_blocks(FilesystemBlock::new(1), 1, &[0; 512]),
-            Err(Ext4Error::InvalidBufferLength {
-                expected: 1024,
-                actual: 512,
-            })
-        );
-    }
-
-    #[def_test]
-    fn replay_writer_writes_one_block_and_flushes() {
-        let device = Arc::new(MemoryBlockDevice::new(8));
-        let filesystem = FilesystemDevice::open(device.clone(), 1024, 4).unwrap();
-        let input = vec![0xa5; 1024];
-
-        filesystem
-            .write_replay_block(JournalTargetBlock::new(1), &input)
-            .unwrap();
-        filesystem.flush_replay().unwrap();
-
-        let bytes = device.bytes.lock();
-        assert_eq!(&bytes[1024..2048], input.as_slice());
-        assert!(*device.is_flushed.lock());
-    }
+#[cfg(unittest)]
+#[expect(
+    clippy::allow_attributes,
+    reason = "CG-024-lint-exceptions: Dylint lint is unknown to ordinary Clippy"
+)]
+#[allow(
+    unknown_lints,
+    std_box_in_kernel_tests,
+    reason = "CG-049-no-std-box-in-kernel-tests: Gendisk::alloc still requires a standard Box \
+              driver owner"
+)]
+pub(crate) fn test_block_device<T: block::BioOperations + 'static>(
+    device: Arc<T>,
+) -> Arc<block::BlockDevice> {
+    block::Gendisk::alloc(
+        alloc::string::String::from("ext4-test"),
+        0,
+        0,
+        1,
+        alloc::boxed::Box::new(device),
+    )
+    .unwrap()
+    .part0()
 }
+
+unittest::path_mod_test!(tests, "../ut-tests/io/tests.rs");

@@ -29,7 +29,7 @@
 extern crate log;
 extern crate alloc;
 
-mod tests;
+unittest::path_mod_test!(signal_manager_tests, "../ut-tests/signal_manager.rs");
 
 pub mod api;
 pub use api::{SignalDequeueAction, register_signal_observer, unregister_signal_observer};
@@ -40,6 +40,16 @@ pub use action::*;
 
 mod pending;
 pub use pending::*;
+
+mod notification;
+pub use notification::{
+    PreparedTimerRecord, SignalNotification, TimerSignalCancellation, TimerSignalOrigin,
+    TimerSignalReceipt, TimerSignalRejection, TimerSignalSendOutcome, TimerSignalTarget,
+    process_one_ready_timer_record, register_timer_record_waker,
+};
+
+mod siglock;
+pub(crate) use siglock::{Dequeued, SigLock, SlotId};
 
 mod types;
 pub use types::*;
@@ -54,7 +64,7 @@ pub use trampoline::map_signal_trampoline;
 /// `kprocess` implements this via `kiface::provide`; the trait lets `ksignal`
 /// dependents (for example `ktimer`) request current-thread signal delivery
 /// without a direct `kprocess` dependency.
-pub trait CurrentSignalDispatch {
+pub trait CurrentThreadSignalIf {
     /// Queues `signo` on the current user thread.
     ///
     /// # Errors
@@ -65,11 +75,37 @@ pub trait CurrentSignalDispatch {
 }
 
 /// Sends a signal to the current user thread through the registered
-/// [`CurrentSignalDispatch`] provider.
+/// [`CurrentThreadSignalIf`] provider.
 ///
 /// # Errors
 ///
-/// Returns the provider's error; see [`CurrentSignalDispatch::send_sig_current`].
+/// Returns the provider's error; see [`CurrentThreadSignalIf::send_sig_current`].
 pub fn send_sig_current(signo: Signo) -> kerrno::KResult<()> {
-    CurrentSignalDispatch::send_sig_current(signo)
+    CurrentThreadSignalIf::send_sig_current(signo)
+}
+
+#[kiface::interface]
+/// Provider contract for delivering a signal to a process identified by PID.
+///
+/// `kprocess` implements this via `kiface::provide`; the trait lets `ksignal`
+/// dependents (for example `kvfs` lease breaking) request cross-process signal
+/// delivery without a direct `kprocess` dependency.
+pub trait ProcessSignalIf {
+    /// Queues `sig` on the published process `pid`.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when `pid` is not a published process or its runtime
+    /// signal manager is already gone.
+    fn send_to_process(pid: u32, sig: SignalInfo) -> kerrno::KResult<()>;
+}
+
+/// Sends a signal to a process through the registered [`ProcessSignalIf`]
+/// provider.
+///
+/// # Errors
+///
+/// Returns the provider's error; see [`ProcessSignalIf::send_to_process`].
+pub fn send_to_process(pid: u32, sig: SignalInfo) -> kerrno::KResult<()> {
+    ProcessSignalIf::send_to_process(pid, sig)
 }

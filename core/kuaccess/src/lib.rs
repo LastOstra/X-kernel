@@ -28,8 +28,10 @@ use memaddr::{PAGE_SIZE_4K, VirtAddr};
 use memspace::PageFaultOutcome;
 use osvm::{MemError, MemResult, VirtMemIo};
 
-/// Enables scoped access into user memory, allowing page faults to occur inside
-/// kernel.
+/// Enables scoped user-memory fault resolution when the context can sleep.
+///
+/// IRQ-masked or otherwise non-sleepable faults still return through the
+/// architecture's exception-table fixup without entering address-space work.
 pub fn access_user_memory<R>(f: impl FnOnce() -> R) -> R {
     let curr = current();
     #[expect(
@@ -50,6 +52,12 @@ pub fn access_user_memory<R>(f: impl FnOnce() -> R) -> R {
 
 #[register_trap_handler(PAGE_FAULT)]
 fn handle_page_fault(vaddr: VirtAddr, access_flags: MappingFlags) -> bool {
+    // Exception entry can mask IRQs even when the interrupted task had them
+    // enabled. Return through the copy/atomic fixup before doing MM work that
+    // may need remote shootdown or IRQ-driven I/O completion.
+    if khal::context::in_exception_context() || !ktask::is_sleepable_context() {
+        return false;
+    }
     let Some(curr) = current_may_uninit() else {
         return false;
     };
@@ -57,6 +65,11 @@ fn handle_page_fault(vaddr: VirtAddr, access_flags: MappingFlags) -> bool {
         return false;
     };
 
+    // Suppress resolution while the owning thread holds a no-fault window; the
+    // raised fault is delivered on this CPU, where `thread` is the same task.
+    if unlikely(thread.pagefault_disabled()) {
+        return false;
+    }
     if unlikely(!thread.is_accessing_user_memory()) {
         return false;
     }
@@ -78,21 +91,36 @@ fn fault_outcome_to_trap_result(outcome: PageFaultOutcome) -> bool {
 // Adapter instantiated by the osvm external-trait entry points.
 struct Vm;
 
-// Bound all fault outcomes, including backends that repeatedly report success
-// without enabling the access. Leave room for staged faults and transient races.
+// Bound completed/COW fault attempts that still do not enable the copy.
+// Admission contention is waited out separately by the live MM fault entry.
 const MAX_USER_PAGE_FAULT_ATTEMPTS: usize = 16;
 
 // Retry only the current user page after returning through the assembly fixup.
 // File-backed faults can wait for disk I/O here, outside exception context.
+//
+// - `whole_first`: attempt one bulk copy across user pages before splitting;
+//   callers that do not copy bytes (writability probes) pass `false`.
 fn copy_user_pages(
     start: usize,
     len: usize,
     access_flags: MappingFlags,
+    whole_first: bool,
     mut copy_fn: impl FnMut(usize, usize) -> usize,
 ) -> MemResult {
     check_access(start, len)?;
     let mut offset = 0;
     let mut fault_attempts = 0;
+    if whole_first && len != 0 {
+        // One bulk copy across user pages; a fault reports the remaining byte
+        // count, so the page loop below resumes after the copied prefix. Bytes
+        // before the fault are already written; the slow path may copy that
+        // prefix again, which is idempotent for both directions.
+        let remaining = copy_fn(0, len);
+        if remaining == 0 {
+            return Ok(());
+        }
+        offset = len - remaining;
+    }
     while offset < len {
         let address = start + offset;
         let count = (PAGE_SIZE_4K - address % PAGE_SIZE_4K).min(len - offset);
@@ -105,29 +133,30 @@ fn copy_user_pages(
             return Err(MemError::NoAccess);
         }
         fault_attempts += 1;
+        if khal::context::in_exception_context() || !ktask::is_sleepable_context() {
+            return Err(MemError::NoAccess);
+        }
         let curr = current();
         let thread = curr.try_as_thread().ok_or(MemError::NoAccess)?;
+        if thread.pagefault_disabled() {
+            return Err(MemError::NoAccess);
+        }
         let address_space = thread
             .process()
             .address_space()
             .map_err(|_| MemError::NoAccess)?;
-        let outcome = address_space
-            .lock()
-            .handle_page_fault(VirtAddr::from_usize(address), access_flags);
+        let outcome = address_space.resolve_page_fault(VirtAddr::from_usize(address), access_flags);
         // Retry the copy after each recoverable fault. Shared file writes may
         // first install a read-only PTE, then fault again to enable writing.
         match outcome {
-            PageFaultOutcome::Resolved
-            | PageFaultOutcome::Retry
-            | PageFaultOutcome::CowConflictRetry => continue,
+            PageFaultOutcome::Resolved | PageFaultOutcome::CowConflictRetry => continue,
             _ => return Err(MemError::NoAccess),
         }
     }
     Ok(())
 }
 
-#[cfg(unittest)]
-mod copy_tests;
+unittest::path_mod_test!(copy_tests, "../ut-tests/copy_tests.rs");
 
 /// Briefly checks if the given memory region is valid user memory.
 pub fn check_access(start: usize, len: usize) -> MemResult {
@@ -174,8 +203,28 @@ pub fn vm_load_string_with_len(ptr: *const c_char, len: usize) -> KResult<String
 }
 
 /// Atomically loads a 32-bit word from user memory.
+///
+/// A missing page is resolved after the exception-table fixup in sleepable task
+/// context. Non-sleepable callers can read resident memory but cannot fill it.
 pub fn atomic_load_u32(addr: usize) -> MemResult<u32> {
-    atomic_load_u32_inner(addr, true)
+    if !addr.is_multiple_of(core::mem::align_of::<u32>()) {
+        return Err(MemError::InvalidAddr);
+    }
+    let mut observed = 0;
+    copy_user_pages(
+        addr,
+        core::mem::size_of::<u32>(),
+        MappingFlags::READ,
+        false,
+        |_, _| match atomic_load_u32_nofault(addr) {
+            Ok(value) => {
+                observed = value;
+                0
+            }
+            Err(_) => 1,
+        },
+    )?;
+    Ok(observed)
 }
 
 /// Atomically loads a 32-bit user word without resolving page faults.
@@ -184,7 +233,7 @@ pub fn atomic_load_u32(addr: usize) -> MemResult<u32> {
 /// reported as [`MemError::NoAccess`]; the caller must drop its lock, fault the
 /// address in through [`atomic_load_u32`], and retry the whole operation.
 pub fn atomic_load_u32_nofault(addr: usize) -> MemResult<u32> {
-    atomic_load_u32_inner(addr, false)
+    atomic_load_u32_inner(addr)
 }
 
 /// Atomically tests whether `*addr == expected` without changing the word.
@@ -199,25 +248,24 @@ pub fn atomic_u32_eq_nofault(addr: usize, expected: u32) -> MemResult<bool> {
     Ok(atomic_load_u32_nofault(addr)? == expected)
 }
 
-fn atomic_load_u32_inner(addr: usize, resolve_faults: bool) -> MemResult<u32> {
+fn atomic_load_u32_inner(addr: usize) -> MemResult<u32> {
     if !addr.is_multiple_of(core::mem::align_of::<u32>()) {
         return Err(MemError::InvalidAddr);
     }
     check_access(addr, core::mem::size_of::<u32>())?;
 
     let mut observed = 0u32;
-    let mut operation = || {
-        // SAFETY: `check_access` validated the 4-byte user range, `addr` is
-        // naturally aligned, and `observed` is a live writable kernel stack
-        // slot. The assembly exception table converts a user-memory fault into
-        // a nonzero return.
-        unsafe { user_atomic_load_u32(addr as *const u32, core::ptr::addr_of_mut!(observed)) }
-    };
-    let failed = if resolve_faults {
-        access_user_memory(operation)
-    } else {
-        operation()
-    };
+    let curr = current_may_uninit();
+    let _nofault = curr
+        .as_ref()
+        .and_then(|task| task.try_as_thread())
+        .map(|thread| thread.pagefault_guard());
+    // SAFETY: `check_access` validated the 4-byte user range, `addr` is
+    // naturally aligned, and `observed` is a live writable kernel stack slot.
+    // The exception table reports faults without resolving them under the
+    // caller's locks; the faultable wrapper retries outside exception context.
+    let failed =
+        unsafe { user_atomic_load_u32(addr as *const u32, core::ptr::addr_of_mut!(observed)) };
     if unlikely(failed != 0) {
         Err(MemError::NoAccess)
     } else {
@@ -230,57 +278,100 @@ fn atomic_load_u32_inner(addr: usize, resolve_faults: bool) -> MemResult<u32> {
 /// Returns `Ok((true, old))` when `*addr == old` and the store of `new`
 /// succeeded. Returns `Ok((false, observed))` when the word differed from
 /// `old` (no store). Returns `Err` on misalignment, out-of-range address, or
-/// page fault that could not be resolved inside the user-access window.
+/// page fault that could not be resolved in task context.
 ///
 /// This is the primitive futex / robust-list paths need for race-free updates
 /// of userspace futex words.
 pub fn atomic_cmpxchg_u32(addr: usize, old: u32, new: u32) -> MemResult<(bool, u32)> {
-    atomic_cmpxchg_u32_inner(addr, old, new, true)
+    loop {
+        match atomic_cmpxchg_u32_nofault(addr, old, new) {
+            Err(MemError::NoAccess) => fault_in_user_writeable(addr)?,
+            result => return result,
+        }
+    }
 }
 
 /// Atomically compare-exchanges a 32-bit user word without fault resolution.
 ///
 /// This operation is safe under a non-sleepable lock because a missing or
-/// inaccessible mapping is reported immediately. The caller must retry outside
-/// the lock through [`atomic_cmpxchg_u32`] when it needs to distinguish a
-/// resolvable page fault from a permanent access error.
+/// inaccessible mapping is reported immediately. Callers that can publish the
+/// store outside that lock retry through [`atomic_cmpxchg_u32`]. Callers that
+/// must keep the store inside the lock, such as `FUTEX_WAKE_OP`, instead call
+/// [`fault_in_user_writeable`] and then retry this nofault operation.
 pub fn atomic_cmpxchg_u32_nofault(addr: usize, old: u32, new: u32) -> MemResult<(bool, u32)> {
-    atomic_cmpxchg_u32_inner(addr, old, new, false)
+    atomic_cmpxchg_u32_inner(addr, old, new)
 }
 
-fn atomic_cmpxchg_u32_inner(
-    addr: usize,
-    old: u32,
-    new: u32,
-    resolve_faults: bool,
-) -> MemResult<(bool, u32)> {
+/// Resolves a write fault for a user word without storing a new value.
+///
+/// This is the slow path for a nofault store that faulted on a present,
+/// write-protected page such as a private page after `fork`. One call invokes
+/// the live MM's task-context resolver. `Resolved` means the address can now be
+/// written. Admission contention is waited out with the MM mutex released.
+/// A COW-conflict outcome is also success: the caller repeats its store.
+/// The caller must not hold a non-sleepable lock.
+///
+/// # Errors
+///
+/// Returns [`MemError::InvalidAddr`] when `addr` is not 4-byte aligned,
+/// [`MemError::OutOfMemory`] when the fault handler runs out of memory, and
+/// [`MemError::NoAccess`] when the address is outside user space or the VMA
+/// rejects the write.
+pub fn fault_in_user_writeable(addr: usize) -> MemResult<()> {
+    if !addr.is_multiple_of(core::mem::align_of::<u32>()) {
+        return Err(MemError::InvalidAddr);
+    }
+    check_access(addr, core::mem::size_of::<u32>())?;
+
+    if khal::context::in_exception_context() || !ktask::is_sleepable_context() {
+        return Err(MemError::NoAccess);
+    }
+    let curr = current();
+    let Some(thread) = curr.try_as_thread() else {
+        return Err(MemError::NoAccess);
+    };
+    if thread.pagefault_disabled() {
+        return Err(MemError::NoAccess);
+    }
+    let address_space = thread
+        .process()
+        .address_space()
+        .map_err(|_| MemError::NoAccess)?;
+    let outcome = address_space.resolve_page_fault(VirtAddr::from_usize(addr), MappingFlags::WRITE);
+    if outcome.is_resolved() || outcome.is_retryable() {
+        Ok(())
+    } else if outcome == PageFaultOutcome::OutOfMemory {
+        Err(MemError::OutOfMemory)
+    } else {
+        Err(MemError::NoAccess)
+    }
+}
+
+fn atomic_cmpxchg_u32_inner(addr: usize, old: u32, new: u32) -> MemResult<(bool, u32)> {
     if !addr.is_multiple_of(core::mem::align_of::<u32>()) {
         return Err(MemError::InvalidAddr);
     }
     check_access(addr, core::mem::size_of::<u32>())?;
 
     let mut observed = 0u32;
-    let mut operation = || {
-        // SAFETY: `check_access` validated the 4-byte user range, `addr` is
-        // 4-byte aligned, and `observed` is a live kernel stack slot. The
-        // assembly exception table converts a user-memory fault into a nonzero
-        // return without exposing a raw user pointer to safe Rust.
-        unsafe {
-            user_atomic_cmpxchg_u32(
-                addr as *mut u32,
-                old,
-                new,
-                core::ptr::addr_of_mut!(observed),
-            )
-        }
-    };
-    let failed = if resolve_faults {
-        access_user_memory(operation)
-    } else {
-        // The nofault form is used inside non-sleepable ordering sections.
-        // Keep its architecture-exclusive sequence local to this CPU.
-        let _irq = IrqSave::new();
-        operation()
+    // Keep the architecture-exclusive sequence local to this CPU.
+    let _irq = IrqSave::new();
+    let curr = current_may_uninit();
+    let _nofault = curr
+        .as_ref()
+        .and_then(|task| task.try_as_thread())
+        .map(|thread| thread.pagefault_guard());
+    // SAFETY: `check_access` validated the 4-byte user range, `addr` is
+    // 4-byte aligned, and `observed` is a live kernel stack slot. The
+    // assembly exception table converts a user-memory fault into a nonzero
+    // return without exposing a raw user pointer to safe Rust.
+    let failed = unsafe {
+        user_atomic_cmpxchg_u32(
+            addr as *mut u32,
+            old,
+            new,
+            core::ptr::addr_of_mut!(observed),
+        )
     };
     if unlikely(failed != 0) {
         Err(MemError::NoAccess)
@@ -298,151 +389,101 @@ unsafe impl VirtMemIo for Vm {
     }
 
     fn read_mem(&mut self, start: usize, buf: &mut [MaybeUninit<u8>]) -> MemResult {
-        copy_user_pages(start, buf.len(), MappingFlags::READ, |offset, count| {
-            // SAFETY: the validated user page and this subrange of `buf` cover
-            // `count` bytes. The exception table reports inaccessible memory.
-            let destination = unsafe { buf.as_mut_ptr().cast::<u8>().add(offset) };
-            // SAFETY: copy_user_pages validated the user source; destination
-            // covers count exclusively borrowed kernel bytes. Faults are handled
-            // by user_copy's exception-table path.
-            unsafe { user_copy(destination, (start + offset) as _, count) }
-        })
+        copy_user_pages(
+            start,
+            buf.len(),
+            MappingFlags::READ,
+            true,
+            |offset, count| {
+                // SAFETY: the validated user page and this subrange of `buf` cover
+                // `count` bytes. The exception table reports inaccessible memory.
+                let destination = unsafe { buf.as_mut_ptr().cast::<u8>().add(offset) };
+                // SAFETY: copy_user_pages validated the user source; destination
+                // covers count exclusively borrowed kernel bytes. Faults are handled
+                // by user_copy's exception-table path.
+                unsafe { user_copy(destination, (start + offset) as _, count) }
+            },
+        )
     }
 
     fn write_mem(&mut self, start: usize, buf: &[u8]) -> MemResult {
-        copy_user_pages(start, buf.len(), MappingFlags::WRITE, |offset, count| {
-            // SAFETY: the validated user page and this subrange of `buf` cover
-            // `count` bytes. The exception table reports inaccessible memory.
-            let source = unsafe { buf.as_ptr().add(offset) };
-            // SAFETY: The kernel source has count initialized bytes, and
-            // copy_user_pages validated the user destination; user_copy handles faults.
-            unsafe { user_copy((start + offset) as _, source, count) }
+        copy_user_pages(
+            start,
+            buf.len(),
+            MappingFlags::WRITE,
+            true,
+            |offset, count| {
+                // SAFETY: the validated user page and this subrange of `buf` cover
+                // `count` bytes. The exception table reports inaccessible memory.
+                let source = unsafe { buf.as_ptr().add(offset) };
+                // SAFETY: The kernel source has count initialized bytes, and
+                // copy_user_pages validated the user destination; user_copy handles faults.
+                unsafe { user_copy((start + offset) as _, source, count) }
+            },
+        )
+    }
+
+    fn write_mem_nofault(&mut self, start: usize, buf: &[u8]) -> MemResult<usize> {
+        if buf.is_empty() {
+            return Ok(0);
+        }
+        check_access(start, buf.len())?;
+        // Suppress fault resolution on the owning thread. The depth travels
+        // with the thread across a preemption, and the fault this copy raises
+        // is delivered on this CPU, where the handler reads the same depth.
+        let curr = current();
+        let thread = curr.try_as_thread().ok_or(MemError::NoAccess)?;
+        let _nofault = thread.pagefault_guard();
+        let mut copied = {
+            // SAFETY: `check_access` validated the whole user range; `buf` is a
+            // live kernel slice of `buf.len()` initialized bytes; faults return
+            // through `user_copy`'s exception table without forming user
+            // references, and fault resolution stays suppressed while the guard
+            // is live.
+            let remaining = unsafe { user_copy(start as *mut u8, buf.as_ptr(), buf.len()) };
+            if remaining == 0 {
+                return Ok(buf.len());
+            }
+            buf.len() - remaining
+        };
+        while copied < buf.len() {
+            let address = start + copied;
+            // A bulk-copy fixup may report the start of its current batch.
+            // Keep each batch within one user page so a fault in the next page
+            // cannot hide progress and leave the iterator on a writable page.
+            let count = (PAGE_SIZE_4K - address % PAGE_SIZE_4K).min(buf.len() - copied);
+            let source = &buf[copied..copied + count];
+            // SAFETY: the destination lies within one page of the checked user
+            // range, and source contains count initialized bytes. Faults return
+            // through the exception table without forming user references.
+            let remaining = unsafe { user_copy(address as *mut u8, source.as_ptr(), count) };
+            copied += count - remaining;
+            if remaining != 0 {
+                break;
+            }
+        }
+        Ok(copied)
+    }
+
+    fn fault_in_writeable(&mut self, start: usize, len: usize) -> MemResult {
+        let curr = current();
+        let thread = curr.try_as_thread().ok_or(MemError::NoAccess)?;
+        let space = thread
+            .process()
+            .address_space()
+            .map_err(|_| MemError::NoAccess)?;
+        let required = MappingFlags::USER | MappingFlags::WRITE;
+        copy_user_pages(start, len, MappingFlags::WRITE, false, |offset, count| {
+            let address = VirtAddr::from_usize(start + offset);
+            let mm = space.lock();
+            let is_writable = mm.can_access_range(address, count, required)
+                && mm
+                    .page_table()
+                    .query(address)
+                    .is_ok_and(|(_, flags, _)| flags.contains(required));
+            usize::from(!is_writable)
         })
     }
 }
 
-#[unittest::mod_test]
-mod tests {
-    use memspace::PageFaultOutcome;
-    use osvm::MemError;
-    use unittest::def_test;
-    use unittest_support::TestUserValue;
-
-    use super::{
-        USER_SPACE_BASE, USER_SPACE_SIZE, atomic_cmpxchg_u32, atomic_load_u32, atomic_u32_eq,
-        check_access, fault_outcome_to_trap_result,
-    };
-
-    #[def_test]
-    fn test_check_access_valid() {
-        assert!(check_access(USER_SPACE_BASE, 1).is_ok());
-    }
-
-    #[def_test]
-    fn test_check_access_invalid_low() {
-        let res = check_access(USER_SPACE_BASE - 1, 1);
-        assert!(matches!(res, Err(MemError::NoAccess)));
-    }
-
-    #[def_test]
-    fn test_check_access_invalid_len() {
-        let res = check_access(USER_SPACE_BASE, USER_SPACE_SIZE + 1);
-        assert!(matches!(res, Err(MemError::NoAccess)));
-    }
-
-    #[def_test]
-    fn test_check_access_zero_len_and_upper_boundary() {
-        assert!(check_access(USER_SPACE_BASE, 0).is_ok());
-        assert!(check_access(USER_SPACE_BASE + USER_SPACE_SIZE - 1, 1).is_ok());
-        assert!(check_access(USER_SPACE_BASE + USER_SPACE_SIZE, 0).is_err());
-    }
-
-    #[def_test]
-    fn test_check_access_end_overflow_rejected() {
-        let res = check_access(USER_SPACE_BASE + USER_SPACE_SIZE - 1, 2);
-        assert!(matches!(res, Err(MemError::NoAccess)));
-    }
-
-    #[def_test]
-    fn test_atomic_cmpxchg_u32_rejects_misaligned() {
-        let res = atomic_cmpxchg_u32(USER_SPACE_BASE + 1, 0, 1);
-        assert!(matches!(res, Err(MemError::InvalidAddr)));
-    }
-
-    #[def_test]
-    fn test_atomic_cmpxchg_u32_rejects_out_of_range() {
-        let res = atomic_cmpxchg_u32(USER_SPACE_BASE - 4, 0, 1);
-        assert!(matches!(res, Err(MemError::NoAccess)));
-    }
-
-    #[def_test(user)]
-    fn test_atomic_cmpxchg_u32_match_updates_user_word() {
-        let word = TestUserValue::<u32>::from_value(10).unwrap();
-        let addr = word.as_user_ptr() as usize;
-
-        let res = atomic_cmpxchg_u32(addr, 10, 20).unwrap();
-        assert_eq!(res, (true, 10));
-        assert_eq!(word.read(), 20);
-    }
-
-    #[def_test(user)]
-    fn test_atomic_cmpxchg_u32_mismatch_leaves_user_word() {
-        let word = TestUserValue::<u32>::from_value(10).unwrap();
-        let addr = word.as_user_ptr() as usize;
-
-        let res = atomic_cmpxchg_u32(addr, 5, 20).unwrap();
-        assert_eq!(res, (false, 10));
-        assert_eq!(word.read(), 10);
-    }
-
-    #[def_test(user)]
-    fn test_atomic_load_u32_reads_user_word() {
-        let word = TestUserValue::<u32>::from_value(42).unwrap();
-        let addr = word.as_user_ptr() as usize;
-
-        assert_eq!(atomic_load_u32(addr).unwrap(), 42);
-    }
-
-    #[def_test(user)]
-    fn test_atomic_u32_eq_matches_user_word() {
-        let word = TestUserValue::<u32>::from_value(7).unwrap();
-        let addr = word.as_user_ptr() as usize;
-
-        assert!(atomic_u32_eq(addr, 7).unwrap());
-        assert!(!atomic_u32_eq(addr, 8).unwrap());
-    }
-
-    #[def_test(user)]
-    fn test_atomic_cmpxchg_u32_faults_on_unmapped_user_addr() {
-        let unmapped = USER_SPACE_BASE + 0x1000;
-        let res = atomic_cmpxchg_u32(unmapped, 0, 1);
-        assert!(matches!(res, Err(MemError::NoAccess)));
-    }
-
-    #[def_test]
-    fn test_check_access_rejects_far_above_user_space() {
-        let res = check_access(USER_SPACE_BASE + USER_SPACE_SIZE + 0x1000, 1);
-        assert!(matches!(res, Err(MemError::NoAccess)));
-    }
-
-    #[def_test]
-    fn fault_outcome_mapping_keeps_retry_inside_copy_window() {
-        assert!(fault_outcome_to_trap_result(PageFaultOutcome::Resolved));
-        assert!(fault_outcome_to_trap_result(PageFaultOutcome::Retry));
-        assert!(fault_outcome_to_trap_result(
-            PageFaultOutcome::CowConflictRetry
-        ));
-    }
-
-    #[def_test]
-    fn fault_outcome_mapping_rejects_user_copy_failures() {
-        assert!(!fault_outcome_to_trap_result(PageFaultOutcome::Unmapped));
-        assert!(!fault_outcome_to_trap_result(
-            PageFaultOutcome::AccessDenied
-        ));
-        assert!(!fault_outcome_to_trap_result(PageFaultOutcome::BusError));
-        assert!(!fault_outcome_to_trap_result(PageFaultOutcome::OutOfMemory));
-        assert!(!fault_outcome_to_trap_result(PageFaultOutcome::NoProgress));
-        assert!(!fault_outcome_to_trap_result(PageFaultOutcome::Failed));
-    }
-}
+unittest::path_mod_test!(tests, "../ut-tests/access_tests.rs");

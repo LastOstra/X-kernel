@@ -3,23 +3,23 @@
 // See LICENSES for license details.
 
 //! Process-level signal state and delivery.
-use alloc::{
-    sync::{Arc, Weak},
-    vec::Vec,
-};
+use alloc::sync::Arc;
 use core::{
     array,
     ops::{Index, IndexMut},
-    sync::atomic::{AtomicBool, Ordering},
+    sync::atomic::{AtomicU64, Ordering},
 };
 
 use kerrno::{KError, KResult};
 use kspin::SpinNoIrq;
+use strum::IntoEnumIterator;
 
+#[cfg(unittest)]
+use crate::SignalInfo;
 use crate::{
-    DefaultSignalAction, MAX_SIGNALS, PendingSignals, SigchldChildExitSignalInfo, SignalAction,
-    SignalActionFlags, SignalDisposition, SignalInfo, SignalSet, Signo,
-    api::{SignalDequeueAction, ThreadSignalManager, notify_signal_dequeued},
+    DefaultSignalAction, MAX_SIGNALS, SigLock, SigchldChildExitSignalInfo, SignalAction,
+    SignalActionFlags, SignalDisposition, SignalNotification, SignalSet, Signo,
+    TimerSignalRejection, TimerSignalSendOutcome,
 };
 
 /// Container for signal actions across all supported signals.
@@ -36,6 +36,16 @@ impl Default for SignalActions {
 }
 
 impl SignalActions {
+    pub(super) fn ignored_set(&self, mut pending: SignalSet) -> SignalSet {
+        let mut ignored = SignalSet::default();
+        while let Some(signo) = pending.dequeue(&!SignalSet::default()) {
+            if signal_ignored_by(self, signo) {
+                ignored.add(signo);
+            }
+        }
+        ignored
+    }
+
     fn reset_for_exec(&mut self) {
         for action in &mut self.0 {
             let disposition = if matches!(action.disposition, SignalDisposition::Ignore) {
@@ -86,8 +96,12 @@ impl SignalHandlers {
 /// This manager coordinates signal delivery between the process and its threads,
 /// maintains signal actions, and handles process-wide pending signals.
 pub struct ProcessSignalManager {
-    /// Process-level pending signals queue
-    pending: SpinNoIrq<PendingSignals>,
+    /// The only critical section that answers signal deliverability: this
+    /// process's directed queue together with every member thread's private
+    /// queue, blocked set and saved sigmask. Holding them under one lock is
+    /// what makes `pending ∩ ¬blocked` observable atomically; splitting them
+    /// lets a sender and a receiver each see a consistent-but-stale half.
+    siglock: SigLock,
 
     /// This process's current configuration; locks before SignalHandlers.actions.
     /// Serializes fork/exec ownership changes without adding query owners.
@@ -96,11 +110,15 @@ pub struct ProcessSignalManager {
     /// Default signal handler restore function
     pub(crate) default_restorer: usize,
 
-    /// Thread signal managers for signal distribution
-    pub(crate) children: SpinNoIrq<Vec<(u32, Weak<ThreadSignalManager>)>>,
-
-    /// Fast path indicator for pending signals
-    pub(crate) has_pending: AtomicBool,
+    /// Packs the fatal-signal counter (high 32 bits) and the signal number of
+    /// the last accepted fatal signal (low 32 bits) into one word.
+    ///
+    /// `exec_de_thread` snapshots it and aborts the exec if the counter changed
+    /// during the sibling sweep, so a genuine fatal signal delivered to an
+    /// already-marked sweep target still terminates the process instead of being
+    /// absorbed. Packing both halves means a reader can never pair an old epoch
+    /// with a newer signal.
+    fatal_signal: AtomicU64,
 }
 
 /// Prepared Linux-style `SIGCHLD` child-exit notification.
@@ -119,7 +137,7 @@ impl PreparedChildExitSignal {
 }
 
 /// Outcome of an immediately sent child-exit notification.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub struct ChildExitSignalOutcome {
     autoreap: bool,
 }
@@ -144,12 +162,16 @@ impl ProcessSignalManager {
 
     fn with_handlers(handlers: Arc<SignalHandlers>, default_restorer: usize) -> Self {
         Self {
-            pending: SpinNoIrq::new(PendingSignals::default()),
+            siglock: SigLock::new(),
             handlers: SpinNoIrq::new(Some(handlers)),
             default_restorer,
-            children: SpinNoIrq::new(Vec::new()),
-            has_pending: AtomicBool::new(false),
+            fatal_signal: AtomicU64::new(0),
         }
+    }
+
+    /// Borrows the signal-state lock shared with this process's threads.
+    pub(crate) fn siglock(&self) -> &SigLock {
+        &self.siglock
     }
 
     /// Creates a new process manager sharing this process's action configuration.
@@ -180,6 +202,29 @@ impl ProcessSignalManager {
                 .lock()
                 .clone()
         };
+        Ok(Self::new(actions, self.default_restorer))
+    }
+
+    /// Creates a new process manager whose actions start cleared for
+    /// `clone3(CLONE_CLEAR_SIGHAND)`.
+    ///
+    /// Like [`Self::fork_private`], but every handler not set to ignore is
+    /// reset to its default disposition and all flags, masks and restorers
+    /// are cleared (Linux `copy_sighand` + `flush_signal_handlers`). Ignored
+    /// dispositions survive, matching the exec reset rule. Call during
+    /// task-context clone preparation, before child publication.
+    /// Returns `NoSuchProcess` after configuration ownership is released.
+    pub fn fork_cleared(&self) -> KResult<Self> {
+        let mut actions = {
+            let handlers = self.handlers.lock();
+            handlers
+                .as_ref()
+                .ok_or(KError::NoSuchProcess)?
+                .actions
+                .lock()
+                .clone()
+        };
+        actions.reset_for_exec();
         Ok(Self::new(actions, self.default_restorer))
     }
 
@@ -259,32 +304,6 @@ impl ProcessSignalManager {
         Ok(())
     }
 
-    /// Dequeues the next pending signal that matches the given mask.
-    ///
-    /// # Arguments
-    /// * `mask` - Signal mask to filter available signals
-    ///
-    /// # Returns
-    /// The next available signal info, if any
-    pub(crate) fn dequeue_signal(&self, mask: &SignalSet) -> Option<SignalInfo> {
-        loop {
-            let signal = {
-                let mut pending_guard = self.pending.lock();
-                let signal = pending_guard.dequeue_signal(mask);
-                if pending_guard.set.is_empty() {
-                    self.has_pending.store(false, Ordering::Release);
-                }
-                signal
-            };
-
-            let sig = signal?;
-
-            if notify_signal_dequeued(&sig) == SignalDequeueAction::Deliver {
-                return Some(sig);
-            }
-        }
-    }
-
     /// Checks if a signal is ignored by the process.
     /// Returns `NoSuchProcess` after configuration ownership is released.
     pub fn signal_ignored(&self, signo: Signo) -> KResult<bool> {
@@ -312,18 +331,47 @@ impl ProcessSignalManager {
     }
 
     /// Replaces the configured action for the given signal and returns the old one.
+    /// Serializes with process/thread send_signal admission in every process
+    /// sharing this action table. Prepared child-exit publication is separate.
+    /// Ignoring flushes this group's queues, retaining valid periodic records;
+    /// restoring a disposition requeues them without allocating. Peer groups
+    /// sharing the action table are not flushed. Releases and wakes run unlocked.
     /// Returns `NoSuchProcess` after configuration ownership is released.
     pub fn replace_signal_action(
         &self,
         signo: Signo,
         action: Option<SignalAction>,
     ) -> KResult<SignalAction> {
-        let handlers = self.handlers.lock();
-        let handlers = handlers.as_ref().ok_or(KError::NoSuchProcess)?;
+        let owner = self.handlers.lock();
+        let handlers = owner.as_ref().ok_or(KError::NoSuchProcess)?;
         let mut actions = handlers.actions.lock();
+        let mut discarded = crate::pending::DiscardedNotifications::default();
         let old = actions[signo].clone();
+        let mut has_replayed = false;
         if let Some(action) = action {
             actions[signo] = action;
+            has_replayed = self.siglock.transact(|txn| {
+                let has_replayed = txn.change_disposition(
+                    signo,
+                    signal_ignored_by(&actions, signo),
+                    &mut discarded,
+                );
+                if has_replayed
+                    && signal_is_fatal(&actions, signo)
+                    && txn.view().has_deliverable_signo(signo)
+                {
+                    self.note_fatal_signal(signo);
+                }
+                has_replayed
+            });
+        }
+        let source = handlers.pending_changed.clone();
+        drop(actions);
+        drop(owner);
+        drop(discarded);
+        if has_replayed {
+            crate::notification::wake_ready_records();
+            source.wake();
         }
         Ok(old)
     }
@@ -331,10 +379,34 @@ impl ProcessSignalManager {
     /// Replaces the configured action for the given signal.
     /// Returns `NoSuchProcess` after configuration ownership is released.
     pub fn set_signal_action(&self, signo: Signo, action: SignalAction) -> KResult<()> {
-        let handlers = self.handlers.lock();
-        let handlers = handlers.as_ref().ok_or(KError::NoSuchProcess)?;
-        handlers.actions.lock()[signo] = action;
+        self.replace_signal_action(signo, Some(action))?;
         Ok(())
+    }
+
+    /// Rechecks disposition, pending state and target selection before a deferred wake.
+    pub(crate) fn pending_timer_wake_tid(
+        &self,
+        slot: Option<crate::SlotId>,
+        signo: Signo,
+    ) -> Option<u32> {
+        let owner = self.handlers.lock();
+        let handlers = owner.as_ref()?;
+        let actions = handlers.actions.lock();
+        if signal_ignored_by(&actions, signo) {
+            return None;
+        }
+        self.siglock.inspect(|view| {
+            if let Some(slot) = slot {
+                (view.pending(slot).has(signo) && !view.blocked_has(slot, signo))
+                    .then(|| view.target_tid(slot))
+                    .flatten()
+            } else {
+                view.shared_pending()
+                    .has(signo)
+                    .then(|| view.find_target(signo).0)
+                    .flatten()
+            }
+        })
     }
 
     /// Sends a signal to the process.
@@ -349,39 +421,101 @@ impl ProcessSignalManager {
     /// `Some(tid)` if a specific thread should be interrupted, `None` otherwise.
     /// After configuration ownership is released, drops the signal and returns `None`.
     ///
-    /// Ignored signals are dropped only when no live thread currently blocks
+    /// Ordinary ignored signals are dropped only when no live thread currently blocks
     /// them. If a signal is blocked, it remains pending because userspace may
     /// install a handler before unblocking it. The implicitly ignored set
     /// covers default dispositions whose action is a no-op for a running
     /// process (Linux `SIG_KERNEL_IGNORE_MASK`), including default `SIGCONT`.
-    #[must_use]
-    pub fn send_signal(&self, sig: SignalInfo) -> Option<u32> {
+    ///
+    /// Ordinary SignalInfo carries no timer completion authority. The kernel
+    /// timer bridge may instead supply a typed SignalNotification.
+    /// Ignored periodic reservations remain retained without a wake; one-shot
+    /// reservations are discarded. Action or blocked-mask changes can replay
+    /// retained records without allocating notification storage.
+    /// Unqueued notifications are released after signal and configuration locks;
+    /// this does not complete a timer receipt or change the wake hint on coalescing.
+    ///
+    /// # Errors
+    /// Returns WouldBlock for ordinary non-SI_USER realtime owner exhaustion.
+    /// Failure publishes neither a pending signal, fatal epoch nor a wake.
+    pub fn send_signal(&self, sig: impl Into<SignalNotification>) -> KResult<Option<u32>> {
+        let outcome = self.send_signal_inner(sig.into(), false);
+        outcome.admission_result()?;
+        Ok(outcome.wake_tid())
+    }
+
+    pub(crate) fn send_signal_inner(
+        &self,
+        sig: SignalNotification,
+        require_live: bool,
+    ) -> TimerSignalSendOutcome {
+        self.send_signal_with_allocator(sig, require_live, |node| {
+            kalloc_types::KArc::new_nowait(node).ok()
+        })
+    }
+
+    pub(crate) fn send_signal_with_allocator(
+        &self,
+        sig: SignalNotification,
+        require_live: bool,
+        allocate: impl FnOnce(
+            crate::notification::NotificationNode,
+        )
+            -> Option<kalloc_types::KArc<crate::notification::NotificationNode>>,
+    ) -> TimerSignalSendOutcome {
         let signo = sig.signo();
         let owner = self.handlers.lock();
-        let handlers = owner.as_ref()?;
-        let (ignored, target_tid, has_blocked_thread) = {
-            let actions = handlers.actions.lock();
-
-            // Keep the disposition snapshot and target-thread scan in one
-            // generation decision. This follows Linux's prepare_signal() /
-            // complete_signal() structure without claiming the same global
-            // sighand->siglock consistency for every signal-related field.
-            let (target_tid, has_blocked_thread) = self.find_target_thread(signo);
-            (
-                signal_ignored_by(&actions, signo),
-                target_tid,
-                has_blocked_thread,
-            )
+        let Some(handlers) = owner.as_ref() else {
+            drop(owner);
+            return TimerSignalSendOutcome::rejected(sig, TimerSignalRejection::TargetGone);
         };
+        let actions = handlers.actions.lock();
+        let ignored = signal_ignored_by(&actions, signo);
+        let fatal = signal_is_fatal(&actions, signo);
 
-        if ignored && !has_blocked_thread {
-            return None;
-        }
-        self.put_pending_signal(sig);
+        // Target selection and queueing are one transaction, so a target
+        // cannot change its blocked set between selection and queueing, and
+        // the arrival projection is derived from the queue that was just
+        // extended rather than published separately.
+        let (should_notify, outcome) = self.siglock.transact(|txn| {
+            if sig.is_invalidated() {
+                return (
+                    false,
+                    TimerSignalSendOutcome::rejected(sig, TimerSignalRejection::Invalidated),
+                );
+            }
+            let (target_tid, has_blocked_thread) = txn.view().find_target(signo);
+            if require_live && target_tid.is_none() && !has_blocked_thread {
+                return (
+                    false,
+                    TimerSignalSendOutcome::rejected(sig, TimerSignalRejection::TargetGone),
+                );
+            }
+            if ignored && !has_blocked_thread {
+                return (false, txn.retain_ignored(None, sig));
+            }
+            let Ok(rejected) = txn.put_shared_with_allocator(sig, allocate) else {
+                return (false, TimerSignalSendOutcome::QueueFull);
+            };
+            if fatal && target_tid.is_some() {
+                self.note_fatal_signal(signo);
+            }
+            (
+                true,
+                TimerSignalSendOutcome::from_queue(
+                    rejected,
+                    if ignored { None } else { target_tid },
+                ),
+            )
+        });
+
         let source = handlers.pending_changed.clone();
+        drop(actions);
         drop(owner);
-        source.wake();
-        if ignored { None } else { target_tid }
+        if should_notify {
+            source.wake();
+        }
+        outcome
     }
 }
 
@@ -389,95 +523,6 @@ impl Drop for ProcessSignalManager {
     fn drop(&mut self) {
         self.release_handlers();
     }
-}
-
-#[cfg(unittest)]
-#[unittest::def_test]
-fn test_captured_notification_survives_exec_without_owning_handlers() {
-    let manager = ProcessSignalManager::new(SignalActions::default(), 0);
-    let source = {
-        let owner = manager.handlers.lock();
-        let handlers = owner.as_ref().unwrap();
-        manager.put_pending_signal(SignalInfo::new_kernel(Signo::SIGUSR1));
-        handlers.pending_changed.clone()
-    };
-    let before = Arc::as_ptr(manager.handlers.lock().as_ref().unwrap());
-    manager.reset_actions_for_exec().unwrap();
-    unittest::assert_eq!(
-        before,
-        Arc::as_ptr(manager.handlers.lock().as_ref().unwrap())
-    );
-
-    let peer = manager.fork_shared().unwrap();
-    let old_registration = source.register(core::task::Waker::noop()).unwrap();
-    manager.reset_actions_for_exec().unwrap();
-    let current = {
-        let owner = manager.handlers.lock();
-        owner.as_ref().unwrap().pending_changed.clone()
-    };
-    let new_registration = current.register(core::task::Waker::noop()).unwrap();
-    // Drive the delayed notification only after exec has detached the sender.
-    source.wake();
-    unittest::assert!(!old_registration.cancel());
-    unittest::assert!(new_registration.cancel());
-    unittest::assert!(manager.pending().has(Signo::SIGUSR1));
-    unittest::assert!(peer.pending().is_empty());
-}
-
-#[cfg(unittest)]
-#[unittest::def_test]
-fn released_manager_cannot_retain_or_recreate_handler_ownership() {
-    let parent = ProcessSignalManager::new(SignalActions::default(), 0);
-    let child = Arc::new(parent.fork_shared().unwrap());
-    let observer = child.clone();
-    let original = Arc::downgrade(parent.handlers.lock().as_ref().unwrap());
-    child.release_handlers();
-    child.release_handlers();
-    unittest::assert_eq!(original.strong_count(), 1);
-    unittest::assert_eq!(
-        observer.can_restart(Signo::SIGUSR1),
-        Err(KError::NoSuchProcess)
-    );
-    unittest::assert_eq!(
-        observer.signal_ignored(Signo::SIGUSR1),
-        Err(KError::NoSuchProcess)
-    );
-    unittest::assert!(matches!(
-        observer.signal_action(Signo::SIGUSR1),
-        Err(KError::NoSuchProcess)
-    ));
-    unittest::assert!(matches!(
-        observer.replace_signal_action(Signo::SIGUSR1, None),
-        Err(KError::NoSuchProcess)
-    ));
-    unittest::assert_eq!(
-        observer.set_signal_action(Signo::SIGUSR1, SignalAction::default()),
-        Err(KError::NoSuchProcess)
-    );
-    unittest::assert!(matches!(observer.fork_shared(), Err(KError::NoSuchProcess)));
-    unittest::assert!(matches!(
-        observer.fork_private(),
-        Err(KError::NoSuchProcess)
-    ));
-    unittest::assert_eq!(
-        observer.reset_actions_for_exec(),
-        Err(KError::NoSuchProcess)
-    );
-    unittest::assert_eq!(
-        observer.send_signal(SignalInfo::new_kernel(Signo::SIGUSR1)),
-        None
-    );
-    let thread = ThreadSignalManager::new(8_150, observer);
-    unittest::assert!(!thread.send_signal(SignalInfo::new_kernel(Signo::SIGUSR1)));
-    unittest::assert!(thread.pending().is_empty());
-    unittest::assert!(child.pending().is_empty());
-    parent.reset_actions_for_exec().unwrap();
-    unittest::assert_eq!(
-        original.as_ptr(),
-        Arc::as_ptr(parent.handlers.lock().as_ref().unwrap())
-    );
-    parent.release_handlers();
-    unittest::assert!(original.upgrade().is_none());
 }
 
 pub(super) fn signal_ignored_by(actions: &SignalActions, signo: Signo) -> bool {
@@ -501,36 +546,13 @@ pub(super) fn signal_ignored_by(actions: &SignalActions, signo: Signo) -> bool {
     }
 }
 
-#[cfg(unittest)]
-#[unittest::def_test]
-fn test_unshared_exec_retains_table_after_prepared_child_drop() {
-    let manager = Arc::new(ProcessSignalManager::new(SignalActions::default(), 0));
-    let borrowed_manager = manager.clone();
-    let before = Arc::as_ptr(manager.handlers.lock().as_ref().unwrap());
-    let prepared_child = manager.fork_shared().unwrap();
-    drop(prepared_child);
-    manager.reset_actions_for_exec().unwrap();
-    unittest::assert_eq!(
-        before,
-        Arc::as_ptr(borrowed_manager.handlers.lock().as_ref().unwrap())
-    );
-    let child = manager.fork_shared().unwrap();
-    child.reset_actions_for_exec().unwrap();
-    unittest::assert!(before != Arc::as_ptr(child.handlers.lock().as_ref().unwrap()));
-    unittest::assert_eq!(
-        before,
-        Arc::as_ptr(manager.handlers.lock().as_ref().unwrap())
-    );
-}
-
 impl ProcessSignalManager {
     /// Prepares a child-exit `SIGCHLD` notification decision.
     ///
-    /// Child-exit notification follows Linux `do_notify_parent()` semantics.
-    /// The default ignored disposition of `SIGCHLD` does not suppress queuing.
     /// Explicit `SIG_IGN` suppresses the signal and requests autoreap.
-    /// `SA_NOCLDWAIT` also requests autoreap, while Linux still queues
-    /// `SIGCHLD` unless the disposition is explicit `SIG_IGN`.
+    /// `SA_NOCLDWAIT` requests autoreap without suppressing the signal.
+    /// Queuing and the interrupt decision belong to the shared send admission
+    /// at commit time, not to this preparation.
     /// Returns `NoSuchProcess` after configuration ownership is released.
     pub fn prepare_child_exit_signal(
         &self,
@@ -555,22 +577,19 @@ impl ProcessSignalManager {
         })
     }
 
-    /// Commits a prepared child-exit `SIGCHLD` notification and returns the
-    /// current unblocked target thread, if one should be interrupted.
-    /// Drops the notification if configuration ownership has been released.
+    /// Commits a prepared child-exit `SIGCHLD` notification through the shared
+    /// send admission and returns the thread to interrupt, if any.
+    ///
+    /// A default-ignored disposition queues only while a live thread blocks the
+    /// signal and never interrupts; a caught disposition queues and selects an
+    /// unblocked target. A suppressed notification (explicit `SIG_IGN`) is not
+    /// sent. Drops the notification if configuration ownership is released.
     pub fn commit_child_exit_signal(&self, prepared: PreparedChildExitSignal) -> Option<u32> {
-        let owner = self.handlers.lock();
-        let handlers = owner.as_ref()?;
-        if prepared.queue_signal {
-            self.put_pending_signal(prepared.sig.into_signal_info());
-            let (target_tid, _) = self.find_target_thread(Signo::SIGCHLD);
-            let source = handlers.pending_changed.clone();
-            drop(owner);
-            source.wake();
-            target_tid
-        } else {
-            None
+        if !prepared.queue_signal {
+            return None;
         }
+        let outcome = self.send_signal_inner(prepared.sig.into_signal_info().into(), false);
+        outcome.wake_tid()
     }
 
     /// Sends child-exit `SIGCHLD` notification immediately.
@@ -590,36 +609,86 @@ impl ProcessSignalManager {
         let target_tid = self.commit_child_exit_signal(prepared);
         Ok((outcome, target_tid))
     }
+}
 
-    fn put_pending_signal(&self, sig: SignalInfo) {
-        if self.pending.lock().put_signal(sig) {
-            self.has_pending.store(true, Ordering::Release);
+/// Returns whether `signo`'s current disposition would terminate the process.
+///
+/// Mirrors Linux's `complete_signal` fatal branch: only a default
+/// terminate/core disposition is fatal; an ignored or user-handled signal is
+/// not.
+pub(super) fn signal_is_fatal(actions: &SignalActions, signo: Signo) -> bool {
+    match actions[signo].disposition {
+        SignalDisposition::Ignore | SignalDisposition::Handler(_) => false,
+        SignalDisposition::Default => matches!(
+            signo.default_action(),
+            DefaultSignalAction::Terminate | DefaultSignalAction::CoreDump
+        ),
+    }
+}
+
+impl ProcessSignalManager {
+    /// Records that a fatal signal was accepted for delivery.
+    ///
+    /// The counter is bumped and `signo` stored in one atomic update, so a
+    /// reader never observes the new epoch with an older signal number.
+    pub fn note_fatal_signal(&self, signo: Signo) {
+        let mut current = self.fatal_signal.load(Ordering::Acquire);
+        loop {
+            let epoch = ((current >> 32) as u32).wrapping_add(1);
+            let next = (u64::from(epoch) << 32) | u64::from(signo as u32);
+            match self.fatal_signal.compare_exchange_weak(
+                current,
+                next,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => break,
+                Err(observed) => current = observed,
+            }
         }
     }
 
-    /// Finds a suitable thread and reports whether any live thread blocks it.
-    fn find_target_thread(&self, signo: Signo) -> (Option<u32>, bool) {
-        let mut target_tid = None;
-        let mut has_blocked_thread = false;
-
-        self.children.lock().retain(|(tid, thread_weak)| {
-            if let Some(thread) = thread_weak.upgrade() {
-                if thread.signal_blocked(signo) {
-                    has_blocked_thread = true;
-                } else if target_tid.is_none() {
-                    target_tid = Some(*tid);
-                }
-                true // Keep this thread reference
-            } else {
-                false // Remove dead thread reference
-            }
-        });
-
-        (target_tid, has_blocked_thread)
+    /// Returns one snapshot of the fatal-signal counter and last signal number.
+    ///
+    /// `exec_de_thread` takes it around the sibling sweep; a counter change
+    /// means a genuine fatal signal raced the sweep and must win over the exec.
+    pub fn fatal_signal_snapshot(&self) -> (u32, u32) {
+        let raw = self.fatal_signal.load(Ordering::Acquire);
+        ((raw >> 32) as u32, raw as u32)
     }
 
-    /// Gets currently pending signals.
+    /// Returns the signal dispositions that are ignored and caught.
+    ///
+    /// The two masks are captured under one actions lock, so they describe the
+    /// same disposition snapshot. Returns empty masks after configuration
+    /// ownership is released, matching the `/proc` fields of a task that can no
+    /// longer install handlers.
+    pub fn disposition_masks(&self) -> (SignalSet, SignalSet) {
+        let owner = self.handlers.lock();
+        let Some(handlers) = owner.as_ref() else {
+            return (SignalSet::default(), SignalSet::default());
+        };
+        let actions = handlers.actions.lock();
+        let mut ignored = SignalSet::default();
+        let mut caught = SignalSet::default();
+        for signo in Signo::iter() {
+            match &actions[signo].disposition {
+                SignalDisposition::Ignore => {
+                    ignored.add(signo);
+                }
+                SignalDisposition::Handler(_) => {
+                    caught.add(signo);
+                }
+                SignalDisposition::Default => {}
+            }
+        }
+        (ignored, caught)
+    }
+
+    /// Gets process-directed (shared) pending signals.
     pub fn pending(&self) -> SignalSet {
-        self.pending.lock().set
+        self.siglock.inspect(|view| view.shared_pending())
     }
 }
+
+unittest::path_mod_test!(handler_tests, "../../ut-tests/process_handlers.rs");

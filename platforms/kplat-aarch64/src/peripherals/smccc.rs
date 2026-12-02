@@ -15,8 +15,8 @@ pub const SMCCC_RET_SUCCESS: usize = 0;
 pub const SMCCC_RET_NOT_SUPPORTED: usize = usize::MAX;
 
 /// Firmware conduit used for SMCCC calls from the current kernel instance.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u8)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum SmcccConduit {
     /// No valid SMCCC conduit has been discovered.
     None = 0,
@@ -52,7 +52,7 @@ static CONDUIT: AtomicU8 = AtomicU8::new(SmcccConduit::None as u8);
 /// Layout must stay `#[repr(C)]` with four `usize` fields in `x0..x3` order so
 /// the assembly in `smccc_trap.S` can store return registers with `stp`.
 #[repr(C)]
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct SmcccResult {
     pub x0: usize,
     pub x1: usize,
@@ -172,49 +172,4 @@ pub fn smc_call(func: u32, arg0: usize, arg1: usize, arg2: usize) -> SmcccResult
     out
 }
 
-#[unittest::mod_test]
-mod tests {
-    use unittest::{assert_eq, def_test};
-
-    use super::*;
-
-    #[def_test]
-    fn test_smccc_conduit_raw_values() {
-        assert_eq!(
-            SmcccConduit::from_raw(SmcccConduit::None as u8),
-            SmcccConduit::None
-        );
-        assert_eq!(
-            SmcccConduit::from_raw(SmcccConduit::Hvc as u8),
-            SmcccConduit::Hvc
-        );
-        assert_eq!(
-            SmcccConduit::from_raw(SmcccConduit::Smc as u8),
-            SmcccConduit::Smc
-        );
-        assert_eq!(SmcccConduit::from_raw(0xff), SmcccConduit::None);
-    }
-
-    #[def_test]
-    fn test_smccc_conduit_names() {
-        assert_eq!(SmcccConduit::None.as_str(), "none");
-        assert_eq!(SmcccConduit::Hvc.as_str(), "hvc");
-        assert_eq!(SmcccConduit::Smc.as_str(), "smc");
-    }
-
-    #[def_test]
-    fn test_standard_conduit_preserves_none_and_smc() {
-        assert_eq!(standard_conduit_for(SmcccConduit::None), SmcccConduit::None);
-        assert_eq!(standard_conduit_for(SmcccConduit::Smc), SmcccConduit::Smc);
-    }
-
-    #[def_test]
-    fn test_standard_conduit_overrides_hvc_only_for_vmm() {
-        let expected = if cfg!(feature = "vmm") {
-            SmcccConduit::Smc
-        } else {
-            SmcccConduit::Hvc
-        };
-        assert_eq!(standard_conduit_for(SmcccConduit::Hvc), expected);
-    }
-}
+unittest::path_mod_test!(tests, "../../ut-tests/peripherals_smccc.rs");

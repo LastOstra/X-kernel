@@ -272,12 +272,9 @@ pub(crate) fn persist_journal_commit(
     previous: Option<&JournalPersistedCommit>,
     commit: &RuntimeTransaction,
     blocks: &[JournalCommitBlock],
+    on_log_reserved: impl FnOnce() -> Ext4Result<()>,
 ) -> Ext4Result<(JournalPersistedCommit, JournalSuperblock)> {
     let required_blocks = journal_blocks_required(superblock, commit, blocks)?;
-    let capacity = log_capacity(superblock)?;
-    if required_blocks >= capacity {
-        return Err(Ext4Error::Unsupported(UnsupportedKind::JournalTooLarge));
-    }
 
     let (sequence, tail, start, needs_activation) = match superblock.start() {
         JournalStart::Zero => {
@@ -296,6 +293,9 @@ pub(crate) fn persist_journal_commit(
         }
     };
     ensure_log_space(superblock, tail, start, required_blocks)?;
+    // Frozen images and ring space are fixed. The persistence owner can now
+    // let the next running transaction modify live metadata during log I/O.
+    on_log_reserved()?;
     // A clean journal must become discoverable before its first transaction is
     // emitted. If power is lost after activation but before the commit block,
     // recovery scans an incomplete transaction instead of incorrectly treating
@@ -309,36 +309,101 @@ pub(crate) fn persist_journal_commit(
     Ok((JournalPersistedCommit { log }, active_superblock))
 }
 
-/// Marks a persisted transaction checkpointed in the journal superblock.
+/// Advances the tail once for a contiguous prefix whose home blocks are durable.
 ///
-/// The caller must complete and flush home-block checkpoint I/O before calling
-/// this function. When another persisted transaction remains, the journal tail
-/// advances to `next_oldest`; otherwise the journal becomes clean.
-pub(crate) fn finish_journal_checkpoint(
+/// The caller must flush every transaction's home-block writes first. Validation
+/// of the entire log chain precedes any superblock write or space reclamation.
+/// A prefix caller must supply the first persisted transaction left behind;
+/// only a caller draining the queue may pass `next_oldest = None`.
+pub(crate) fn finish_journal_checkpoint_batch<'a>(
     superblock: &JournalSuperblock,
     journal: &impl JournalIo,
-    persisted: &JournalPersistedCommit,
-    next_oldest: Option<&JournalPersistedCommit>,
+    persisted: impl IntoIterator<Item = &'a JournalPersistedCommit>,
+    next_oldest: Option<&'a JournalPersistedCommit>,
 ) -> Ext4Result<JournalSuperblock> {
-    if superblock.sequence() != persisted.log.transaction()
-        || superblock.start() != JournalStart::Block(persisted.log.start())
+    let mut persisted = persisted.into_iter();
+    let first = persisted
+        .next()
+        .ok_or(Ext4Error::InvalidJournalTransaction)?;
+    if superblock.sequence() != first.log.transaction()
+        || superblock.start() != JournalStart::Block(first.log.start())
     {
         return Err(Ext4Error::InvalidJournalTransaction);
     }
-    let Some(next_oldest) = next_oldest else {
-        return write_journal_superblock_empty(superblock, journal, &persisted.log);
-    };
-    if next_oldest.log.transaction() != persisted.log.next_sequence()
-        || next_oldest.log.start() != persisted.log.head()
-    {
-        return Err(Ext4Error::InvalidJournalTransaction);
+    let mut last = first;
+    for next in persisted.chain(next_oldest) {
+        if next.log.transaction() != last.log.next_sequence() || next.log.start() != last.log.head()
+        {
+            return Err(Ext4Error::InvalidJournalTransaction);
+        }
+        last = next;
     }
-    write_journal_superblock_active(
+    if let Some(next_oldest) = next_oldest {
+        write_journal_superblock_active(
+            superblock,
+            journal,
+            next_oldest.log.transaction(),
+            next_oldest.log.start(),
+        )
+    } else {
+        write_journal_superblock_empty(superblock, journal, &last.log)
+    }
+}
+
+/// Computes the usable log space to restore before retrying an append.
+///
+/// One credit owns a metadata block or a revoke record. For credit limit `L`,
+/// metadata count `m`, revoke count `r`, descriptor capacity `D` and revoke
+/// capacity `R`, credit accounting ensures `m + r <= L`. Both capacities are
+/// validated as nonzero, so `ceil(r / R) <= r` and the encoded block count is:
+///
+/// ```text
+/// m + ceil(m / D) + ceil(r / R) + 1
+///     <= m + r + ceil(m / D) + 1
+///     <= L + ceil(L / D) + 1
+/// ```
+///
+/// The final block is the commit record. This bound needs no ordering between
+/// `D` and `R`: replacing metadata with a revoke saves one full metadata block,
+/// which pays for at most one revoke block, even when control-block rounding
+/// adds a block. The optional next-transaction reserve is capped to keep a legal
+/// append progressing in a small ring; a capped reserve may not fit the next
+/// transaction without another checkpoint.
+pub(super) fn journal_checkpoint_target_blocks(
+    superblock: &JournalSuperblock,
+    commit: &RuntimeTransaction,
+    transaction_credits: u32,
+) -> Ext4Result<usize> {
+    let required = journal_transaction_blocks_required(superblock, commit)?;
+    let capacity = usable_log_capacity(superblock)?;
+    let budget = journal_log_blocks_for_counts(
         superblock,
-        journal,
-        next_oldest.log.transaction(),
-        next_oldest.log.start(),
-    )
+        usize::try_from(transaction_credits).map_err(|_| Ext4Error::Overflow)?,
+        0,
+    )?;
+    Ok(required.saturating_add(budget).min(capacity))
+}
+
+/// Tests a candidate tail against the append plus next-transaction budget.
+///
+/// `reclaimed` is the last selected transaction; `newest` supplies the unchanged
+/// append head. The normal space check preserves the ring's one-block gap.
+pub(super) fn journal_checkpoint_target_reached(
+    superblock: &JournalSuperblock,
+    reclaimed: &JournalPersistedCommit,
+    newest: &JournalPersistedCommit,
+    target_blocks: usize,
+) -> Ext4Result<bool> {
+    match ensure_log_space(
+        superblock,
+        reclaimed.log.head(),
+        newest.log.head(),
+        target_blocks,
+    ) {
+        Ok(()) => Ok(true),
+        Err(Ext4Error::JournalBusy) => Ok(false),
+        Err(error) => Err(error),
+    }
 }
 
 /// Writes descriptor, data, and commit blocks for one committing transaction.
@@ -506,27 +571,43 @@ fn journal_blocks_required(
     commit: &RuntimeTransaction,
     blocks: &[JournalCommitBlock],
 ) -> Ext4Result<usize> {
-    validate_supported_features(superblock)?;
-    let revoked_blocks = commit.revoked_blocks()?;
-    if !revoked_blocks.is_empty() && !has_revoke(superblock) {
-        return Err(Ext4Error::InvalidJournalTransaction);
-    }
     validate_commit_blocks(superblock, commit, blocks)?;
+    journal_transaction_blocks_required(superblock, commit)
+}
 
-    let block_size = usize::try_from(superblock.block_size()).map_err(|_| Ext4Error::Overflow)?;
-    let descriptor_capacity = descriptor_tag_capacity(superblock, block_size)?;
-    let revoke_capacity = revoke_block_capacity(superblock, block_size)?;
-    let descriptor_count = blocks.len().div_ceil(descriptor_capacity);
-    let revoke_block_count = revoked_blocks.len().div_ceil(revoke_capacity);
-    let total = descriptor_count
-        .checked_add(blocks.len())
-        .and_then(|count| count.checked_add(revoke_block_count))
-        .and_then(|count| count.checked_add(1))
-        .ok_or(Ext4Error::Overflow)?;
-    if total > log_capacity(superblock)? {
+/// Counts descriptor, metadata, revoke and commit blocks for a frozen transaction.
+fn journal_transaction_blocks_required(
+    superblock: &JournalSuperblock,
+    commit: &RuntimeTransaction,
+) -> Ext4Result<usize> {
+    let total = journal_log_blocks_for_counts(
+        superblock,
+        commit.metadata_blocks()?.len(),
+        commit.revoked_blocks()?.len(),
+    )?;
+    if total > usable_log_capacity(superblock)? {
         return Err(Ext4Error::Unsupported(UnsupportedKind::JournalTooLarge));
     }
     Ok(total)
+}
+
+fn journal_log_blocks_for_counts(
+    superblock: &JournalSuperblock,
+    metadata_blocks: usize,
+    revoke_records: usize,
+) -> Ext4Result<usize> {
+    validate_supported_features(superblock)?;
+    if revoke_records != 0 && !has_revoke(superblock) {
+        return Err(Ext4Error::InvalidJournalTransaction);
+    }
+    let block_size = usize::try_from(superblock.block_size()).map_err(|_| Ext4Error::Overflow)?;
+    let descriptor_capacity = descriptor_tag_capacity(superblock, block_size)?;
+    let revoke_capacity = revoke_block_capacity(superblock, block_size)?;
+    metadata_blocks
+        .checked_add(metadata_blocks.div_ceil(descriptor_capacity))
+        .and_then(|count| count.checked_add(revoke_records.div_ceil(revoke_capacity)))
+        .and_then(|count| count.checked_add(1))
+        .ok_or(Ext4Error::Overflow)
 }
 
 fn ensure_log_space(
@@ -538,13 +619,8 @@ fn ensure_log_space(
     validate_start(superblock, tail)?;
     validate_start(superblock, head)?;
     let used_blocks = log_distance(superblock, tail, head)?;
-    let free_blocks = log_capacity(superblock)?
-        .checked_sub(used_blocks)
-        .ok_or(Ext4Error::Corrupt(CorruptKind::InvalidJournal))?;
-
-    // Keep one block free so an active ring never has an ambiguous head ==
-    // tail state and an append cannot overwrite the oldest live descriptor.
-    if required_blocks >= free_blocks {
+    let capacity = usable_log_capacity(superblock)?;
+    if used_blocks > capacity || required_blocks > capacity - used_blocks {
         return Err(Ext4Error::JournalBusy);
     }
     Ok(())
@@ -575,6 +651,17 @@ fn log_capacity(superblock: &JournalSuperblock) -> Ext4Result<usize> {
             .ok_or(Ext4Error::Corrupt(CorruptKind::InvalidJournal))?,
     )
     .map_err(|_| Ext4Error::Overflow)
+}
+
+/// Maximum occupied blocks in an active ring.
+///
+/// Keep one block free so head == tail cannot also describe a full ring. Append
+/// admission, oversized-transaction rejection and checkpoint targets share this
+/// limit; a capped target must remain attainable after draining the journal.
+fn usable_log_capacity(superblock: &JournalSuperblock) -> Ext4Result<usize> {
+    log_capacity(superblock)?
+        .checked_sub(1)
+        .ok_or(Ext4Error::Corrupt(CorruptKind::InvalidJournal))
 }
 
 fn descriptor_tag_capacity(superblock: &JournalSuperblock, block_size: usize) -> Ext4Result<usize> {
@@ -920,720 +1007,4 @@ fn checked_offset(offset: usize, len: usize) -> Ext4Result<usize> {
     offset.checked_add(len).ok_or(Ext4Error::Overflow)
 }
 
-#[unittest::mod_test]
-mod tests {
-    use alloc::collections::BTreeMap;
-    use core::cell::RefCell;
-
-    use block::DriverError;
-    use unittest::def_test;
-
-    use super::*;
-    use crate::jbd2::{
-        JournalBlockReader, JournalCredits, JournalReplayBlockWriter, JournalSuperblock,
-        JournalTransactions, replay_scanned_journal, scan_journal,
-        superblock::JOURNAL_SUPERBLOCK_SIZE,
-    };
-
-    const UUID: [u8; 16] = [0x5a; 16];
-    const BLOCK_SIZE: usize = 1024;
-    const JOURNAL_BLOCKS: u32 = 1024;
-    const SEQUENCE: u32 = 42;
-
-    struct TestJournal {
-        blocks: RefCell<BTreeMap<u32, Vec<u8>>>,
-        write_order: RefCell<Vec<JournalBlock>>,
-        write_request_block_counts: RefCell<Vec<u32>>,
-        read_request_count: RefCell<usize>,
-        fail_write_at: RefCell<Option<usize>>,
-        flush_count: RefCell<usize>,
-    }
-
-    struct TestReplayWriter {
-        blocks: RefCell<BTreeMap<u64, Vec<u8>>>,
-    }
-
-    impl TestJournal {
-        fn new() -> Self {
-            Self {
-                blocks: RefCell::new(BTreeMap::new()),
-                write_order: RefCell::new(Vec::new()),
-                write_request_block_counts: RefCell::new(Vec::new()),
-                read_request_count: RefCell::new(0),
-                fail_write_at: RefCell::new(None),
-                flush_count: RefCell::new(0),
-            }
-        }
-
-        fn with_superblock(superblock: &JournalSuperblock) -> Self {
-            let journal = Self::new();
-            journal.insert_superblock(superblock);
-            journal
-        }
-
-        fn insert_superblock(&self, superblock: &JournalSuperblock) {
-            let block = superblock.encoded().to_vec();
-            self.blocks.borrow_mut().insert(0, block);
-        }
-
-        fn fail_write_at(&self, write_index: usize) {
-            *self.fail_write_at.borrow_mut() = Some(write_index);
-        }
-
-        fn write_one(&self, block: JournalBlock, input: &[u8]) -> Ext4Result<()> {
-            if input.len() != BLOCK_SIZE {
-                return Err(Ext4Error::InvalidBufferLength {
-                    expected: BLOCK_SIZE,
-                    actual: input.len(),
-                });
-            }
-            if *self.fail_write_at.borrow() == Some(self.write_order.borrow().len()) {
-                return Err(Ext4Error::Device(DriverError::Io));
-            }
-            self.write_order.borrow_mut().push(block);
-            self.blocks.borrow_mut().insert(block.get(), input.to_vec());
-            Ok(())
-        }
-    }
-
-    impl JournalBlockWriter for TestJournal {
-        fn write_journal_block(&self, block: JournalBlock, input: &[u8]) -> Ext4Result<()> {
-            self.write_request_block_counts.borrow_mut().push(1);
-            self.write_one(block, input)
-        }
-
-        fn write_journal_blocks(
-            &self,
-            start: JournalBlock,
-            block_count: u32,
-            input: &[u8],
-        ) -> Ext4Result<()> {
-            let expected = usize::try_from(block_count)
-                .map_err(|_| Ext4Error::Overflow)?
-                .checked_mul(BLOCK_SIZE)
-                .ok_or(Ext4Error::Overflow)?;
-            if input.len() != expected {
-                return Err(Ext4Error::InvalidBufferLength {
-                    expected,
-                    actual: input.len(),
-                });
-            }
-            self.write_request_block_counts
-                .borrow_mut()
-                .push(block_count);
-            for index in 0..block_count {
-                let block = start
-                    .get()
-                    .checked_add(index)
-                    .map(JournalBlock::new)
-                    .ok_or(Ext4Error::Overflow)?;
-                let offset = usize::try_from(index)
-                    .map_err(|_| Ext4Error::Overflow)?
-                    .checked_mul(BLOCK_SIZE)
-                    .ok_or(Ext4Error::Overflow)?;
-                let end = offset.checked_add(BLOCK_SIZE).ok_or(Ext4Error::Overflow)?;
-                self.write_one(block, input.get(offset..end).ok_or(Ext4Error::OutOfBounds)?)?;
-            }
-            Ok(())
-        }
-
-        fn flush_journal(&self) -> Ext4Result<()> {
-            *self.flush_count.borrow_mut() += 1;
-            Ok(())
-        }
-    }
-
-    impl JournalBlockReader for TestJournal {
-        fn read_journal_block(&self, block: JournalBlock, output: &mut [u8]) -> Ext4Result<()> {
-            *self.read_request_count.borrow_mut() += 1;
-            if output.len() != BLOCK_SIZE {
-                return Err(Ext4Error::InvalidBufferLength {
-                    expected: BLOCK_SIZE,
-                    actual: output.len(),
-                });
-            }
-            if let Some(bytes) = self.blocks.borrow().get(&block.get()) {
-                output.copy_from_slice(bytes);
-            } else {
-                output.fill(0);
-            }
-            Ok(())
-        }
-    }
-
-    impl TestReplayWriter {
-        fn new() -> Self {
-            Self {
-                blocks: RefCell::new(BTreeMap::new()),
-            }
-        }
-    }
-
-    impl JournalReplayBlockWriter for TestReplayWriter {
-        fn write_replay_block(&self, block: JournalTargetBlock, input: &[u8]) -> Ext4Result<()> {
-            self.blocks.borrow_mut().insert(block.get(), input.to_vec());
-            Ok(())
-        }
-
-        fn flush_replay(&self) -> Ext4Result<()> {
-            Ok(())
-        }
-    }
-
-    #[def_test]
-    fn writes_scannable_descriptor_data_and_commit_blocks() {
-        let superblock = journal_superblock(1, 0, SEQUENCE);
-        let journal = TestJournal::new();
-        let (commit, blocks) = committed_blocks(&[
-            (FilesystemBlock::new(100), vec![0x11; BLOCK_SIZE]),
-            (FilesystemBlock::new(200), vec![0x22; BLOCK_SIZE]),
-        ]);
-
-        let report = write_journal_commit(
-            &superblock,
-            &journal,
-            JournalBlock::new(1),
-            &commit,
-            &blocks,
-        )
-        .unwrap();
-
-        assert_eq!(report.transaction(), TransactionId::new(SEQUENCE));
-        assert_eq!(report.start(), JournalBlock::new(1));
-        assert_eq!(report.head(), JournalBlock::new(5));
-        assert_eq!(report.next_sequence(), TransactionId::new(SEQUENCE + 1));
-        assert_eq!(report.update_count(), 2);
-        assert_eq!(report.journal_block_count(), 4);
-        assert_eq!(*journal.flush_count.borrow(), 1);
-        assert_eq!(journal.write_request_block_counts.borrow().as_slice(), &[4]);
-
-        let scan = scan_journal(&superblock, &journal).unwrap();
-        assert_eq!(scan.transactions().len(), 1);
-        let transaction = &scan.transactions()[0];
-        assert_eq!(
-            transaction
-                .updates()
-                .iter()
-                .map(|update| update.target())
-                .collect::<Vec<_>>(),
-            vec![JournalTargetBlock::new(100), JournalTargetBlock::new(200)]
-        );
-        assert_eq!(
-            transaction
-                .updates()
-                .iter()
-                .map(|update| update.log_block())
-                .collect::<Vec<_>>(),
-            vec![JournalBlock::new(2), JournalBlock::new(3)]
-        );
-    }
-
-    #[def_test]
-    fn bounds_journal_write_batches() {
-        let superblock = journal_superblock(1, 0, SEQUENCE);
-        let journal = TestJournal::new();
-        let input = (0..140)
-            .map(|index| {
-                (
-                    FilesystemBlock::new(1_000 + index),
-                    vec![index as u8; BLOCK_SIZE],
-                )
-            })
-            .collect::<Vec<_>>();
-        let (commit, blocks) = committed_blocks(&input);
-
-        let report = write_journal_commit(
-            &superblock,
-            &journal,
-            JournalBlock::new(1),
-            &commit,
-            &blocks,
-        )
-        .unwrap();
-
-        let request_blocks = journal.write_request_block_counts.borrow();
-        assert!(request_blocks.len() > 1);
-        assert!(
-            request_blocks
-                .iter()
-                .all(|count| *count as usize * BLOCK_SIZE <= MAX_JOURNAL_WRITE_BYTES)
-        );
-        assert_eq!(
-            request_blocks.iter().copied().sum::<u32>(),
-            report.journal_block_count()
-        );
-    }
-
-    #[def_test]
-    fn writes_v3_checksummed_transaction_that_replay_can_apply() {
-        let superblock = journal_superblock(1, FEATURE_INCOMPAT_CSUM_V3, SEQUENCE);
-        let journal = TestJournal::new();
-        let (commit, blocks) = committed_blocks(&[
-            (FilesystemBlock::new(300), vec![0x33; BLOCK_SIZE]),
-            (FilesystemBlock::new(400), vec![0x44; BLOCK_SIZE]),
-        ]);
-
-        write_journal_commit(
-            &superblock,
-            &journal,
-            JournalBlock::new(1),
-            &commit,
-            &blocks,
-        )
-        .unwrap();
-
-        let scan = scan_journal(&superblock, &journal).unwrap();
-        let replay = TestReplayWriter::new();
-        replay_scanned_journal(&journal, &replay, &scan, BLOCK_SIZE).unwrap();
-        assert_eq!(replay.blocks.borrow().get(&300).unwrap()[0], 0x33);
-        assert_eq!(replay.blocks.borrow().get(&400).unwrap()[0], 0x44);
-    }
-
-    #[def_test]
-    fn writes_online_revoke_block_that_suppresses_older_replay() {
-        let superblock = journal_superblock(
-            1,
-            FEATURE_INCOMPAT_REVOKE | FEATURE_INCOMPAT_CSUM_V3,
-            SEQUENCE,
-        );
-        let journal = TestJournal::new();
-        let (first_commit, first_blocks) =
-            committed_blocks(&[(FilesystemBlock::new(300), vec![0x33; BLOCK_SIZE])]);
-        let first = write_journal_commit(
-            &superblock,
-            &journal,
-            JournalBlock::new(1),
-            &first_commit,
-            &first_blocks,
-        )
-        .unwrap();
-        let revoke_commit =
-            committed_revokes_with_sequence(SEQUENCE.wrapping_add(1), &[FilesystemBlock::new(300)]);
-
-        let second =
-            write_journal_commit(&superblock, &journal, first.head(), &revoke_commit, &[]).unwrap();
-
-        assert_eq!(second.update_count(), 0);
-        assert_eq!(second.revoke_count(), 1);
-        assert_eq!(second.journal_block_count(), 2);
-        let scan = scan_journal(&superblock, &journal).unwrap();
-        assert_eq!(scan.transactions().len(), 2);
-        assert_eq!(
-            scan.transactions()[1].revoked_blocks(),
-            &[JournalTargetBlock::new(300)]
-        );
-        let replay = TestReplayWriter::new();
-        let report = replay_scanned_journal(&journal, &replay, &scan, BLOCK_SIZE)
-            .unwrap()
-            .into_report();
-        assert_eq!(report.update_count(), 0);
-        assert_eq!(report.revoke_hit_count(), 1);
-        assert!(!replay.blocks.borrow().contains_key(&300));
-    }
-
-    #[def_test]
-    fn refuses_to_write_revoke_block_without_revoke_feature() {
-        let superblock = journal_superblock(1, FEATURE_INCOMPAT_CSUM_V3, SEQUENCE);
-        let journal = TestJournal::new();
-        let revoke_commit = committed_revokes_with_sequence(SEQUENCE, &[FilesystemBlock::new(300)]);
-
-        assert_eq!(
-            write_journal_commit(
-                &superblock,
-                &journal,
-                JournalBlock::new(1),
-                &revoke_commit,
-                &[]
-            ),
-            Err(Ext4Error::InvalidJournalTransaction)
-        );
-        assert_eq!(*journal.flush_count.borrow(), 0);
-        assert!(!journal.blocks.borrow().values().any(|block| {
-            block
-                .get(4..8)
-                .is_some_and(|block_type| block_type == JBD2_REVOKE_BLOCK.to_be_bytes())
-        }));
-    }
-
-    #[def_test]
-    fn writes_64bit_revoke_entries_without_truncating_block_numbers() {
-        let superblock = journal_superblock(
-            1,
-            FEATURE_INCOMPAT_REVOKE | FEATURE_INCOMPAT_64BIT,
-            SEQUENCE,
-        );
-        let journal = TestJournal::new();
-        let block = FilesystemBlock::new(0x0000_0001_1234_5678);
-        let commit = committed_revokes_with_sequence(SEQUENCE, &[block]);
-
-        let report =
-            write_journal_commit(&superblock, &journal, JournalBlock::new(1), &commit, &[])
-                .unwrap();
-
-        assert_eq!(report.revoke_count(), 1);
-        let scan = scan_journal(&superblock, &journal).unwrap();
-        assert_eq!(
-            scan.transactions()[0].revoked_blocks(),
-            &[JournalTargetBlock::new(0x0000_0001_1234_5678)]
-        );
-    }
-
-    #[def_test]
-    fn splits_revoke_records_across_multiple_revoke_blocks() {
-        let superblock = journal_superblock(1, FEATURE_INCOMPAT_REVOKE, SEQUENCE);
-        let journal = TestJournal::new();
-        let revoked = (0..253)
-            .map(|index| FilesystemBlock::new(1_000 + index))
-            .collect::<Vec<_>>();
-        let commit = committed_revokes_with_sequence(SEQUENCE, &revoked);
-
-        let report =
-            write_journal_commit(&superblock, &journal, JournalBlock::new(1), &commit, &[])
-                .unwrap();
-
-        assert_eq!(report.revoke_count(), 253);
-        assert_eq!(report.journal_block_count(), 3);
-        let scan = scan_journal(&superblock, &journal).unwrap();
-        assert_eq!(scan.transactions()[0].revoked_blocks().len(), 253);
-        assert_eq!(
-            scan.transactions()[0].revoked_blocks()[252],
-            JournalTargetBlock::new(1_252)
-        );
-    }
-
-    #[def_test]
-    fn escapes_jbd2_magic_in_logged_data_and_replay_restores_it() {
-        let superblock = journal_superblock(1, FEATURE_INCOMPAT_CSUM_V3, SEQUENCE);
-        let journal = TestJournal::new();
-        let mut bytes = vec![0x77; BLOCK_SIZE];
-        bytes[..4].copy_from_slice(&JBD2_MAGIC_NUMBER.to_be_bytes());
-        let (commit, blocks) = committed_blocks(&[(FilesystemBlock::new(500), bytes)]);
-
-        write_journal_commit(
-            &superblock,
-            &journal,
-            JournalBlock::new(1),
-            &commit,
-            &blocks,
-        )
-        .unwrap();
-
-        assert_eq!(
-            &journal.blocks.borrow().get(&2).unwrap()[..4],
-            &[0, 0, 0, 0]
-        );
-        let scan = scan_journal(&superblock, &journal).unwrap();
-        assert!(scan.transactions()[0].updates()[0].is_escaped());
-        let replay = TestReplayWriter::new();
-        replay_scanned_journal(&journal, &replay, &scan, BLOCK_SIZE).unwrap();
-        assert_eq!(
-            &replay.blocks.borrow().get(&500).unwrap()[..4],
-            &JBD2_MAGIC_NUMBER.to_be_bytes()
-        );
-    }
-
-    #[def_test]
-    fn wraps_written_transaction_across_log_end() {
-        let superblock = journal_superblock(1023, 0, SEQUENCE);
-        let journal = TestJournal::new();
-        let (commit, blocks) =
-            committed_blocks(&[(FilesystemBlock::new(600), vec![0x66; BLOCK_SIZE])]);
-
-        let report = write_journal_commit(
-            &superblock,
-            &journal,
-            JournalBlock::new(1023),
-            &commit,
-            &blocks,
-        )
-        .unwrap();
-
-        assert_eq!(report.head(), JournalBlock::new(3));
-        assert_eq!(
-            journal.write_request_block_counts.borrow().as_slice(),
-            &[1, 2]
-        );
-        assert!(journal.blocks.borrow().contains_key(&1023));
-        assert!(journal.blocks.borrow().contains_key(&1));
-        assert!(journal.blocks.borrow().contains_key(&2));
-        let scan = scan_journal(&superblock, &journal).unwrap();
-        assert_eq!(
-            scan.transactions()[0].updates()[0].log_block(),
-            JournalBlock::new(1)
-        );
-    }
-
-    #[def_test]
-    fn rejects_blocks_that_do_not_match_commit_record() {
-        let superblock = journal_superblock(1, 0, SEQUENCE);
-        let journal = TestJournal::new();
-        let (commit, mut blocks) =
-            committed_blocks(&[(FilesystemBlock::new(700), vec![0x77; BLOCK_SIZE])]);
-        blocks[0] = JournalCommitBlock::new(
-            FilesystemBlock::new(701),
-            Arc::from(vec![0x77; BLOCK_SIZE].into_boxed_slice()),
-        );
-
-        assert_eq!(
-            write_journal_commit(
-                &superblock,
-                &journal,
-                JournalBlock::new(1),
-                &commit,
-                &blocks,
-            ),
-            Err(Ext4Error::InvalidJournalTransaction)
-        );
-    }
-
-    #[def_test]
-    fn persisted_commit_marks_journal_active_and_recoverable() {
-        let superblock = journal_superblock(0, 0, SEQUENCE);
-        let journal = TestJournal::with_superblock(&superblock);
-        let (commit, blocks) =
-            committed_blocks(&[(FilesystemBlock::new(800), vec![0x88; BLOCK_SIZE])]);
-
-        let (persisted, active_superblock) =
-            persist_journal_commit(&superblock, &journal, None, &commit, &blocks).unwrap();
-
-        assert_eq!(persisted.log().start(), JournalBlock::new(1));
-        assert_eq!(persisted.log().head(), JournalBlock::new(4));
-        assert_eq!(
-            active_superblock.start(),
-            JournalStart::Block(JournalBlock::new(1))
-        );
-        assert_eq!(active_superblock.head(), JournalBlock::new(1));
-        assert_eq!(*journal.flush_count.borrow(), 2);
-        assert_eq!(
-            journal.write_request_block_counts.borrow().as_slice(),
-            &[1, 3]
-        );
-        assert_eq!(*journal.read_request_count.borrow(), 0);
-        assert_eq!(
-            journal.write_order.borrow().first().copied(),
-            Some(JournalBlock::new(0))
-        );
-
-        let scan = scan_journal(&active_superblock, &journal).unwrap();
-        assert_eq!(scan.transactions().len(), 1);
-        let replay = TestReplayWriter::new();
-        replay_scanned_journal(&journal, &replay, &scan, BLOCK_SIZE).unwrap();
-        assert_eq!(replay.blocks.borrow().get(&800).unwrap()[0], 0x88);
-    }
-
-    #[def_test]
-    fn power_loss_after_first_activation_does_not_look_like_a_clean_journal() {
-        let superblock = journal_superblock(0, 0, SEQUENCE);
-        let journal = TestJournal::with_superblock(&superblock);
-        let (commit, blocks) =
-            committed_blocks(&[(FilesystemBlock::new(800), vec![0x88; BLOCK_SIZE])]);
-        // Write 0 activates and flushes the journal; write 1 is the first
-        // descriptor block and models power loss in the reviewed window.
-        journal.fail_write_at(1);
-        assert!(matches!(
-            persist_journal_commit(&superblock, &journal, None, commit.as_ref(), &blocks),
-            Err(Ext4Error::Device(DriverError::Io))
-        ));
-
-        let mut bytes = vec![0; BLOCK_SIZE];
-        journal
-            .read_journal_block(JournalBlock::new(0), &mut bytes)
-            .unwrap();
-        let active =
-            JournalSuperblock::decode(&bytes, BLOCK_SIZE as u32, JOURNAL_BLOCKS, UUID).unwrap();
-        let start = clean_log_head(&superblock);
-        assert_eq!(active.start(), JournalStart::Block(start));
-        assert_eq!(*journal.flush_count.borrow(), 1);
-        assert_eq!(
-            journal.write_order.borrow().as_slice(),
-            &[JournalBlock::new(0)]
-        );
-
-        let scan = scan_journal(&active, &journal).unwrap();
-        assert!(scan.transactions().is_empty());
-        assert_eq!(scan.next_sequence(), TransactionId::new(SEQUENCE));
-    }
-
-    #[def_test]
-    fn checkpoint_finish_marks_journal_empty_after_persisted_commit() {
-        let superblock = journal_superblock(0, FEATURE_INCOMPAT_CSUM_V3, SEQUENCE);
-        let journal = TestJournal::with_superblock(&superblock);
-        let (commit, blocks) =
-            committed_blocks(&[(FilesystemBlock::new(900), vec![0x99; BLOCK_SIZE])]);
-
-        let (persisted, active_superblock) =
-            persist_journal_commit(&superblock, &journal, None, &commit, &blocks).unwrap();
-        let clean =
-            finish_journal_checkpoint(&active_superblock, &journal, &persisted, None).unwrap();
-
-        assert_eq!(clean.start(), JournalStart::Zero);
-        assert_eq!(clean.sequence(), TransactionId::new(SEQUENCE + 1));
-        assert_eq!(clean.head(), persisted.log().head());
-        assert_eq!(*journal.flush_count.borrow(), 3);
-        let scan = scan_journal(&clean, &journal).unwrap();
-        assert!(scan.transactions().is_empty());
-    }
-
-    #[def_test]
-    fn persist_commit_rejects_active_journal_without_latest_commit() {
-        let superblock = journal_superblock(1, 0, SEQUENCE);
-        let journal = TestJournal::with_superblock(&superblock);
-        let (commit, blocks) =
-            committed_blocks(&[(FilesystemBlock::new(1000), vec![0xaa; BLOCK_SIZE])]);
-
-        assert_eq!(
-            persist_journal_commit(&superblock, &journal, None, &commit, &blocks).map(|_| ()),
-            Err(Ext4Error::InvalidJournalTransaction)
-        );
-    }
-
-    #[def_test]
-    fn append_space_keeps_one_block_between_head_and_tail() {
-        let superblock = journal_superblock(1, 0, SEQUENCE);
-
-        assert_eq!(
-            ensure_log_space(
-                &superblock,
-                JournalBlock::new(1),
-                JournalBlock::new(JOURNAL_BLOCKS - 2),
-                2,
-            ),
-            Err(Ext4Error::JournalBusy)
-        );
-        ensure_log_space(
-            &superblock,
-            JournalBlock::new(1),
-            JournalBlock::new(JOURNAL_BLOCKS - 2),
-            1,
-        )
-        .unwrap();
-    }
-
-    #[def_test]
-    fn appends_commits_and_advances_checkpoint_tail_in_order() {
-        let superblock = journal_superblock(0, FEATURE_INCOMPAT_CSUM_V3, SEQUENCE);
-        let journal = TestJournal::with_superblock(&superblock);
-        let (first_commit, first_blocks) =
-            committed_blocks(&[(FilesystemBlock::new(1100), vec![0xab; BLOCK_SIZE])]);
-        let (second_commit, second_blocks) = committed_blocks_with_sequence(
-            SEQUENCE.wrapping_add(1),
-            &[(FilesystemBlock::new(1200), vec![0xbc; BLOCK_SIZE])],
-        );
-
-        let (first, first_superblock) =
-            persist_journal_commit(&superblock, &journal, None, &first_commit, &first_blocks)
-                .unwrap();
-        let (second, second_superblock) = persist_journal_commit(
-            &first_superblock,
-            &journal,
-            Some(&first),
-            &second_commit,
-            &second_blocks,
-        )
-        .unwrap();
-
-        assert_eq!(second_superblock.sequence(), first.log().transaction());
-        assert_eq!(
-            second_superblock.start(),
-            JournalStart::Block(first.log().start())
-        );
-        assert_eq!(second_superblock.head(), JournalBlock::new(1));
-        let scan = scan_journal(&second_superblock, &journal).unwrap();
-        assert_eq!(scan.transactions().len(), 2);
-
-        let second_is_oldest =
-            finish_journal_checkpoint(&second_superblock, &journal, &first, Some(&second)).unwrap();
-        assert_eq!(second_is_oldest.sequence(), second.log().transaction());
-        assert_eq!(
-            second_is_oldest.start(),
-            JournalStart::Block(second.log().start())
-        );
-        assert_eq!(second_is_oldest.head(), JournalBlock::new(1));
-        let scan = scan_journal(&second_is_oldest, &journal).unwrap();
-        assert_eq!(scan.transactions().len(), 1);
-        assert_eq!(
-            scan.transactions()[0].sequence(),
-            second.log().transaction()
-        );
-
-        let clean = finish_journal_checkpoint(&second_is_oldest, &journal, &second, None).unwrap();
-        assert_eq!(clean.start(), JournalStart::Zero);
-        assert_eq!(clean.sequence(), second.log().next_sequence());
-        assert_eq!(clean.head(), second.log().head());
-    }
-
-    fn committed_blocks(
-        input: &[(FilesystemBlock, Vec<u8>)],
-    ) -> (Arc<RuntimeTransaction>, Vec<JournalCommitBlock>) {
-        committed_blocks_with_sequence(SEQUENCE, input)
-    }
-
-    fn committed_blocks_with_sequence(
-        sequence: u32,
-        input: &[(FilesystemBlock, Vec<u8>)],
-    ) -> (Arc<RuntimeTransaction>, Vec<JournalCommitBlock>) {
-        let journal = JournalTransactions::new(TransactionId::new(sequence));
-        let mut handle = journal
-            .begin(JournalCredits::new(input.len() as u32))
-            .unwrap();
-        for (block, _) in input {
-            handle.consume_metadata_credit(*block).unwrap();
-        }
-        let transaction = handle.id();
-        drop(handle);
-        let commit = journal.force_commit(transaction).unwrap();
-        let blocks = input
-            .iter()
-            .map(|(target, bytes)| {
-                JournalCommitBlock::new(*target, Arc::from(bytes.clone().into_boxed_slice()))
-            })
-            .collect();
-        (commit, blocks)
-    }
-
-    fn committed_revokes_with_sequence(
-        sequence: u32,
-        revoked: &[FilesystemBlock],
-    ) -> Arc<RuntimeTransaction> {
-        let journal = JournalTransactions::new(TransactionId::new(sequence));
-        let mut handle = journal
-            .begin(JournalCredits::new(revoked.len() as u32))
-            .unwrap();
-        for block in revoked {
-            handle.revoke_metadata_block(*block).unwrap();
-        }
-        let transaction = handle.id();
-        drop(handle);
-        journal.force_commit(transaction).unwrap()
-    }
-
-    fn journal_superblock(start: u32, incompat: u32, sequence: u32) -> JournalSuperblock {
-        let bytes = journal_superblock_bytes(start, incompat, sequence);
-        JournalSuperblock::decode(&bytes, BLOCK_SIZE as u32, JOURNAL_BLOCKS, UUID).unwrap()
-    }
-
-    fn journal_superblock_bytes(
-        start: u32,
-        incompat: u32,
-        sequence: u32,
-    ) -> [u8; JOURNAL_SUPERBLOCK_SIZE] {
-        let mut bytes = [0; JOURNAL_SUPERBLOCK_SIZE];
-        put_be_u32(&mut bytes, 0, JBD2_MAGIC_NUMBER).unwrap();
-        put_be_u32(&mut bytes, 4, 4).unwrap();
-        put_be_u32(&mut bytes, 12, BLOCK_SIZE as u32).unwrap();
-        put_be_u32(&mut bytes, 16, JOURNAL_BLOCKS).unwrap();
-        put_be_u32(&mut bytes, 20, 1).unwrap();
-        put_be_u32(&mut bytes, 24, sequence).unwrap();
-        put_be_u32(&mut bytes, 28, start).unwrap();
-        put_be_u32(&mut bytes, 0x58, if start == 0 { 1 } else { start }).unwrap();
-        put_be_u32(&mut bytes, 40, incompat).unwrap();
-        bytes[48..64].copy_from_slice(&UUID);
-        put_be_u32(&mut bytes, 64, 1).unwrap();
-        if incompat & (FEATURE_INCOMPAT_CSUM_V2 | FEATURE_INCOMPAT_CSUM_V3) != 0 {
-            bytes[0x50] = 4;
-            let checksum = checksum_with_zeroed_u32(u32::MAX, &bytes, 0xfc).unwrap();
-            put_be_u32(&mut bytes, 0xfc, checksum).unwrap();
-        }
-        bytes
-    }
-}
+unittest::path_mod_test!(tests, "../../ut-tests/jbd2/commit/tests.rs");

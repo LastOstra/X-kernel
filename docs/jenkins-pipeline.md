@@ -1,8 +1,32 @@
 # Jenkins 流水线运行契约
 
-`Jenkinsfile` 按能力标签调度，不绑定节点名。任何承接 X-Kernel CI 的节点都必须
-满足本文契约；不满足契约的节点不得配置
+流水线顶层是 `agent none`，按架构分到不同节点，而不是绑在一个顶层 Docker Agent 上。
+
+| 角色 | 调度 | 做什么 |
+| --- | --- | --- |
+| Prepare / Post | 浮动节点池，标签 `xkernel-agent && docker && vhost-vsock && container-vsock` | checkout、安装 rustfmt、`cargo fmt --check`；Post 汇总评论与 Check Run |
+| `x86_64` leg | 固定节点 `xkernel-amd64-01` | 该架构的工具链、Build、Run、输出收集 |
+| `aarch64` leg | 固定节点 `xkernel-arm64-01` | 同上 |
+| `riscv64` leg | 与 Prepare 相同的浮动节点池 | 同上 |
+
+浮动池里的节点必须满足本文契约；不满足契约的节点不得打上
 `xkernel-agent && docker && vhost-vsock && container-vsock`。
+`xkernel-amd64-01` 与 `xkernel-arm64-01` 按节点名调度，同样必须满足身份、设备和 volume 契约。
+节点名与标签以 `Jenkinsfile` 里的 `nativeGuestAgentLabels()`、`floatingGuestAgentLabel()` 为准。
+
+## Vendored APIC/UART 回归
+
+普通 x86_64 `Build Artifact` 阶段在 `make defconfig` 后、`make clippy`
+之前执行 `make check_x2apic check_uart`，运行工作区外 vendored x2apic、
+arm_pl011 和 uart_16550 的宿主寄存器
+回归测试。该步骤失败会阻止后续构建；只在原生 x86_64 节点执行，其他架构
+不运行此宿主二进制。它补充内核 unittest 的启动状态检查，不替代该检查。
+
+The native AArch64 `Build Artifact` stage also runs `make check_gic` between
+defconfig and Clippy. It executes the vendored arm-gic-driver register fixtures,
+including Distributor RWP timeout propagation and recovery. The pinned release
+does not compile GICv3 on x86_64, so x86 host tests cannot replace this gate.
+These tests model register values, not physical write propagation or IRQ drain.
 
 ## Agent 身份与目录
 
@@ -26,29 +50,67 @@ workspace：
 Remote root 只在节点创建时初始化一次，所有者为 `jenkins:jenkins`，模式为
 `0750`。Jenkinsfile 不引用这些宿主路径，只使用 Jenkins 分配的 `$WORKSPACE`。
 
-Jenkins Controller 不承接构建任务，executor 数必须为 `0`。节点至少配置以下
-label：
+Jenkins Controller 不承接构建任务，executor 数必须为 `0`。
+浮动池节点（Prepare、Post、riscv64）至少配置以下 label：
 
 ```text
 xkernel-agent docker vhost-vsock container-vsock
 ```
 
+`xkernel-amd64-01` 与 `xkernel-arm64-01` 按节点名调度，不依赖上述能力标签。
+
 ## 容器与设备
 
-流水线使用的 builder 镜像以 `Jenkinsfile` 顶部 `agent { docker { image ... } }` 中的引用
-为准。镜像的 Dockerfile 在仓库内的 `scripts/ci/docker/` 维护，构建、
+流水线使用的 builder 镜像以 `Jenkinsfile` 中 `ciBuilderImage()` 的返回值
+为准（Prepare、各 arch leg 与 Post 都经统一的生命周期包装器
+`withCiBuilderNode` 拉取；`withFloatingCiDocker` / `withArchCiAgent` 是其薄委托）。
+镜像的 Dockerfile 在仓库内的 `scripts/ci/docker/` 维护，构建、
 检查和发布方法见该目录的 README。OCI index 只包含原生 `linux/amd64` 和
 `linux/arm64` 镜像。镜像默认用户是
 `jenkins`（`1000:1000`）；设备组 `36` 由流水线在运行时通过 `--group-add 36`
 加入，镜像内不预置。
 
+运行套件由 Starry Test Harness 自动选择加速：同架构且 KVM 可用时使用 KVM，
+否则使用 TCG；用例可单独指定 TCG。
+
 宿主机必须将 `/dev/kvm` 和 `/dev/vhost-vsock` 持久设置为 group `36`、mode
 `0660`。流水线只显式传入这两个设备并执行 `--group-add 36`，不使用
 `--privileged`、root 用户或 Docker Socket。
 
+builder 容器在创建时通过 `--ulimit memlock=67108864:67108864`，将锁页内存的
+软、硬上限统一设为 64 MiB；harness 日测和压力重跑流水线使用相同配置。这是
+允许使用的上限，不会预先占用 64 MiB，也不改变 guest RAM 大小。
+
+旧宿主内核会对同一 UID 的 io_uring 队列合计计费。多个容器都以 UID `1000`
+运行时，继承的 64 KiB 默认上限会使并发 QEMU 在启动时报告
+`Failed to initialize io_uring: Cannot allocate memory`，即使宿主机仍有充足的
+可用内存。该配置属于容器运行契约，不能通过 Dockerfile 中的 `RUN ulimit`
+持久设置。新建容器后，以实际 Jenkins 用户验证：
+
+```bash
+ulimit -Sl
+ulimit -Hl
+# 两项均应输出 65536，单位为 KiB。
+```
+
+`xkernel-arm64-01` 当前的宿主内核会把 io_uring 轮询空 signalfd 时的错误结果
+误报为可读，导致 QEMU 事件循环空转。该节点的 arch leg 容器使用
+`scripts/ci/no-io-uring-seccomp.json`：除让 `io_uring_setup` 返回 `ENOSYS` 外，
+其他系统调用保持允许。QEMU 初始化 io_uring 失败后回退到 epoll；64 MiB 的
+memlock 限额继续生效。配置按宿主节点选择，因此浮动的 riscv64 leg 如果落在
+该节点也会应用；Prepare、Post 和其他节点仍使用 `seccomp=unconfined`。
+过滤器作用于该容器内所有进程，显式依赖 io_uring 的程序也会收到 `ENOSYS`。
+宿主内核修复并验证后，应移除这一临时兼容措施。
+
 ## Workspace
 
-流水线在一个顶层 Docker Agent 中执行，目录结构为：
+Prepare、每个 arch leg 和 Post 各有独立 workspace 与独立 builder 容器。
+Prepare 在 `.ci/source` checkout 之后，把源码和 Gitee Check Run 状态 stash 给各 leg；
+leg 在本节点 unstash，再在 `.ci/work` 里并行 Build 和 Run。
+同一架构的 Build 与 Run 留在该 leg 的同一个容器里。
+阶段日志和轻量覆盖率文件经 per-arch stash 回到 Post；覆盖率 HTML 与文档在 leg 上直接 `archiveArtifacts`。
+
+每个 workspace 的目录结构为：
 
 ```text
 $WORKSPACE/
@@ -71,9 +133,16 @@ $WORKSPACE/
 
 ## 构建输出与持久缓存
 
-`/xkernel-target` 是当前 Pipeline 容器独占的匿名 Docker volume，保存同一次
-Build 与 Run 阶段之间需要连续使用的 Cargo、boot 和 kernel 产物。它不跨
-Jenkins Build 共享。
+`/xkernel-target` 挂载在当前容器独占的 named volume 上，名称规则为
+`xkernel-target-<jobslug>-b<BUILD_NUMBER>-<scope>`：`jobslug` 是 `JOB_NAME`
+清洗后的片段，`scope` 取 `prepare`、`post` 或架构名（`x86_64` / `aarch64` /
+`riscv64`）。隔离语义与此前的匿名卷完全相同：只在同一 arch leg 的 Build 与
+Run 之间复用（boot、链接和 Cargo 中间产物），不跨架构、不跨 Prepare/Post，
+也不跨 Jenkins Build；区别在于卷名确定、可枚举，构建结束由流水线显式回收，
+残留由节点预检兜底（见「节点磁盘与维护」）。每个 builder 容器带有
+`x-kernel-ci=true` 与 `x-kernel-ci.job/.build/.scope` 标签，这是回收脚本
+唯一的识别依据。各节点上的 named volume 也彼此独立：同名 volume 在不同
+节点上不是同一份数据。
 
 TEE storage tests use `/xkernel-target/libutee-<arch>` as a source/build cache
 within this container only. Each architecture has one script invocation and a
@@ -90,7 +159,7 @@ attempts use 5/10-second backoff, with per-operation retry and publication logs.
 | 容器路径 | 内容 |
 | --- | --- |
 | `/xkernel-cache/cargo` | Cargo registry、git 与元数据缓存 |
-| `/usr/local/rustup/toolchains` | 固定版本 Rust toolchain |
+| `/usr/local/rustup` | 固定版本 Rust toolchain、下载缓存和安装临时文件 |
 | `/xkernel-cache/rootfs` | 按架构校验后的 rootfs 模板 |
 
 镜像中的这些挂载点已经是 `1000:1000`。Docker 第一次创建 volume 时会把镜像中
@@ -100,11 +169,27 @@ volume 时，递增 `Jenkinsfile` 中对应的后缀。Cargo 工具本体位于�
 `/usr/local/cargo`，与可变 Cargo 缓存分离。Cargo 的镜像源配置放在镜像的
 `/.cargo/config.toml`，不在缓存 volume 里，随镜像更新生效。
 
-镜像不内置项目 Rust toolchain。首次在新节点运行时，
-`scripts/ci/check_build_environment.sh` 根据 `rust-toolchain.toml` 安装固定
-版本到 Rustup volume；后续构建复用它。安装通过 volume 内文件锁串行化。
-rootfs 下载同样按架构加锁，并通过临时文件、完整性检查和原子替换避免并发
+镜像不内置项目 Rust toolchain。Prepare 只运行
+`scripts/ci/check_build_environment.sh --fmt`，在浮动节点的 Rustup volume 里安装
+`AUX_RUST_TOOLCHAIN` 的 `rustfmt`，供随后的 `cargo fmt --check`。
+各 leg 再运行 `scripts/ci/check_build_environment.sh --leg <arch>`，在该节点安装
+`rust-toolchain.toml` 声明的全部 target 及额外的 GNU target，避免后续 Cargo
+调用触发隐式安装，与共享缓存的构建并发修改工具链。`x86_64` / `aarch64`
+另外安装 nightly 与 host GNU，供 TEE。不带参数调用同一脚本可用于手工预热。
+安装通过 volume 内文件锁串行化。rootfs 下载同样按架构加锁，并通过临时文件、完整性检查和原子替换避免并发
 读到半成品。
+
+Rustup 必须挂载整个 `/usr/local/rustup`，使 `tmp` 和 `toolchains` 位于同一
+文件系统，支持安装时的原子改名。当前使用新卷 `xkernel-rustup-home-v6`；
+主线此前使用的 `xkernel-rustup-toolchains-v4` 与 `xkernel-rustup-toolchains-v5`
+只挂载 toolchains 子目录，`xkernel-rustup-home-v5` 是 v6 之前的 home 卷。
+这些旧卷均不迁入新卷，保留供排查；当前流水线不再引用它们。
+
+整个 home 挂载也会持久化 Rustup settings。镜像的 `rustup default none` 仅是
+新卷初始状态；首次运行时安装可能写入默认 channel，后续容器会保留该设置。
+项目构建通过仓库 `rust-toolchain.toml` 或显式 `+toolchain` 选择版本，
+不依赖这个历史默认值。Setup 在源码目录执行的 active-toolchain 探测同样受
+仓库配置约束，不等同于读取 settings 中的全局默认值。
 
 Dylint 检查所需的工具都在镜像中：`cargo-dylint`、`dylint-link` 与其他 Cargo
 工具一起位于 `/usr/local/cargo/bin`；lint 库使用的 nightly toolchain 及其组件
@@ -114,25 +199,86 @@ Dylint 检查所需的工具都在镜像中：`cargo-dylint`、`dylint-link` 与
 Dockerfile 为准。镜像改动预装 toolchain 时，同时递增 Rustup volume 的后缀，
 否则已有节点看不到新预装的内容。
 
-Build 阶段并行运行 `Lint Check: dylint kplat-aarch64` 和
-`Lint Check: dylint kplat-x86_64`，执行仓库全部 Dylint lint。lint 只检查当前配置
-实际编译的代码，两个分支分别覆盖两种架构的专属代码。每个分支在独立 workspace 中
-使用对应平台的 `qemu_defconfig` 执行 `make defconfig`、`make dylint_test` 和
-`make dylint`，并使用独立的 `/xkernel-target/dylint-<platform>` 构建输出目录。
-aarch64 分支随后向 `.config` 追加 `KFEAT_LOCK_STAT=y`，执行 `make olddefconfig`
+`Lint Check: dylint kplat-aarch64` 在 aarch64 leg 上运行，
+`Lint Check: dylint kplat-x86_64` 在 x86_64 leg 上运行，两条腿彼此并行。
+lint 只检查当前配置实际编译的代码，因此两边分别覆盖对应架构的专属代码。
+每个检查在该 leg 的独立 workspace 中使用对应平台的 `qemu_defconfig` 执行
+`make defconfig`、`make dylint_test` 和 `make dylint`，并使用独立的
+`/xkernel-target/dylint-<platform>` 构建输出目录。
+Both architecture legs additionally run `make UNITTEST=y clippy` followed by
+`make UNITTEST=y dylint`. This selects the optional test dependencies and
+enforces CG-049's standard Box restriction in compiled kernel unit tests.
+Passing `--cfg unittest` alone does not select those dependencies. Explicit
+per-item exceptions retain unmigrated driver/VCPU ownership contracts and
+tests specifically exercising standard Box or GlobalAlloc behavior.
+aarch64 分支完成这两次扫描后，再向 `.config` 追加 `KFEAT_LOCK_STAT=y`，执行 `make olddefconfig`
 并确认该选项生效后，在同一构建输出目录再运行一次 `make dylint`。只有打开锁统计时，
 `static_lock!` 才展开为注册锁类的过程宏，锁统计相关代码才参与编译；其他 CI 配置都
 不打开该选项。检查结果与其他并行阶段一起进入 Gitee Check Run。
+lint 库只在该构建输出目录的 `tools/lints` 下构建一次，构建时不带内核配置的
+rustflags，因此三次扫描不会因为配置不同而重新链接 lint 库、进而重查全部 crate；
+`make dylint_test` 也使用这个目录，不随每次清空的 workspace 冷编译。三次扫描之间
+仍要重查的，是依赖 `kbuild_config` 的 workspace crate：它包含生成的
+`kbuild/<platform>/config.rs`，三种配置共用这个文件，锁统计配置下内容不同。
+
+两个 Dylint 分支的第一次普通配置扫描同时导出代码事实，供 xreview 的代码索引
+使用（格式见 `tools/lints/README.md`）：该次扫描使用
+`make dylint FACTS_OUT=<leg 根目录>/artifacts/facts/<platform>`，并传入本次构建的
+commit，PR 构建另传与目标分支的 merge base。整个阶段固定 `XKERNEL_FACTS=1`
+与 `XKERNEL_FACTS_DEPS=1`（同时导出为内核 target 构建的依赖 crate），后续
+unittest 与锁统计扫描不打包，但也不因开关变化重查 crate。
+每个 Dylint 阶段结束时（无论成败）立即归档该平台的 `artifacts/facts/<platform>/`，
+归档失败只记日志、不影响阶段结果，因此事实在构建其余部分运行期间即可下载。
+`artifacts/facts/` 仍随 leg 输出 stash，并在 Post 阶段无论构建成败再归档一次作为兜底，
+Jenkins 制品地址为 `artifact/artifacts/facts/<platform>/`（`status.json`、
+`manifest.json`、`crates/`）。`status.json` 区分 `ready`、`partial`、`failed`
+与原因；事实扫描之前阶段已失败时，脚本的退出钩子写入 `failed`/`build`；
+构建结束后仍是 `running` 表示该阶段被超时或中止打断。事实制品的保留期随
+Job 的 build 保留设置。
 
 `Jenkinsfile` 不覆盖 `DYLINT_DRIVER_PATH`，Dylint 直接使用镜像预构建的 driver。
-环境检查只核对 Dylint 工具、lint toolchain 及其组件和 driver 是否与仓库固定的
-版本一致（`xtask/xkmake/src/hygiene.rs` 的 `DYLINT_VERSION` 与
-`tools/lints/rust-toolchain.toml`），不一致时报错，不在节点上现场安装。因此修改
-这两处版本之前，必须先发布新的镜像版本，并在同一改动中切换 `Jenkinsfile` 的镜像
-引用、递增 Rustup volume 后缀。lint 库自身依赖的 crate 不随镜像 vendor，和内核
+每个 Dylint 分支开始时运行 `scripts/ci/check_dylint_environment.sh`，只核对
+Dylint 工具、lint toolchain 及其组件和 driver 是否与仓库固定的版本一致
+（`xtask/xkmake/src/hygiene.rs` 的 `DYLINT_VERSION` 与
+`tools/lints/rust-toolchain.toml`），不一致时报错，不在节点上现场安装。通用的 Prepare rustfmt 安装不检查 Dylint 工具，不跑 Dylint 的流水线可以使用不含这些工具的镜像。
+修改上述两处版本之前，必须先发布新的镜像版本，并在同一改动中切换 `Jenkinsfile`
+的镜像引用、递增 Rustup volume 后缀。lint 库自身依赖的 crate 不随镜像 vendor，和内核
 crate 一样经 Cargo 镜像源下载并缓存在 Cargo volume 中。
 
 guest case target、kernel target、覆盖率与测试制品不能放入共享缓存。
+
+## 节点磁盘与维护
+
+每次进入 CI 节点、启动 builder 容器之前，流水线在宿主侧运行一次预检脚本
+（`Jenkinsfile` 的 `ciNodeHygieneScript()`），按顺序做三件事：
+
+1. 回收本 CI 的孤儿容器：只匹配 `x-kernel-ci=true` 标签；已退出（任意时长）
+   或运行超过 24 小时（流水线超时为 90 分钟）的容器直接删除。
+2. 回收遗留输出卷：匹配 `xkernel-target-` 前缀（**跨 job、跨 build**，硬中止
+   构建的残卷由下一次任意构建的预检兜底），且确认没有任何容器（含
+   `created` / `exited`）引用后才删除。先删容器、后删卷；并发构建的活跃卷
+   由其容器引用保护——容器从创建到 `inside()` 拆除全程存在，恰覆盖卷的使用
+   窗口，与卷名中的 build 号无关。
+3. 容量门槛：按 `docker info` 的 `DockerRootDir` 检查所在分区可用空间，
+   低于 100 GiB 立即失败。该阈值覆盖同一宿主最多约 5 个并发 CI 容器
+   （各 ~20 GiB 峰值）的场景。**post 阶段豁免该门槛**（GC 仍执行）：post
+   容器只写 KB 级日志/清单，必须在磁盘将满时仍能启动，否则基础设施故障
+   反而无法在 PR 评论 / Check-Run 上标注。
+
+预检失败时构建以基础设施错误终止，PR 评论的「Post / Gitee 元数据」块会
+标注「与 PR 代码无关」；处理方式是评论 `rerun` 或通知维护者检查编译机，
+而不是修改 PR。正常路径下，`inside()` 拆除容器后，流水线在 finally 中显式
+`docker volume rm` 本 scope 的输出卷并 `cleanWs`；中止、宿主断电或预检自身
+失败留下的残卷，由下一次任意构建在同宿主上的预检兜底回收。
+
+编译机与其他团队共享，回收脚本只按标签与前缀匹配：绝不执行
+`docker volume prune`，绝不触碰无标签容器或非 `xkernel-target-` 前缀的卷。
+在 agent 环境设置 `_CI_HYGIENE_DRY_RUN=1` 可让预检只打印将执行的动作而不
+删除，用于接入新节点或排障时核对清单。
+
+2026-11-18 之前每次构建遗留的约 17 GiB 匿名输出卷已人工回收；新方案不再
+产生匿名卷，历史上其他来源的无主匿名卷不在流水线回收职责内，由运维按需
+处理。
 
 ## Jenkins Job
 
@@ -153,6 +299,20 @@ X-Kernel、fork 和 starry-test-harness 均以公开仓库匿名拉取。Gitee T
 只用于更新 PR 评论、Check Run 与测试状态，不写入 Git remote，也不插入 shell
 命令。
 
-当前 Build 与 Run 阶段仍在同一个顶层 Docker Agent 内完成，因为 Run 依赖
-Build 阶段留在 `/xkernel-target` 的 boot、链接及 Cargo 中间产物。只有这些
-内容形成可归档、可校验的制品包后，才适合将两个阶段调度到不同节点。
+同一架构的 Build 与 Run 在该 leg 的同一个 builder 容器内完成，Run 使用
+Build 留在该容器 `/xkernel-target` 里的 boot、链接和 Cargo 中间产物。
+跨节点传递的是 stash 的源码、阶段日志、轻量覆盖率文件，以及 leg 上归档的
+覆盖率 HTML 与文档。leg 结束时的 `Collect: <arch> outputs` 把 stash 和归档
+结果写入 `ciResults` 与对应的 Gitee Check Run；收集失败时构建失败，PR 评论会标出该阶段。
+
+
+CI 用户态 glibc 基线使用 `yeanwang/x-kernel-builder:v3.2`。新版本增加三个
+架构的 GNU GCC/G++ 和 glibc 开发 sysroot；裸机 kernel target 不变。
+Setup 检出 `HARNESS_ROOTFS_DIR`，单测、TEE 和 runtime 使用固定的
+`rootfs-v20261120`，并共用 harness 的 release 下载器和校验元数据。
+校验元数据按 release 标签保存，CI 不跟随 `latest` 指针。
+缓存按架构、libc、release 和
+归档校验值识别，不再使用 x-kernel-image 的 `20260302` 镜像。
+`prepare_rootfs_cache.sh` 在返回镜像路径前检查用户态工具与 bridge 的 libc，
+旧的静态 musl bridge 会使准备阶段失败。部署顺序是先发布 v3.2 和包含 GNU
+bridge 的新 RootFS、更新 harness release 指针，再合入两个仓库的 CI 配置。

@@ -1,401 +1,767 @@
-# VirtIO — 安全与可靠性分析
+# VirtIO — Security And Reliability
 
-## 信任模型
+## Scope
 
-```
-上层子系统（块设备层 / 网络栈 / 显示框架 / 输入子系统 / vsock / 9p）
+This analysis covers the complete VirtIO adapter crate, including device
+probing, class-device adapters, virtual-queue and DMA ownership, interrupt
+handling, resource cleanup, and the device-controlled data paths. No modules are
+excluded.
+
+## Trust Model
+
+```text
+Upper subsystems (block / network / display / input / vsock / 9p)
    │
    │ safe API: VirtIoBlkDev, VirtIoGpuDev, VirtIoInputDev,
-   │          VirtIoNetDev, VirtIoSocketDev, VirtIo9pDev
+   │          VirtIoNetDev, VirtIoVsockDev, VirtIo9pDev
    │          probe_pci_device()
-   │ unsafe API: probe_mmio_device()
+   │ unsafe API: identify_mmio_device(), open_mmio_transport()
    │
    v
 ┌──────────────────────────────────────────────────────────────┐
 │  virtio                                                      │
 │                                                              │
-│  ┌── unsafe 边界 ──────────────────────────────────────────┐ │
-│  │ probe_mmio_device: MmioTransport::new()                 │ │
+│  ┌── unsafe boundary ──────────────────────────────────────┐ │
+│  │ identify_mmio_device: read-only header reads            │ │
+│  │ open_mmio_transport: MmioTransport::new()               │ │
 │  │ net.rs: NetBuf::from_handle()                           │ │
-│  │ net.rs: receive_begin() / receive_complete()            │ │
-│  │ net.rs: transmit_begin() / transmit_complete()          │ │
-│  │ 各模块: unsafe impl Send/Sync                           │ │
+│  │ net.rs: seam add_chain / peek_used / complete_used      │ │
+│  │ contracts/vsock: TX buffer slices                       │ │
+│  │ socket.rs: transmit begin/complete                      │ │
+│  │ modules: unsafe impl Send/Sync                          │ │
 │  └─────────────────────────────────────────────────────────┘ │
 └──────────────────────────────────────────────────────────────┘
 ```
 
-- **safe API 调用者**：信任模块正确维护不变量，设备操作不会导致 UB。
-- **unsafe API 调用者**：`probe_mmio_device` 的调用者需确保传入有效的 MMIO 地址；
-  `probe_pci_device` 的调用者需确保 PCI 配置空间可访问。
+- **Callers of safe APIs:** The module is trusted to maintain its invariants,
+  and device operations must not cause undefined behavior.
+- **Callers of unsafe APIs:** The caller of `identify_mmio_device` and
+  `open_mmio_transport` must provide a valid, properly aligned MMIO address.
+  The caller of `probe_pci_device` must provide accessible PCI configuration
+  space.
 
-## 外部边界 / 攻击面
+## External Boundaries And Attack Surface
 
-PCI vsock 当前没有 ISR 确认路径，依靠轮询推进收发。探测时必须在该
-function 上禁用 INTx 输出，避免未确认的设备中断持续触发。只删除软件
-IRQ 元数据不会关闭硬件中断；屏蔽共享线路又会阻断其他设备（包括 blk）
-的完成通知。更新 PCI Command 时保留其他位，维持内存访问和 DMA 能力。
+The LoongArch PCI INTx fallback must pass its static PCH route through the IRQ
+provider before exposing an IRQ number. Identity numbering alone does not
+establish a host descriptor or validated flow. Mapping failure returns no IRQ;
+the fallback neither registers a handler nor enables delivery. Unit tests use a
+recording mapper to check route metadata, nonidentity virtual IRQs, and failure
+without accessing PCI or interrupt-controller hardware.
 
-`virtio` 是典型的硬件/虚拟硬件边界模块。
-它直接连接 VMM 暴露的 VirtIO 设备、
-平台传输层和上层驱动框架，
-因此攻击面不能只看 Rust `unsafe`。
+PCI network queues and configuration changes use separate allocated vectors.
+The queue handler checks only completed RX/TX entries; the configuration handler
+checks generation/status changes. Empty notifications remain unclaimed, and
+queue notifications never read configuration registers. Drop stops the device
+before draining both actions and releasing their vector allocations. A partial
+release retains every rejected allocation and never frees a successful one twice.
 
-经检查，本模块直接接触以下边界：
+PCI vsock probing still disables INTx output for that PCI function: although
+the adapter can acknowledge its ISR and report a progress notifier, the
+activation layer does not yet register the IRQ handler or enable delivery. An
+unacknowledged level-triggered interrupt would otherwise repeat indefinitely.
+Removing only the software IRQ metadata does not disable the hardware interrupt,
+while masking the shared line would also block completion notifications for
+other devices, including blk. Command updates preserve all other bits so memory
+access and DMA capability remain enabled.
 
-- **MMIO / PCI 配置空间**：
-  设备 header、BAR、capability、IRQ 路由；
-- **DMA / 共享内存缓冲区**：
-  virtqueue 描述符、网络收发 buffer、块设备 I/O buffer、
-  GPU scanout resource backing、9p 请求响应缓冲区；
-- **设备返回的数据与状态**：
-  VirtIO 队列完成状态、pkt 长度、mount tag、输入事件、vsock 事件；
-- **VMM / 虚拟设备行为**：
-  恶意或错误实现的设备可能返回畸形长度、错误 token、
-  不符合协议的响应或不触发预期中断。
+The PCI display function enables INTx after registering its shared handler.
+The handler returns `IrqEvent::NOT_HANDLED` when the device ISR is empty.
+Only the submitting task recycles a used chain, after matching its token,
+while its input and output buffers are still borrowed. A mismatched ID retires
+both queues: the driver waits for device reset, detaches the submitted chain
+using the original buffers, and rejects further commands.
+Unbinding drains that task before withdrawing IRQ delivery. An unresponsive
+device can stall an outstanding command or reset acknowledgement; a timeout alone would not make it
+safe to release buffers still owned by the device.
 
-本模块通常不直接处理用户指针，
-但会承接来自上层子系统的 buffer、request 和 handle，
-因此上层和设备之间的边界必须同时纳入威胁分析。
+`virtio` is a classic hardware or virtual-hardware boundary module. It directly
+connects VirtIO devices exposed by the VMM, platform transports, and the
+upper-level driver framework. The attack surface therefore extends beyond Rust
+`unsafe` operations.
 
-因此威胁分析重点应覆盖：
+The module directly touches these boundaries:
 
-- 设备寄存器地址或传输对象是否有效；
-- DMA / virtqueue / token 与缓冲区是否始终一一对应；
-- 设备返回的长度、状态和响应内容
-  是否可能突破本模块边界假设；
-- IRQ 路径、回收路径和正常 I/O 路径
-  是否可能破坏并发或生命周期不变量。
+- **MMIO and PCI configuration space:** device headers, BARs, capabilities, and
+  IRQ routes.
+- **DMA and shared-memory buffers:** virtqueue descriptors, network RX/TX
+  buffers, block I/O buffers, GPU scanout-resource backing, and 9p
+  request/response buffers.
+- **Device-returned data and state:** VirtIO queue completion state, packet
+  lengths, mount tags, input events, and vsock events.
+- **VMM and virtual-device behavior:** A malicious or incorrect device may
+  return malformed lengths, wrong tokens, protocol-invalid responses, or fail to
+  generate an expected interrupt.
+
+This module usually does not process user pointers directly, but it accepts
+buffers, requests, and handles from upper subsystems. The boundary between
+those subsystems and the device must therefore be included in threat analysis.
+
+Threat analysis must specifically cover:
+
+- Whether device register addresses and transport objects are valid.
+- Whether DMA, virtqueues, tokens, and buffers remain one-to-one.
+- Whether device-provided lengths, states, and responses can violate module
+  assumptions.
+- Whether IRQ, reclaim, and normal I/O paths can violate concurrency or lifetime
+  invariants.
 
 ## IRQ Block Request Safety
 
-The IRQ constructor rejects panic-unwind builds before creating a device.
-A request lives in a pinned synchronous frame; all returns either precede
-submission or observe Done after descriptor/mapping retirement. No public
-nonblocking request handle exposes that stack lifetime.
+The IRQ constructor rejects panic-unwind builds before creating a device. A
+boxed protocol node retains the common request and all its memory owners. It is
+converted to raw ownership before publishing DMA pointers; the token table
+retains the unique allocation until descriptor reclamation. Box reconstruction
+occurs only after the library retires the original descriptor chain. CPU access
+to protocol and data bytes is excluded while hardware owns them. Pending
+requests remain owned even if the caller drops its wait handle.
 
-Request's protocol header/response, operation and state use separate UnsafeCell
-fields. A shared Request reference never creates a mutable borrow of the whole
-node. The device SpinNoIrq protects RawList links, token pointers and CPU state
-access. HAL/device ownership excludes CPU protocol access from submission to
-peek_used plus complete_*. The same original buffers are used for reclamation.
-The token index is bounded by virt_queue_size; pending callers have no extra
-software-capacity limit. Driver metadata adds no data-buffer copy.
+Scatter descriptors reference original extents. Transfer splitting advances the
+common request only after successful retirement; original owners survive to the
+terminal callback on either success or error. A sector bounce is used only when
+device segment limits cannot represent that sector's fragments. Read
+destinations are exclusive; borrowed synchronous write sources remain immutable.
+Both constructors reject per-segment limits below 512 bytes before publishing
+the device, preserving the adapter's single-segment sector-bounce invariant.
 
-Unknown/out-of-range tokens and unproven descriptor reclamation panic before
-normal request retirement. The pinned dependency's IoError and Unsupported
-completion outcomes follow pop_used; NotReady can come from either pop or status
-and is deliberately fatal. Fatal-error paths have been source-reviewed, not
-injected into the shared QEMU test process. No device reset/retry is invented.
+Unknown or out-of-range tokens and unproven descriptor reclamation are external
+device-input failures: the reclaim lane answers `Err` (never a panic — c8/r4
+CG-021 conversion), the violation is latched, and `begin_close` force-retires
+the unfinished requests with a terminal Io error after an acknowledged reset
+made the device relinquish the ring. The pinned dependency's `IoError` and
+`Unsupported` completion outcomes follow `pop_used`; `NOT_READY` maps to a
+retryable error and any other unknown status byte to `IoError` (vendor
+mapping parity, golden-pinned). Post-violation admissions fail fast with Io.
+Error paths have been source-reviewed; the violation lane additionally carries
+runtime-injected pins.
 
-Callbacks retain only independently owned signals after publishing Done. Before
-notification, every token/buffer reference is cleared. The host must serialize
-the entire completion pass, including notifications and scratch restoration.
-Concurrent/reentrant passes fail the scratch-ownership assertion rather than
-sharing mutable scratch. Wait preparation is task-only and all waits occur
-outside the device lock. Activation/transport lifetime remains a host obligation.
+Callbacks receive status and original owners only after all DMA references have
+retired. They run outside the device lock and must not sleep. The host
+serializes completion passes, keeps IRQ and reclamation active through drain,
+and supplies DMA routines valid in completion context. Waiting resources are
+prepared by the block caller's adapter, not by the transport.
 
-Tests use an identity-mapped fake HAL and real dependency descriptors; production
-uses the existing host bounce pool. Passing fake tests does not prove physical
-device DMA coherency, which remains a hardware-validation obligation.
+The PCI transport's notification cache stores indices, not unchecked pointers.
+Every notification still checks the selected index against its mapped BAR
+region. Entries come from queue setup and are invalidated on device reset, so
+another queue's current selection cannot redirect a cached kick. Callers retain
+the existing transport serialization and mapped-region lifetime obligations.
 
-Close accounts calls before wait preparation, not only published descriptors.
-The caller guard decrements admission only after request state and DMA retirement.
-begin_close rejects new calls while keeping previously admitted calls alive;
-its drain signal is retained until the last call retires. Host close serializes
-ownership, waits for drain, suppresses/acknowledges device IRQs, synchronizes its
-native action and stops the reclaimer before finish_close takes the transport.
-Transport destruction and coherent queue deallocation occur outside SpinNoIrq in
-the closing task. The device's immutable geometry/read-only cache is valid after
-close. No IRQ callback owns activation or can run its synchronous destructor.
-Malformed device completion remains fatal; graceful close has no forced-DMA
-cancellation or timeout guarantee for a nonresponsive device.
+Tests use an identity-mapped fake HAL and real dependency descriptors;
+production uses the existing host bounce pool. Passing fake tests does not prove
+physical-device DMA coherency, which remains a hardware-validation obligation.
 
-## VirtIO 输入设备 IRQ 安全性
+Close counts accepted requests through terminal callbacks, including the pending
+FIFO. `begin_close` rejects new submissions while keeping accepted requests
+alive; its drain signal is retained until the last callback returns. Host close
+serializes ownership, waits for drain, suppresses and acknowledges device IRQs,
+synchronizes its native action, and stops the reclaimer before `finish_close`
+takes the transport. Transport destruction and coherent queue deallocation occur
+outside `SpinNoIrq` in the closing task. The device's immutable geometry and
+read-only cache remain valid after close. No IRQ callback owns activation or can
+run its synchronous destructor. Malformed device completion remains fatal;
+graceful close gives no forced-DMA cancellation or timeout guarantee for a
+nonresponsive device.
 
-`VirtIoInputDev` 与其 IRQ handler 共享同一个 `VirtIoInputState`。对 transport、
-配置和队列的每次访问都会获取该状态的 `SpinNoIrq`，因此任务持有 transport 时，
-本地输入中断无法抢占该任务。远端 CPU 仅可能在有界的配置、队列或 ISR 访问期间自旋。
+## VirtIO Input IRQ Safety
 
-handler 在访问 transport 前校验回调传入的 IRQ。ISR 为空时返回
-`IrqEvent::NOT_HANDLED`，从而保留共享中断线的分发语义；队列或配置中断则返回
-`HANDLED`。只有队列中断会调用输入层的 `InputEventNotifier` 安排延迟工作。
-handler 不分配内存、不访问 VFS、不复制事件，也不遍历唤醒列表。
-host 通过 `device_res` 注册和释放 handler；释放过程会等待正在执行的回调结束，
-随后才丢弃 handler 持有的 `Arc`。
+`VirtIoInputDev` and its IRQ handler share one `VirtIoInputState`. Every access
+to the transport, configuration, and queues acquires that state's `SpinNoIrq`.
+A local input interrupt therefore cannot preempt a task that holds the
+transport. A remote CPU can spin only for a bounded configuration, queue, or ISR
+access.
 
-`inputdev` 的任务上下文 worker 在通知后调用 `pop_pending_event()`，即使没有文件读者
-也会回收完成的描述符。因此，不可信的事件内容不会在硬中断上下文中进入用户缓冲区；
-输入层负责帧界限和按键码范围检查，devfs 负责每个打开文件的有界队列。
+Before touching the transport, the handler validates the callback IRQ. It
+returns `IrqEvent::NOT_HANDLED` when the ISR is empty, preserving shared-line
+dispatch semantics. Queue or configuration interrupts return `HANDLED`. Only a
+queue interrupt invokes the input layer's `InputEventNotifier` to schedule
+deferred work. The handler does not allocate memory, access the VFS, copy
+events, or traverse wake lists. The host registers and releases the handler
+through `driver_os_api`; release waits for a running callback to finish before
+dropping the handler's `Arc`.
 
-## unsafe 代码清单
+After notification, the `inputdev` task-context worker calls
+`pop_pending_event()`, reclaiming completed descriptors even when no file reader
+exists. Untrusted event contents therefore never enter a userspace buffer in
+hard-IRQ context. The input layer enforces frame boundaries and key or
+absolute-axis code ranges; devfs owns a bounded queue for each open file. Axis
+metadata is immutable after probing. `EVIOCGABS` reads that cache and combines
+it with the live value from `inputdev`; it never re-parses device-supplied
+configuration words on the ioctl path.
 
-### 1. `probe_mmio_device`（`lib.rs:102`）
+## VirtIO Vsock IRQ Safety
 
-```rust
-let transport = unsafe { MmioTransport::new(header, reg_size) }.ok()?;
-```
+`VirtIoVsockDev` and its hard-IRQ handler share one `VirtIoVsockState`
+holding the transport and the progress notifier behind separate `SpinNoIrq`
+locks. The two locks are never nested, so the handler acknowledges the ISR and
+then clones the notifier `Arc` after the transport lock is released. A clone
+touches no payload storage and performs no allocation.
 
-**不变量**：`reg_base` 指向有效的 VirtIO MMIO 寄存器区域，大小至少为 `reg_size` 字节。
+The handler trusts nothing beyond its configured IRQ number:
 
-**为何安全**：`MmioTransport::new` 内部验证魔数和版本号，若不匹配则返回错误。
-调用者（平台初始化代码）保证 MMIO 地址由固件/设备树提供。
+- A foreign IRQ on a shared level-triggered line returns `NOT_HANDLED` without
+  reading this device's ISR, so it can never acknowledge another device's
+  interrupt or clear a pending status it does not own.
+- An empty ISR returns `NOT_HANDLED`, preserving shared-line dispatch.
+- Only `QUEUE_INTERRUPT` and `DEVICE_CONFIGURATION_INTERRUPT` claim the
+  interrupt. The configuration bit is claimed because the legacy ISR read
+  already clears it, but config changes are not processed in the first phase;
+  the bit has no upper-layer semantics yet. A config change that needs handling
+  is therefore silently dropped — acceptable while the device exposes no config
+  fields, and documented as a known limitation.
 
-**调用者**：
-- 平台初始化代码 — 由固件/设备树保证地址有效
+The handler never drains queues, reclaims TX buffers, calls manager callbacks,
+or allocates. TX buffer bookkeeping lives outside the shared state behind
+`SpinNoPreempt`, which is **not** IRQ-safe: any future IRQ-context reclamation
+must move that lock to `SpinNoIrq` or defer the release to task context. The
+notifier itself must only schedule task-context work; a notifier that sleeps or
+allocates in IRQ context stalls the interrupt path.
 
-### 2. VirtIO GPU scanout resource backing
+Teardown ordering matters because the handler holds an `Arc` to the shared
+state. The IRQ action must be released first (the host waits for a running
+callback to finish), then the class device drops the last reference and the
+shared state and transport drop together. The integration layer owns this
+ordering; the adapter cannot enforce it from inside the class publication
+lifetime.
 
-当前 `DisplayDevice` trait 已移除 `fb()` 及 `FrameBuffer` 类型，不再从裸 framebuffer 指针构造切片。
-GPU 像素 backing 由 DRM dumb buffer（或 fbdev shadow buffer）分配，并以物理地址和长度传入
-`create_scanout_resource()`。virtio-gpu 驱动仅把这段 backing attach 到 2D resource，
-随后在 page flip 时提交 `TRANSFER_TO_HOST_2D`、`SET_SCANOUT` 和 `RESOURCE_FLUSH`。
+## Unsafe Code Inventory
 
-**不变量**：
-
-- backing 物理地址和长度由 DRM 层从 `GlobalPage::alloc_contiguous` 得到；
-- backing 生命周期覆盖 resource attach 到 destroy 的整个区间；
-- resource ID 由 DRM 层分配，destroy 时执行 detach/unref；
-- virtio-gpu control queue 访问由驱动内部锁串行化。
-
-**调用者**：
-- DRM dumb-buffer 生命周期管理代码
-
-### 3. `VirtIoNetDev::try_new()` 中的 `receive_begin`（`net.rs:216`）
-
-```rust
-let token = unsafe {
-    dev.inner.lock().receive_begin(rx_buf.buffer_mut()).map_err(as_driver_error)?
-};
-```
-
-**不变量**：传入的缓冲区在 `receive_begin` 返回后、`receive_complete` 调用前保持有效，
-且不被其他代码修改。
-
-**为何安全**：缓冲区由 `rx_buf` 拥有，`try_new` 结束后存储在 `rx_buffers[token]` 中，
-确保生命周期覆盖整个设备使用期。
-
-**调用者**：
-- `VirtIoNetDev::try_new()` — 缓冲区存入 `rx_buffers` 数组
-
-### 4. `VirtIoNetDev::recycle_rx()` 中的 `from_handle` 和 `receive_begin`（`net.rs:286-307`）
-
-```rust
-let mut rx_buf = unsafe { NetBuf::from_handle(rx_buf) };
-let new_token = unsafe {
-    self.inner.lock().receive_begin(rx_buf.buffer_mut()).map_err(as_driver_error)?
-};
-```
-
-**不变量**：
-- `from_handle`：传入的 handle 有效且未被其他代码使用。
-- `receive_begin`：同 #3。
-
-**为何安全**：
-- `from_handle`：调用者（上层网络栈）保证 handle 由 `recv()` 返回且仅使用一次。
-- `receive_begin`：缓冲区存入 `rx_buffers[new_token]`，生命周期有保障。
-
-**调用者**：
-- 上层网络栈 — 保证 handle 的唯一性
-
-### 5. `VirtIoNetDev::recycle_tx()` 中的 `transmit_complete`（`net.rs:321-328`）
+### 1. `identify_mmio_device` and `open_mmio_transport` (`lib.rs`)
 
 ```rust
-unsafe {
-    self.inner.lock().transmit_complete(token, tx_buf.frame()).map_err(as_driver_error)?;
-}
+let info = unsafe { read_mmio_header(reg_base, reg_size) }?;  // read-only
+// caller compares info.device_id with the driver's declared type
+let transport = unsafe { open_mmio_transport(reg_base, reg_size) }?; // after match
 ```
 
-**不变量**：`token` 对应的缓冲区帧与 `tx_buf.frame()` 一致。
+**Invariant:** `reg_base` points to a valid, aligned VirtIO MMIO register
+region of at least `reg_size` bytes. For `identify_mmio_device` the caller must
+also have **exclusive access** to that region for the duration of the call,
+because `read_mmio_header` creates a `UniqueMmioPointer` over the header; no
+other mapping, transport or interrupt handler may access the same registers
+while it exists. For `open_mmio_transport` the region must remain valid and
+exclusive for the transport's lifetime.
 
-**为何安全**：`tx_buf` 从 `tx_buffers[token]` 取出，该位置由 `send()` 放入，
-确保 token 与缓冲区的对应关系正确。
+**Why it is safe:** `read_mmio_header` checks alignment and the
+`CONFIG_SPACE_OFFSET` minimum size, then reads only `magic`, `version` and
+`device_id`. It constructs no transport, so `Drop` cannot reset the device and
+zero/unknown ids are returned as ordinary values. `MmioTransport::new`
+additionally validates the magic value, device id and version before handing
+back a transport. The caller, the platform initialization code, guarantees the
+MMIO address comes from firmware and remains mapped.
 
-**调用者**：
-- `VirtIoNetDev::recycle_tx()` — token 和缓冲区来自同一数组索引
+**Mapping ownership:** `OwnedMmioTransport<G, T = MmioTransport<'static>>`
+wraps an opened transport and the guard `G` that owns its mapping and its range
+claim. Its `transport` field is declared before the guard, so the transport is
+dropped first (final register access and reset) and the mapping is released
+only afterwards. The guard must hold the `iomap_device` reference; releasing it
+is never decided from a dispatch result. The guard's `Drop` unmaps first and
+releases the range claim afterwards. Releasing that final reference runs the
+claim release, so it must happen in normal, sleepable task context with local
+IRQs enabled and without a spin or preemption guard, even when it occurs
+outside the remove function. The `T` parameter defaults to the production
+transport; unit tests substitute a mock backend without changing the ownership
+or drop order.
 
-### 6. `VirtIoNetDev::send()` 中的 `from_handle` 和 `transmit_begin`（`net.rs:337-353`）
+**Callers:**
+
+- `kdriver::activate_virtio_mmio`, where firmware or the device tree
+  guarantees a valid address and `iomap_mmio` established the mapping. Before
+  the first register read it acquires an exclusive claim on
+  `[base, base + size)` through `driver_os_api::MmioClaimOp`, implemented by
+  the host provider. The table rejects every overlapping live claim,
+  including one from a duplicate descriptor that `DeviceManager::rescan` may
+  register while the previous transport is still alive, so a second probe
+  cannot read or open the same physical range. The claim moves into the
+  transport owner and is released only after the transport is dropped. The
+  descriptor binding lock only serializes users of one descriptor and is not
+  the physical-exclusivity proof. Only contract participants are arbitrated:
+  other mapping entry points and drivers that do not claim are outside this
+  guarantee.
+
+### 2. VirtIO GPU Scanout Resource Backing (`gpu.rs:309-393`)
+
+The `DisplayDevice` trait no longer exposes `fb()` or a `FrameBuffer` type, and
+the driver no longer constructs slices from a raw framebuffer pointer. GPU pixel
+backing is allocated by a DRM dumb buffer or fbdev shadow buffer and passed in a
+`ScanoutWindow` to `create_scanout_resource()`. The virtio-gpu
+driver only attaches that backing to a 2D resource and later submits
+`TRANSFER_TO_HOST_2D`, `SET_SCANOUT`, and `RESOURCE_FLUSH` on page flip.
+
+**Invariants:**
+
+- The DRM layer obtains backing physical addresses from `PageRef` and keeps the
+  requested byte length separate from the rounded allocation size.
+- Backing remains valid from resource attachment through destruction.
+- The DRM layer allocates resource IDs and performs detach/unref on destroy.
+- The driver's internal lock serializes access to the virtio-gpu control queue.
+
+**Callers:**
+
+- DRM dumb-buffer lifetime management.
+
+The `VirtIoGpuInner::scanout` field (`ScanoutBinding`) caches only the confirmed
+resource ID and rectangle for scanout 0. It is protected by `GpuState::inner`,
+the sleepable operation mutex reached through `VirtIoGpuDev.0`, together with
+the control queues. A guest-rendered presentation submits `TRANSFER_TO_HOST_2D`
+first; a host-rendered presentation skips that transfer. Both submit
+`RESOURCE_FLUSH` last, and `SET_SCANOUT` is sent only when the resource or
+rectangle changes. The driver publishes cached state only after `SET_SCANOUT`
+succeeds, clears it on any presentation error, and clears a matching binding
+after successful resource unref. A device error therefore cannot turn an
+unconfirmed binding into an active binding or let a destroyed resource remain
+eligible for reuse.
+
+### 3. RX Prefill `add_chain` In `prefill_rx` (`net.rs`, fn prefill_rx)
+
+```rust
+unsafe { rx_queue.add_chain(&[], &mut frame, i) }.map_err(as_driver_error)?;
+```
+
+**Invariant (seam add_chain contract):** the frame segment stays live,
+unaliased, and unmodified by the CPU from publication until `peek_used`
+returns this token or the queue tears down.
+
+**Why it is safe:** the buffer lives in `rx_buffers[i]` (pool-slot-as-token
+ruling: caller_token = slot index); the CPU only touches it after
+`complete_used` retires the chain.
+
+**Callers:**
+
+- `VirtIoNetDev::try_new()` (initial fill, post-DRIVER_OK since r8) and
+  `recycle_rx()` (resubmit).
+
+### 4. RX Resubmit In `VirtIoNetDev::recycle_rx()` (`net.rs`, impl NetDevice)
+
+```rust
+unsafe { rx.add_chain(&[], &mut frame, slot) }.map_err(as_driver_error)?;
+```
+
+**Invariant:** the reclaimed buffer is stored back into `rx_buffers[slot]`
+BEFORE publication, covering the new device-use interval (same contract as
+item 3). recycle_rx performs only the resubmit half — the reclaim half
+(peek/complete) lives in `recv()` (item 7).
+
+**Why it is safe:** slot-index tokens make the token-to-buffer mapping a
+direct array lookup; the c3b slot-generation pins reject stale-generation
+reap presentations.
+
+**Callers:**
+
+- The upper network stack after frame consumption; handle uniqueness is its
+  contract.
+
+### 5. TX Reap In `VirtIoNetDev::recycle_tx()` (`net.rs`, impl NetDevice)
+
+```rust
+let Some(slot) = tx.peek_used().map_err(as_driver_error)? else { ... };
+unsafe { tx.complete_used(slot, &readables, &mut writables) }?;
+```
+
+**Invariant:** the re-presented readable frame prefix is the exact
+(ptr,len) published by `send()` under that slot token (chain-reuse
+invariant, verify-only snapshot).
+
+**Why it is safe:** `tx_buffers[slot]` held the frame from send to reap;
+the pool retains it until this call returns. An unowned used head is a
+device contract violation: the reap answers Err and keeps every pool
+buffer intact (no guessed release, c8/r4).
+
+### 6. TX Publish `add_chain` In `VirtIoNetDev::send()` (`net.rs`, impl NetDevice)
 
 ```rust
 let tx_buf = unsafe { NetBuf::from_handle(tx_buf) };
-let token = unsafe {
-    self.inner.lock().transmit_begin(tx_buf.frame()).map_err(as_driver_error)?
-};
+unsafe { tx.add_chain(&readables, &mut writables, slot) }?;
 ```
 
-**不变量**：
-- `from_handle`：handle 有效且未被使用。
-- `transmit_begin`：缓冲区帧在传输完成前保持有效。
+**Invariants:**
 
-**为何安全**：
-- `from_handle`：调用者保证 handle 由 `alloc_tx_buf()` 返回且仅使用一次。
-- `transmit_begin`：缓冲区存入 `tx_buffers[token]`，直到 `recycle_tx()` 回收。
+- `from_handle`: The handle is valid and used exactly once (network-stack
+  contract).
+- `add_chain`: The buffer is stored in `tx_buffers[slot]` before
+  publication and stays there until `recycle_tx()` reclaims it (item 5).
 
-**调用者**：
-- 上层网络栈 — 保证 handle 的唯一性
-
-### 7. `VirtIoNetDev::recv()` 中的 `receive_complete`（`net.rs:365-372`）
+### 7. RX Consume In `VirtIoNetDev::recv()` (`net.rs`, impl NetDevice)
 
 ```rust
-let (hdr_len, pkt_len) = unsafe {
-    self.inner.lock().receive_complete(token, rx_buf.buffer_mut()).map_err(as_driver_error)?
-};
+let slot = rx.peek_used().map_err(as_driver_error)?;   // attributes head
+unsafe { rx.complete_used(slot, &readables, &mut frame) }?; // retires exact chain
 ```
 
-**不变量**：`token` 对应的缓冲区与 `rx_buf.buffer_mut()` 一致。
+**Invariant:** the re-presented writable is the exact buffer published
+under that slot token (chain-reuse invariant); the device stops writing at
+peek attribution, and the parsed header (`hdr_len`, `pkt_len`) is validated
+against the buffer capacity before any metadata write.
 
-**为何安全**：`rx_buf` 从 `rx_buffers[token]` 取出，该位置由 `try_new()` 或
-`recycle_rx()` 放入，确保 token 与缓冲区的对应关系正确。
+**Why it is safe:** the buffer stays in `rx_buffers[slot]` from prefill
+(item 3) to this call; the caller of `recv` receives a copied view, and
+resubmission happens only through `recycle_rx` (item 4).
 
-**调用者**：
-- `VirtIoNetDev::recv()` — token 和缓冲区来自同一数组索引
+### 8. Vsock TX Buffer Slices And Descriptor Completion
+(`contracts/vsock`, `socket.rs`)
 
-### 8. 各设备模块的 `unsafe impl Send/Sync`
+`VsockTxBuf::header()`, `payload()`, `frame()`, and their mutable variants
+construct slices from the buffer's fixed pool slot. The virtio adapter passes
+`frame()` to the seam `add_chain` at send, and `recycle_tx()` re-presents
+the same frame to `complete_used`.
+
+**Invariants:**
+
+- Each `VsockTxBuf` exclusively owns one fixed pool slot.
+- The pool never reallocates its backing `Vec` after construction.
+- Header and payload lengths are validated against the slot capacity before a
+  slice is formed.
+- The packet remains in `tx_bufs[token]` from submission until completion is
+  reclaimed.
+- The descriptor token used for completion is the same token returned by
+  the seam `add_chain` at send, and its buffer is the packet stored at
+  that index.
+
+**Why it is safe:** Ownership prevents aliasing of the slot while a packet is
+being encoded or transmitted. The in-flight table keeps the owning handle and
+therefore its pool storage alive for the entire device-use interval. A failed
+completion restores the packet to its token slot before returning the error.
+
+**Callers:**
+
+- `VsockTxBuf` slice accessors in `drivers/contracts/vsock`.
+- `VirtIoVsockDev::queue_tx_buf()` and
+  `VirtIoVsockDev::reclaim_completed_tx_locked()`.
+
+### 9. `unsafe impl Send/Sync` In Device Modules (`blk.rs`, `input.rs`, `net.rs`, `socket.rs`, `virtio_9p.rs`)
 
 ```rust
-unsafe impl<H: Hal, T: Transport> Send for VirtIoBlkDev<H, T> {}
-unsafe impl<H: Hal, T: Transport> Sync for VirtIoBlkDev<H, T> {}
-// 同理: VirtIoGpuDev, VirtIoInputDev, VirtIoNetDev, VirtIoSocketDev, VirtIo9pDev
+unsafe impl<D: VirtioDeviceOps> Send for VirtIoBlkDev<D> {}
+unsafe impl<D: VirtioDeviceOps> Sync for VirtIoBlkDev<D> {}
+// Similarly for VirtIoInputState, VirtIoNetDev,
+// VirtIoVsockDev, and VirtIo9pDev.
 ```
 
-**不变量**：设备类型可以安全地跨线程传递（Send）和共享引用（Sync）。
+**Invariant:** The device type can be moved between threads (`Send`) and shared
+by immutable reference (`Sync`) without violating its synchronization
+contracts.
 
-**为何安全**：
-- blk / gpu / socket / virtio_9p：所有操作通过 `&mut self` 独占访问，
-  `Sync` 仅允许共享不可变引用，不会导致数据竞争。
-- input：`VirtIoInputState` 手动实现 `Send` 和 `Sync`；对底层输入设备的每次访问
-  都通过其 `SpinNoIrq` 串行化。通知回调由独立的 `SpinNoIrq` 保存，IRQ 处理程序
-  在释放 transport 锁后调用它，回调只能安排延迟工作，不能重新读取驱动。
-- net：内部使用 `SpinNoIrq` 保护共享状态，`Send`/`Sync` 安全。
+**Why it is safe:**
 
-## 内存安全不变量
+- blk, socket, and virtio_9p: every access to the underlying device goes
+  through the adapter's internal `SpinNoIrq`, so shared `&self` access cannot race.
+- gpu: The compiler derives `Send` and `Sync` from the transport and lock
+  types. Task operations hold the sleepable mutex, and the IRQ handler
+  accesses registers under `SpinNoIrq`.
+- input: `VirtIoInputState` manually implements `Send` and `Sync`; every access
+  to the underlying input device is serialized by its `SpinNoIrq`. The
+  notification callback is protected by a separate `SpinNoIrq`, is invoked
+  after releasing the transport lock, and may only schedule deferred work, not
+  re-enter the driver.
+- net: Internal `SpinNoIrq` state protects all shared access, making
+  `Send`/`Sync` safe under the constructor and handle-lifetime contracts.
+- vsock: The adapter protects `VirtIOSocket` with `SpinNoIrq` and its TX
+  free/in-flight tables with `SpinNoPreempt`. Buffer slices come from a
+  per-device fixed pool whose slots are exclusively owned by one `VsockTxBuf`.
 
-1. **缓冲区-令牌对应**：`rx_buffers[token]` 和 `tx_buffers[token]` 中的缓冲区
-   必须与 VirtIO 队列中对应 token 的缓冲区一致。违反此不变量会导致设备读写
-   错误内存区域。
-2. **MMIO 地址有效性**：`probe_mmio_device` 的 `reg_base` 必须指向有效的
-   MMIO 寄存器区域，且在设备使用期间不被释放。
-3. **NetBuf handle 唯一性**：`NetBuf::from_handle` 的调用者必须保证传入的
-   handle 有效且未被重复使用。
+### 10. VirtIO Queue Publication And Detach Contracts (`vendor/kvirtiodrivers/src/queue.rs`, `queue/owning.rs`, `device/socket/vsock.rs`)
 
-## 线程安全
+```rust
+pub unsafe fn add_notify_wait_pop_checked<'a>(
+    &mut self,
+    inputs: &'a [&'a [u8]],
+    outputs: &'a mut [&'a mut [u8]],
+    transport: &mut impl Transport,
+) -> core::result::Result<u32, SyncError>;
 
-| 类型 | `Send` 条件 | `Sync` 条件 |
-|------|-------------|-------------|
-| `VirtIoBlkDev<H, T>` | `H: Hal, T: Transport`（手动 impl） | `H: Hal, T: Transport`（手动 impl） |
-| `VirtIoGpuDev<H, T>` | `H: Hal, T: Transport`（手动 impl） | `H: Hal, T: Transport`（手动 impl） |
-| `VirtIoInputDev<H, T>` | 通过 `Arc<VirtIoInputState<H, T>>`；状态手动实现 `Send` | 通过 `Arc<VirtIoInputState<H, T>>`；状态手动实现 `Sync` |
-| `VirtIoNetDev<H, T, QS>` | `H: Hal + 'static, T: Transport + 'static`（手动 impl） | `H: Hal + 'static, T: Transport + 'static`（手动 impl） |
-| `VirtIoSocketDev<H, T>` | `H: Hal, T: Transport`（手动 impl） | `H: Hal, T: Transport`（手动 impl） |
-| `VirtIo9pDev<H, T>` | `H: Hal, T: Transport`（手动 impl） | `H: Hal, T: Transport`（手动 impl） |
+pub unsafe fn detach_unused_buffer<'a>(&mut self, token: u16, ...) -> bool;
+pub unsafe fn fill(&mut self) -> Result<()>;
+pub unsafe fn detach_all_after_stop(&mut self);
+```
 
-**说明**：所有设备类型的手动 `Send`/`Sync` impl 依赖以下保证：
-- blk 和 input 使用内部 `SpinNoIrq` 状态；其他非 net 设备通过独占的 `&mut self`
-  访问，不使用内部可变性。
-- net 设备通过 `SpinNoIrq` 保护共享的 `InnerDev`，中断回调和正常路径互斥。
+**Invariant:** `add_notify_wait_pop_checked` may return while the queue still
+owns a published descriptor chain and its DMA mappings. The caller must keep
+the buffers valid until one of these holds: `Ok` (the queue unshared them);
+`Err` with `token: Some(_)` after it stopped the device and detached that
+token; or `Err` with `token: None` (nothing was published). After `fill`
+returns `Ok`, or returns `Err` after publishing anything, the owning device
+must reset before the queue is dropped. `detach_all_after_stop` and
+`detach_unused_buffer` may only run after device-side stop, and the queue must
+not be used afterwards.
 
-## 威胁分析
+**Why it is safe:** `VirtQueue::in_use` is the authoritative publication state;
+a head is marked in use after `add` succeeds and cleared only by
+`recycle_descriptors`. The checked API returns the token on any post-publication
+failure. The vsock wrapper handles that case by resetting the transport before
+touching the request, detaching the TX token with the original buffers, then
+detaching all RX buffers, and setting a sticky `failed` flag; later `send` and
+`poll` calls return `IoError` without queue access. `OwningQueue` clears each
+buffer slot after detaching it, so `Drop` sees an empty list and cannot unshare
+or free twice. `SyncError::token` is `None` for an `add` failure, so VSOCK
+returns the original error without reset or poison. Constant
+`[None; SIZE]` storage uses `NonNull<[u8; N]>` because the queue owns the
+allocation, and `fill` only leaks a `Box` after `add` succeeded.
 
-| 编号 | 威胁描述 | 影响等级 | 触发条件 | 应对措施 |
-|------|----------|----------|----------|----------|
-| T-01 | 传入无效 MMIO 地址导致 `probe_mmio_device` 访问非法内存 | 高 | 调用者传入未映射或错误的物理地址 | 调用者（平台初始化）负责验证地址；`MmioTransport::new` 内部验证魔数 |
-| T-02 | 网络设备缓冲区-令牌不匹配导致设备 DMA 到错误内存 | 高 | `rx_buffers`/`tx_buffers` 数组索引与 VirtIO 队列 token 不一致 | `try_new()` 中 `assert_eq!(token, i as u16)` 验证初始映射；`recycle_rx`/`recycle_tx` 从数组取缓冲区时检查 `is_some()` |
-| T-03 | `NetBuf::from_handle` 使用无效或重复 handle | 高 | 上层网络栈重复使用已消费的 handle | 由调用者保证 handle 唯一性；`from_handle` 为 unsafe，调用者承担证明责任 |
-| T-04 | scanout resource backing 悬空 | 高 | backing 在 `destroy_scanout_resource` 前被释放 | backing 由 `GlobalPage` 持有，生命周期覆盖 attach 到 destroy 全程，由 DRM/fbdev 层保证；destroy 失败会记录日志而非静默吞掉 |
-| T-05 | 中断上下文与正常路径并发访问 net 设备导致数据竞争 | 中 | IRQ 回调与 `send`/`recv` 同时执行 | `InnerDev` 被 `SpinNoIrq` 包裹，所有访问通过 `lock()` 互斥 |
-| T-06 | IRQ 注册失败后仍使用设备 | 中 | `register_virtio_net_irq` 返回 `ResourceBusy` | `try_new()` 传播错误，设备不会被创建 |
-| T-07 | 网络设备 `free_tx_bufs` 耗尽导致发送失败 | 低 | 所有 tx 缓冲区都在飞行中 | `alloc_tx_buf` 返回 `DriverError::NoMemory`，上层应等待 `recycle_tx` 后重试 |
-| T-08 | `probe_mmio_device` 传入空指针 | 高 | `reg_base` 为 null | `NonNull::new(...).unwrap()` 会 panic；调用者应确保地址非空 |
-| T-09 | 恶意 VMM 通过 VirtIO 设备返回超长 `pkt_len` | 高 | `receive_complete` 返回的 `pkt_len` 超过缓冲区容量 | `recv()` 在写回 `NetBuf` 元数据前显式检查 `hdr_len + pkt_len <= capacity`，超长长度直接返回 `DriverError::InvalidInput`；`NetBuf::set_payload_len` 的 `debug_assert` 作为开发期补充检查 |
-| T-10 | 恶意 VMM 返回伪造的 9p 响应 | 中 | `request()` 返回的数据不符合 9p 协议 | 上层 9p 文件系统应校验响应格式；本模块不解析内容 |
-| T-11 | 恶意 VMM 返回超长 `mount_tag` | 中 | `VirtIO9p::mount_tag()` 返回超长字符串 | `virtio-drivers` 内部从配置空间读取，长度由设备配置空间字段限制 |
-| T-12 | VirtIO 块设备的只读能力未被上层执行 | 中 | VMM 协商 `VIRTIO_BLK_F_RO`，但 block core 仍把磁盘视为可写 | `VirtIoBlkDev` 把固有只读能力传播给 block core，并在底层写入口再次拒绝写请求 |
-| T-13 | 输入设备 handler 误认领属于其他设备的共享 IRQ | 中 | 共享中断线触发，但输入设备 ISR 为空 | handler 检查已配置的 IRQ，确认本设备的 ISR，并在状态为空时返回 `NOT_HANDLED` |
+## Memory-Safety Invariants
 
-## 故障模式与影响分析（FMEA）
+1. **Buffer-token correspondence:** The buffers in `rx_buffers[token]` and
+   `tx_buffers[token]` must match the buffers associated with the same token in
+   the VirtIO queue. A violation makes the device read or write the wrong
+   memory.
+2. **MMIO address validity and exclusivity:** `reg_base` passed to
+   `identify_mmio_device` must point to a valid MMIO register region for the
+   duration of the call, with no other alias accessing it (its header read is
+   an exclusive `UniqueMmioPointer`); the region passed to
+   `open_mmio_transport` must remain mapped and exclusive for the device
+   lifetime. The kdriver call site establishes exclusivity with the shared
+   range-claim contract described above, not with the per-descriptor binding
+   lock; non-participants are not arbitrated.
+3. **NetBuf handle uniqueness:** Every caller of `NetBuf::from_handle` must
+   provide a valid handle that has not already been consumed.
 
-| 编号 | 故障模式 | 故障原因 | 局部影响 | 系统影响 | 严重度 | 应对措施 |
-|------|----------|----------|----------|----------|--------|----------|
-| F-01 | 设备初始化失败 | VirtIO feature 协商失败、DMA 分配失败 | 设备不可用 | 对应子系统无法使用该设备 | 2 | `try_new()` 返回错误，上层可尝试其他设备或降级运行 |
-| F-02 | 块设备读写失败 | 设备返回 IO 错误 | 单次读写失败 | 文件系统可能标记为只读 | 3 | 返回 `DriverError::Io`，上层文件系统处理错误 |
-| F-03 | 网络设备收发丢包 | VirtIO 队列满或缓冲区不足 | 丢包 | 网络通信质量下降 | 4 | 返回 `WouldBlock`/`NoMemory`，上层协议栈重传 |
-| F-04 | 网络设备 IRQ 未响应 | 中断未注册或硬件故障 | 无法及时收到数据 | 网络延迟增大或完全不可用 | 2 | 轮询模式作为降级方案；日志记录中断状态 |
-| F-05 | GPU 帧缓冲区刷新失败 | 设备 flush 返回错误 | 画面不更新 | 显示异常 | 3 | 返回 `DriverError`，上层可重试 |
-| F-06 | vsock 连接断开 | 对端关闭或传输错误 | 连接丢失 | vsock 通信中断 | 3 | `poll_event` 返回 `Disconnected`，上层重建连接 |
-| F-07 | 9p 请求超时 | 设备无响应 | 文件操作挂起 | 文件系统不可用 | 2 | 当前无超时机制，依赖上层超时处理 |
-| F-08 | `probe_mmio_device` panic | 传入空指针 | 初始化中断 | 系统启动失败 | 1 | 调用者必须验证地址有效性 |
-| F-09 | 网络缓冲区 token 不匹配 | 内部状态不一致 | DMA 到错误地址 | 内存破坏 | 1 | `assert_eq!` 和 `is_some()` 检查；`BadState` 错误返回 |
-| F-10 | 网络 RX 事件丢失 | IRQ handler 和任务上下文都调用 `ack_interrupt()`，任务上下文清除新到事件 | virtio RX 队列停止推进并重复触发未处理 IRQ | TCP 接收窗口降为零，host→guest 传输超时 | 2 | 已注册 IRQ 时仅由 handler 调用 `ack_interrupt()`，`recv()` 仅消费已完成队列项；纯轮询模式由 `recv()` 确认中断 |
-| F-11 | 对固有只读块设备发起写请求 | 上层绕过或尚未建立 block-device view | 单次写入被拒绝 | 文件系统保持只读且介质不被修改 | 3 | `write_block()` 的轮询和 IRQ 请求路径均在提交前返回 `DriverError::ReadOnly` |
-| F-12 | 输入设备 IRQ 注册失败 | IRQ 缺失、无效或共享 action 数量达到上限 | 输入设备无法唤醒读取者 | 键盘或鼠标不会发布 | 3 | host 激活流程传播注册错误，且 VirtIO 输入设备不提供轮询降级路径 |
+## Thread Safety
 
-## 故障管理
+| Type | `Send` condition | `Sync` condition |
+| --- | --- | --- |
+| `VirtIoBlkDev<H, T>` | `H: Hal, T: Transport` (manual impl) | `H: Hal, T: Transport` (manual impl) |
+| `VirtIoGpuDev<H, T, W>` | Derived from the shared GPU state (`T: Transport + Send`, `W: GpuHost`) | Derived from the operation mutex and IRQ-safe register lock |
+| `VirtIoInputDev<H, T>` | `Arc<VirtIoInputState<H, T>>`; state manually implements `Send` | `Arc<VirtIoInputState<H, T>>`; state manually implements `Sync` |
+| `VirtIoNetDev<H, T, QS>` | `H: Hal, T: Transport` (manual impl) | `H: Hal, T: Transport` (manual impl) |
+| `VirtIoVsockDev<H, T, RX_BUF_SIZE>` | `H: Hal, T: Transport` (manual impl) | `H: Hal, T: Transport` (manual impl) |
+| `VirtIo9pDev<H, T>` | `H: Hal, T: Transport` (manual impl) | `H: Hal, T: Transport` (manual impl) |
 
-- **错误码**：所有设备操作通过 `as_driver_error()` 将 `virtio_drivers::Error` 映射为
-  `DriverError`，上层统一处理。
-- **Panic 策略**：
-  - `probe_mmio_device` 中 `reg_base` 为 null 时 panic（启动阶段，不可恢复）。
-  - `try_new()` 中 `receive_begin` 返回的 token 与预期不符时 panic（内部一致性错误）。
-  - 其他路径不主动 panic，通过 `DriverResult` 传播错误。
-- **故障恢复**：
-  - 网络设备：`recycle_tx`/`recycle_rx` 回收缓冲区后可继续操作。
-  - 其他设备：单次操作失败后可重试，设备状态由 `virtio-drivers` 管理。
-- **Input-name sanitization**: `VirtIoInputDev::try_new` applies
+All manual `Send` and `Sync` implementations rely on these guarantees:
+
+- blk, input, gpu, vsock and 9p serialize device access with an internal
+  `SpinNoIrq`. Input capability bitmaps and axis metadata are immutable after
+  probing.
+- Network devices protect the shared `InnerDev` with `SpinNoIrq`, making the
+  IRQ callback mutually exclusive with normal paths.
+- The vsock adapter protects `VirtIOSocket` with `SpinNoIrq` and its TX packet
+  free/in-flight tables with `SpinNoPreempt`. Packet slices come from a
+  per-device fixed pool whose slots are exclusively owned by one `VsockTxBuf`
+  handle at a time; the pool storage is never resized after construction.
+
+## Threat Analysis
+
+| ID | Threat | Impact | Trigger | Mitigation |
+| --- | --- | --- | --- | --- |
+| T-01 | `identify_mmio_device` / `open_mmio_transport` access invalid memory because the caller supplied a bad MMIO address | High | The caller supplies an unmapped or incorrect physical address | Platform initialization validates the address; identification checks alignment, minimum size and magic before reading; `MmioTransport::new` validates magic, device id and version. |
+| T-02 | A network buffer token mismatch makes the device DMA into the wrong memory | High | `rx_buffers` or `tx_buffers` indices do not match VirtIO queue tokens | `try_new()` checks initial mappings with `assert_eq!(token, i as u16)`; `recycle_rx` and `recycle_tx` verify `is_some()`. |
+| T-03 | `NetBuf::from_handle` receives an invalid or duplicate handle | High | The network stack reuses a consumed handle | The caller guarantees handle uniqueness; `from_handle` is unsafe and transfers the proof obligation to the caller. |
+| T-04 | Scanout-resource backing dangles | High | Backing is released before `destroy_scanout_resource` | DRM/fbdev retain the backing through `PageRef` from attachment through destruction; destruction failures are logged. |
+| T-05 | IRQ context and normal paths concurrently access a network device | Medium | An IRQ callback runs concurrently with `send` or `recv` | `InnerDev` is protected by `SpinNoIrq`; every access is mutually exclusive. |
+| T-06 | The device is used after IRQ registration fails | Medium | the shell's shim registration inside `find_vqs` returns `ResourceBusy` | `try_new()` propagates the error and tears the established queues down; no device is created. |
+| T-07 | `free_tx_bufs` is exhausted and transmission fails | Low | All TX buffers are in flight | `alloc_tx_buf` returns `DriverError::WouldBlock`; the upper layer waits for `recycle_tx` and retries. |
+| T-08 | A rejected MMIO candidate is reset or otherwise modified during identification | Medium | Every enabled MMIO driver probes each `virtio,mmio` slot, including slots owned by another driver | `identify_mmio_device` uses `read_mmio_header`, which performs no write and constructs no transport; `open_mmio_transport` (whose `Drop` resets the device) runs only after an exact id match. |
+| T-09 | A malicious VMM returns an oversized `pkt_len` through a VirtIO device | High | `complete_used` returns a device-written length larger than the buffer capacity | `recv()` checks `hdr_len + pkt_len <= capacity` before writing `NetBuf` metadata and returns `DriverError::InvalidInput` on overflow; `NetBuf::set_payload_len` has a development-time `debug_assert`. |
+| T-10 | A malicious VMM returns a forged 9p response | Medium | Data returned by `request()` violates the 9p protocol | The upper 9p filesystem validates response format; this module does not parse response content. |
+| T-11 | A malicious VMM returns an oversized `mount_tag` | Medium | `VirtIO9p::mount_tag()` returns an overlong string | `virtio-drivers` reads it from configuration space, whose field length is bounded by the device configuration contract. |
+| T-12 | The block layer does not enforce VirtIO read-only capability | Medium | The VMM negotiates `VIRTIO_BLK_F_RO`, but the block core treats the disk as writable | `VirtIoBlkDev` propagates inherent read-only capability to the block core and rejects writes again at the lower write entry. |
+| T-13 | The input handler claims a shared IRQ belonging to another device | Medium | The shared line fires while the input device's ISR is empty | The handler validates the configured IRQ, acknowledges only this device's ISR, and returns `NOT_HANDLED` when the status is empty. |
+| T-14 | A vsock TX completion reports a different descriptor chain than the driver submitted | High | A malicious or broken device corrupts the used-ring id | `add_notify_wait_pop_checked` reports `WrongToken` with the published token; VSOCK resets the device, detaches the TX token with its original buffers, detaches all RX buffers, and poisons the socket so later queue operations return `IoError`; `Drop` cannot unshare them twice. |
+| T-15 | A DMA mapping or ring allocation leaks during destroy, construction failure or partial RX publication | Medium | An error path returns while a published buffer or ring is still owned | The device owner resets before releasing queues; `OwningQueue::fill` states the reset-before-drop obligation; detach clears slots so `Drop` is idempotent; tests compare share/unshare, alloc/dealloc and provider/bounce baselines. |
+
+## Failure Modes And Effects Analysis (FMEA)
+
+| ID | Failure mode | Cause | Local effect | System effect | Severity | Mitigation |
+| --- | --- | --- | --- | --- | --- | --- |
+| F-01 | Device initialization fails | VirtIO feature negotiation or DMA allocation fails | Device unavailable | The corresponding subsystem cannot use the device | 2 | `try_new()` returns an error; the upper layer may select another device or degrade. |
+| F-02 | Block read or write fails | The device returns an I/O error | One I/O operation fails | The filesystem may become read-only | 3 | Return `DriverError::Io`; the filesystem handles the error. |
+| F-03 | Network packet loss | The VirtIO queue is full or buffers are unavailable | Packet dropped | Reduced network quality | 4 | Return `WouldBlock` or `NoMemory`; the protocol stack retransmits. |
+| F-04 | Network IRQ is not serviced | IRQ registration is absent or hardware fails | Data is not received promptly | Network latency increases or connectivity is lost | 2 | Polling mode acts as fallback; interrupt state is logged. |
+| F-05 | GPU framebuffer refresh fails | Device flush returns an error | Display content is not updated | Display failure | 3 | Return `DriverError`; the upper layer may retry. |
+| F-06 | Vsock connection is lost | Peer close or transport error | Connection disappears | Vsock communication stops | 3 | `poll_event` returns `Disconnected`; the upper layer reconnects. |
+| F-07 | 9p request times out | The device does not respond | File operation hangs | Filesystem unavailable | 2 | No timeout exists in this layer; timeout handling depends on the upper layer. |
+| F-08 | MMIO identification fails | Region smaller than `0x100`, misaligned base, bad magic or unsupported version | The candidate returns `Io`/`InvalidInput`; no transport is built and the device is not reset | The device stays unbound; other candidates are unaffected | 3 | `read_mmio_header` reports `MmioRegionTooSmall`, `Misaligned`, `BadMagic` or `UnsupportedVersion`; the caller logs and continues. |
+| F-09 | Network-buffer token mismatch | Internal state inconsistency | DMA targets the wrong address | Memory corruption | 1 | Use `assert_eq!` and `is_some()` checks; return `BadState` where recoverable. |
+| F-10 | Network RX event is lost | Both IRQ and task context call `ack_interrupt()`, and task context clears a newly arrived event | VirtIO RX stalls and the unhandled IRQ retriggers | TCP receive window drops to zero and host-to-guest traffic times out | 2 | When an IRQ is registered, only the handler calls `ack_interrupt()`; `recv()` consumes completed queue entries. Polling mode acknowledges from `recv()`. |
+| F-11 | A write is issued to an inherently read-only block device | An upper layer bypasses or has not yet established the block-device view | The write is rejected | The filesystem remains read-only and media is unmodified | 3 | Both polling and IRQ `write_block()` paths return `DriverError::ReadOnly` before submission. |
+| F-12 | Input IRQ registration fails | IRQ is absent or invalid, or the shared-action limit is reached | The input device cannot wake readers | Keyboard or mouse events are not published | 3 | Host activation propagates registration failure; VirtIO input provides no polling fallback. |
+| F-13 | Vsock TX packet pool exhausted | More data packets are in flight than the fixed pool can hold | `alloc_tx_buf()` returns `WouldBlock` until completion reclamation frees a slot; control packets are enqueued in `pending_controls` instead of being dropped | The socket layer applies backpressure or waits; control operations never lose their response | 3 | One slot and descriptor are reserved for control packets; `recycle_tx()` flushes pending controls and returns completed slots to the free list, waking TX waiters. |
+
+## Failure Management
+
+- **Error codes:** All device operations map `virtio_drivers::Error` through
+  `as_driver_error()` into `DriverError`, giving upper layers one error model.
+- **Panic policy:**
+  - `identify_mmio_device` and `open_mmio_transport` do not panic; invalid
+    regions and headers are returned as `MmioError`.
+  - `try_new()` fails with BadState when establishment returns an
+    unexpected queue count,
+    indicating an internal consistency failure.
+  - The IRQ block path answers `Err` on unknown or out-of-range tokens and
+    unproven descriptor reclamation (c8/r4 CG-021 conversion): the violation
+    is latched, later admissions fail fast, and close force-retires the
+    outstanding BIOs with Io after an acknowledged reset — no panic on
+    device-supplied ring input. Status-byte outcomes (incl. `NotReady`)
+    reach the bio as terminal errors without touching the ring channel.
+    Other paths propagate errors through `DriverResult`.
+  - Some other paths, for example in socket `poll_event`, also contain `expect`
+    calls.
+- **Recovery:**
+  - Network devices can continue after `recycle_tx` or `recycle_rx` reclaims
+    buffers.
+  - Other devices may retry after a single operation fails; `virtio-drivers`
+    owns their device state.
+- **Input-name sanitization:** `VirtIoInputDev::try_new` applies
   `trim_end_matches('\0')` before storing a device-provided name. This removes
   VirtIO configuration padding so trailing NUL bytes cannot leak into class
-  metadata, sysfs attributes, or uevent property values.
+  metadata, sysfs attributes, or uevent properties.
 
-## 隐私分析
+## Privacy Analysis
 
-本模块不直接处理用户数据。VirtIO 设备作为传输通道，承载块设备 I/O、网络包、
-显示帧、输入事件、vsock 数据和 9p 文件请求，这些数据的隐私保护由上层子系统负责。
-需确保 VirtIO 设备与 VMM 之间的通信通道不被恶意虚拟机窃听（依赖 VMM 的隔离机制）。
+This module does not process user data directly. VirtIO devices are transport
+channels for block I/O, network packets, display frames, input events, vsock
+data, and 9p file requests; the upper subsystems own data-privacy policy. The
+VirtIO channel between the device and VMM must be protected by the VMM's
+isolation mechanisms against observation by another virtual machine.
 
-## 已知限制
+## Known Limitations
 
-1. **MSI-X 未启用**：x86_64 上的 MSI-X 支持代码已编写但被注释掉（TODO），
-   当前所有架构使用 legacy IRQ，可能导致中断共享问题。
-2. **无超时机制**：9p 设备的 `request()` 同步等待响应，无超时保护，
-   恶意或故障设备可能导致调用者永久阻塞。
-3. **input 设备硬编码路径**：`physical_location()` 返回固定字符串 `"virtio0/input0"`，
-   不反映实际设备拓扑。
+1. **MSI-X release scope:** x86_64 network devices use MSI-X where available;
+   other classes retain legacy IRQs. A failed configuration retains its
+   disabled allocation. Explicit release retains that owner on rejection and
+   permits retry only after the caller satisfies source-stop and action-drain
+   obligations. Terminal Drop and rollback use the infallible provider contract
+   and fail-stop rather than silently discarding a rejected allocation. They do
+   not provide recoverable hot-unplug or automatic retry. Configuration
+   masking is not evidence of DMA or posted-message completion.
+2. **No timeout:** The 9p device's `request()` waits synchronously for a
+   response and has no timeout. A malicious or broken device can block the
+   caller indefinitely.
+3. **Hard-coded input physical location:** `physical_location()` returns the
+   fixed string `"virtio0/input0"` and does not reflect the actual device
+   topology.
+4. **Reset has no timeout:** `Transport::reset` busy-polls the status readback.
+   The vsock TX path may hold `SpinNoIrq`, so a non-responsive device can cause
+   an unbounded IRQs-disabled wait. The teardown contract does not claim to
+   solve availability or to recover from such a device.
+5. **Reset is device-side evidence only:** a status readback that observes the
+   empty status does not prove that host IRQ callbacks already in flight have
+   returned. VSOCK is polled, registers no IRQ callback and suppresses INTx
+   during probe, so it has no host callback to synchronize. IRQ-driven
+   adapters must establish host-side quiescence themselves.
+6. **Other drivers still use the unchecked wait:** `add_notify_wait_pop`
+   retains its previous busy-wait/no-timeout behavior and reports post-
+   publication errors without a token. This change converts only the vsock TX
+   path to the checked API; a wrong token in another caller can leave a mapping
+   unreleased until that caller resets and tears the queue down. Treating those
+   consumers as fixed would be inaccurate.
+7. **Publication is an unsafe contract, not a type invariant:** `fill`,
+   `add_notify_wait_pop_checked` and the detach APIs rely on the owner resetting
+   before drop. The type system cannot enforce it; VSOCK and sound uphold it.
+8. **Test evidence is software-only:** the counting HAL, recording transport
+   and mock MMIO transport verify ordering, counts and failure injection. They
+   do not prove hardware cache maintenance, IOMMU behavior, or that a real
+   device stops DMA on reset.
+9. **Provider counters are process-wide:** the `kdma` test snapshots read
+   global allocator state. Scenarios which compare them run as `serial` tests,
+   compare only the fields they own, and tolerate the one-time bounce-pool
+   initialization region.
 
-## 审计清单
+## Audit Checklist
 
-修改本模块时需验证：
+When modifying this crate, verify:
 
-- [ ] 每个 `unsafe` 块均有 `SAFETY:` 注释
-- [ ] 新增状态转换符合 `design.md` 中的状态机
-- [ ] 新增原子操作的内存序不低于已有要求
-- [ ] Drop 实现正确处理所有状态（已实现 net 设备 Drop，其他设备无需自定义 Drop）
-- [ ] 新增 panic 路径有对应的 PanicGuard 或等效保护
-- [ ] 输入设备 IRQ handler 仅确认本设备的非空 ISR，且不会在硬中断上下文中消费事件
+- [ ] Every `unsafe` block has a `SAFETY:` comment.
+- [ ] New state transitions match the state machines in `design.md`.
+- [ ] New atomic operations use orderings at least as strong as existing
+  requirements.
+- [ ] Drop handling covers every state. Network devices implement custom Drop;
+  vsock and sound rely on the vendor owner's `queue_unset` → `reset` →
+  detach/unshare/free order; other devices rely on the dependency's Drop
+  behavior.
+- [ ] Every new panic path has a corresponding panic guard or equivalent
+  protection.
+- [ ] The input IRQ handler acknowledges only this device's nonempty ISR and
+  never consumes events in hard-IRQ context.
 
-## IRQ-driven RNG safety boundary
+## IRQ-Driven RNG Safety Boundary
 
-`rng.rs::RngRequest` confines unsafe submission and completion to an
-exclusively borrowed request. The original Box address, length and live token
-are preserved until completion; Pending forbids CPU consumption and duplicate
-submission. Queue and buffer are retained together if Drop observes Pending.
-Successful completion validates `1..=256` before making bytes readable. A
-malformed token or terminal error cannot release storage still owned by DMA.
+`rng.rs::RngRequest` confines unsafe submission and completion to an exclusively
+borrowed request. The original Box address, length, and live token are preserved
+until completion; `Pending` forbids CPU consumption and duplicate submission.
+Queue and buffer are retained together if Drop observes `Pending`. Successful
+completion validates `1..=256` before making bytes readable. A malformed token
+or terminal error cannot release storage still owned by DMA.
 
-The unsafe Send implementation requires HAL DMA/MMIO virtual mappings that
-remain valid across CPUs and threads, stable backing allocations, and Send HAL
-and transport types. Shared access is separately serialized by the device's
-`SpinNoIrq`; the request itself does not implement Sync. The host must preserve
-transport mappings and IRQ resources for the published device lifetime.
+The unsafe `Send` implementation requires HAL DMA/MMIO virtual mappings that
+remain valid across CPUs and threads, stable backing allocations, and `Send`
+HAL and transport types. Shared access is separately serialized by the device's
+`SpinNoIrq`; the request itself does not implement `Sync`. The host must
+preserve transport mappings and IRQ resources for the published device
+lifetime.
 
-The IRQ callback holds a Weak reference and upgrades only for the call. IRQ
-registration precedes enabling interrupts; registration failure drops an idle
-request. Notification runs after releasing the request lock. Host wait errors
-do not imply a device fault or revoke live DMA. `is_failed` reports only the
-sticky device fault. Empty used rings (`NotReady`) retain Pending without
+The IRQ callback holds a `Weak` reference and upgrades it only for the call.
+IRQ registration precedes enabling interrupts; registration failure drops an
+idle request. Notification runs after releasing the request lock. Host wait
+errors do not imply a device fault or revoke live DMA. `is_failed` reports only
+the sticky device fault. Empty used rings (`NotReady`) retain `Pending` without
 poisoning the source; mismatched tokens remain terminal and cannot justify
 freeing or resubmitting storage whose DMA ownership is unresolved.
 
-The VMM controls bytes, completion length and timing. Length validation protects
-CPU copies but cannot establish entropy quality or force device progress.
-There is no completion timeout and no reset/hotplug protocol. With X-Kernel HAL,
-reclaim competes for the global kdma lock, also used by other DMA operations and
-page-table changes. Lock-wait latency in hard IRQ context is an accepted,
-unbounded-by-this-driver limitation, not a verified latency guarantee.
+The VMM controls bytes, completion length, and timing. Length validation
+protects CPU copies but cannot establish entropy quality or force device
+progress. There is no completion timeout and no reset or hotplug protocol. With
+the X-Kernel HAL, reclaim competes for the global kdma lock, which is also used
+by other DMA operations and page-table changes. Lock-wait latency in hard-IRQ
+context is an accepted limitation with no latency guarantee from this driver.
+
+`DeviceDmaBackend` is an `unsafe` bridge for exactly that reason: it cannot
+prove that the supplied capability is legal under the RNG request lock and in
+hard-IRQ context, that it is exclusive to this device, or that map/unmap
+preserves original bytes. The constructor documents those caller obligations;
+the adapter itself only enforces exact release pairing and interval or overflow
+checks. Queue-ring memory has no per-descriptor cache-maintenance hook, so the
+capability must provide coherent ring access, not one-time flushing. A duplicate
+coherent record is returned through `free_coherent` rather than dropped,
+because the provider's `DmaAllocation` token has no destructor.
+
+## Conservative Input Readiness
+
+Input-notification probing never pops or requeues descriptors, because HAL
+streaming DMA mapping can allocate. The IRQ handler exclusively acknowledges the
+transport; the timer-side probe only reads the atomic readiness hint. Pending
+input is consumed only through normal `read_event`. False-positive wakes are
+harmless because callers drain and recheck.
+
+The device-scoped DMA backend separates contexts by operation: streaming
+map/unmap and metadata remain non-sleeping under the RNG IRQ-safe request lock;
+coherent queue construction and final destruction follow the provider's task
+context contract. A host must retain its device owner through IRQ drain before
+final queue destruction. Inline RNG completion releases only streaming mappings.
+
+## Block PM reset boundary
+
+Host integration must exclude producers and serialize PM against removal.
+Busy suspend leaves its own device usable. Ring reconstruction requires reset
+acknowledgment, zero live descriptors and retained coherent allocations; feature
+or capacity mismatch refuses activation. The transport remains closed after
+failed recovery, and the system coordinator must fail-stop rather than release
+producers. A host-side repeated-reset transfer test checks descriptor/index reuse;
+QEMU system S3 validates the production PCI/IRQ/device ordering separately.
+
+### Completion Budgets And Notification Indices
+
+The one-transfer completion budget retains every unprocessed request node, token
+and DMA mapping in their existing driver-owned tables. `MorePending` reports only
+remaining visible completion work; callers are notified after their own DMA
+retirement. In particular, a single large bounce copy still executes under the
+device `SpinNoIrq`; choosing a later softirq pass does not remove that critical
+section or allow early buffer reuse.
+
+The device-provided EVENT_IDX value is used only in bounded u16 interval
+arithmetic. The driver's successful-addition count is private state, consumed by
+a mutable notification decision, with saturation and a conservative full-cycle
+kick. It creates no address or allocation authority and is unaffected by a
+failed publication. Existing availability-index publication barriers still
+precede the event read and transport kick.
+
+## PM resume config-window reads (c8, xreview SD-005)
+
+`VirtIoBlkDev::resume()` performs two `unsafe { ops.read_config::<u32>(offset) }`
+calls (capacity low/high words, offsets 0 and 4) inside the acknowledged-reset
+re-establishment sequence, mirroring the vendor capacity check (device/blk.rs
+132-138). The seam requires the unsafe wrapper because a transport could be
+backed by memory-mapped registers with alignment/size contracts only the
+device spec pins; the calls are safe here because offset+size stays within the
+virtio-blk config space defined by the spec (§5.2.4), the device is pinned to
+Block type by the shell's device_type check at establishment, and the geometry
+comparison rejects any drift before the ring is republished. The same
+read_config shape is used at establishment with the identical offset bounds.

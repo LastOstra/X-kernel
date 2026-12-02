@@ -1,5 +1,14 @@
 # ktimer-core Design
 
+## Unit-Test Storage And Worker Driver
+
+The SMP test-support WorkerRunner accepts an array of two concrete closures
+and must run both concurrently and join them before returning. ktask supplies
+CPU placement and task activation; the timer fixture needs neither erased Box
+callbacks nor an allocator dependency for worker storage. The external-node
+retirement fixture uses an inner stack-pin scope so node destruction still
+precedes checks on the surviving timer collection.
+
 ## Purpose and Scope
 
 `ktimer-core` provides prepared timers independently of task scheduling.
@@ -39,7 +48,7 @@ running callbacks retain their owner. No storage or callback ownership changes.
 | `src/cpu.rs` | Private `CpuTimers`, running-delivery identity |
 | `src/dispatch.rs` | Borrowed, unlocked callback delivery and completion |
 | `src/set.rs` | Public `TimerSet`, private routing, migration and cancel loops |
-| `src/test_support.rs` | `cfg(unittest)` scoped storage and cross-crate test entry points |
+| `ut-tests/test_support.rs` | `cfg(unittest)` scoped storage and cross-crate test entry points |
 | `benches/host/` | Independent host workspace for checks and microbenchmarks |
 
 `Cargo.toml` uses workspace dependencies: `intrusive-collections`, `karch`, `kcpu_id_map`,
@@ -288,8 +297,17 @@ make defconfig
 make unittest UNITTEST_CRATE=ktimer_core,ktask::tests_timer_routing
 ```
 
-Inline tests cover deadline boundaries, index identity, replacement, cancellation,
-one-shot dispatch and owning lifetimes. `set.rs` supplies two-worker scenarios;
+Guest tests in `ut-tests/{deadline,index,cpu,dispatch,timer,set}_unittest.rs`
+cover deadline boundaries, index identity, replacement, cancellation,
+one-shot dispatch and owning lifetimes. `unittest::path_mod_test!` mounts them
+under their original parent modules with `cfg(unittest)` and shared test lint
+exemptions. `set::tests` remains crate-visible for `test_support` re-exports;
+the other test modules remain private. The host-only slot-layout test remains
+in `tests/host/set_host.rs`, mounted under `cfg(test)` without changing its runner.
+Each guest mount also has an outer `cfg(unittest)` because the standalone host
+harness imports these production files without a `unittest` dependency; the
+outer gate prevents macro resolution in that build.
+`ut-tests/set_unittest.rs` supplies two-worker scenarios;
 `ktask` creates, pins and joins those workers. The cleanup scenario checks both
 callback and callback-local Drop phases before cancellation completes.
 These tasks actively drive modeled service, not a production timer IRQ.
@@ -311,6 +329,12 @@ Batch-mean medians are not per-operation latency percentiles. Host results do no
 establish real IRQ/IPI latency, hardware safety or end-to-end business performance.
 Real IRQ/IPI integration checks live in `ktask::tests_timer_irq`; end-to-end
 business acceptance belongs to the later caller migration PRs.
+Under `cfg(unittest)`, owned cancellation uses the same `cancel_sync_with`
+loop with `TimerHandler::on_cancel_wait_for_test` before its spin hint. This
+observer runs only after an actual Running result and after releasing the
+owner lock. It lets consumers coordinate an in-flight callback with their real
+destructor instead of assuming that entering Drop implies a drain occurred.
+Production builds retain only the spin hint and expose no observer method.
 The one-shot API intentionally removes interval/tag parameters and accumulated
 counts. Later integration branches must migrate their periodic callers explicitly;
 old periodic benchmark results do not validate this API. Host checks cover

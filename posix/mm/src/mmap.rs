@@ -8,8 +8,10 @@ use khal::paging::{MappingFlags, PageSize};
 use kprocess::current_user_process;
 use kvfs::{FMode, VfsFile};
 use linux_raw_sys::general::*;
-use memaddr::{MemoryAddr, VirtAddr, align_up_4k};
-use memspace::{AddrPolicy, MsyncPolicy, MsyncWriteback, VmRuntimeRef};
+use memaddr::{MemoryAddr, VirtAddr, VirtAddrRange, align_up_4k};
+use memspace::{AddrPolicy, MmSpace, MsyncPolicy, MsyncWriteback, VmRuntimeRef};
+
+use crate::limits::check_address_space_limit;
 
 bitflags::bitflags! {
     /// `PROT_*` flags for use with [`sys_mmap`].
@@ -30,7 +32,7 @@ bitflags::bitflags! {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) struct MappingPermissions {
     pub(crate) current: MappingFlags,
     pub(crate) maximum: MappingFlags,
@@ -155,6 +157,38 @@ impl MremapFlags {
         }
         Ok(())
     }
+
+    fn validate_fixed_target(
+        self,
+        addr: usize,
+        old_size: usize,
+        new_addr: usize,
+        new_size: usize,
+    ) -> KResult<()> {
+        if self.is_fixed() {
+            if !new_addr.is_multiple_of(PageSize::Size4K as usize) {
+                return Err(KError::InvalidInput);
+            }
+            let new_end = new_addr.checked_add(new_size).ok_or(KError::InvalidInput)?;
+            let old_end = addr.checked_add(old_size).ok_or(KError::InvalidInput)?;
+            if new_addr < old_end && addr < new_end {
+                return Err(KError::InvalidInput);
+            }
+        }
+        Ok(())
+    }
+
+    fn check_growth_limit(
+        aspace: &MmSpace,
+        old_size: usize,
+        new_size: usize,
+        limit_bytes: u64,
+    ) -> KResult<()> {
+        if new_size > old_size {
+            check_address_space_limit(aspace, new_size - old_size, None, limit_bytes)?;
+        }
+        Ok(())
+    }
 }
 
 impl MmapFlags {
@@ -207,7 +241,7 @@ impl MmapFlags {
 }
 
 /// Whether the mapping is shared or private.
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Eq, PartialEq)]
 enum MapType {
     Shared,
     Private,
@@ -322,6 +356,48 @@ impl MmapRequest {
         }
     }
 
+    fn resolve_address_with_limit(
+        &self,
+        aspace: &mut MmSpace,
+        hint: VirtAddr,
+        length_bytes: usize,
+        page_size: PageSize,
+        limit_bytes: u64,
+    ) -> KResult<VirtAddr> {
+        let is_fixed = matches!(self.flags.addr_policy(), AddrPolicy::Fixed);
+        let start = if is_fixed {
+            hint
+        } else {
+            aspace.mmap_resolve_addr(
+                hint,
+                length_bytes,
+                page_size as usize,
+                self.flags.addr_policy(),
+            )?
+        };
+        let replacement = if is_fixed {
+            let end = hint
+                .as_usize()
+                .checked_add(length_bytes)
+                .ok_or(KError::NoMemory)?;
+            Some(VirtAddrRange::new(hint, VirtAddr::from_usize(end)))
+        } else {
+            None
+        };
+        check_address_space_limit(aspace, length_bytes, replacement, limit_bytes)?;
+        if matches!(self.map_type, MapType::Private)
+            && self.permissions.current.contains(MappingFlags::WRITE)
+            && !self.flags.contains(MmapFlags::NORESERVE)
+        {
+            memspace::check_memory_commitment(length_bytes)?;
+        }
+        // MAP_FIXED must not discard the old mappings before budget admission.
+        if is_fixed {
+            aspace.mmap_resolve_addr(hint, length_bytes, page_size as usize, AddrPolicy::Fixed)?;
+        }
+        Ok(start)
+    }
+
     fn resolved_range(&self) -> KResult<(VirtAddr, usize, PageSize)> {
         let page_size = self.resolved_page_size();
         let start = self.addr.align_down(page_size);
@@ -383,30 +459,54 @@ impl MprotectRequest {
 pub(crate) struct MadviseRequest {
     start: VirtAddr,
     length: usize,
+    /// `true` for `MADV_DONTNEED` (the request discards); `false` for the
+    /// pure performance hints, which only require a covered range.
+    is_discard: bool,
 }
 
 impl MadviseRequest {
-    pub(crate) fn dontneed_from_raw(
-        addr: usize,
-        length: usize,
-        advice: i32,
-    ) -> KResult<Option<Self>> {
-        if advice != MADV_DONTNEED as i32 {
-            return Err(KError::InvalidInput);
-        }
+    /// Parses one `madvise(2)` request: `None` when the advice needs no
+    /// per-VMA action (an empty range), otherwise the validated range and
+    /// whether it discards.
+    pub(crate) fn from_raw(addr: usize, length: usize, advice: i32) -> KResult<Option<Self>> {
+        // Linux `do_madvise()` validates the range before acting on the advice,
+        // so an unaligned address or an overflowing range is rejected even for
+        // the pure performance hints below.
         if addr & (memaddr::PAGE_SIZE_4K - 1) != 0 {
             return Err(KError::InvalidInput);
         }
         let end = addr.checked_add(length).ok_or(KError::InvalidInput)?;
+
+        // Pure performance hints with no correctness semantics. x-kernel has
+        // no readahead, transparent hugepages, KSM, reclaim or core dump, so
+        // these VMA-flag hints are honoured as no-ops, matching a Linux with
+        // those features enabled (which returns 0); rejecting them would only
+        // turn an optimisation request into a spurious EINVAL. glibc malloc
+        // issues MADV_HUGEPAGE on the heap, so rejecting it leaks a residual
+        // EINVAL into later calls (open-posix mlock_5-1). bbolt (containerd's
+        // metadata store) requires MADV_RANDOM to load.
+        let is_discard = match advice as u32 {
+            MADV_NORMAL | MADV_RANDOM | MADV_SEQUENTIAL | MADV_WILLNEED | MADV_HUGEPAGE
+            | MADV_NOHUGEPAGE | MADV_MERGEABLE | MADV_UNMERGEABLE | MADV_DONTDUMP | MADV_DODUMP
+            | MADV_COLD | MADV_PAGEOUT => false,
+            MADV_DONTNEED => true,
+            _ => return Err(KError::InvalidInput),
+        };
         if length == 0 {
             return Ok(None);
         }
 
+        // Rounding the end up to a page boundary must not wrap: Linux rejects
+        // a range whose `start + len` overflows with `EINVAL`.
+        if end > usize::MAX - (memaddr::PAGE_SIZE_4K - 1) {
+            return Err(KError::InvalidInput);
+        }
         let start = VirtAddr::from(addr);
         let end = VirtAddr::from(align_up_4k(end));
         Ok(Some(Self {
             start,
             length: end.as_usize().saturating_sub(start.as_usize()),
+            is_discard,
         }))
     }
 }
@@ -458,9 +558,10 @@ impl MsyncRequest {
             (false, true) => MsyncWriteback::Async,
             (false, false) => MsyncWriteback::Unspecified,
         };
-        Ok(MsyncPolicy::new(writeback)
-            .with_invalidate(self.flags.contains(MsyncFlags::INVALIDATE))
-            .with_data_only(true))
+        Ok(
+            MsyncPolicy::new(writeback)
+                .with_invalidate(self.flags.contains(MsyncFlags::INVALIDATE)),
+        )
     }
 }
 
@@ -472,6 +573,10 @@ fn checked_align_up_4k(value: usize) -> KResult<usize> {
         .ok_or(KError::NoMemory)
 }
 
+/// Installs a Linux mapping, treating `MAP_POPULATE` as best-effort prefaulting.
+///
+/// Mapping admission errors propagate. Once installed, the mapping remains valid
+/// if prefaulting fails; later accesses use ordinary fault and SIGBUS semantics.
 pub fn sys_mmap(
     addr: usize,
     length: usize,
@@ -484,21 +589,26 @@ pub fn sys_mmap(
 
     let process = current_user_process();
     let file = if !request.flags.is_anonymous() {
-        Some(process.resources()?.get_file(request.fd)?)
+        Some(kprocess::current_files().get_file(request.fd)?)
     } else {
         None
     };
 
     // --- Resolve the mapping address ---
     let (hint, mut length, page_size) = request.resolved_range()?;
+    if let Some(file) = file.as_ref() {
+        validate_file_mapping_access(file, request.map_type, request.permissions.current)?;
+    }
 
+    let address_space_limit = process.resources()?.rlimit(RLIMIT_AS)?.current;
     let aspace_ref = process.address_space()?;
     aspace_ref.with_mapping_owner(|mut mapping| {
-        let start = mapping.aspace_mut().mmap_resolve_addr(
+        let start = request.resolve_address_with_limit(
+            mapping.aspace_mut(),
             hint,
             length,
-            page_size as usize,
-            request.flags.addr_policy(),
+            page_size,
+            address_space_limit,
         )?;
 
         debug!(
@@ -513,7 +623,6 @@ pub fn sys_mmap(
                 None
             }
             Some(file) => {
-                validate_file_mapping_access(file, request.map_type, request.permissions.current)?;
                 let max_flags = if request.map_type.is_shared() {
                     shared_file_max_permissions(file)
                 } else {
@@ -546,22 +655,35 @@ pub fn sys_mmap(
         };
 
         if let Some((vma, runtime)) = file_vma {
-            mapping
-                .aspace_mut()
-                .map_runtime_vma(vma, request.flags.is_populate(), runtime)?;
+            mapping.aspace_mut().map_runtime_vma(
+                vma.with_noreserve(request.flags.contains(MmapFlags::NORESERVE)),
+                false,
+                runtime,
+            )?;
         } else {
             let runtime = match request.map_type {
                 MapType::Shared => VmRuntimeRef::new_anon_shared(start, length, page_size)?,
                 MapType::Private => VmRuntimeRef::new_anon_private(start, page_size),
             };
-            mapping.aspace_mut().map_with_max_flags(
+            let vma = memspace::VmArea::new(
                 start,
                 length,
                 request.permissions.current,
                 request.permissions.maximum,
-                request.flags.is_populate(),
-                runtime,
-            )?;
+                runtime.backing_info(),
+                0,
+                None,
+            )
+            .with_noreserve(request.flags.contains(MmapFlags::NORESERVE));
+            mapping.aspace_mut().map_runtime_vma(vma, false, runtime)?;
+        }
+
+        if request.flags.is_populate() {
+            // Linux mm_populate() ignores prefault errors after VMA admission.
+            // Retry or EOF leaves a valid mapping for ordinary faults to finish.
+            let _ = mapping
+                .aspace_mut()
+                .populate_area(start, length, request.permissions.current);
         }
 
         Ok(start.as_usize() as _)
@@ -604,11 +726,6 @@ bitflags::bitflags! {
     }
 }
 
-#[expect(
-    clippy::too_many_lines,
-    reason = "CG-028-focused-functions: TODO(cg): legacy mremap; split argument checks, in-place \
-              resize and move paths"
-)]
 pub fn sys_mremap(
     addr: usize,
     old_size: usize,
@@ -636,89 +753,69 @@ pub fn sys_mremap(
     let old_size = align_up_4k(old_size);
     let new_size = align_up_4k(new_size);
 
-    if mremap_flags.is_fixed() {
-        if !new_addr.is_multiple_of(PageSize::Size4K as usize) {
-            return Err(KError::InvalidInput);
-        }
-        let new_end = new_addr.checked_add(new_size).ok_or(KError::InvalidInput)?;
-        let old_end = addr.checked_add(old_size).ok_or(KError::InvalidInput)?;
-        if new_addr < old_end && addr < new_end {
-            return Err(KError::InvalidInput);
-        }
-    }
+    mremap_flags.validate_fixed_target(addr, old_size, new_addr, new_size)?;
 
     let addr = VirtAddr::from(addr);
 
     // --- 2. Find the VMA ---
 
     let process = current_user_process();
+    let address_space_limit = process.resources()?.rlimit(RLIMIT_AS)?.current;
     let aspace_ref = process.address_space()?;
     aspace_ref.with_mapping_owner(|mut mapping| {
-        let source = mapping.aspace_mut().resolve_mremap_source(addr, old_size)?;
+        let mut source = mapping.aspace_mut().resolve_mremap_source(addr, old_size)?;
         let vma_end = source.end();
-        let mapping_flags = source.flags();
-        let max_flags = source.max_flags();
         let page_size = source.page_size();
+
+        // Linux checks growth before MREMAP_FIXED removes the destination.
+        MremapFlags::check_growth_limit(mapping.aspace(), old_size, new_size, address_space_limit)?;
 
         // --- 3. Dispatch ---
 
         // FIXED path: move to new_addr (handles both shrink and grow)
         if mremap_flags.is_fixed() {
-            // If shrinking, trim source first
-            if new_size < old_size {
-                mapping
-                    .aspace_mut()
-                    .unmap(addr + new_size, old_size - new_size)?;
-            }
             let move_size = old_size.min(new_size);
-            // Unmap target region
-            mapping
-                .aspace_mut()
-                .unmap(VirtAddr::from(new_addr), new_size)?;
             let target_addr = VirtAddr::from(new_addr);
-            mapping.map_relocated_snapshot(&source, target_addr, new_size, mapping_flags)?;
-            mapping
-                .aspace_mut()
-                .move_pages(addr, target_addr, move_size, page_size)?;
-            mapping
-                .aspace_mut()
-                .drop_mapping_metadata(addr, move_size)?;
             if mremap_flags.keeps_source_mapping() {
-                let fresh_runtime = VmRuntimeRef::new_anon_private(addr, page_size);
-                mapping.aspace_mut().map_with_max_flags(
-                    addr,
-                    move_size,
-                    mapping_flags,
-                    max_flags,
-                    false,
-                    fresh_runtime,
-                )?;
+                // Linux unmaps the fixed destination before charging the
+                // retained source for MREMAP_DONTUNMAP, even on admission failure.
+                mapping.aspace_mut().unmap(target_addr, new_size)?;
+                source = mapping.aspace().resolve_mremap_source(addr, old_size)?;
+                check_address_space_limit(mapping.aspace(), new_size, None, address_space_limit)?;
+            }
+            let retained = if mremap_flags.keeps_source_mapping() {
+                let runtime = VmRuntimeRef::new_anon_private(addr, page_size);
+                Some((source.fresh_mapping(move_size, &runtime)?, runtime))
+            } else {
+                None
+            };
+            mapping.relocate_mapping(
+                &source,
+                target_addr,
+                new_size,
+                !mremap_flags.keeps_source_mapping(),
+            )?;
+            if let Some((vma, runtime)) = retained {
+                mapping.aspace_mut().map_runtime_vma(vma, false, runtime)?;
             }
             return Ok(target_addr.as_usize() as _);
         }
 
         // DONTUNMAP path: move, leave old as fresh anonymous
         if mremap_flags.keeps_source_mapping() {
+            check_address_space_limit(mapping.aspace(), new_size, None, address_space_limit)?;
             let target_addr = mapping
                 .aspace_mut()
                 .find_relocation_target(addr, new_size, page_size)?;
 
-            mapping.map_relocated_snapshot(&source, target_addr, new_size, mapping_flags)?;
+            let fresh_runtime = VmRuntimeRef::new_anon_private(addr, page_size);
+            let fresh_vma = source.fresh_mapping(old_size, &fresh_runtime)?;
+            mapping.relocate_mapping(&source, target_addr, new_size, false)?;
+            // The old mapping's role was retired after the PTE transfer; install
+            // fresh anonymous backing at the original address.
             mapping
                 .aspace_mut()
-                .move_pages(addr, target_addr, old_size, page_size)?;
-            // Old mapping: retire the moved source role, then install a fresh
-            // anonymous mapping at the original address.
-            mapping.aspace_mut().drop_mapping_metadata(addr, old_size)?;
-            let fresh_runtime = VmRuntimeRef::new_anon_private(addr, page_size);
-            mapping.aspace_mut().map_with_max_flags(
-                addr,
-                old_size,
-                mapping_flags,
-                max_flags,
-                false,
-                fresh_runtime,
-            )?;
+                .map_runtime_vma(fresh_vma, false, fresh_runtime)?;
             return Ok(target_addr.as_usize() as _);
         }
 
@@ -756,12 +853,7 @@ pub fn sys_mremap(
             .aspace_mut()
             .find_relocation_target(addr, new_size, page_size)?;
 
-        let move_size = old_size.min(new_size);
-        mapping.map_relocated_snapshot(&source, target_addr, new_size, mapping_flags)?;
-        mapping
-            .aspace_mut()
-            .move_pages(addr, target_addr, move_size, page_size)?;
-        mapping.aspace_mut().drop_mapping_metadata(addr, old_size)?;
+        mapping.relocate_mapping(&source, target_addr, new_size, false)?;
 
         Ok(target_addr.as_usize() as _)
     })
@@ -770,13 +862,23 @@ pub fn sys_mremap(
 pub fn sys_madvise(addr: usize, length: usize, advice: i32) -> KResult<isize> {
     debug!("sys_madvise <= addr: {addr:#x}, length: {length:x}, advice: {advice:#x}");
 
-    let Some(request) = MadviseRequest::dontneed_from_raw(addr, length, advice)? else {
+    let Some(request) = MadviseRequest::from_raw(addr, length, advice)? else {
         return Ok(0);
     };
 
     let process = current_user_process();
     let aspace_ref = process.address_space()?;
     let mut aspace = aspace_ref.lock();
+    if !request.is_discard {
+        // The performance hints have no per-VMA action, but Linux's VMA walk
+        // still fails the whole request with `ENOMEM` when the range covers
+        // unmapped addresses. That check is why a hint now takes the address
+        // space lock and walks the VMA tree, where it used to return without
+        // touching either: the cost is Linux's (`madvise_walk_vmas()` runs for
+        // these advices too), and the outcome for a holey range is the same.
+        aspace.require_fully_mapped(request.start, request.length)?;
+        return Ok(0);
+    }
     aspace.madvise_dontneed(request.start, request.length)?;
     Ok(0)
 }
@@ -790,8 +892,7 @@ pub fn sys_msync(addr: usize, length: usize, flags: u32) -> KResult<isize> {
     }
     let process = current_user_process();
     let aspace_ref = process.address_space()?;
-    let mut aspace = aspace_ref.lock();
-    aspace.msync_range(request.start, request.length, request.policy()?)?;
+    aspace_ref.msync_range(request.start, request.length, request.policy()?)?;
     Ok(0)
 }
 
@@ -803,34 +904,26 @@ pub fn sys_mlock2(_addr: usize, _length: usize, _flags: u32) -> KResult<isize> {
     Ok(0)
 }
 
-#[unittest::mod_test]
-mod tests {
-    use linux_raw_sys::general::{MREMAP_DONTUNMAP, MREMAP_FIXED, MREMAP_MAYMOVE};
-    use unittest::def_test;
-
-    use super::MremapFlags;
-
-    #[def_test]
-    fn mremap_dontunmap_requires_equal_sizes() {
-        let flags = MremapFlags::from_raw(MREMAP_MAYMOVE | MREMAP_DONTUNMAP).unwrap();
-
-        assert!(flags.validate_args(0x2000, 0x3000).is_err());
-        assert!(flags.validate_args(0x2000, 0x2000).is_ok());
+/// Locks all of the caller's memory. X-Kernel has no swap, so every page is
+/// already resident; accept the request as a no-op (greetd and other daemons
+/// call `mlockall` for hardening and abort if it fails).
+///
+/// The flag word is still validated: Linux's `mlockall` rejects an empty word,
+/// an unknown bit, and `MCL_ONFAULT` on its own with `EINVAL`. Accepting those
+/// would report success for a request Linux refuses.
+pub fn sys_mlockall(flags: u32) -> KResult<isize> {
+    const MCL_CURRENT: u32 = 0x1;
+    const MCL_FUTURE: u32 = 0x2;
+    const MCL_ONFAULT: u32 = 0x4;
+    if flags == 0 || flags & !(MCL_CURRENT | MCL_FUTURE | MCL_ONFAULT) != 0 || flags == MCL_ONFAULT
+    {
+        return Err(KError::InvalidInput);
     }
-
-    #[def_test]
-    fn mremap_fixed_and_dontunmap_require_maymove() {
-        assert!(
-            MremapFlags::from_raw(MREMAP_FIXED)
-                .unwrap()
-                .validate_args(0x2000, 0x2000)
-                .is_err()
-        );
-        assert!(
-            MremapFlags::from_raw(MREMAP_DONTUNMAP)
-                .unwrap()
-                .validate_args(0x2000, 0x2000)
-                .is_err()
-        );
-    }
+    Ok(0)
 }
+
+pub fn sys_munlockall() -> KResult<isize> {
+    Ok(0)
+}
+
+unittest::path_mod_test!(tests, "../ut-tests/mmap.rs");

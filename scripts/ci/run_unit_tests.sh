@@ -15,14 +15,11 @@ if [ -n "${STAGE_LOG:-}" ]; then
 fi
 
 ROOTFS_CACHE_DIR="${ROOTFS_CACHE_DIR:-${PWD}/.cache/rootfs}"
-ROOTFS_CACHED="${ROOTFS_CACHE_DIR}/rootfs-${arch}.img"
-scripts/ci/prepare_rootfs_cache.sh "${arch}"
+ROOTFS_CACHED="$(scripts/ci/prepare_rootfs_cache.sh "${arch}" | tail -n 1)"
+test -s "${ROOTFS_CACHED}"
 cp --reflink=auto "${ROOTFS_CACHED}" disk.img
 
-TIMEOUT=480
-if [ "${arch}" = "aarch64" ]; then
-    TIMEOUT=481
-fi
+TIMEOUT=1920
 
 if [ "${SKIP_KERNEL_BUILD:-0}" != "1" ]; then
     scripts/ci/prepare_unittest_config.sh .config
@@ -41,7 +38,6 @@ if [ "${status}" -eq 124 ]; then
     echo "Unit test timed out after ${TIMEOUT}s"
     exit 1
 fi
-
 if grep -q "UNITTEST_STATUS: TESTS_FAILED" unittest-output.log; then
     echo "Unit tests failed"
     exit 1

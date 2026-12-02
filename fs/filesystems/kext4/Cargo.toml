@@ -14,17 +14,24 @@ default = []
 times = []
 
 [dependencies]
+kalloc-types.workspace = true
 bitflags.workspace = true
+crc.workspace = true
 block = { workspace = true }
 iov_iter.workspace = true
 kcred.workspace = true
+kprocess.workspace = true
 kerrno.workspace = true
 klogger.workspace = true
+kquota.workspace = true
 macros.workspace = true
 ksync.workspace = true
+kspin.workspace = true
+kworkng.workspace = true
 ktask.workspace = true
 kvfs.workspace = true
 pagecache.workspace = true
+ktime.workspace = true
 ktime_types = { workspace = true }
 unittest = { workspace = true }
 

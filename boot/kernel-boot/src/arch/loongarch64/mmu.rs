@@ -11,6 +11,27 @@ use kaddr_layout::{KIMAGE_VADDR, PAGE_OFFSET};
 use kbuild_config::BOOT_CONSOLE_ADDR;
 use loongArch64::register::tlbrentry;
 use memaddr::{PAGE_SIZE_2M, PAGE_SIZE_4K, PhysAddr, pa};
+
+fn read_boot_memory_regions<const N: usize>(
+    ptr: *const u8,
+) -> Result<([rs_fdtree::MemoryRegion; N], usize), rs_fdtree::FdtError> {
+    // SAFETY: the caller passes a readable, immutable DTB pointer from boot
+    // firmware; `LinuxFdt` borrows only for this call.
+    let fdt = unsafe { rs_fdtree::LinuxFdt::from_ptr(ptr) }?;
+    let mut regions = [rs_fdtree::MemoryRegion {
+        starting_address: core::ptr::null(),
+        size: 0,
+    }; N];
+    let mut count = 0;
+    for region in fdt.memory_regions() {
+        if count == N {
+            break;
+        }
+        regions[count] = region;
+        count += 1;
+    }
+    Ok((regions, count))
+}
 use page_table::{PageTableEntry as _, PagingFlags, loongarch64::La64PageEntry as LA64PTE};
 
 use super::{BOOT_DMW_BASE, BOOT_DMW_UNCACHED_BASE};
@@ -619,9 +640,9 @@ unsafe fn map_linear_ram_from_dtb(dtb_paddr: usize) {
     )]
     // SAFETY: `dtb_paddr` is the firmware-provided DTB pointer and this helper
     // only reads its memory-region description.
-    let Ok((regions, count)) = (unsafe {
-        of::read_memory_regions_from_ptr::<MAX_BOOT_RAM_REGIONS>(boot_phys_ptr(dtb_paddr))
-    }) else {
+    let Ok((regions, count)) =
+        read_boot_memory_regions::<MAX_BOOT_RAM_REGIONS>(boot_phys_ptr(dtb_paddr))
+    else {
         panic!("invalid device tree pointer: {dtb_paddr:#x}");
     };
 
@@ -655,9 +676,11 @@ unsafe fn map_dtb_linear(dtb_paddr: usize) {
     if dtb_paddr == 0 {
         return;
     }
-    // SAFETY: `dtb_paddr` is the firmware-provided DTB pointer; this only reads
-    // the DTB header to determine the total mapped size.
-    let dtb_size = unsafe { of::dtb_total_size_from_ptr(boot_phys_ptr(dtb_paddr)) }
+    // SAFETY: `boot_phys_ptr(dtb_paddr)` and the whole header-declared DTB
+    // range are readable and immutable for this call; `from_ptr` validates the
+    // header and then borrows that full range to determine the mapped size.
+    let dtb_size = unsafe { rs_fdtree::LinuxFdt::from_ptr(boot_phys_ptr(dtb_paddr)) }
+        .map(|fdt| fdt.total_size())
         .unwrap_or(PAGE_SIZE_2M)
         .max(PAGE_SIZE_4K);
     // SAFETY: the DTB is immutable firmware data that must remain reachable through the linear map.

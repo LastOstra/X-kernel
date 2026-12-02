@@ -14,9 +14,16 @@ KERNEL_STACK_SIZE=0x40000
 # KFEAT_ALLOC_BUDDY is not set
 # KFEAT_ALLOC_TLSF is not set
 # KFEAT_DICE is not set
+# dma-buf heap: the NPU runtime's buffer source, exercised by dmatest.
+KFEAT_DMA_HEAP=y
 # Weston graphics requires the virtio GPU and input drivers.
 KFEAT_DRIVER_VIRTIO_GPU=y
 KFEAT_DRIVER_VIRTIO_INPUT=y
+# There is no NPU under QEMU, and that is the point: the driver publishes the
+# DRM-shaped card node whether or not its probe finds hardware, so this config
+# exercises the whole userspace ABI here — every request except submission —
+# without a board in the loop.
+KFEAT_DRIVER_RKNPU=y
 # KFEAT_FS_FAT is not set
 KFEAT_FS_TIMES=y
 KFEAT_NET=y
@@ -39,6 +46,7 @@ KFEAT_NMI=y
 KFEAT_NMI_MODE_PSEUDO=y
 KFEAT_NMI_PMU=y
 KFEAT_VSOCK_TIPC_BRIDGE=y
+KFEAT_DYNAMIC_APPLOADER=y
 # KFEAT_VMM is not set
 # LOG_LEVEL_DEBUG is not set
 # LOG_LEVEL_ERROR is not set

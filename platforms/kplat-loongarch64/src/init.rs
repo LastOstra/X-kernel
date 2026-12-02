@@ -4,13 +4,13 @@
 
 use kbuild_config::RTC_PADDR;
 use khal::mem::PhysAddr;
-use kplat::boot::{BootHandler, BootInfo};
+use kplat::boot::{BootInfo, PlatformBootIf};
 
 /// Size of the LS7A RTC MMIO aperture.
 const LS7A_RTC_SIZE: usize = 0x1000;
 
 #[kiface::provide]
-impl BootHandler {
+impl PlatformBootIf {
     fn prepare_boot_memory(_boot_info: &BootInfo) {}
 
     fn firmware_init(_boot_info: &BootInfo) {}
@@ -25,7 +25,6 @@ impl BootHandler {
         )]
         console_driver::init_stdout_from_device_tree()
             .expect("failed to parse console from device tree");
-        console_driver::register_input_irq_handler();
         #[cfg(feature = "rtc")]
         {
             // The LS7A RTC sits at the static `RTC_PADDR` aperture; map it and
@@ -56,12 +55,20 @@ impl BootHandler {
         }
     }
 
-    fn final_init(_boot_info: &BootInfo) {
-        crate::time::init_percpu();
+    fn prepare_interrupts(_boot_info: &BootInfo) -> kerrno::KResult<()> {
+        Ok(())
     }
 
     #[cfg(feature = "smp")]
-    fn final_init_ap(_logical_cpu_id: kcpu_id_map::LogicalCpuId) {
+    fn prepare_local_interrupts(_logical_cpu_id: kcpu_id_map::LogicalCpuId) -> kerrno::KResult<()> {
+        // EIOINTC parent HWI1 is CPU-local. Controllers were initialized by the
+        // boot CPU before AP startup; readiness is published only after this.
+        crate::irq::prepare_local_external_parent();
+        Ok(())
+    }
+
+    fn activate_local_interrupts() -> kerrno::KResult<()> {
         crate::time::init_percpu();
+        Ok(())
     }
 }

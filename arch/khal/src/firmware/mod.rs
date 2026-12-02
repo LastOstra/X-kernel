@@ -9,9 +9,11 @@ use memaddr::MemoryAddr;
 use crate::mem::{self, MemRange, ReservedKind, ReservedRegion, ReservedSource};
 
 pub mod devices;
+mod fw_node;
 #[cfg(target_os = "none")]
 mod init;
 mod memory_source;
+mod pci;
 mod state;
 
 const CMDLINE_BUF_SIZE: usize = 2048;
@@ -19,7 +21,9 @@ const MAX_MEMORY_RAM_REGIONS: usize = 128;
 const MAX_MEMORY_RESERVED_REGIONS: usize = 128;
 const FIRMWARE_RESERVED_NAME: &str = "firmware reserved";
 
-pub use state::{cmdline, dtb_bytes};
+pub use acpi::{AmlHost, HostAccessKind, HostFailure, HostFailureReason};
+pub use fw_node::root as fwnode_root;
+pub use state::{cmdline, dt_log_level, dtb_bytes};
 
 #[cfg(target_os = "none")]
 pub fn init(boot_info: &boot_info::BootInfo) {
@@ -44,7 +48,7 @@ fn dtb_reserved_region(dtb_paddr: usize) -> Option<ReservedRegion> {
     if dtb_paddr == 0 {
         return None;
     }
-    let dtb_size = of::dtb_total_size()?;
+    let dtb_size = rs_fdtree::boot::fdt()?.total_size();
     let start = dtb_paddr.align_down_4k();
     let end = dtb_paddr.checked_add(dtb_size)?.align_up_4k();
     Some(firmware_reserved_region(start, end - start))
@@ -66,10 +70,16 @@ fn firmware_reserved_region_named(start: usize, size: usize, name: &'static str)
 
 #[cfg(target_arch = "x86_64")]
 fn x86_legacy_low_memory_region(_boot_info: &BootInfo) -> ReservedRegion {
+    // The legacy BIOS places the RSDP, the root tables and ACPI tables in the
+    // firmware-reserved F-segment below 1 MiB. Keeping low memory allocatable
+    // would be unsafe, but calling the whole range platform-private would hide
+    // those firmware tables from the ACPI host, which only authorizes table
+    // reads from firmware-reserved memory. It remains read-only to the host:
+    // the ACPI adapter never writes firmware-reserved memory.
     ReservedRegion::new(
         0,
         0x200000,
-        ReservedKind::Platform,
+        ReservedKind::Firmware,
         ReservedSource::Platform,
         "legacy low memory",
     )

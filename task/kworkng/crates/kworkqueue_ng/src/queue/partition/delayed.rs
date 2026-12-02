@@ -11,7 +11,7 @@ use crate::work::{delayed::ArmError, observers::PreparedObserver};
 
 impl QueuePartition {
     /// Captures current Work subjects and expedites timer placement atomically.
-    /// Receipts are prepared and registered before this transaction. False requests
+    /// Receipts are prepared before this transaction. False requests
     /// retry after a stale owner or insufficient receipt capacity, without effects.
     /// Running timer delivery also requests retry, with no receipts attached.
     /// Retry only after releasing management locks and allowing IRQ progress.
@@ -326,7 +326,7 @@ impl QueuePartition {
         if !state.pending_on(self)
             || state
                 .delayed_deadline_ns()
-                .is_none_or(|deadline| deadline > now_ns)
+                .is_none_or(|deadline_ns| deadline_ns > now_ns)
         {
             return Ok(false);
         }
@@ -362,11 +362,17 @@ impl QueuePartition {
     }
 }
 
-#[cfg(unittest)]
-mod tests;
+unittest::path_mod_test!(
+    delayed_unittest,
+    "../../../ut-tests/queue_partition_delayed_unittest.rs"
+);
 
-#[cfg(unittest)]
-mod timer_tests;
+unittest::path_mod_test!(
+    delayed_timer_unittest,
+    "../../../ut-tests/queue_partition_delayed_timer_unittest.rs"
+);
 
-#[cfg(unittest)]
-mod retime_tests;
+unittest::path_mod_test!(
+    delayed_retime_unittest,
+    "../../../ut-tests/queue_partition_delayed_retime_unittest.rs"
+);

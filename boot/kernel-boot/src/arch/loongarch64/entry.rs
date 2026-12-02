@@ -12,6 +12,7 @@ use kcpu_id_map::RawCpuId;
 use super::{BOOT_DMW_BASE, BOOT_DMW_UNCACHED_BASE};
 
 const DIRECT_BOOT_LOAD_OFFSET: usize = 0x0020_0000;
+const CRMD_IE: usize = 1 << 2;
 
 #[unsafe(link_section = ".bss.stack")]
 static mut BOOT_STACK: [u8; BOOT_STACK_SIZE] = [0; BOOT_STACK_SIZE];
@@ -27,6 +28,9 @@ fn enable_fp_simd() {
     }
 }
 
+// SAFETY: The boot image header exposes the unique `_start` symbol to firmware with its a1/a2
+// boot pointers and no Rust stack; the naked body consists only of direct-map and boot handoff
+// assembly.
 /// # Safety
 ///
 /// This is the raw firmware entry point for the boot CPU. The caller must
@@ -48,6 +52,12 @@ unsafe extern "C" fn _start() -> ! {
         .dword  0
         .word   0x818223cd
         .word   0x0
+        // Preserve the fixed boot header and all CRMD fields except IE.
+        move        $t0, $zero
+        li.w        $t1, {crmd_ie}
+        csrxchg     $t0, $t1, 0x0
+        // Firmware's tp is not a kernel task pointer. Keep the boot header intact.
+        move        $tp, $zero
         move        $s0, $a1
         move        $s1, $a2
         li.d        $t0, {dmw_uncached_base} | 0x1
@@ -91,6 +101,7 @@ unsafe extern "C" fn _start() -> ! {
         la.abs      $t0, {entry}
         li.d        $ra, 0
         jirl        $zero, $t0, 0",
+        crmd_ie = const CRMD_IE,
         kernel_entry = const DIRECT_BOOT_LOAD_OFFSET + 0x40,
         kernel_load_offset = const DIRECT_BOOT_LOAD_OFFSET,
         dmw_uncached_base = const BOOT_DMW_UNCACHED_BASE,
@@ -108,6 +119,9 @@ unsafe extern "C" fn _start() -> ! {
     )
 }
 
+// SAFETY: Firmware reaches this unique secondary C ABI symbol before a Rust stack exists; the
+// naked assembly obtains the prepared stack from IOCSR and enables the direct map before
+// transfer.
 #[unsafe(naked)]
 #[unsafe(no_mangle)]
 #[unsafe(link_section = ".text.boot")]
@@ -119,6 +133,12 @@ unsafe extern "C" fn _start() -> ! {
 pub unsafe extern "C" fn _start_secondary() -> ! {
     naked_asm!(
         "
+        // Exclude ordinary IRQs before installing traps, stacks or current.
+        move        $t0, $zero
+        li.w        $t1, {crmd_ie}
+        csrxchg     $t0, $t1, 0x0
+        // Each CPU has no current task until scheduler initialization.
+        move        $tp, $zero
         li.d        $t0, {dmw_uncached_base} | 0x1
         csrwr       $t0, 0x180
         li.d        $t0, {phys_boot_offset} | 0x11
@@ -138,6 +158,7 @@ pub unsafe extern "C" fn _start_secondary() -> ! {
         csrrd       $a0, 0x20
         la.abs      $t0, {entry}
         jirl        $zero, $t0, 0",
+        crmd_ie = const CRMD_IE,
         dmw_uncached_base = const BOOT_DMW_UNCACHED_BASE,
         phys_boot_offset = const BOOT_DMW_BASE,
         enable_fp_simd = sym enable_fp_simd,
@@ -223,7 +244,7 @@ pub(super) unsafe extern "C" fn __primary_switched(
     // SAFETY: boot MMU setup cached the DTB/RSDP firmware table addresses in
     // boot globals that remain valid until kernel handoff.
     let (dtb_paddr, rsdp_paddr) = unsafe { super::mmu::boot_firmware_tables() };
-    kcpu_id_map::init_boot_cpu_id_map(dtb_paddr);
+    kcpu_id_map::init_boot_cpu_id_map(dtb_paddr, raw_cpu_id);
     #[expect(
         clippy::panic,
         reason = "CG-021-no-panic-on-reachable-failure: Fatal boot: the firmware CPU description \

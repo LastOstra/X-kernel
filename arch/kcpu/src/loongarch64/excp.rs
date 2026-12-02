@@ -9,7 +9,7 @@ use loongArch64::register::{
     estat::{self, Exception, Trap},
 };
 
-use super::ctx::ExceptionContext;
+use super::ctx::{ExceptionContext, PRMD_PPLV_MASK};
 use crate::excp::PageFaultFlags;
 
 core::arch::global_asm!(
@@ -44,6 +44,8 @@ fn handle_page_fault(tf: &mut ExceptionContext, access_flags: PageFaultFlags) {
     );
 }
 
+// SAFETY: LoongArch trap assembly resolves this unique Rust ABI symbol and passes a live
+// ExceptionContext reference after saving the trap frame.
 /// Architecture-specific trap entry point.
 #[unsafe(no_mangle)]
 fn loongarch64_trap_handler(tf: &mut ExceptionContext) {
@@ -76,8 +78,15 @@ fn loongarch64_trap_handler(tf: &mut ExceptionContext) {
             tf.emulate_unaligned().unwrap();
         },
         Trap::Interrupt(_) => {
+            // A wake handled between enabling IE and IDLE must return past
+            // IDLE, including timer-only IPIs that do not request scheduling.
+            if tf.prmd & PRMD_PPLV_MASK == 0 {
+                karch::fixup_idle_irq_return(&mut tf.era);
+            }
             let interrupt_id: usize = estat.is().trailing_zeros() as usize;
-            handle_trap!(IRQ, interrupt_id);
+            // SAFETY: exception entry cleared CRMD.IE; the saved interrupt
+            // state and stack remain live through the completed-IRQ tail.
+            unsafe { handle_trap!(IRQ, interrupt_id) };
         }
         trap => {
             panic!(

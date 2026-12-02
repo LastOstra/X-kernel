@@ -4,185 +4,38 @@
 
 //! Class arbitrator. `ktask` drives this type on the production path.
 //!
-//! [`Scheduler`] owns the five class ranks and the runner `Arc`. Stop and
-//! Deadline are rank slots: `pick_next` returns [`None`] and `enqueue`
-//! panics. RT is fixed-priority FIFO/RR. Fair is EEVDF. Idle is the lowest
-//! rank, so a finished pick never returns [`None`]. Every public method takes
-//! an absolute
-//! `now_ns`, advances [`RqClock`], and returns a [`Decision`] when the
-//! caller may need to reschedule or reprogram a timer. This crate does not
-//! sample the clock, hold the RQ lock, or switch stacks.
+//! [`Scheduler`] owns the five class ranks and the runner `Arc`. Stop is the
+//! highest rank and holds at most one waiter. Deadline is CBS+EDF. RT is
+//! fixed-priority FIFO/RR. Fair is EEVDF. Idle is the lowest rank, so a
+//! finished pick never returns [`None`]. Every public method takes an
+//! absolute `now_ns`, advances [`RqClock`], and returns a [`Decision`] when
+//! the caller may need to reschedule or reprogram a timer. This crate does
+//! not sample the clock, hold the RQ lock, or switch stacks.
 
 use alloc::sync::Arc;
-use core::marker::PhantomData;
 
 use crate::{
     class::{ClassOps, Decision, EnqueueKind, LeaveReason, UpdateKind},
-    classes::{FairClass, IdleClass, RtClass},
+    classes::{DeadlineClass, FairClass, IdleClass, RtClass, StopClass},
     clock::RqClock,
     entity::{QueueSeat, RqLocked, SchedTask},
-    policy::{SchedAttr, SchedClass, SchedError},
+    owner::SharedOwner,
+    pelt::{LoadState, PeltAvg},
+    policy::{RtPrio, SchedAttr, SchedClass, SchedError},
 };
-
-/// Rank that is defined but has no queue yet.
-struct UnwiredClass<T> {
-    class: SchedClass,
-    _task: PhantomData<T>,
-}
-
-impl<T> UnwiredClass<T> {
-    const fn new(class: SchedClass) -> Self {
-        Self {
-            class,
-            _task: PhantomData,
-        }
-    }
-}
-
-impl<T> ClassOps<T> for UnwiredClass<T> {
-    fn class(&self) -> SchedClass {
-        self.class
-    }
-
-    fn nr_queued(&self) -> usize {
-        0
-    }
-
-    fn has_runnable(&self) -> bool {
-        false
-    }
-
-    fn advance(&mut self, _clk: &RqClock, _tok: RqLocked) {}
-
-    #[expect(
-        clippy::panic,
-        reason = "CG-021-no-panic-on-reachable-failure: SchedAttr::validate admits only Fair \
-                  policies until other classes are wired, so no task reaches an unwired class's \
-                  enqueue"
-    )]
-    fn enqueue(
-        &mut self,
-        _task: Arc<SchedTask<T>>,
-        _kind: EnqueueKind,
-        _curr: Option<&SchedTask<T>>,
-        _clk: &RqClock,
-        _tok: RqLocked,
-    ) {
-        panic!("enqueue on an unwired scheduling class");
-    }
-
-    fn dequeue(
-        &mut self,
-        _task: &SchedTask<T>,
-        _curr: Option<&SchedTask<T>>,
-        _clk: &RqClock,
-        _tok: RqLocked,
-    ) -> Option<Arc<SchedTask<T>>> {
-        None
-    }
-
-    fn steal(
-        &mut self,
-        _want: &mut dyn FnMut(&SchedTask<T>) -> bool,
-        _curr: Option<&SchedTask<T>>,
-        _clk: &RqClock,
-        _tok: RqLocked,
-    ) -> Option<Arc<SchedTask<T>>> {
-        None
-    }
-
-    fn pick_next(&mut self, _clk: &RqClock, _tok: RqLocked) -> Option<Arc<SchedTask<T>>> {
-        None
-    }
-
-    fn set_curr(&mut self, _task: &SchedTask<T>, _clk: &RqClock, _tok: RqLocked) {}
-
-    fn put_prev(
-        &mut self,
-        _prev: Arc<SchedTask<T>>,
-        _reason: LeaveReason,
-        _clk: &RqClock,
-        _tok: RqLocked,
-    ) -> bool {
-        false
-    }
-
-    fn account(
-        &mut self,
-        _curr: &SchedTask<T>,
-        _elapsed_ns: u64,
-        _clk: &RqClock,
-        _tok: RqLocked,
-    ) -> bool {
-        false
-    }
-
-    fn tick_preempts(&mut self, _curr: &SchedTask<T>, _clk: &RqClock, _tok: RqLocked) -> bool {
-        false
-    }
-
-    fn wakeup_preempts(&mut self, _curr: &SchedTask<T>, _clk: &RqClock, _tok: RqLocked) -> bool {
-        false
-    }
-
-    fn curr_timer_ns(&self, _curr: &SchedTask<T>, _clk: &RqClock, _tok: RqLocked) -> Option<u64> {
-        None
-    }
-
-    fn class_timer_ns(&self, _clk: &RqClock, _tok: RqLocked) -> Option<u64> {
-        None
-    }
-
-    fn attr_changed(
-        &mut self,
-        _task: &Arc<SchedTask<T>>,
-        _old: SchedAttr,
-        _is_curr: bool,
-        _clk: &RqClock,
-        _tok: RqLocked,
-    ) {
-    }
-
-    fn can_admit(
-        &self,
-        _task: &SchedTask<T>,
-        _new: SchedAttr,
-        _tok: RqLocked,
-    ) -> Result<(), SchedError> {
-        Err(SchedError::InvalidPolicy)
-    }
-
-    fn switched_from(
-        &mut self,
-        _task: &SchedTask<T>,
-        _is_curr: bool,
-        _clk: &RqClock,
-        _tok: RqLocked,
-    ) {
-    }
-
-    fn switched_to(
-        &mut self,
-        _task: &SchedTask<T>,
-        _is_curr: bool,
-        _clk: &RqClock,
-        _tok: RqLocked,
-    ) {
-    }
-}
 
 /// Stop, Deadline, RT, Fair, then Idle. `curr` and `clock` stay outside so a
 /// queue can be borrowed mutably beside the runner.
-pub(crate) struct ClassSet<T> {
-    stop: UnwiredClass<T>,
-    deadline: UnwiredClass<T>,
-    rt: RtClass<T>,
-    fair: FairClass<T>,
-    idle: IdleClass<T>,
+pub(crate) struct ClassSet<T, Owner: SharedOwner<SchedTask<T>>> {
+    stop: StopClass<T, Owner>,
+    deadline: DeadlineClass<T, Owner>,
+    rt: RtClass<T, Owner>,
+    fair: FairClass<T, Owner>,
+    idle: IdleClass<T, Owner>,
 }
 
-impl<T> ClassSet<T> {
-    fn get(&self, c: SchedClass) -> &dyn ClassOps<T> {
+impl<T, Owner: SharedOwner<SchedTask<T>>> ClassSet<T, Owner> {
+    fn get(&self, c: SchedClass) -> &dyn ClassOps<T, Owner> {
         match c {
             SchedClass::Stop => &self.stop,
             SchedClass::Deadline => &self.deadline,
@@ -192,7 +45,7 @@ impl<T> ClassSet<T> {
         }
     }
 
-    fn get_mut(&mut self, c: SchedClass) -> &mut dyn ClassOps<T> {
+    fn get_mut(&mut self, c: SchedClass) -> &mut dyn ClassOps<T, Owner> {
         match c {
             SchedClass::Stop => &mut self.stop,
             SchedClass::Deadline => &mut self.deadline,
@@ -202,11 +55,11 @@ impl<T> ClassSet<T> {
         }
     }
 
-    fn iter_by_rank(&self) -> [&dyn ClassOps<T>; 5] {
+    fn iter_by_rank(&self) -> [&dyn ClassOps<T, Owner>; 5] {
         [&self.stop, &self.deadline, &self.rt, &self.fair, &self.idle]
     }
 
-    fn iter_by_rank_mut(&mut self) -> [&mut dyn ClassOps<T>; 5] {
+    fn iter_by_rank_mut(&mut self) -> [&mut dyn ClassOps<T, Owner>; 5] {
         [
             &mut self.stop,
             &mut self.deadline,
@@ -218,25 +71,46 @@ impl<T> ClassSet<T> {
 }
 
 /// Per-CPU class arbitrator.
-pub struct Scheduler<T> {
+pub struct Scheduler<T, Owner: SharedOwner<SchedTask<T>> = Arc<SchedTask<T>>> {
     clock: RqClock,
-    curr: Option<Arc<SchedTask<T>>>,
-    classes: ClassSet<T>,
+    curr: Option<Owner>,
+    classes: ClassSet<T, Owner>,
 }
 
-impl<T> Scheduler<T> {
+/// Fair history and present occupancy under the owning run-queue lock.
+#[derive(Clone, Copy, Debug)]
+pub struct FairBalanceStats {
+    /// Queue averages, including decaying blocked history.
+    pub pelt: PeltAvg,
+    /// Queued Fair entities plus the off-tree Fair runner.
+    ///
+    /// Cgroup-parked waiters are included; migration must filter them.
+    pub nr_running: usize,
+    /// Fair waiters on the ready tree, including cgroup-parked entities.
+    pub nr_queued: usize,
+    /// Whether the entire CPU is idle, with no waiter of any class.
+    ///
+    /// An empty Fair queue on a CPU running RT/Deadline is not an idle CPU.
+    pub is_idle: bool,
+}
+
+impl<T, Owner: SharedOwner<SchedTask<T>>> Scheduler<T, Owner> {
     /// Build an empty scheduler whose Idle fallback is `idle`.
     ///
+    /// Allocates the Fair augmentation context during queue initialization;
+    /// the kernel allocator must already be available. Scheduling operations
+    /// reuse that context without per-edit allocation.
+    ///
     /// Fair requests use [`crate::DEFAULT_SLICE_NS`].
-    pub fn new(idle: Arc<SchedTask<T>>, now_ns: u64) -> Self {
+    pub fn new(idle: Owner, now_ns: u64) -> Self {
         Self {
             clock: RqClock::new(now_ns),
             curr: None,
             classes: ClassSet {
-                stop: UnwiredClass::new(SchedClass::Stop),
-                deadline: UnwiredClass::new(SchedClass::Deadline),
+                stop: StopClass::new(),
+                deadline: DeadlineClass::new(),
                 rt: RtClass::new(),
-                fair: FairClass::new(),
+                fair: FairClass::new(now_ns),
                 idle: IdleClass::new(idle),
             },
         }
@@ -253,7 +127,7 @@ impl<T> Scheduler<T> {
 
     /// Runner if it belongs to `class`. Takes the field so callers can still
     /// mutably borrow `classes`.
-    fn curr_for(curr: &Option<Arc<SchedTask<T>>>, class: SchedClass) -> Option<&SchedTask<T>> {
+    fn curr_for(curr: &Option<Owner>, class: SchedClass) -> Option<&SchedTask<T>> {
         curr.as_deref().filter(|task| task.sched_class() == class)
     }
 
@@ -263,6 +137,11 @@ impl<T> Scheduler<T> {
     /// `RqClock::advance`. Class `advance` and a later `account` /
     /// `pick_next` must not see a different `now_ns`/`last_ns`.
     fn advance_classes(&mut self, clock: &RqClock, tok: RqLocked) {
+        self.classes.fair.update_pelt(
+            clock.now_ns(),
+            Self::curr_for(&self.curr, SchedClass::Fair),
+            tok,
+        );
         for class in self.classes.iter_by_rank_mut() {
             class.advance(clock, tok);
         }
@@ -280,6 +159,9 @@ impl<T> Scheduler<T> {
             return false;
         };
         let class = curr.sched_class();
+        if class != SchedClass::Idle && elapsed != 0 {
+            curr.account_runtime(elapsed, tok);
+        }
         self.classes
             .get_mut(class)
             .account(curr, elapsed, &clock, tok)
@@ -335,7 +217,7 @@ impl<T> Scheduler<T> {
         next
     }
 
-    fn leave(&mut self, now_ns: u64, reason: LeaveReason, tok: RqLocked) -> Arc<SchedTask<T>> {
+    fn leave(&mut self, now_ns: u64, reason: LeaveReason, tok: RqLocked) -> Owner {
         let _ = self.charge(now_ns, tok);
         #[expect(
             clippy::expect_used,
@@ -362,7 +244,8 @@ impl<T> Scheduler<T> {
     /// # Panics
     ///
     /// Panics if a runner is already recorded in `curr`
-    /// (`assert!(self.curr.is_none())`).
+    /// (`assert!(self.curr.is_none())`). Installing a Stop task also panics
+    /// when this runqueue already has a Stop waiter.
     ///
     /// # Examples
     ///
@@ -383,7 +266,7 @@ impl<T> Scheduler<T> {
     /// ```
     ///
     /// Boot `main` and AP idle call this before the first `pick_next`.
-    pub fn install_current(&mut self, task: Arc<SchedTask<T>>, now_ns: u64) {
+    pub fn install_current(&mut self, task: Owner, now_ns: u64) {
         let tok = Self::token();
         assert!(self.curr.is_none(), "install_current on a live runner");
         let _ = self.clock.advance(now_ns);
@@ -395,8 +278,113 @@ impl<T> Scheduler<T> {
     }
 
     /// Current runner, if any.
-    pub fn current(&self) -> Option<&Arc<SchedTask<T>>> {
+    pub fn current(&self) -> Option<&Owner> {
         self.curr.as_ref()
+    }
+
+    /// Fair queue PELT at the last clock update, including blocked history.
+    ///
+    /// Read under this RQ's lock. `update(now_ns, UpdateKind::Account)` refreshes
+    /// the queue first when a current sample is needed. No CPU/frequency/IRQ
+    /// normalization is applied, and higher classes do not hide this history.
+    pub fn fair_pelt(&self) -> PeltAvg {
+        self.classes.fair.pelt_avg()
+    }
+
+    /// Read Fair balance statistics at the last queue clock sample.
+    ///
+    /// Requires the owning RQ lock. Use `update(Account)` first for fresh data.
+    /// This does not scan tasks or account for CPU/frequency differences.
+    pub fn fair_balance_stats(&self) -> FairBalanceStats {
+        let curr = Self::curr_for(&self.curr, SchedClass::Fair);
+        FairBalanceStats {
+            pelt: self.fair_pelt(),
+            nr_running: self.classes.fair.nr_queued() + usize::from(curr.is_some()),
+            nr_queued: self.classes.fair.nr_queued(),
+            is_idle: self.nr_queued() == 0
+                && self
+                    .curr
+                    .as_ref()
+                    .is_none_or(|task| task.sched_class() == SchedClass::Idle),
+        }
+    }
+
+    /// Refresh a task's lazy Fair history under its owning RQ lock.
+    ///
+    /// Does not advance the RQ clock. Sleeping and waiting tasks are updated
+    /// to the last queue sample. Never call under a different RQ's lock.
+    pub fn task_pelt(&self, task: &SchedTask<T>) -> PeltAvg {
+        let tok = Self::token();
+        let mut load = task.fair().load.get(tok);
+        let is_curr = self
+            .curr
+            .as_deref()
+            .is_some_and(|curr| core::ptr::eq(curr, task));
+        load.update(
+            self.clock.now_ns(),
+            u64::from(task.fair().weight.get(tok)),
+            is_curr,
+        );
+        task.fair().load.set(load, tok);
+        load.pelt.avg
+    }
+
+    /// Remove a sleeping task's retained Fair history before moving its owner.
+    ///
+    /// Caller holds only the old owner RQ lock. Ready migration already detaches
+    /// through `dequeue`/`steal`; this handles wake placement onto another CPU.
+    /// The destination must enqueue only after this method returns and the
+    /// source lock is released. Runnable tasks are left untouched.
+    pub fn detach_blocked_pelt(&mut self, task: &SchedTask<T>, now_ns: u64) {
+        let tok = Self::token();
+        let _ = self.charge(now_ns, tok);
+        if task.fair().load.get(tok).state == LoadState::Blocked {
+            self.classes
+                .fair
+                .detach_pelt(task, self.clock.now_ns(), tok);
+        }
+    }
+
+    /// RT placement rank of this run queue, read under its scheduler lock.
+    ///
+    /// Call only while that lock is held. `token()` then reads the runner's
+    /// `RqCell` priority. `ktask` publishes the returned byte for remote
+    /// placement, which compares the snapshot without taking this lock.
+    ///
+    /// `0` means Fair, Idle, or no runner, and the RT class can still be
+    /// picked: any RT priority can preempt. `1..=99` is the running RT
+    /// priority. `255` means Stop, Deadline, or a bandwidth-throttled RT
+    /// class. Throttle counts only while this RQ clock is still inside the
+    /// period (`RtClass::is_throttled_at`); past that boundary the CPU is
+    /// preemptable even if `advance` has not yet cleared the stored flag.
+    /// Placement skips 255 the same way it skips Stop or Deadline, and
+    /// falls back to the hint only when no allowed CPU is preemptable.
+    /// An empty throttled queue still reports the period boundary, so the
+    /// idle CPU's timer samples the clock and this byte is published again.
+    ///
+    /// The byte is the runner only. A higher RT waiter already queued on
+    /// this CPU does not raise it, so a later mid-priority RT task can be
+    /// placed here and wait behind that waiter. This step does not keep a
+    /// highest-queued snapshot.
+    pub fn rt_preempt_rank(&self) -> u8 {
+        // A Fair/Idle runner does not mean this CPU can start RT now. After
+        // `used_ns` hits the period runtime, `pick_next` skips the class
+        // until the period boundary, even though the runner itself looks
+        // preemptable. Judge that from the clock, not the stored flag:
+        // `advance` is the only writer that clears the flag, and a quiet
+        // RQ may not have run it yet.
+        if self.classes.rt.is_throttled_at(self.clock.now_ns()) {
+            return 255;
+        }
+        let tok = Self::token();
+        match &self.curr {
+            None => 0,
+            Some(curr) => match curr.sched_class() {
+                SchedClass::Idle | SchedClass::Fair => 0,
+                SchedClass::Rt => curr.rt_priority(tok).get(),
+                SchedClass::Stop | SchedClass::Deadline => 255,
+            },
+        }
     }
 
     /// Derived: sum of class queues under the RQ lock (idle and the runner
@@ -421,7 +409,7 @@ impl<T> Scheduler<T> {
     }
 
     /// Charge, enqueue, then probe wakeup preemption.
-    pub fn enqueue(&mut self, task: Arc<SchedTask<T>>, kind: EnqueueKind, now_ns: u64) -> Decision {
+    pub fn enqueue(&mut self, task: Owner, kind: EnqueueKind, now_ns: u64) -> Decision {
         let tok = Self::token();
         let _ = self.charge(now_ns, tok);
         let class = task.sched_class();
@@ -438,7 +426,9 @@ impl<T> Scheduler<T> {
     }
 
     /// Take a queued (non-current) task off this RQ.
-    pub fn dequeue(&mut self, task: &SchedTask<T>, now_ns: u64) -> Option<Arc<SchedTask<T>>> {
+    /// The owning handle preserves the original allocation provenance needed
+    /// by intrusive removal; a borrowed task value alone is insufficient.
+    pub fn dequeue(&mut self, task: &Owner, now_ns: u64) -> Option<Owner> {
         let tok = Self::token();
         let _ = self.charge(now_ns, tok);
         if task.seat(tok) == QueueSeat::Detached {
@@ -455,7 +445,7 @@ impl<T> Scheduler<T> {
         &mut self,
         want: &mut dyn FnMut(&SchedTask<T>) -> bool,
         now_ns: u64,
-    ) -> Option<Arc<SchedTask<T>>> {
+    ) -> Option<Owner> {
         let tok = Self::token();
         let _ = self.charge(now_ns, tok);
         let clock = self.clock;
@@ -467,12 +457,47 @@ impl<T> Scheduler<T> {
         self.classes.fair.steal(want, fair_curr, &clock, tok)
     }
 
+    /// Refresh this queue and remove at most one Fair waiter for balancing.
+    ///
+    /// Requires the source RQ lock, with no destination RQ lock held. Higher
+    /// classes do not prevent removal of a Fair waiter, including a sole Fair
+    /// waiter behind an RT runner. At most `scan_limit` entries are inspected;
+    /// a saved key resumes beyond rejected candidates and eventually wraps.
+    /// Parked entities are skipped. `want` receives fresh entity and source
+    /// history under this lock; it must not sleep, allocate, or reenter the
+    /// scheduler. The caller must reject tasks still executing on a CPU and
+    /// validate destination affinity. A returned owner is detached, with lag
+    /// saved and PELT removed; publish it with `EnqueueKind::MigrateIn` only
+    /// after releasing this lock.
+    pub fn steal_fair(
+        &mut self,
+        scan_limit: usize,
+        want: &mut dyn FnMut(&SchedTask<T>, PeltAvg, FairBalanceStats) -> bool,
+        now_ns: u64,
+    ) -> Option<Owner> {
+        let tok = Self::token();
+        let _ = self.charge(now_ns, tok);
+        let source = self.fair_balance_stats();
+        if source.nr_queued == 0 {
+            return None;
+        }
+        let clock = self.clock;
+        let curr = Self::curr_for(&self.curr, SchedClass::Fair);
+        self.classes.fair.steal_for_balance(
+            scan_limit,
+            &mut |task, pelt| want(task, pelt, source),
+            curr,
+            &clock,
+            tok,
+        )
+    }
+
     /// Pick the next runner. Idle always supplies a task.
     ///
     /// # Panics
     ///
     /// A previous runner is still recorded in `curr`.
-    pub fn pick_next(&mut self, now_ns: u64) -> Arc<SchedTask<T>> {
+    pub fn pick_next(&mut self, now_ns: u64) -> Owner {
         let tok = Self::token();
         assert!(
             self.curr.is_none(),
@@ -516,7 +541,7 @@ impl<T> Scheduler<T> {
     }
 
     /// The runner is exiting. Returns the `Arc` for the exited list.
-    pub fn exit_current(&mut self, now_ns: u64) -> Arc<SchedTask<T>> {
+    pub fn exit_current(&mut self, now_ns: u64) -> Owner {
         let tok = Self::token();
         self.leave(now_ns, LeaveReason::Exit, tok)
     }
@@ -528,7 +553,7 @@ impl<T> Scheduler<T> {
     /// Returns the first [`SchedAttr::validate`] failure, including
     /// [`SchedError::InvalidPriority`] for a bad FIFO/RR priority.
     ///
-    /// Returns [`SchedError::KernelClassImmutable`] when `task` is Idle.
+    /// Returns [`SchedError::KernelClassImmutable`] when `task` is Stop or Idle.
     ///
     /// # Panics
     ///
@@ -536,7 +561,7 @@ impl<T> Scheduler<T> {
     /// the old class tree does not hold it.
     pub fn set_attr(
         &mut self,
-        task: &Arc<SchedTask<T>>,
+        task: &Owner,
         attr: SchedAttr,
         now_ns: u64,
     ) -> Result<Decision, SchedError> {
@@ -547,36 +572,99 @@ impl<T> Scheduler<T> {
             return Err(SchedError::KernelClassImmutable);
         }
         let _ = self.charge(now_ns, tok);
-        let old = task.attr(tok);
+        let pi = task.pi_prio(tok);
+        // Admission follows the user class. A boost into RT has no bandwidth
+        // cap, and a Deadline reservation is the user's, not the boost's.
+        self.classes.get(attr.class()).can_admit(task, attr, tok)?;
+        Ok(self.reseat(task, attr, pi, tok))
+    }
+
+    /// Set or clear the inheritance boost and apply the resulting dispatch.
+    ///
+    /// `RtPrio::NONE` clears the boost. The user [`SchedAttr`] is left as
+    /// [`Self::attr`] reports it. Stop and Idle are unchanged. Deadline keeps
+    /// its class; the boost is stored and takes effect if a later
+    /// [`Self::set_attr`] leaves Deadline. This does not admit bandwidth.
+    pub fn set_pi_boost(&mut self, task: &Owner, prio: RtPrio, now_ns: u64) -> Decision {
+        let tok = Self::token();
+        let _ = self.charge(now_ns, tok);
+        if task.sched_class().is_kernel_only() {
+            return Decision {
+                resched: false,
+                next_event_ns: self.compute_next_event(tok),
+            };
+        }
+        let user = task.attr(tok);
+        let old_pi = task.pi_prio(tok);
+        let same_dispatch = SchedTask::<T>::dispatch_class(user, old_pi)
+            == SchedTask::<T>::dispatch_class(user, prio)
+            && SchedTask::<T>::dispatch_rt_priority(user, old_pi)
+                == SchedTask::<T>::dispatch_rt_priority(user, prio);
+        if same_dispatch {
+            task.set_pi_prio(prio, tok);
+            task.publish_dispatch(user, prio, tok);
+            return Decision {
+                resched: false,
+                next_event_ns: self.compute_next_event(tok),
+            };
+        }
+        self.reseat(task, user, prio, tok)
+    }
+
+    /// Apply `new_user` together with `new_pi`, moving `task` between classes
+    /// when the effective dispatch changes.
+    ///
+    /// Dequeue uses the priority still stored on `task`. The new user
+    /// attribute and boost are published after that removal. A class change
+    /// dequeues, switches, then enqueues. Admission is the caller's job:
+    /// [`Self::set_attr`] checks the user class, and [`Self::set_pi_boost`]
+    /// does not admit.
+    fn reseat(
+        &mut self,
+        task: &Owner,
+        new_user: SchedAttr,
+        new_pi: RtPrio,
+        tok: RqLocked,
+    ) -> Decision {
+        let old_user = task.attr(tok);
+        let old_pi = task.pi_prio(tok);
+        let old_class = SchedTask::<T>::dispatch_class(old_user, old_pi);
+        let new_class = SchedTask::<T>::dispatch_class(new_user, new_pi);
         let is_curr = self
             .curr
             .as_ref()
-            .is_some_and(|curr| Arc::ptr_eq(curr, task));
-        let new_class = attr.class();
+            .is_some_and(|curr| Owner::ptr_eq(curr, task));
         let clock = self.clock;
-        self.classes.get(new_class).can_admit(task, attr, tok)?;
-        if old.class() == new_class {
-            task.set_attr(attr, tok);
+        // `attr_changed` requeues by `old.rt_priority` and reads `old.policy`
+        // for the RR slice. The queue key is the effective priority; the
+        // policy stays the user's.
+        let mut old_for_hooks = old_user;
+        old_for_hooks.rt_priority = SchedTask::<T>::dispatch_rt_priority(old_user, old_pi);
+        if old_class == new_class {
+            task.set_pi_prio(new_pi, tok);
+            task.set_attr(new_user, tok);
+            task.publish_dispatch(new_user, new_pi, tok);
             self.classes
                 .get_mut(new_class)
-                .attr_changed(task, old, is_curr, &clock, tok);
+                .attr_changed(task, old_for_hooks, is_curr, &clock, tok);
         } else {
             let was_queued = task.seat(tok) != QueueSeat::Detached;
             if !is_curr && was_queued {
-                let curr = Self::curr_for(&self.curr, old.class());
+                let curr = Self::curr_for(&self.curr, old_class);
                 assert!(
                     self.classes
-                        .get_mut(old.class())
+                        .get_mut(old_class)
                         .dequeue(task, curr, &clock, tok)
                         .is_some(),
                     "queued task missing from its class tree"
                 );
             }
             self.classes
-                .get_mut(old.class())
+                .get_mut(old_class)
                 .switched_from(task, is_curr, &clock, tok);
-            task.set_attr(attr, tok);
-            task.set_class(new_class, tok);
+            task.set_pi_prio(new_pi, tok);
+            task.set_attr(new_user, tok);
+            task.publish_dispatch(new_user, new_pi, tok);
             self.classes
                 .get_mut(new_class)
                 .switched_to(task, is_curr, &clock, tok);
@@ -592,10 +680,10 @@ impl<T> Scheduler<T> {
             }
         }
         let resched = self.resched_needed(UpdateKind::WakeProbe, false, tok);
-        Ok(Decision {
+        Decision {
             resched,
             next_event_ns: self.compute_next_event(tok),
-        })
+        }
     }
 
     /// Read the task's stored attributes under the RQ lock.
@@ -610,16 +698,16 @@ impl<T> Scheduler<T> {
 }
 
 #[cfg(unittest)]
-impl<T> Scheduler<T> {
+impl<T, Owner: SharedOwner<SchedTask<T>>> Scheduler<T, Owner> {
     pub(crate) fn curr_is_none(&self) -> bool {
         self.curr.is_none()
     }
 
-    pub(crate) fn fair_mut(&mut self) -> &mut FairClass<T> {
+    pub(crate) fn fair_mut(&mut self) -> &mut FairClass<T, Owner> {
         &mut self.classes.fair
     }
 
-    pub(crate) fn idle_task(&self) -> &Arc<SchedTask<T>> {
+    pub(crate) fn idle_task(&self) -> &Owner {
         self.classes.idle.idle()
     }
 }

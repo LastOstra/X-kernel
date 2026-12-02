@@ -4,7 +4,6 @@
 
 //! Superblock state and filesystem statistics.
 use alloc::{
-    boxed::Box,
     sync::{Arc, Weak},
     vec::Vec,
 };
@@ -14,21 +13,31 @@ use core::{
 };
 
 use hashbrown::HashMap;
+use kalloc_types::KBox;
 use klazy::{Lazy, Once};
 use ktask::WaitQueue;
 use ktime_types::{SystemTime, TimestampLimits};
 
 use crate::{
     Dentry, DentryKey, DentryOperations, FileSystemType, Filename, FsContext, FsContextPurpose,
-    LookupFlags, LookupIntent, MountFlags, Mutex, MutexGuard, NodeType, Path, VfsError, VfsInode,
-    VfsResult, WritebackControl, node,
+    LookupFlags, LookupIntent, MountFlags, Mutex, MutexGuard, NodeType, Path, RwLock,
+    RwLockReadGuard, VfsError, VfsInode, VfsResult, WritebackControl, node,
 };
 
-fn has_readonly_mismatch(current: SuperBlockFlags, requested: SuperBlockFlags) -> bool {
+/// Compares an extant superblock's read-only state with a mount request the
+/// way Linux `get_tree_bdev()` does: a block-device superblock refuses EITHER
+/// direction of change (`(fc->sb_flags ^ s->s_flags) & SB_RDONLY` -> EBUSY,
+/// fs/super.c). Only block-backed superblocks get this check: Linux's
+/// nodev/keyed reuse reaches `sget_fc()`'s `share_extant_sb` label, which
+/// takes the extant superblock without comparing `SB_RDONLY` - read-only is
+/// carried by the mount's own flag there, while the superblock's flag keeps
+/// writes out either way. (`share_extant_sb` is Linux's symbol, not this
+/// crate's.)
+fn bdev_readonly_mismatch(current: SuperBlockFlags, requested: SuperBlockFlags) -> bool {
     (current ^ requested).contains(SuperBlockFlags::RDONLY)
 }
 
-fn validate_block_device_flags(
+pub(crate) fn validate_block_device_flags(
     block_device: &block::BlockDevice,
     flags: SuperBlockFlags,
 ) -> VfsResult<()> {
@@ -88,7 +97,6 @@ where
     }
     let device = block::lookup_block_device(device_number)
         .ok_or_else(|| VfsError::from(kerrno::LinuxError::ENXIO))?;
-    validate_block_device_flags(&device, context.sb_flags())?;
     super_block_registry().get_or_try_init_bdev(
         context.fs_type(),
         device,
@@ -123,6 +131,7 @@ impl SuperBlockSet {
         &mut self,
         file_system_type: &'static FileSystemType,
         block_device: &Arc<block::BlockDevice>,
+        live_refs: &mut Vec<Arc<SuperBlock>>,
     ) -> Option<Arc<SuperBlock>> {
         let mut matching = None;
         self.super_blocks
@@ -134,8 +143,11 @@ impl SuperBlockSet {
                             Arc::ptr_eq(registered_device, block_device)
                         })
                     {
-                        matching = Some(super_block);
+                        matching = Some(super_block.clone());
                     }
+                    // A temporary Weak upgrade can become the final owner.
+                    // Defer its drop so driver release cannot reenter this lock.
+                    live_refs.push(super_block);
                     true
                 }
                 None => false,
@@ -194,25 +206,42 @@ impl SuperBlockRegistry {
     {
         let mut fill_super = Some(fill_super);
         loop {
+            let mut live_refs = Vec::new();
             let (super_block, is_new) = {
                 let mut super_blocks = self.super_blocks.lock();
-                match super_blocks.lookup_bdev(file_system_type, &block_device) {
+                match super_blocks.lookup_bdev(file_system_type, &block_device, &mut live_refs) {
                     Some(super_block) => (super_block, false),
                     None => {
-                        let claim = block_device.claim_exclusive()?;
-                        let candidate = SuperBlock::allocate(file_system_type, Some(claim), flags);
+                        let candidate = SuperBlock::allocate(
+                            file_system_type,
+                            Some(block_device.clone()),
+                            flags,
+                        );
                         super_blocks.register(&candidate);
                         (candidate, true)
                     }
                 }
             };
+            drop(live_refs);
             if is_new {
                 let fill_super = fill_super
                     .take()
                     .expect("a fill callback is consumed only by a new superblock");
-                match fill_super(&super_block) {
+                let initialize = || -> VfsResult<()> {
+                    let mut mode = block::BlockOpenMode::READ | block::BlockOpenMode::EXCLUSIVE;
+                    mode.set(
+                        block::BlockOpenMode::WRITE,
+                        !flags.contains(SuperBlockFlags::RDONLY),
+                    );
+                    let claim = block_device.open(mode, Some(super_block.clone()))?;
+                    super_block.block_device_claim.call_once(|| claim);
+                    validate_block_device_flags(&block_device, flags)?;
+                    fill_super(&super_block)
+                };
+                match initialize() {
                     Ok(()) => super_block.finish_initialization(),
                     Err(error) => {
+                        super_block.release_block_device();
                         {
                             let mut super_blocks = self.super_blocks.lock();
                             super_block.fail_initialization();
@@ -228,7 +257,7 @@ impl SuperBlockRegistry {
             if !super_block.wait_until_available_or_dead() {
                 continue;
             }
-            if has_readonly_mismatch(super_block.flags(), flags) {
+            if bdev_readonly_mismatch(super_block.flags(), flags) {
                 return Err(VfsError::ResourceBusy);
             }
             return Ok(super_block);
@@ -255,8 +284,18 @@ impl SuperBlockRegistry {
 /// all inodes in that instance. This boundary must not contain per-open-file
 /// state.
 pub trait SuperBlockOperations: Send + Sync + 'static {
+    /// Returns quota control methods when the filesystem implements quotas.
+    fn quota_operations(&self) -> Option<&dyn crate::QuotaOperations> {
+        None
+    }
+
+    /// Formats filesystem-specific mount options, each with a leading comma.
+    fn show_options(&self, _super_block: &SuperBlock) -> alloc::string::String {
+        alloc::string::String::new()
+    }
+
     /// Returns filesystem statistics.
-    fn statfs(&self, super_block: &SuperBlock) -> VfsResult<StatFs>;
+    fn statfs(&self, super_block: &SuperBlock, dentry: &Dentry) -> VfsResult<StatFs>;
 
     /// Returns the timestamp representation supported by this filesystem.
     ///
@@ -276,6 +315,15 @@ pub trait SuperBlockOperations: Send + Sync + 'static {
     /// checkpoint, and device flush work rather than for discovering ordinary
     /// dirty file data.
     fn sync_fs(&self, _super_block: &SuperBlock) -> VfsResult<()> {
+        Ok(())
+    }
+
+    /// Releases filesystem-wide resources after final inode writeback and eviction.
+    ///
+    /// Runs under final mount shutdown exclusion in sleepable task context.
+    /// Filesystems must drop inode references outside their own mutation locks.
+    /// The default has no filesystem resources to release.
+    fn put_super(&self, _super_block: &SuperBlock) -> VfsResult<()> {
         Ok(())
     }
 
@@ -328,22 +376,94 @@ bitflags::bitflags! {
 
 /// Atomic storage that preserves [`SuperBlockFlags`] as the semantic interface.
 ///
-/// Relaxed ordering is sufficient because the flags neither publish nor guard
-/// other superblock state.
+/// A private bit grants the active reconfiguration permission to accept changes.
+/// Read-only notification revokes it in the same atomic update as setting RDONLY.
+/// Relaxed ordering suffices: this word does not publish filesystem state.
 #[derive(Debug)]
 struct AtomicSuperBlockFlags(AtomicU32);
 
+const SUPERBLOCK_RECONFIGURE_ALLOWED: u32 = 1 << 31;
+const _: () = assert!(SuperBlockFlags::all().bits() & SUPERBLOCK_RECONFIGURE_ALLOWED == 0);
+
+/// The umount write lock permits exactly one flag reconfiguration at a time.
+pub(crate) struct SuperBlockFlagUpdate<'a> {
+    flags: &'a AtomicSuperBlockFlags,
+    initial: SuperBlockFlags,
+}
+
 impl AtomicSuperBlockFlags {
     fn new(flags: SuperBlockFlags) -> Self {
-        Self(AtomicU32::new(flags.bits()))
+        Self(AtomicU32::new(
+            flags.bits() & !SUPERBLOCK_RECONFIGURE_ALLOWED,
+        ))
     }
 
     fn load(&self) -> SuperBlockFlags {
         SuperBlockFlags::from_bits_truncate(self.0.load(Ordering::Relaxed))
     }
 
-    fn store(&self, flags: SuperBlockFlags) {
-        self.0.store(flags.bits(), Ordering::Relaxed);
+    fn mark_read_only(&self) {
+        let _ = self
+            .0
+            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |current| {
+                // Revoke even if RDONLY was already set: a writable remount may
+                // have validated a healthy read-only filesystem before this event.
+                Some((current | SuperBlockFlags::RDONLY.bits()) & !SUPERBLOCK_RECONFIGURE_ALLOWED)
+            });
+    }
+
+    fn begin_reconfigure(&self) -> SuperBlockFlagUpdate<'_> {
+        let previous = self
+            .0
+            .fetch_or(SUPERBLOCK_RECONFIGURE_ALLOWED, Ordering::Relaxed);
+        SuperBlockFlagUpdate {
+            flags: self,
+            initial: SuperBlockFlags::from_bits_truncate(previous),
+        }
+    }
+}
+
+impl SuperBlockFlagUpdate<'_> {
+    pub(crate) fn commit(
+        &self,
+        flags: SuperBlockFlags,
+        apply: impl FnOnce() -> VfsResult<()>,
+    ) -> VfsResult<()> {
+        // Acceptance precedes filesystem side effects. Notifications after
+        // this point remain effective, but cannot turn an applied remount into
+        // a failed syscall. No flags change if the filesystem application fails.
+        self.flags
+            .0
+            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |current| {
+                if current & SUPERBLOCK_RECONFIGURE_ALLOWED == 0
+                    && !flags.contains(SuperBlockFlags::RDONLY)
+                {
+                    None
+                } else {
+                    Some(current)
+                }
+            })
+            .map_err(|_| VfsError::ReadOnlyFilesystem)?;
+        apply()?;
+        let _ = self
+            .flags
+            .0
+            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |current| {
+                let mut published = flags;
+                if current & SUPERBLOCK_RECONFIGURE_ALLOWED == 0 {
+                    published.insert(SuperBlockFlags::RDONLY);
+                }
+                Some(published.bits() & !SUPERBLOCK_RECONFIGURE_ALLOWED)
+            });
+        Ok(())
+    }
+}
+
+impl Drop for SuperBlockFlagUpdate<'_> {
+    fn drop(&mut self) {
+        self.flags
+            .0
+            .fetch_and(!SUPERBLOCK_RECONFIGURE_ALLOWED, Ordering::Relaxed);
     }
 }
 
@@ -478,9 +598,12 @@ impl SuperBlockLifecycle {
 pub struct SuperBlock {
     /// Canonical filesystem type corresponding to Linux `s_type`.
     file_system_type: &'static FileSystemType,
-    /// Exclusive claim on the canonical device corresponding to Linux
-    /// `super_block::s_bdev` and its block-device holder.
-    block_device: Option<block::BlockDeviceClaim>,
+    /// Canonical identity (`s_bdev`), reserved before driver open so concurrent
+    /// mounts wait on the same nascent superblock without a registry-held callback.
+    block_device: Option<Arc<block::BlockDevice>>,
+    /// Open lifetime (`s_bdev_file`), installed after reservation and closed at
+    /// logical shutdown even if dead superblock references remain.
+    block_device_claim: Once<Arc<block::BlockDeviceClaim>>,
     /// Shared filesystem operation table corresponding to Linux `s_op`.
     ops: Once<&'static dyn SuperBlockOperations>,
     /// Default dentry operation table corresponding to Linux `s_d_op`.
@@ -488,16 +611,20 @@ pub struct SuperBlock {
     /// Filesystem magic corresponding to Linux `s_magic`.
     magic: Once<u32>,
     /// Filesystem-private mount state corresponding to Linux `s_fs_info`.
-    private: Once<Box<dyn Any + Send + Sync>>,
+    private: Once<KBox<dyn Any + Send + Sync>>,
     root: Once<Dentry>,
     /// VFS-wide state corresponding to Linux `super_block::s_flags`.
     flags: AtomicSuperBlockFlags,
     /// Active mount references and shutdown state, corresponding to Linux
     /// `super_block::s_active` together with `SB_DYING` and `SB_DEAD`.
     lifecycle: Mutex<SuperBlockLifecycle>,
-    /// Serializes reconfiguration and final shutdown, corresponding to Linux
-    /// `super_block::s_umount`.
-    umount_lock: Mutex<()>,
+    /// Excludes write admission during reconfiguration and final shutdown.
+    umount_lock: RwLock<()>,
+    /// Owner user namespace corresponding to Linux `s_user_ns`: the user
+    /// namespace of the process that performed the mount. Permission checks
+    /// for inode ownership, `chown`, and identical-UID exemptions must
+    /// evaluate IDs against this namespace, not against the caller's.
+    user_ns: Once<alloc::sync::Arc<kcred::UserNamespace>>,
     /// Wakes `sget_dev` callers after nascent initialization or final shutdown.
     lifecycle_waiters: WaitQueue,
     dentry_cache: Mutex<HashMap<DentryKey, Dentry>>,
@@ -506,12 +633,103 @@ pub struct SuperBlock {
     timestamp_limits: Once<TimestampLimits>,
     rename_mutex: Mutex<()>,
     inodes: Mutex<Vec<Weak<VfsInode>>>,
+    quota_info: Mutex<kquota::QuotaInfo<Arc<VfsInode>>>,
+    writeback_errors: crate::WritebackErrors,
 }
 
 impl SuperBlock {
+    /// Runs quota control with shutdown and reconfiguration excluded.
+    ///
+    /// Enabling and disabling quotas require exclusive admission. Other
+    /// commands share admission with ordinary filesystem operations. Unsupported
+    /// filesystems report ENOSYS before checking their quota class.
+    pub fn quota_control<R>(
+        &self,
+        kind: kquota::QuotaType,
+        is_exclusive: bool,
+        control: impl FnOnce(&dyn crate::QuotaOperations) -> kerrno::KResult<R>,
+    ) -> kerrno::KResult<R> {
+        let run = || {
+            if !self.lifecycle.lock().is_available() {
+                return Err(kerrno::LinuxError::ENODEV.into());
+            }
+            let ops = self
+                .ops()
+                .quota_operations()
+                .ok_or(kerrno::LinuxError::ENOSYS)?;
+            if ops.supported_types(self) & (1 << kind as u8) == 0 {
+                return Err(kerrno::LinuxError::EINVAL.into());
+            }
+            control(ops)
+        };
+        if is_exclusive {
+            let _guard = self.umount_lock.write();
+            run()
+        } else {
+            let _guard = self.umount_lock.read();
+            run()
+        }
+    }
+
+    /// Flushes data while exclusive quota lifecycle admission is held.
+    ///
+    /// Only quota lifecycle callbacks may use this method; acquiring shared
+    /// shutdown admission again would deadlock with their exclusive admission.
+    pub fn sync_for_quota(&self) -> VfsResult<()> {
+        self.sync_fs_locked()
+    }
+
+    /// Locks the filesystem's canonical quota state.
+    ///
+    /// The guard may span quota-file I/O in task context. Callers must hold
+    /// no spin/IRQ-disable/preemption-disable guard, and backing-file I/O must
+    /// not reenter quota accounting or reacquire a caller-held filesystem lock.
+    pub fn quota_info(&self) -> MutexGuard<'_, kquota::QuotaInfo<Arc<VfsInode>>> {
+        self.quota_info.lock()
+    }
+
+    /// Filesystem-wide error generations observed independently by syncfs callers.
+    pub const fn writeback_errors(&self) -> &crate::WritebackErrors {
+        &self.writeback_errors
+    }
+
+    /// Returns the owning user namespace (Linux `s_user_ns`).
+    ///
+    /// Falls back to the initial namespace for superblocks published before
+    /// the mount path installed the owner — an identity that matches the
+    /// historical behavior of every in-tree filesystem mount.
+    pub fn user_ns(&self) -> alloc::sync::Arc<kcred::UserNamespace> {
+        self.user_ns
+            .get()
+            .cloned()
+            .unwrap_or_else(kcred::initial_user_namespace)
+    }
+
+    /// Installs the owning user namespace exactly once, at mount time.
+    ///
+    /// Later mounts of an already-published superblock must not steal
+    /// ownership: Linux derives `s_user_ns` from the first mount that created
+    /// the superblock, and reconfiguration cannot change it.
+    pub fn init_user_ns(&self, user_ns: alloc::sync::Arc<kcred::UserNamespace>) {
+        self.user_ns.call_once(|| user_ns);
+    }
+
+    /// Returns whether any mount currently holds this superblock.
+    pub fn has_active_mounts(&self) -> bool {
+        matches!(
+            *self.lifecycle.lock(),
+            SuperBlockLifecycle::Available { active_mounts } if active_mounts > 0
+        )
+    }
+
     /// Returns the filesystem type name.
     pub const fn name(&self) -> &'static str {
         self.file_system_type.name()
+    }
+
+    /// Formats the filesystem-specific options currently in effect.
+    pub fn show_options(&self) -> alloc::string::String {
+        self.ops().show_options(self)
     }
 
     /// Returns the canonical filesystem type that constructed this superblock.
@@ -521,9 +739,7 @@ impl SuperBlock {
 
     /// Returns the canonical block device backing this superblock, if any.
     pub fn block_device(&self) -> Option<&Arc<block::BlockDevice>> {
-        self.block_device
-            .as_ref()
-            .map(block::BlockDeviceClaim::device)
+        self.block_device.as_ref()
     }
 
     /// Returns the root dentry for this superblock.
@@ -534,13 +750,18 @@ impl SuperBlock {
             .clone()
     }
 
-    /// Returns filesystem statistics for this superblock.
+    /// Returns filesystem statistics for the root of this superblock.
     pub fn stat(&self) -> VfsResult<StatFs> {
-        self.ops().statfs(self)
+        self.stat_dentry(&self.root_dir())
+    }
+
+    /// Returns filesystem statistics for a dentry on this superblock.
+    pub fn stat_dentry(&self, dentry: &Dentry) -> VfsResult<StatFs> {
+        self.ops().statfs(self, dentry)
     }
 
     /// Returns whether this superblock is read-only without issuing `statfs`.
-    pub(crate) fn is_readonly(&self) -> bool {
+    pub fn is_readonly(&self) -> bool {
         self.flags().contains(SuperBlockFlags::RDONLY)
     }
 
@@ -549,7 +770,20 @@ impl SuperBlock {
         self.flags.load()
     }
 
-    pub(crate) fn is_available(&self) -> bool {
+    /// Rejects further VFS mutations after an unrecoverable filesystem failure.
+    ///
+    /// Preserves other flags and does not flush dirty state. The filesystem
+    /// must prevent further internal writes, handle its failed transactions,
+    /// and reject writable reconfiguration while the failure persists.
+    pub fn mark_read_only(&self) {
+        self.flags.mark_read_only();
+    }
+
+    /// Returns whether the superblock has finished initializing and has not
+    /// started dying — a cached instance must not be handed out for a new
+    /// mount while it is shutting down, or the mount retry loop can keep
+    /// re-selecting the same unusable instance.
+    pub fn is_available(&self) -> bool {
         self.lifecycle.lock().is_available()
     }
 
@@ -640,11 +874,15 @@ impl SuperBlock {
         Ok(super_block)
     }
 
-    /// Creates a superblock with distinct shared operations and mount-private state.
+    /// Creates a superblock with distinct shared operations and prepared private state.
+    ///
+    /// The caller allocates the private owner with a policy appropriate to its
+    /// context before entering this function. This function does not allocate
+    /// another private owner. Root initialization retains its own context requirements.
     pub fn new_with_flags_and_private<T>(
         file_system_type: &'static FileSystemType,
         ops: &'static dyn SuperBlockOperations,
-        private: T,
+        private: KBox<T>,
         flags: SuperBlockFlags,
         block_size: u64,
         max_file_size: u64,
@@ -671,7 +909,9 @@ impl SuperBlock {
     ///
     /// This is the object-model counterpart of Linux `fill_super()` installing
     /// static `s_op`, filesystem-owned `s_fs_info`, and generic `s_blocksize`
-    /// and `s_maxbytes` fields on the same nascent superblock.
+    /// and `s_maxbytes` fields on the same nascent superblock. Private ownership
+    /// must be prepared using the caller's permitted allocation policy, as in
+    /// [`Self::new_with_flags_and_private`]; this function does not reallocate it.
     ///
     /// # Errors
     ///
@@ -680,7 +920,7 @@ impl SuperBlock {
     pub fn try_new_with_flags_and_private<T, E>(
         file_system_type: &'static FileSystemType,
         ops: &'static dyn SuperBlockOperations,
-        private: T,
+        private: KBox<T>,
         flags: SuperBlockFlags,
         block_size: u64,
         max_file_size: u64,
@@ -718,11 +958,13 @@ impl SuperBlock {
     }
 
     /// Installs static operations, mount-private state, and a root on a
-    /// nascent superblock.
+    /// nascent superblock. The private owner must already be allocated using a
+    /// policy appropriate to the caller's context. Ownership is transferred
+    /// without allocation; initializer failure retains it until superblock teardown.
     pub fn initialize_with_private<T, E>(
         self: &Arc<Self>,
         ops: &'static dyn SuperBlockOperations,
-        private: T,
+        private: KBox<T>,
         block_size: u64,
         max_file_size: u64,
         init_root_fn: impl FnOnce(&Arc<Self>) -> Result<Dentry, E>,
@@ -733,7 +975,7 @@ impl SuperBlock {
         self.initialize_inner(
             ops,
             None,
-            Some(Box::new(private)),
+            Some(private),
             block_size,
             max_file_size,
             init_root_fn,
@@ -744,7 +986,7 @@ impl SuperBlock {
         self: &Arc<Self>,
         ops: &'static dyn SuperBlockOperations,
         default_dentry_operations: Option<&'static dyn DentryOperations>,
-        private: Option<Box<dyn Any + Send + Sync>>,
+        private: Option<KBox<dyn Any + Send + Sync>>,
         block_size: u64,
         max_file_size: u64,
         init_root_fn: impl FnOnce(&Arc<Self>) -> Result<Dentry, E>,
@@ -787,12 +1029,13 @@ impl SuperBlock {
 
     fn allocate(
         file_system_type: &'static FileSystemType,
-        block_device: Option<block::BlockDeviceClaim>,
+        block_device: Option<Arc<block::BlockDevice>>,
         flags: SuperBlockFlags,
     ) -> Arc<Self> {
         Arc::new(Self {
             file_system_type,
             block_device,
+            block_device_claim: Once::new(),
             ops: Once::new(),
             default_dentry_operations: Once::new(),
             magic: Once::new(),
@@ -800,7 +1043,8 @@ impl SuperBlock {
             root: Once::new(),
             flags: AtomicSuperBlockFlags::new(flags),
             lifecycle: Mutex::new(SuperBlockLifecycle::Nascent),
-            umount_lock: Mutex::default(),
+            umount_lock: RwLock::default(),
+            user_ns: Once::new(),
             lifecycle_waiters: WaitQueue::new(),
             dentry_cache: Mutex::default(),
             block_size: Once::new(),
@@ -808,6 +1052,8 @@ impl SuperBlock {
             timestamp_limits: Once::new(),
             rename_mutex: Mutex::default(),
             inodes: Mutex::default(),
+            quota_info: Mutex::default(),
+            writeback_errors: crate::WritebackErrors::new(),
         })
     }
 
@@ -851,7 +1097,7 @@ impl SuperBlock {
     {
         self.private
             .get()
-            .map(Box::as_ref)
+            .map(|private| &**private)
             .ok_or(VfsError::InvalidInput)?
             .downcast_ref::<T>()
             .ok_or(VfsError::InvalidInput)
@@ -889,11 +1135,10 @@ impl SuperBlock {
         );
         *lifecycle = SuperBlockLifecycle::Dead;
         drop(lifecycle);
-        self.release_block_device();
     }
 
     fn release_block_device(&self) {
-        if let Some(block_device) = &self.block_device {
+        if let Some(block_device) = self.block_device_claim.get() {
             block_device.release();
         }
     }
@@ -971,6 +1216,24 @@ impl SuperBlock {
         );
     }
 
+    /// Pins the superblock in the active state without a mount — the
+    /// reference a namespace owner keeps where Linux holds an internal mount
+    /// (the mqueue superblock in `ns->mq_mnt`). A pinned superblock survives
+    /// the umount of every user mount and shuts down when the pin is
+    /// released.
+    ///
+    /// Returns `false` when the superblock is not available; pair a `true`
+    /// return with [`Self::unpin_active`].
+    pub fn pin_active(&self) -> bool {
+        self.try_activate_mount(None).unwrap_or(false)
+    }
+
+    /// Releases one [`Self::pin_active`] reference; the last release shuts
+    /// the superblock down, like the final [`Self::deactivate_mount`].
+    pub fn unpin_active(&self) {
+        self.deactivate_mount();
+    }
+
     /// Attempts to acquire one active mount reference.
     ///
     /// Activation is serialized with final shutdown so a mount either becomes
@@ -980,13 +1243,22 @@ impl SuperBlock {
         &self,
         requested_flags: Option<SuperBlockFlags>,
     ) -> VfsResult<bool> {
-        let _umount_guard = self.umount_lock.lock();
+        let _umount_guard = self.umount_lock.write();
         let mut lifecycle = self.lifecycle.lock();
         if !lifecycle.is_available() {
             return Ok(false);
         }
-        if requested_flags
-            .is_some_and(|requested_flags| has_readonly_mismatch(self.flags(), requested_flags))
+        // The RO comparison is a block-device rule: Linux `get_tree_bdev()`
+        // refuses a bdev superblock whose RO state differs from the request,
+        // while nodev/keyed reuse never compares it (the mount's own flag and
+        // the superblock flag govern writes independently, so a writable
+        // superblock — Linux's shared sysfs instance, say — can back a
+        // read-only mount via the per-mount `MNT_READONLY` flag, and writes
+        // onto a read-only superblock reused by a writable request are
+        // stopped by the path-level EROFS check).
+        if self.block_device().is_some()
+            && requested_flags
+                .is_some_and(|requested| bdev_readonly_mismatch(self.flags(), requested))
         {
             return Err(VfsError::ResourceBusy);
         }
@@ -1006,7 +1278,7 @@ impl SuperBlock {
             return;
         }
 
-        let _umount_guard = self.umount_lock.lock();
+        let _umount_guard = self.umount_lock.write();
         // A concurrent activation may have made this reference non-final while
         // the umount lock was being acquired.
         if !self.lifecycle.lock().begin_shutdown() {
@@ -1014,12 +1286,12 @@ impl SuperBlock {
         }
 
         let shutdown_result = self.shutdown();
-        // A new `sget` must observe either the old identity and holder or
-        // neither of them.
+        // Keep the Dying identity visible until the driver has closed. A
+        // same-filesystem sget waits; driver callbacks run outside the registry.
+        self.release_block_device();
         {
             let mut super_blocks = super_block_registry().super_blocks.lock();
             *self.lifecycle.lock() = SuperBlockLifecycle::Dead;
-            self.release_block_device();
             super_blocks.unregister(self);
         }
         self.lifecycle_waiters.notify_all(false);
@@ -1043,7 +1315,46 @@ impl SuperBlock {
             root.forget();
         }
         let flush_result = self.sync_fs_locked();
-        writeback_result.and(flush_result)
+        let release_result = self.ops().put_super(self);
+        writeback_result.and(flush_result).and(release_result)
+    }
+
+    /// Keeps write admission stable through one ordinary VFS mutation.
+    /// Reconfiguration and final shutdown hold the exclusive side.
+    pub(crate) fn start_write(&self) -> VfsResult<RwLockReadGuard<'_, ()>> {
+        let guard = self.lock_write_admission();
+        if self.is_readonly() {
+            return Err(VfsError::ReadOnlyFilesystem);
+        }
+        Ok(guard)
+    }
+
+    /// Waits for lifecycle admission without granting permission to mutate.
+    /// The caller rechecks policy after reacquiring its MM serialization.
+    pub(crate) fn lock_write_admission(&self) -> RwLockReadGuard<'_, ()> {
+        self.umount_lock.read()
+    }
+
+    /// Nonblocking write admission for callers that already hold an MM lock.
+    /// A conflicting lifecycle transition must be retried outside that MM lock.
+    pub(crate) fn try_start_write(&self) -> VfsResult<RwLockReadGuard<'_, ()>> {
+        let guard = self.umount_lock.try_read().ok_or(VfsError::WouldBlock)?;
+        if self.is_readonly() {
+            return Err(VfsError::ReadOnlyFilesystem);
+        }
+        Ok(guard)
+    }
+
+    fn prepare_readonly_remount(&self) -> VfsResult<Vec<Arc<VfsInode>>> {
+        let inodes = self.live_inodes();
+        node::wait_for_inode_evictions(self);
+        if inodes
+            .iter()
+            .any(|inode| inode.link_count() == 0 || inode.write_count() != 0)
+        {
+            return Err(VfsError::from(kerrno::LinuxError::EBUSY));
+        }
+        Ok(inodes)
     }
 
     /// Applies a parsed filesystem-context transaction to this superblock.
@@ -1051,23 +1362,54 @@ impl SuperBlock {
     /// # Errors
     ///
     /// Returns [`VfsError::InvalidInput`] if the context is not a reconfigure
-    /// transaction or targets another superblock. Filesystem-specific
+    /// transaction or targets another superblock, and EPERM if the caller is not
+    /// privileged over the user namespace that owns this superblock. Filesystem-specific
     /// validation errors are returned without changing the superblock flags.
+    /// A read-only transition returns EBUSY while writers or zero-link inodes remain.
+    /// A writable transition fails if a read-only notification precedes commit
+    /// acceptance. Later notifications preserve read-only state without turning
+    /// successfully applied configuration into a failed remount.
     pub fn reconfigure(&self, context: &mut FsContext<'_>) -> VfsResult<()> {
-        let _umount_guard = self.umount_lock.lock();
+        let _umount_guard = self.umount_lock.write();
         if context.purpose() != FsContextPurpose::Reconfigure
             || !core::ptr::eq(self, context.super_block()?)
         {
             return Err(VfsError::InvalidInput);
         }
-        let mask = context.sb_flags_mask();
-        let flags = (self.flags() & !mask) | (context.sb_flags() & mask);
-        if let Some(block_device) = self.block_device() {
-            validate_block_device_flags(block_device, flags)?;
+        // Linux starts `reconfigure_super()` with
+        // `if (!ns_capable(sb->s_user_ns, CAP_SYS_ADMIN)) return -EPERM;`.
+        // A mount-namespace-local check is not enough: an unprivileged task can
+        // always `unshare(CLONE_NEWUSER | CLONE_NEWNS)` and becomes
+        // `CAP_SYS_ADMIN` in the new mount namespace, whose cloned tree still
+        // exposes superblocks owned by the initial namespace. Reconfiguring
+        // one of those is a superblock-wide change (a read-only remount fails
+        // every writer of that filesystem), so ownership must be respected.
+        // Checked here rather than at a syscall entry so both the `fsconfig`
+        // and the legacy `mount(2)` `MS_REMOUNT` routes are covered at once.
+        if !context
+            .cred()
+            .has_cap_in(&self.user_ns(), kcred::CAP_SYS_ADMIN)
+        {
+            return Err(VfsError::OperationNotPermitted);
         }
-        context.reconfigure()?;
-        self.flags.store(flags);
-        Ok(())
+        // Reject invalid caller policy before filesystem preparation. The
+        // callback revalidates its final proposal at its own commit boundary.
+        let owner = context.super_block()?;
+        let flag_update = owner.flags.begin_reconfigure();
+        let caller_flags = (flag_update.initial & !context.sb_flags_mask())
+            | (context.sb_flags() & context.sb_flags_mask());
+        if let Some(block_device) = self.block_device() {
+            validate_block_device_flags(block_device, caller_flags)?;
+        }
+        // Pin the checked identities until the new policy has been published.
+        let _inodes = if caller_flags.contains(SuperBlockFlags::RDONLY) && !self.is_readonly() {
+            self.prepare_readonly_remount()?
+        } else {
+            Vec::new()
+        };
+        // The callback commits while its own configuration locks are held.
+        // There must be no further fallible publication after it applies state.
+        context.reconfigure(flag_update)
     }
 
     /// Retains a hashed dentry until it is explicitly evicted from the dcache.
@@ -1155,7 +1497,25 @@ impl SuperBlock {
         inodes.push(Arc::downgrade(inode));
     }
 
-    fn live_inodes(&self) -> Vec<Arc<VfsInode>> {
+    /// Visits live inode references without holding the inode registry lock.
+    ///
+    /// Used during serialized filesystem lifecycle changes. The callback may
+    /// sleep and acquire filesystem locks; the snapshot keeps each inode alive.
+    pub fn for_each_inode(
+        &self,
+        mut visit: impl FnMut(&Arc<VfsInode>) -> VfsResult<()>,
+    ) -> VfsResult<()> {
+        for inode in self.live_inodes() {
+            visit(&inode)?;
+        }
+        Ok(())
+    }
+
+    /// Returns a snapshot of the live inodes attached to this superblock.
+    ///
+    /// The returned references may run inode eviction when dropped; callers
+    /// must release them outside locks needed by filesystem eviction.
+    pub fn live_inodes(&self) -> Vec<Arc<VfsInode>> {
         let mut live = Vec::new();
         self.inodes.lock().retain(|inode| match inode.upgrade() {
             Some(inode) => {
@@ -1167,21 +1527,37 @@ impl SuperBlock {
         live
     }
 
-    /// Starts writeback for dirty inode page-cache state on this superblock.
-    fn writeback_inodes(inodes: &[Arc<VfsInode>], data_only: bool) -> VfsResult<()> {
+    /// Waits for inode evictions already in progress on this superblock.
+    ///
+    /// Callers must not hold locks needed by filesystem eviction. New
+    /// evictions can still start after this method returns.
+    pub fn wait_for_inode_evictions(&self) {
+        node::wait_for_inode_evictions(self);
+    }
+
+    /// Writes and waits for inode page-cache data on this superblock.
+    fn writeback_inodes(inodes: &[Arc<VfsInode>]) -> VfsResult<()> {
+        let mut first_error = None;
+        // Shutdown must drain every inode, including after another inode fails.
+        // Completion workers may still own these inodes and mount state.
         for inode in inodes {
-            inode.sync(data_only)?;
+            if let Err(error) = inode.sync() {
+                first_error.get_or_insert(error);
+            }
         }
-        Ok(())
+        first_error.map_or(Ok(()), Err)
     }
 
     /// Writes back filesystem-owned metadata for live inodes on this superblock.
-    fn writeback_inode_metadata(&self, inodes: &[Arc<VfsInode>], data_only: bool) -> VfsResult<()> {
-        let mut control = WritebackControl::all(data_only);
+    fn writeback_inode_metadata(&self, inodes: &[Arc<VfsInode>]) -> VfsResult<()> {
+        let mut control = WritebackControl::all();
+        let mut first_error = None;
         for inode in inodes {
-            self.ops().write_inode(inode.as_ref(), &mut control)?;
+            if let Err(error) = self.ops().write_inode(inode.as_ref(), &mut control) {
+                first_error.get_or_insert(error);
+            }
         }
-        Ok(())
+        first_error.map_or(Ok(()), Err)
     }
 
     /// Synchronizes inode page-cache state and then filesystem-owned state.
@@ -1189,18 +1565,21 @@ impl SuperBlock {
     /// The operation is serialized with reconfiguration and final shutdown by
     /// the superblock umount lock.
     pub fn sync_fs(&self) -> VfsResult<()> {
-        let _umount_guard = self.umount_lock.lock();
+        let _umount_guard = self.umount_lock.read();
         if !self.lifecycle.lock().is_available() {
             return Ok(());
         }
         self.sync_fs_locked()
     }
 
-    fn sync_fs_locked(&self) -> VfsResult<()> {
+    pub(crate) fn sync_fs_locked(&self) -> VfsResult<()> {
         let inodes = self.live_inodes();
-        Self::writeback_inodes(&inodes, false)?;
-        self.writeback_inode_metadata(&inodes, false)?;
-        self.ops().sync_fs(self)
+        let data = Self::writeback_inodes(&inodes);
+        let metadata = self.writeback_inode_metadata(&inodes);
+        // Complete every stage even after an earlier error. Filesystem hooks
+        // retain their own abort checks; the first failure stays authoritative.
+        let filesystem = self.ops().sync_fs(self);
+        data.and(metadata).and(filesystem)
     }
 
     /// Releases filesystem-owned inode state during final inode teardown.
@@ -1217,463 +1596,4 @@ impl core::fmt::Debug for SuperBlock {
     }
 }
 
-#[unittest::mod_test]
-mod tests {
-    use alloc::{boxed::Box, string::String, sync::Arc};
-    use core::sync::atomic::{AtomicUsize, Ordering};
-
-    use unittest::{assert, assert_eq, def_test};
-
-    use super::{
-        MAX_LFS_FILESIZE, StatFs, SuperBlock, SuperBlockFlags, SuperBlockOperations,
-        super_block_registry,
-    };
-    use crate::{
-        Dentry, FileSystemType, FsContext, FsContextOperations, NodeFlags, NodePermission,
-        NodeType, Path, Umode, VfsError, VfsInode, VfsInodeInit, VfsResult,
-    };
-
-    struct TestSuperOperations;
-
-    static TEST_SUPER_OPERATIONS: TestSuperOperations = TestSuperOperations;
-    static TEST_FILE_SYSTEM_TYPE: crate::FileSystemType =
-        crate::FileSystemType::internal("private-test");
-
-    struct TestPrivate(u64);
-
-    impl SuperBlockOperations for TestSuperOperations {
-        fn statfs(&self, super_block: &SuperBlock) -> crate::VfsResult<StatFs> {
-            if super_block.private::<TestPrivate>()?.0 != 0x5f5f_494e_464f {
-                return Err(crate::VfsError::InvalidInput);
-            }
-            Ok(StatFs {
-                fs_type: 0,
-                block_size: 4096,
-                blocks: 0,
-                blocks_free: 0,
-                blocks_available: 0,
-                file_count: 0,
-                free_file_count: 0,
-                name_length: 255,
-                fragment_size: 4096,
-            })
-        }
-    }
-
-    #[def_test]
-    fn superblock_separates_operations_from_private_state() {
-        let super_block = SuperBlock::try_new_with_flags_and_private(
-            &TEST_FILE_SYSTEM_TYPE,
-            &TEST_SUPER_OPERATIONS,
-            TestPrivate(0x5f5f_494e_464f),
-            SuperBlockFlags::empty(),
-            4096,
-            1 << 30,
-            |_| {
-                let inode = VfsInode::new_dir_with_defaults(
-                    NodeFlags::empty(),
-                    VfsInodeInit::new(
-                        2,
-                        0,
-                        Umode::new(NodeType::Directory, NodePermission::default()),
-                    ),
-                );
-                Ok::<_, crate::VfsError>(Dentry::new_dir_from_inode(inode, None, String::new()))
-            },
-        )
-        .expect("construct superblock with private state");
-
-        assert_eq!(super_block.block_size(), 4096);
-        assert_eq!(super_block.max_file_size(), 1 << 30);
-        assert!(super_block.private::<TestSuperOperations>().is_err());
-        assert!(super_block.stat().is_ok());
-    }
-
-    static FILL_COUNT: AtomicUsize = AtomicUsize::new(0);
-    static TRANSITION_STAGE: AtomicUsize = AtomicUsize::new(0);
-    static TRANSITION_WAITER_STARTED: AtomicUsize = AtomicUsize::new(0);
-    static TRANSITION_WAITER_DONE: AtomicUsize = AtomicUsize::new(0);
-    static TRANSITION_WAITERS: ktask::WaitQueue = ktask::WaitQueue::new();
-
-    fn bdev_test_get_tree(
-        _context: &mut FsContext<'_>,
-        _lookup_root: &Path,
-        _lookup_pwd: &Path,
-    ) -> VfsResult<Arc<SuperBlock>> {
-        unreachable!("the registry test invokes its fill operation directly")
-    }
-
-    static BDEV_TEST_CONTEXT_OPERATIONS: FsContextOperations =
-        FsContextOperations::new(bdev_test_get_tree);
-
-    fn init_bdev_test_context(context: &mut FsContext<'_>) -> VfsResult<()> {
-        context.set_operations(&BDEV_TEST_CONTEXT_OPERATIONS);
-        Ok(())
-    }
-
-    static BDEV_TEST_FILE_SYSTEM_TYPE: FileSystemType =
-        FileSystemType::device_backed("bdev-test", init_bdev_test_context);
-    static BDEV_ALT_FILE_SYSTEM_TYPE: FileSystemType =
-        FileSystemType::device_backed("bdev-alt-test", init_bdev_test_context);
-
-    struct BdevTestSuperOperations;
-
-    static BDEV_TEST_SUPER_OPERATIONS: BdevTestSuperOperations = BdevTestSuperOperations;
-
-    fn test_statfs() -> StatFs {
-        StatFs {
-            fs_type: 0,
-            block_size: 512,
-            blocks: 1,
-            blocks_free: 1,
-            blocks_available: 1,
-            file_count: 1,
-            free_file_count: 0,
-            name_length: 255,
-            fragment_size: 512,
-        }
-    }
-
-    impl SuperBlockOperations for BdevTestSuperOperations {
-        fn statfs(&self, _super_block: &SuperBlock) -> VfsResult<StatFs> {
-            Ok(test_statfs())
-        }
-    }
-
-    struct BlockingShutdownOperations;
-
-    static BLOCKING_SHUTDOWN_OPERATIONS: BlockingShutdownOperations = BlockingShutdownOperations;
-
-    impl SuperBlockOperations for BlockingShutdownOperations {
-        fn statfs(&self, _super_block: &SuperBlock) -> VfsResult<StatFs> {
-            Ok(test_statfs())
-        }
-
-        fn sync_fs(&self, _super_block: &SuperBlock) -> VfsResult<()> {
-            if TRANSITION_STAGE
-                .compare_exchange(0, 1, Ordering::AcqRel, Ordering::Acquire)
-                .is_ok()
-            {
-                TRANSITION_WAITERS.notify_all(false);
-                TRANSITION_WAITERS.wait_until(|| TRANSITION_STAGE.load(Ordering::Acquire) >= 2);
-            }
-            Ok(())
-        }
-    }
-
-    struct TestBlockDevice;
-
-    impl block::BlockDeviceOperations for TestBlockDevice {
-        fn num_blocks(&self) -> u64 {
-            1
-        }
-
-        fn block_size(&self) -> usize {
-            512
-        }
-
-        fn read_block(&self, _block_id: u64, _buf: &mut [u8]) -> block::DriverResult {
-            Ok(())
-        }
-
-        fn write_block(&self, _block_id: u64, _buf: &[u8]) -> block::DriverResult {
-            Ok(())
-        }
-
-        fn flush(&self) -> block::DriverResult {
-            Ok(())
-        }
-    }
-
-    fn initialize_test_bdev(
-        super_block: &Arc<SuperBlock>,
-        operations: &'static dyn SuperBlockOperations,
-    ) -> VfsResult<()> {
-        super_block.initialize(operations, 512, MAX_LFS_FILESIZE, |super_block| {
-            let inode = super_block.get_or_init_inode(1, || {
-                VfsInode::new_dir_with_defaults(
-                    NodeFlags::empty(),
-                    VfsInodeInit::new(
-                        1,
-                        0,
-                        Umode::new(NodeType::Directory, NodePermission::default()),
-                    ),
-                )
-            });
-            Ok(Dentry::new_dir_from_inode(inode, None, String::new()))
-        })
-    }
-
-    fn fill_test_bdev(super_block: &Arc<SuperBlock>) -> VfsResult<()> {
-        FILL_COUNT.fetch_add(1, Ordering::Relaxed);
-        initialize_test_bdev(super_block, &BDEV_TEST_SUPER_OPERATIONS)
-    }
-
-    fn fail_test_bdev(_super_block: &Arc<SuperBlock>) -> VfsResult<()> {
-        FILL_COUNT.fetch_add(1, Ordering::Relaxed);
-        TRANSITION_STAGE.store(1, Ordering::Release);
-        TRANSITION_WAITERS.notify_all(false);
-        TRANSITION_WAITERS.wait_until(|| TRANSITION_STAGE.load(Ordering::Acquire) >= 2);
-        Err(VfsError::InvalidInput)
-    }
-
-    fn fill_blocking_shutdown_bdev(super_block: &Arc<SuperBlock>) -> VfsResult<()> {
-        FILL_COUNT.fetch_add(1, Ordering::Relaxed);
-        initialize_test_bdev(super_block, &BLOCKING_SHUTDOWN_OPERATIONS)
-    }
-
-    fn reset_transition_test_state() {
-        FILL_COUNT.store(0, Ordering::Relaxed);
-        TRANSITION_STAGE.store(0, Ordering::Release);
-        TRANSITION_WAITER_STARTED.store(0, Ordering::Release);
-        TRANSITION_WAITER_DONE.store(0, Ordering::Release);
-    }
-
-    fn spawn_successful_waiting_mount(block_device: Arc<block::BlockDevice>) -> ktask::KtaskRef {
-        ktask::spawn(move || {
-            TRANSITION_WAITER_STARTED.store(1, Ordering::Release);
-            TRANSITION_WAITERS.notify_all(false);
-            let super_block = super_block_registry()
-                .get_or_try_init_bdev(
-                    &BDEV_TEST_FILE_SYSTEM_TYPE,
-                    block_device,
-                    SuperBlockFlags::empty(),
-                    fill_test_bdev,
-                )
-                .expect("mount retries after the old superblock transition");
-            super_block.activate_mount();
-            super_block.deactivate_mount();
-            TRANSITION_WAITER_DONE.store(1, Ordering::Release);
-            TRANSITION_WAITERS.notify_all(false);
-        })
-    }
-
-    fn add_test_disk(name: &str, major: u32) -> (block::GendiskRef, Arc<block::BlockDevice>) {
-        let disk =
-            block::Gendisk::alloc(String::from(name), major, 0, 1, Box::new(TestBlockDevice))
-                .expect("valid superblock test disk");
-        let block_device = block::add_disk(disk.clone()).expect("publish superblock test disk");
-        (disk, block_device)
-    }
-
-    #[def_test(serial)]
-    fn sget_dev_reuses_identity_and_rejects_readonly_mismatch() {
-        FILL_COUNT.store(0, Ordering::Relaxed);
-        let (disk, block_device) = add_test_disk("kvfs-sget-test", 246);
-        let registry = super_block_registry();
-
-        let first = registry
-            .get_or_try_init_bdev(
-                &BDEV_TEST_FILE_SYSTEM_TYPE,
-                block_device.clone(),
-                SuperBlockFlags::empty(),
-                fill_test_bdev,
-            )
-            .expect("first mount initializes the device superblock");
-        let second = registry
-            .get_or_try_init_bdev(
-                &BDEV_TEST_FILE_SYSTEM_TYPE,
-                block_device.clone(),
-                SuperBlockFlags::empty(),
-                fill_test_bdev,
-            )
-            .expect("second mount reuses the device superblock");
-
-        assert!(Arc::ptr_eq(&first, &second));
-        assert_eq!(FILL_COUNT.load(Ordering::Relaxed), 1);
-        first.activate_mount();
-        assert!(matches!(
-            registry.get_or_try_init_bdev(
-                &BDEV_TEST_FILE_SYSTEM_TYPE,
-                block_device,
-                SuperBlockFlags::RDONLY,
-                fill_test_bdev,
-            ),
-            Err(VfsError::ResourceBusy)
-        ));
-        assert_eq!(FILL_COUNT.load(Ordering::Relaxed), 1);
-
-        first.deactivate_mount();
-        drop(second);
-        block::del_gendisk(disk.device_number()).expect("remove sget test disk");
-    }
-
-    #[def_test(serial)]
-    fn block_device_claim_rejects_a_different_filesystem_until_shutdown() {
-        FILL_COUNT.store(0, Ordering::Relaxed);
-        let (disk, block_device) = add_test_disk("kvfs-holder-test", 247);
-        let registry = super_block_registry();
-        let first = registry
-            .get_or_try_init_bdev(
-                &BDEV_TEST_FILE_SYSTEM_TYPE,
-                block_device.clone(),
-                SuperBlockFlags::empty(),
-                fill_test_bdev,
-            )
-            .expect("first filesystem claims the device");
-        first.activate_mount();
-
-        assert!(matches!(
-            registry.get_or_try_init_bdev(
-                &BDEV_ALT_FILE_SYSTEM_TYPE,
-                block_device.clone(),
-                SuperBlockFlags::empty(),
-                fill_test_bdev,
-            ),
-            Err(VfsError::ResourceBusy)
-        ));
-        assert_eq!(FILL_COUNT.load(Ordering::Relaxed), 1);
-
-        first.deactivate_mount();
-        let replacement = registry
-            .get_or_try_init_bdev(
-                &BDEV_ALT_FILE_SYSTEM_TYPE,
-                block_device,
-                SuperBlockFlags::empty(),
-                fill_test_bdev,
-            )
-            .expect("dead superblock releases its block-device claim");
-        replacement.activate_mount();
-        assert_eq!(FILL_COUNT.load(Ordering::Relaxed), 2);
-        replacement.deactivate_mount();
-        block::del_gendisk(disk.device_number()).expect("remove holder test disk");
-    }
-
-    #[def_test(serial)]
-    fn sget_dev_uses_canonical_device_object_identity() {
-        FILL_COUNT.store(0, Ordering::Relaxed);
-        let (old_disk, old_device) = add_test_disk("kvfs-old-device", 248);
-        let registry = super_block_registry();
-        let old_super_block = registry
-            .get_or_try_init_bdev(
-                &BDEV_TEST_FILE_SYSTEM_TYPE,
-                old_device,
-                SuperBlockFlags::empty(),
-                fill_test_bdev,
-            )
-            .expect("mount old device generation");
-        old_super_block.activate_mount();
-        block::del_gendisk(old_disk.device_number()).expect("unpublish old disk");
-
-        let (new_disk, new_device) = add_test_disk("kvfs-new-device", 248);
-        let new_super_block = registry
-            .get_or_try_init_bdev(
-                &BDEV_TEST_FILE_SYSTEM_TYPE,
-                new_device,
-                SuperBlockFlags::empty(),
-                fill_test_bdev,
-            )
-            .expect("mount replacement device generation");
-        new_super_block.activate_mount();
-
-        assert!(!Arc::ptr_eq(&old_super_block, &new_super_block));
-        assert_eq!(FILL_COUNT.load(Ordering::Relaxed), 2);
-
-        old_super_block.deactivate_mount();
-        new_super_block.deactivate_mount();
-        block::del_gendisk(new_disk.device_number()).expect("remove replacement disk");
-    }
-
-    #[def_test(serial)]
-    fn read_only_block_device_cannot_be_reconfigured_read_write() {
-        FILL_COUNT.store(0, Ordering::Relaxed);
-        let (disk, block_device) = add_test_disk("kvfs-read-only-remount", 249);
-        block_device
-            .set_disk_read_only(true)
-            .expect("make backing device read-only");
-        let super_block = super_block_registry()
-            .get_or_try_init_bdev(
-                &BDEV_TEST_FILE_SYSTEM_TYPE,
-                block_device,
-                SuperBlockFlags::RDONLY,
-                fill_test_bdev,
-            )
-            .expect("mount read-only device read-only");
-        super_block.activate_mount();
-        let cred = kcred::initial_cred();
-        let mut context = FsContext::new_reconfigure(
-            super_block.as_ref(),
-            None,
-            None,
-            SuperBlockFlags::empty(),
-            SuperBlockFlags::RDONLY,
-            &cred,
-        )
-        .expect("construct writable reconfigure context");
-
-        assert_eq!(
-            super_block.reconfigure(&mut context),
-            Err(VfsError::PermissionDenied)
-        );
-        assert!(super_block.flags().contains(SuperBlockFlags::RDONLY));
-
-        super_block.deactivate_mount();
-        block::del_gendisk(disk.device_number()).expect("remove read-only remount disk");
-    }
-
-    #[def_test(serial)]
-    fn failed_fill_wakes_waiter_and_allows_retry() {
-        reset_transition_test_state();
-        let (disk, block_device) = add_test_disk("kvfs-failed-fill", 250);
-        let owner_device = block_device.clone();
-        let owner = ktask::spawn(move || {
-            match super_block_registry().get_or_try_init_bdev(
-                &BDEV_TEST_FILE_SYSTEM_TYPE,
-                owner_device,
-                SuperBlockFlags::empty(),
-                fail_test_bdev,
-            ) {
-                Err(VfsError::InvalidInput) => {}
-                result => panic!("failed fill returned an unexpected result: {result:?}"),
-            }
-        });
-        TRANSITION_WAITERS.wait_until(|| TRANSITION_STAGE.load(Ordering::Acquire) == 1);
-
-        let waiter = spawn_successful_waiting_mount(block_device);
-        TRANSITION_WAITERS.wait_until(|| TRANSITION_WAITER_STARTED.load(Ordering::Acquire) == 1);
-        ktask::yield_now();
-        assert_eq!(TRANSITION_WAITER_DONE.load(Ordering::Acquire), 0);
-
-        TRANSITION_STAGE.store(2, Ordering::Release);
-        TRANSITION_WAITERS.notify_all(true);
-        owner.join();
-        waiter.join();
-
-        assert_eq!(TRANSITION_WAITER_DONE.load(Ordering::Acquire), 1);
-        assert_eq!(FILL_COUNT.load(Ordering::Relaxed), 2);
-        block::del_gendisk(disk.device_number()).expect("remove failed-fill test disk");
-    }
-
-    #[def_test(serial)]
-    fn dying_superblock_wakes_waiter_after_shutdown() {
-        reset_transition_test_state();
-        let (disk, block_device) = add_test_disk("kvfs-dying-wait", 251);
-        let super_block = super_block_registry()
-            .get_or_try_init_bdev(
-                &BDEV_TEST_FILE_SYSTEM_TYPE,
-                block_device.clone(),
-                SuperBlockFlags::empty(),
-                fill_blocking_shutdown_bdev,
-            )
-            .expect("mount device before blocking shutdown");
-        super_block.activate_mount();
-
-        let shutting_down = super_block.clone();
-        let shutdown = ktask::spawn(move || shutting_down.deactivate_mount());
-        TRANSITION_WAITERS.wait_until(|| TRANSITION_STAGE.load(Ordering::Acquire) == 1);
-
-        let waiter = spawn_successful_waiting_mount(block_device);
-        TRANSITION_WAITERS.wait_until(|| TRANSITION_WAITER_STARTED.load(Ordering::Acquire) == 1);
-        ktask::yield_now();
-        assert_eq!(TRANSITION_WAITER_DONE.load(Ordering::Acquire), 0);
-
-        TRANSITION_STAGE.store(2, Ordering::Release);
-        TRANSITION_WAITERS.notify_all(true);
-        shutdown.join();
-        waiter.join();
-
-        assert_eq!(TRANSITION_WAITER_DONE.load(Ordering::Acquire), 1);
-        assert_eq!(FILL_COUNT.load(Ordering::Relaxed), 2);
-        block::del_gendisk(disk.device_number()).expect("remove dying-wait test disk");
-    }
-}
+unittest::path_mod_test!(tests, "../ut-tests/super_block.rs");

@@ -7,23 +7,25 @@
 //! `VfsFile` owns opened-file state: `f_path`, `f_inode`, `f_mapping`,
 //! `f_op`, `f_flags`, `f_pos`, `f_pipe`, and `private_data`.
 
-use alloc::sync::Arc;
+use alloc::{string::String, sync::Arc};
 use core::{
     any::Any,
+    ops::Range,
     sync::atomic::{AtomicU32, Ordering},
 };
 
 use iov_iter::{IovIterDest, IovIterSource, iov_iter_kvec_dest, iov_iter_kvec_source};
 use kcred::Cred;
-use kerrno::LinuxError;
+use kerrno::{KResult, LinuxError};
 use kpoll::{IoEvents, PollContext, PollRegisterError, WeakPollSet};
 use linux_raw_sys::general::O_ACCMODE;
 use log::warn;
-use pagecache::{Folio, PageIndex};
+use pagecache::{FolioGuard, PageIndex};
 
 use crate::{
-    AddressSpace, DirContext, Kiocb, MagicLinkOps, MmapMapper, Mutex, MutexGuard, NodeFlags,
-    NodeType, OpenFlags, Path, TypeMap, VfsError, VfsInode, VfsResult,
+    AddressSpace, DirContext, FallocateFlags, FileSlot, FileSlots, Kiocb, MagicLinkOps, MmapMapper,
+    Mutex, MutexGuard, NodeFlags, NodeType, OpenFlags, Path, RwLockWriteGuard, TypeMap, VfsError,
+    VfsInode, VfsResult,
 };
 
 /// A captured, event-filtered wait source independent of current file readiness.
@@ -133,12 +135,32 @@ pub trait FileMappingOperations: Send + Sync {
     fn page_mkwrite(&self, file: &VfsFile, pos: u64, len: usize) -> VfsResult<()>;
 }
 
+/// Optional admission for single-folio buffered overwrites inside EOF.
+pub trait BufferedOverwriteOperations: Send + Sync {
+    /// Returns whether the regular buffered copy needs no allocation or metadata change.
+    ///
+    /// KVFS holds shared inode privilege and data guards. The nonempty range
+    /// lies in one folio inside EOF. Returning `true` admits a buffered copy
+    /// through the normal write-begin/end hooks in place of `write_iter`.
+    /// These hooks must support concurrent overwrites without changing EOF or
+    /// reserving space. Returning `false` must leave the ordinary path usable.
+    ///
+    /// # Errors
+    /// Return the write admission error when this request must fail before copying.
+    fn can_overwrite(&self, file: &VfsFile, range: Range<u64>) -> VfsResult<bool>;
+}
+
 /// File operations installed on file-capable inodes.
 ///
 /// The same operation table is attached to the inode and used by opened file
 /// descriptions. Implementations that need per-open behavior may update the
 /// [`VfsFileBuilder`] during `open`.
 pub trait FileOperations: Send + Sync + 'static {
+    /// Returns shared buffered overwrite admission for files that support it.
+    fn buffered_overwrite_operations(&self) -> Option<&dyn BufferedOverwriteOperations> {
+        None
+    }
+
     /// Returns shared file-mapping fault operations when this file needs them.
     fn mapping_operations(&self) -> Option<&dyn FileMappingOperations> {
         None
@@ -164,6 +186,32 @@ pub trait FileOperations: Send + Sync + 'static {
         false
     }
 
+    /// The table's native chunk-copy primitive, mirroring Linux
+    /// `f_op->copy_file_range`: copies up to `len` bytes from `input` at
+    /// `input_pos` into this table's file at `output_pos` and returns the
+    /// bytes actually copied. `None` means the table carries no native
+    /// implementation — the generic buffered pump serves the pair, and only
+    /// same-superblock pairs at that. An implementation judges input
+    /// compatibility itself and reports `EXDEV` for inputs it cannot serve,
+    /// so the VFS performs no identity comparison anywhere. The VFS also
+    /// issues one empty-range (`len == 0`) query as pair admission, at the
+    /// point where Linux compares the two `f_op->copy_file_range` slots.
+    /// That query is the pair's verdict, so an implementation must answer it
+    /// without side effects and with the answer a data-carrying call would
+    /// give: `None` exactly when the table carries no primitive, and the
+    /// input judgement ahead of any empty-range short-circuit.
+    fn copy_chunk_from(
+        &self,
+        input: &VfsFile,
+        input_pos: u64,
+        output: &VfsFile,
+        output_pos: u64,
+        len: usize,
+    ) -> Option<KResult<usize>> {
+        let _ = (input, input_pos, output, output_pos, len);
+        None
+    }
+
     /// Changes this open file description's file offset.
     fn llseek(&self, file: &VfsFile, offset: i64, whence: i32) -> VfsResult<u64> {
         if file.is_stream() || matches!(file.inode().node_type(), NodeType::Fifo | NodeType::Socket)
@@ -175,7 +223,10 @@ pub trait FileOperations: Send + Sync + 'static {
         let base = match whence {
             SEEK_SET => 0,
             SEEK_CUR => *position as i64,
-            SEEK_END => file.inode().size() as i64,
+            // The capacity view: `blkdev_llseek` reads `bd_inode`'s size
+            // (block/fops.c:533), unlike record locks which read the node
+            // inode (locks.c:465) — the two SEEK_END bases differ by design.
+            SEEK_END => file.size() as i64,
             _ => return Err(VfsError::InvalidInput),
         };
         let new_offset = base.checked_add(offset).ok_or(VfsError::InvalidInput)?;
@@ -183,6 +234,12 @@ pub trait FileOperations: Send + Sync + 'static {
             return Err(VfsError::InvalidInput);
         }
         let new_offset = new_offset as u64;
+        // Block devices bound seeks to the capacity (`blkdev_llseek` uses
+        // `fixed_size_llseek`, EINVAL past the end); regular files may seek
+        // past EOF.
+        if file.inode().node_type() == NodeType::BlockDevice && new_offset > file.size() {
+            return Err(VfsError::from(LinuxError::EINVAL));
+        }
         *position = new_offset;
         Ok(new_offset)
     }
@@ -236,8 +293,15 @@ pub trait FileOperations: Send + Sync + 'static {
         })
     }
 
-    /// Manipulates the underlying device parameters of special files.
-    fn ioctl(&self, _file: &VfsFile, _cmd: u32, _arg: usize) -> VfsResult<usize> {
+    /// Manipulates device parameters using the current caller's credentials.
+    /// `cred` is the current subjective snapshot, not the opening credential.
+    fn ioctl(
+        &self,
+        _file: &VfsFile,
+        _cred: &kcred::Cred,
+        _cmd: u32,
+        _arg: usize,
+    ) -> VfsResult<usize> {
         Err(VfsError::NotATty)
     }
 
@@ -256,6 +320,89 @@ pub trait FileOperations: Send + Sync + 'static {
         None
     }
 
+    /// Queries a record-lock conflict in sleepable task context.
+    fn test_lock(
+        &self,
+        file: &VfsFile,
+        request: &crate::FileLock,
+    ) -> VfsResult<Option<crate::FileLock>> {
+        Ok(file
+            .inode()
+            .existing_file_locks()
+            .and_then(|context| context.test(request)))
+    }
+
+    /// Applies a record lock, optionally waiting interruptibly for conflicts.
+    /// Callers must release descriptor-table locks before entering this method.
+    /// Returns `NoMemory` if the inode's lock context cannot be allocated;
+    /// that failure installs no lock and a later call may retry.
+    fn lock(&self, file: &VfsFile, request: &crate::FileLock, is_blocking: bool) -> VfsResult<()> {
+        if request.kind() == crate::FileLockType::Unlock
+            && file.inode().existing_file_locks().is_none()
+        {
+            return Ok(());
+        }
+        file.inode().file_locks()?.apply(request, is_blocking)
+    }
+
+    /// Applies a BSD lock in the inode's separate whole-file lock domain.
+    /// Returns `NoMemory` if the inode's lock context cannot be allocated.
+    fn flock(&self, file: &VfsFile, request: &crate::FileLock, is_blocking: bool) -> VfsResult<()> {
+        if request.kind() == crate::FileLockType::Unlock
+            && file.inode().existing_file_locks().is_none()
+        {
+            return Ok(());
+        }
+        file.inode().file_locks()?.apply(request, is_blocking)
+    }
+
+    /// Applies a file lease; the `generic_setlease` default for filesystems
+    /// whose lease semantics are the inode lock context's. Filesystems with
+    /// private lease backings (delegations) override this method.
+    ///
+    /// `fd` identifies the requestor's descriptor in the break SIGIO;
+    /// `self_wcount`/`self_rcount` are the requestor's own share of the inode
+    /// open counts (Linux `lease_open_conflict`).
+    ///
+    /// # Errors
+    ///
+    /// Returns `InvalidInput` for inodes that hold no leases, and forwards
+    /// `WouldBlock` (`EAGAIN`) conflicts from the lease context.
+    fn set_lease(
+        &self,
+        file: &VfsFile,
+        request: &crate::FileLock,
+        fd: i32,
+        self_wcount: usize,
+        self_rcount: usize,
+    ) -> VfsResult<()> {
+        if file.node_type() != NodeType::RegularFile {
+            // Linux generic_setlease accepts only regular files and
+            // directories; the fcntl entry already rejects directories, and
+            // no in-kernel caller sets a lease on a special file.
+            return Err(VfsError::InvalidInput);
+        }
+        if request.kind() == crate::FileLockType::Unlock
+            && file.inode().existing_file_locks().is_none()
+        {
+            // Linux generic_delete_lease with no lock context: nothing to remove.
+            return Err(VfsError::WouldBlock);
+        }
+        file.inode()
+            .file_locks()?
+            .set_lease(file.inode(), request, fd, self_wcount, self_rcount)
+    }
+
+    /// Reports the lease held by this open file description; the
+    /// `__fcntl_getlease` default. An inode without a lock context holds none.
+    fn get_lease(&self, file: &VfsFile) -> VfsResult<crate::FileLockType> {
+        Ok(file
+            .inode()
+            .existing_file_locks()
+            .map(|context| context.get_lease(crate::FileLockOwner::ofd(file)))
+            .unwrap_or(crate::FileLockType::Unlock))
+    }
+
     /// Flushes an open file description.
     fn flush(&self, _file: &VfsFile) -> VfsResult<()> {
         Ok(())
@@ -269,22 +416,74 @@ pub trait FileOperations: Send + Sync + 'static {
     /// Synchronizes this file's data and optionally metadata.
     ///
     /// `data_only` may omit metadata that is not needed to retrieve file data.
-    /// The default remains a successful no-op for compatibility with existing
-    /// backends; it does not promise persistence. Backends with storage must
-    /// implement synchronization explicitly. Unsupported special-file operation
-    /// tables override this method to return [`VfsError::InvalidInput`] (`EINVAL`).
-    fn fsync(&self, _file: &VfsFile, _data_only: bool) -> VfsResult<()> {
-        Ok(())
+    /// The half-open `range` selects data; `0..u64::MAX` selects the whole file.
+    /// Empty data ranges still require applicable metadata and barrier duties.
+    /// Implementations compose data write-and-wait with filesystem persistence.
+    /// The default is unsupported (`EINVAL`); volatile backends must explicitly
+    /// provide their successful no-op. Requires sleepable task context without
+    /// spinlocks or IRQ/preemption guards; no current process is required.
+    fn fsync(&self, _file: &VfsFile, _range: Range<u64>, _data_only: bool) -> VfsResult<()> {
+        Err(VfsError::InvalidInput)
+    }
+
+    /// fallocate mode bits this backend accepts, mirroring Linux per-filesystem
+    /// capability masks.
+    ///
+    /// Returns: the accepted mask. Plain allocation is the empty flag set and
+    /// always passes, so backends supporting only plain allocation keep the
+    /// default empty mask.
+    ///
+    /// Locking: none; [`VfsFile::fallocate`] consults it before taking locks.
+    fn supported_fallocate_modes(&self) -> FallocateFlags {
+        FallocateFlags::empty()
     }
 
     /// Applies filesystem-specific space allocation or range-shift operations.
-    fn fallocate(&self, _file: &VfsFile, _mode: u32, _offset: u64, _len: u64) -> VfsResult<()> {
-        Err(VfsError::Unsupported)
+    ///
+    /// - `file`: the open file whose inode and address space own the range.
+    /// - `flags`: mode bits; all declared by `supported_fallocate_modes`.
+    /// - `offset`: range start in bytes.
+    /// - `len`: range length in bytes.
+    ///
+    /// Returns: `()` once the operation is applied.
+    ///
+    /// Errors: the default implementation answers `EOPNOTSUPP`, matching Linux
+    /// when a file has no fallocate handler; implementations return their own
+    /// errors.
+    ///
+    /// Locking: called by [`VfsFile::fallocate`] with the inode data lock and
+    /// the address-space invalidate lock held exclusively. Publish size through
+    /// [`VfsInode::truncate_setsize`]; the self-locking helpers deadlock here.
+    fn fallocate(
+        &self,
+        _file: &VfsFile,
+        _flags: FallocateFlags,
+        _offset: u64,
+        _len: u64,
+    ) -> VfsResult<()> {
+        // Linux answers EOPNOTSUPP when a file's operation table has no
+        // fallocate handler (fs/open.c:323); the same errno replaces the
+        // generic `Unsupported` (ENOSYS) here.
+        Err(VfsError::from(LinuxError::EOPNOTSUPP))
     }
 
     /// Polls an open file description.
-    fn poll(&self, _file: &VfsFile) -> IoEvents {
-        IoEvents::IN | IoEvents::OUT
+    ///
+    /// `None` mirrors Linux `file->f_op->poll == NULL`: the file type provides
+    /// no poll handler. [`VfsFile::poll`] then falls back to reporting the file
+    /// as always ready (`DEFAULT_POLLMASK`, Linux `vfs_poll`), while `epoll_ctl`
+    /// refuses to register such a target with `EPERM` (Linux `file_can_poll`,
+    /// `fs/eventpoll.c`) — which is how a user-space runtime learns that a
+    /// descriptor has to stay in blocking mode (the Go runtime's poller relies
+    /// on exactly that for regular files).
+    ///
+    /// Providing this method *is* the capability: regular files and directories
+    /// do not, so no implementation needs to declare pollability separately.
+    ///
+    /// The handler must be side-effect free apart from polling readiness; both
+    /// wait paths (`poll`/`select` and `epoll`) call it to observe readiness.
+    fn poll(&self, _file: &VfsFile) -> Option<IoEvents> {
+        None
     }
 
     /// Registers a poll waiter for an open file description.
@@ -422,10 +621,16 @@ pub struct VfsFileBuilder {
     operations: Option<Arc<dyn FileOperations>>,
     location: Option<FileLocation>,
     private_data: TypeMap,
+    slots: FileSlots,
     flags: OpenFlags,
     position: u64,
     /// FIFO writer-generation snapshot, corresponding to Linux `file::f_pipe`.
     pipe_generation: u64,
+    /// Identity of the directory that received a newly created entry, plus the
+    /// name it was created under, captured inside the creation's namespace
+    /// lock. The created dentry's own location is mutable afterwards, so event
+    /// attribution must use this snapshot, not a later read.
+    created_under: Option<(Arc<VfsInode>, String)>,
 }
 
 impl VfsFileBuilder {
@@ -437,9 +642,11 @@ impl VfsFileBuilder {
             operations: None,
             location: None,
             private_data: TypeMap::default(),
+            slots: FileSlots::default(),
             flags: open_flags,
             position: 0,
             pipe_generation: 0,
+            created_under: None,
         }
     }
 
@@ -495,6 +702,15 @@ impl VfsFileBuilder {
 
     pub(crate) fn mark_created(&mut self) {
         self.mode.insert(FMode::CREATED);
+    }
+
+    /// Records where and under what name this open created its entry.
+    ///
+    /// Called from the creation branch while the parent's inode lock is
+    /// still held; the created dentry's own location is mutable afterwards, so
+    /// attribution uses this snapshot.
+    pub(crate) fn set_created_under(&mut self, parent: Arc<VfsInode>, name: &str) {
+        self.created_under = Some((parent, String::from(name)));
     }
 
     pub(crate) fn clear_created(&mut self) {
@@ -565,11 +781,70 @@ impl VfsFileBuilder {
                     | NodeType::Fifo
                     | NodeType::Socket
             );
+        // Linux's open path admits a writer with a transient
+        // `mnt_want_write()` in `may_open()` that is released long before
+        // `do_dentry_open()` publishes `i_writecount` (`file_get_write_access`
+        // then only checks the mount's read-only state; it never sleeps). Our
+        // write admission is a blocking lock and a read-only remount samples
+        // the inode write counts, so validate admission transiently here,
+        // before publishing any count: an open still waiting for admission
+        // must not show up as an active writer to a pending remount.
+        if holds_write_access {
+            let _admission = location.path().lock_writable_mount()?;
+        }
         if holds_write_access {
             location.inode().acquire_write_access();
             self.mode.insert(FMode::WRITER);
         }
+        // Linux `i_readcount_inc` for read-only opens, then `break_lease`
+        // before the filesystem open: the count is published first so a
+        // concurrent lease request either sees it or its break below wakes
+        // it (both orders are serialized on the inode lock state mutex).
+        let holds_read_access =
+            self.mode.contains(FMode::READ) && !self.mode.contains(FMode::WRITE);
+        if holds_read_access {
+            location.inode().acquire_read_access();
+        }
+        // Break leases outside the superblock write-admission guard. A
+        // conflicting lease can make this wait up to `LEASE_BREAK_TIME`,
+        // and Linux performs the open-path `break_lease` without holding
+        // mount/superblock write admission, so an unprivileged lease holder
+        // must not be able to stall remount/umount through our read guard.
+        // Publishing the counts first keeps lease requests atomic against
+        // this open either way; the admission guard taken below is re-validated
+        // after the break, so a read-only remount that won the intervening
+        // window fails this open instead of proceeding.
+        let break_result = location.inode().break_leases(
+            self.mode.contains(FMode::WRITE),
+            self.flags.contains(OpenFlags::NONBLOCK),
+        );
+        if let Err(error) = break_result {
+            if holds_read_access {
+                location.inode().release_read_access();
+            }
+            if holds_write_access {
+                location.inode().release_write_access();
+            }
+            return Err(error);
+        }
+        let _write_guard = if holds_write_access {
+            match location.path().lock_writable_mount() {
+                Ok(guard) => Some(guard),
+                Err(error) => {
+                    if holds_read_access {
+                        location.inode().release_read_access();
+                    }
+                    location.inode().release_write_access();
+                    return Err(error);
+                }
+            }
+        } else {
+            None
+        };
         if let Err(error) = operations.open(location.inode().as_ref(), &mut self) {
+            if holds_read_access {
+                location.inode().release_read_access();
+            }
             if holds_write_access {
                 location.inode().release_write_access();
             }
@@ -582,6 +857,9 @@ impl VfsFileBuilder {
                 | OpenFlags::TRUNCATE,
         );
         if let Err(error) = self.mark_opened() {
+            if holds_read_access {
+                location.inode().release_read_access();
+            }
             if holds_write_access {
                 location.inode().release_write_access();
             }
@@ -629,6 +907,15 @@ impl VfsFileBuilder {
         self.private_data.insert_arc(value);
     }
 
+    /// Stores a kernel-wide framework object in `slot` on the new file.
+    ///
+    /// This is how a creator (a dma-buf exporter, for example) publishes an
+    /// object that any other subsystem must find through the descriptor, as
+    /// Linux lets a subsystem own a file through its `f_op`.
+    pub fn set_slot(&mut self, slot: FileSlot, value: Arc<dyn Any + Send + Sync>) {
+        self.slots.insert(slot, value);
+    }
+
     /// Sets the open-file nonblocking flag.
     pub fn set_nonblocking(&mut self, flag: bool) {
         if flag {
@@ -645,22 +932,33 @@ impl VfsFileBuilder {
             operations,
             location,
             private_data,
+            slots,
             flags,
             position,
             pipe_generation,
+            created_under,
         } = self;
 
         let operations = operations.ok_or(VfsError::InvalidInput)?;
         let location = location.ok_or(VfsError::InvalidInput)?;
+        let readahead = crate::file_ra::FileRaState::new(location.inode().readahead_pages());
+        let writeback_error_cursor = location.mapping().writeback_errors().sample();
+        let filesystem_error_cursor = location.path().super_block().writeback_errors().sample();
         Ok(Arc::new(VfsFile {
             cred,
             mode: AtomicU32::new(mode.bits()),
             operations,
             location,
             private_data: Mutex::new(private_data),
+            slots: Mutex::new(slots),
             flags: AtomicU32::new(flags.bits()),
             position: Mutex::new(position),
+            dir_position: Mutex::new(()),
+            readahead: Mutex::new(readahead),
+            writeback_error_cursor: Mutex::new(writeback_error_cursor),
+            filesystem_error_cursor: Mutex::new(filesystem_error_cursor),
             pipe_generation,
+            created_under,
         }))
     }
 }
@@ -672,10 +970,32 @@ pub struct VfsFile {
     operations: Arc<dyn FileOperations>,
     location: FileLocation,
     private_data: Mutex<TypeMap>,
+    /// Kernel-wide framework slots ([`crate::FileSlot`]).
+    slots: Mutex<FileSlots>,
     flags: AtomicU32,
     position: Mutex<u64>,
+    /// Serializes directory position operations. `position` remains the sole
+    /// f_pos storage; this lock only prevents iterate/seek from interleaving
+    /// their read-execute-commit sequences.
+    dir_position: Mutex<()>,
+    pub(crate) readahead: Mutex<crate::file_ra::FileRaState>,
+    writeback_error_cursor: Mutex<u64>,
+    filesystem_error_cursor: Mutex<u64>,
     /// FIFO writer-generation snapshot, corresponding to Linux `file::f_pipe`.
     pipe_generation: u64,
+    /// Where and under what name the open that produced this file created its
+    /// entry; `None` unless that open actually created it.
+    created_under: Option<(Arc<VfsInode>, String)>,
+}
+
+/// Outcome of the inode write step: the write is already complete, or the
+/// caller holds the exclusive inode lock and runs the backend write.
+enum InodeWriteOutcome<'a> {
+    /// The shared overwrite fast path completed the write with this count.
+    Completed(usize),
+    /// Exclusive inode lock held and privileges revoked; hold across the
+    /// backend write.
+    Admitted(RwLockWriteGuard<'a, ()>),
 }
 
 impl VfsFile {
@@ -693,6 +1013,10 @@ impl VfsFile {
     ) -> VfsResult<Arc<Self>> {
         let mut file = VfsFileBuilder::cloned_from(self, flags, open_flags, f_op);
         file.mark_opened()?;
+        // Linux file_init_path accounting for opens built outside do_dentry_open.
+        if flags.contains(FMode::READ) && !flags.contains(FMode::WRITE) {
+            self.inode().acquire_read_access();
+        }
         file.finish()
     }
 
@@ -710,6 +1034,10 @@ impl VfsFile {
         let mut file = VfsFileBuilder::cloned_from(self, flags, open_flags, f_op);
         file.set_private_data(private_data);
         file.mark_opened()?;
+        // Linux file_init_path accounting for opens built outside do_dentry_open.
+        if flags.contains(FMode::READ) && !flags.contains(FMode::WRITE) {
+            self.inode().acquire_read_access();
+        }
         file.finish()
     }
 
@@ -738,9 +1066,34 @@ impl VfsFile {
         self.node_type() == NodeType::RegularFile
     }
 
-    /// Returns this file's inode size.
+    /// Calls this file's native chunk-copy primitive, if its operation
+    /// table carries one; `None` means no native implementation.
+    pub fn copy_chunk_from(
+        &self,
+        input: &VfsFile,
+        input_pos: u64,
+        output_pos: u64,
+        len: usize,
+    ) -> Option<KResult<usize>> {
+        self.operations()
+            .copy_chunk_from(input, input_pos, self, output_pos, len)
+    }
+
+    /// Returns this file's size.
+    ///
+    /// Block devices report their live capacity here, mirroring Linux's
+    /// `bd_inode` size that backs `blkdev_llseek`'s `SEEK_END`; the special
+    /// node's own metadata stays zero-sized. The node size (via getattr) and
+    /// the capacity (via this query) are intentionally separate views, and
+    /// the capacity tracks changes after open, e.g. loop attach/detach.
     pub fn size(&self) -> u64 {
-        self.inode().size()
+        let inode = self.inode();
+        if inode.node_type() == NodeType::BlockDevice
+            && let Some(claim) = self.private_data_get::<block::BlockDeviceClaim>()
+        {
+            return claim.device().size();
+        }
+        inode.size()
     }
 
     /// Borrows this file's inode address space (`f_mapping`).
@@ -751,16 +1104,24 @@ impl VfsFile {
         self.location.mapping()
     }
 
-    /// Prepares and dirties a cached folio for a shared writable fault.
+    /// Updates timestamps, then prepares a folio for a shared writable fault.
     ///
     /// The supplied closure updates the page table while the folio remains
     /// locked. A fault beyond the current EOF returns [`VfsError::BadAddress`].
     pub fn page_mkwrite<R>(
         &self,
         index: PageIndex,
-        update_mapping: impl FnOnce(&mut Folio) -> VfsResult<R>,
+        update_mapping: impl FnOnce(&mut FolioGuard<'_>) -> VfsResult<R>,
     ) -> VfsResult<R> {
-        self.mapping().page_mkwrite(
+        let _write_guard = self.path().super_block().try_start_write()?;
+        self.path().check_writable_mount()?;
+        self.verify_mode(FMode::WRITE)?;
+        let _data_guard = self.inode().try_lock_data_shared()?;
+        self.inode().check_mutable()?;
+        self.check_shared_writable_mapping()?;
+        // Timestamp policy may acquire filesystem locks; keep it outside the folio.
+        self.file_update_time()?;
+        let result = self.mapping().page_mkwrite(
             index,
             |pos, len| {
                 if let Some(ops) = self.operations().mapping_operations() {
@@ -769,22 +1130,39 @@ impl VfsFile {
                 Ok(())
             },
             update_mapping,
-        )
+        );
+        if result.is_ok() {
+            self.inode().bump_content_generation();
+        }
+        result
     }
 
-    /// Writes all dirty cached pages for this file.
-    pub fn writeback_mapping(&self, data_only: bool) -> VfsResult<()> {
-        self.mapping().writepages(data_only)
+    /// Waits for the resources needed by a shared write fault without an MM lock.
+    ///
+    /// Requires sleepable task context with IRQs/preemption enabled and no MM,
+    /// inode-data or non-sleepable lock. Uses the existing admission locks and
+    /// their wait queues. Completion grants no access: the caller must look up
+    /// the current VMA and recheck permissions and inode policy before retrying.
+    pub fn wait_for_shared_mapping_write(&self) {
+        let _write_admission = self.path().super_block().lock_write_admission();
+        let _data_guard = self.inode().lock_data_shared();
     }
 
-    /// Writes dirty cached pages intersecting `[start, start + len)`.
-    pub fn writeback_mapping_range(
-        &self,
-        start: u64,
-        len: usize,
-        data_only: bool,
-    ) -> VfsResult<()> {
-        self.mapping().writepages_range(start, len, data_only)
+    /// Writes and waits for cached file data without filesystem persistence.
+    pub fn writeback_mapping(&self) -> VfsResult<()> {
+        self.mapping().write_and_wait_range(0..u64::MAX)
+    }
+
+    /// Writes and waits for cached data intersecting `[start, start + len)`.
+    /// Does not commit filesystem metadata or flush a device.
+    ///
+    /// # Errors
+    /// Returns `InvalidInput` on range overflow, otherwise data writeback errors.
+    pub fn writeback_mapping_range(&self, start: u64, len: usize) -> VfsResult<()> {
+        let end = start
+            .checked_add(len as u64)
+            .ok_or(VfsError::InvalidInput)?;
+        self.mapping().write_and_wait_range(start..end)
     }
 
     /// Returns the maximum regular-file size allowed for this open file.
@@ -794,7 +1172,13 @@ impl VfsFile {
 
     /// Synchronizes the filesystem containing this open file.
     pub fn sync_filesystem(&self) -> VfsResult<()> {
-        self.path().sync_filesystem()
+        let result = self.path().sync_filesystem();
+        let recorded = self
+            .path()
+            .super_block()
+            .writeback_errors()
+            .check_and_advance(&mut self.filesystem_error_cursor.lock());
+        result.and(recorded)
     }
 
     fn operations(&self) -> &dyn FileOperations {
@@ -804,6 +1188,26 @@ impl VfsFile {
     /// Returns this file's access mode flags.
     pub fn mode(&self) -> FMode {
         FMode::from_bits_truncate(self.mode.load(Ordering::Acquire))
+    }
+
+    /// Returns whether the open that produced this file created the entry.
+    ///
+    /// `O_CREAT` on an existing path is an ordinary open; callers that report
+    /// or act on creations (for example the inotify directory-entry hook) use
+    /// this to tell the two apart.
+    pub fn was_created(&self) -> bool {
+        self.mode().contains(FMode::CREATED)
+    }
+
+    /// Returns the parent identity and the name this file's entry was created
+    /// with, when the open that produced this file created it.
+    ///
+    /// Both were captured inside the creation's inode lock, so they stay
+    /// correct even if the entry is renamed before the caller reads them.
+    pub fn created_under(&self) -> Option<(&Arc<VfsInode>, &str)> {
+        self.created_under
+            .as_ref()
+            .map(|(parent, name)| (parent, name.as_str()))
     }
 
     /// Returns whether this file descriptor is path-only.
@@ -830,8 +1234,18 @@ impl VfsFile {
     /// Descriptor-based truncation uses the authority established by the open
     /// file description and therefore does not repeat pathname DAC checks.
     pub fn truncate(&self, len: u64) -> VfsResult<()> {
+        let cred = self.cred();
+        self.truncate_as(len, cred)
+    }
+
+    /// Truncates using `cred`, the task performing the truncation.
+    ///
+    /// Linux `do_truncate()` revokes set-ID bits and file capabilities with
+    /// the current task's `CAP_FSETID`, so `ftruncate(2)` passes its caller's
+    /// credential rather than the opener's.
+    pub fn truncate_as(&self, len: u64, cred: &Cred) -> VfsResult<()> {
         self.verify_mode(FMode::WRITE)?;
-        self.path().truncate_opened(len)
+        self.path().truncate_opened(len, cred)
     }
 
     fn verify_io_area(&self, pos: u64, count: usize) -> VfsResult<()> {
@@ -847,24 +1261,95 @@ impl VfsFile {
     }
 
     fn verify_read_area(&self, pos: u64, count: usize) -> VfsResult<()> {
-        self.verify_mode(FMode::READ)?;
-        if !self.mode().contains(FMode::CAN_READ) {
+        let mode = self.mode();
+        if !mode.contains(FMode::READ) || mode.contains(FMode::PATH) {
+            return Err(VfsError::BadFileDescriptor);
+        }
+        if !mode.contains(FMode::CAN_READ) {
             return Err(VfsError::InvalidInput);
         }
         self.verify_io_area(pos, count)
     }
 
-    fn verify_write_area(&self, pos: u64, count: usize) -> VfsResult<()> {
-        self.verify_mode(FMode::WRITE)?;
-        if !self.mode().contains(FMode::CAN_WRITE) {
+    /// Write-area validation for a write that already passed write admission.
+    ///
+    /// - `pos`: write start offset in bytes.
+    /// - `count`: requested length in bytes.
+    ///
+    /// Returns: nothing when the open mode and address range are valid.
+    ///
+    /// Errors: `BadFileDescriptor` for a non-writable path-only handle,
+    /// `InvalidInput` for an unsupported range; other errors propagate.
+    ///
+    /// Locking: none, and this check never consults the mount. A writer holds
+    /// the write-admission guard taken by its caller; a handle opened without
+    /// `FMode::WRITER` (special files) holds none, matching the open path that
+    /// exempts special files from write admission.
+    fn verify_write_area_locked(&self, pos: u64, count: usize) -> VfsResult<()> {
+        let mode = self.mode();
+        if !mode.contains(FMode::WRITE) || mode.contains(FMode::PATH) {
+            return Err(VfsError::BadFileDescriptor);
+        }
+        if !mode.contains(FMode::CAN_WRITE) {
             return Err(VfsError::InvalidInput);
         }
-        self.verify_io_area(pos, count)?;
-        if self.node_type().is_special() {
-            Ok(())
-        } else {
-            self.path().check_writable_mount()
+        self.check_write_flags(self.flags())?;
+        self.verify_io_area(pos, count)
+    }
+
+    pub(crate) fn check_write_flags(&self, flags: OpenFlags) -> VfsResult<()> {
+        let inode_flags = self.inode().flags();
+        if inode_flags.contains(NodeFlags::IMMUTABLE)
+            || inode_flags.contains(NodeFlags::APPEND_ONLY) && !flags.contains(OpenFlags::APPEND)
+        {
+            return Err(VfsError::OperationNotPermitted);
         }
+        Ok(())
+    }
+
+    /// Checks live inode policy before a shared mapping may acquire write access.
+    /// Private COW mappings do not use this check. Write faults recheck it while
+    /// holding inode data protection, so an earlier mapping cannot bypass a
+    /// completed immutable or append-only transition.
+    ///
+    /// # Errors
+    /// Returns `PermissionDenied` for immutable or append-only inodes, or the
+    /// mount's write-protection error.
+    pub fn check_shared_writable_mapping(&self) -> VfsResult<()> {
+        self.path().check_writable_mount()?;
+        if self
+            .inode()
+            .flags()
+            .intersects(NodeFlags::IMMUTABLE | NodeFlags::APPEND_ONLY)
+        {
+            return Err(VfsError::PermissionDenied);
+        }
+        Ok(())
+    }
+
+    /// Changes file status flags while preserving live append-only policy.
+    ///
+    /// # Errors
+    /// Returns `OperationNotPermitted` when changing `O_APPEND` on an append-only
+    /// inode, including for read-only descriptions. Checks and replaces the same
+    /// atomic status snapshot without waiting for inode data I/O. Concurrent
+    /// inode-policy changes are rechecked by buffered writes under the data lock.
+    pub fn set_status_flags(&self, mask: OpenFlags, replacement: OpenFlags) -> VfsResult<()> {
+        // A racing F_SETFL must be checked against the status word this CAS
+        // actually replaces. Release publication pairs with the write snapshot.
+        self.flags
+            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |current| {
+                let next = (replacement.bits() & mask.bits()) | (current & !mask.bits());
+                if (current ^ next) & OpenFlags::APPEND.bits() != 0
+                    && self.inode().flags().contains(NodeFlags::APPEND_ONLY)
+                {
+                    None
+                } else {
+                    Some(next)
+                }
+            })
+            .map(|_| ())
+            .map_err(|_| VfsError::OperationNotPermitted)
     }
 
     /// Reads from this open file and advances `f_pos` when applicable.
@@ -909,10 +1394,37 @@ impl VfsFile {
         self.write_iter(&mut iter)
     }
 
+    /// Revokes privileges a content change would otherwise leave behind.
+    ///
+    /// Transfer paths that bypass [`Self::write_iter_from`] — native
+    /// `copy_file_range` backends in particular — call this before modifying
+    /// the target, exactly as Linux `vfs_copy_file_range()` calls
+    /// `file_remove_privs()` on the output.
+    pub fn file_remove_privs(&self) -> VfsResult<()> {
+        let cred = self.cred();
+        self.file_remove_privs_as(cred)
+    }
+
+    /// Revokes privileges using `cred`, the task performing the transfer.
+    ///
+    /// Linux `file_remove_privs()` tests the current task's effective
+    /// `CAP_FSETID` and group membership, so transfer syscalls pass their
+    /// caller's credential rather than the opener's.
+    pub fn file_remove_privs_as(&self, cred: &Cred) -> VfsResult<()> {
+        let _write_guard = self.path().lock_writable_mount()?;
+        self.path().file_remove_privs(cred)
+    }
+
     /// Writes to this open file using a caller-owned position.
     pub fn write_from(&self, buf: &[u8], pos: &mut u64) -> VfsResult<usize> {
         let mut iter = iov_iter_kvec_source(buf);
         self.write_iter_from(&mut iter, pos)
+    }
+
+    /// Writes using `cred` for write-time privilege revocation.
+    pub fn write_from_as(&self, buf: &[u8], pos: &mut u64, cred: &Cred) -> VfsResult<usize> {
+        let mut iter = iov_iter_kvec_source(buf);
+        self.write_iter_from_as(&mut iter, pos, cred)
     }
 
     /// Writes from an iterator, locking and advancing `f_pos` only for non-streams.
@@ -926,28 +1438,197 @@ impl VfsFile {
 
     /// Writes to this open file from an iterator source using a caller-owned position.
     pub fn write_iter_from(&self, iter: &mut IovIterSource<'_>, pos: &mut u64) -> VfsResult<usize> {
-        if self.is_stream() {
-            self.verify_write_area(0, iter.count())?;
-            let mut iocb = Kiocb::new(self, 0);
-            self.operations().write_iter(&mut iocb, iter)
-        } else if self.flags().contains(OpenFlags::APPEND) {
-            let end = self.inode().size();
-            self.verify_write_area(end, iter.count())?;
-            let mut iocb = Kiocb::new(self, end);
-            let written = self.operations().write_iter(&mut iocb, iter)?;
-            if written != 0 {
-                *pos = iocb.ki_pos();
-            }
-            Ok(written)
+        let cred = self.cred();
+        self.write_iter_from_as(iter, pos, cred)
+    }
+
+    /// Writes from an iterator using `cred` for write-time privilege checks.
+    ///
+    /// Linux `file_remove_privs` consults the writing task's effective
+    /// `CAP_FSETID` (`capable()`), not the credential captured when the file
+    /// was opened, so syscall entry points pass the current credential here.
+    ///
+    /// - `iter`: source iterator; `count()` is the requested byte length.
+    /// - `pos`: caller position, advanced to the write end on success unless
+    ///   this is a stream.
+    /// - `cred`: writing task's current credential for privilege revocation.
+    ///
+    /// Returns: bytes written.
+    ///
+    /// Errors: admission and area-check errors propagate; other errors
+    /// propagate unchanged.
+    ///
+    /// Locking: a writer takes writable-mount admission, then the inode lock
+    /// (exclusive for revocation, shared together with the data lock for the
+    /// overwrite fast path) held across the backend write. Three cases take no
+    /// inode lock and reach the backend for its own checks: an empty write, a
+    /// regular-file write starting at or beyond the size limit, and a handle
+    /// opened without `FMode::WRITER`. May sleep.
+    pub fn write_iter_from_as(
+        &self,
+        iter: &mut IovIterSource<'_>,
+        pos: &mut u64,
+        cred: &Cred,
+    ) -> VfsResult<usize> {
+        let writes = self.mode().contains(FMode::WRITER);
+        let _write_guard = if writes {
+            Some(self.path().lock_writable_mount()?)
         } else {
-            self.verify_write_area(*pos, iter.count())?;
-            let mut iocb = Kiocb::new(self, *pos);
-            let written = self.operations().write_iter(&mut iocb, iter)?;
-            if written != 0 {
-                *pos = iocb.ki_pos();
+            None
+        };
+
+        let start = self.write_start(*pos);
+        // Reject an impossible range before touching metadata. A writer holds
+        // the writable-mount guard taken above; a handle opened without
+        // `FMode::WRITER` (special files) holds none, so only the open-file
+        // mode and the address range are re-validated here.
+        self.verify_write_area_locked(start, iter.count())?;
+        // Linux runs its generic write checks before `file_remove_privs()`, so
+        // a write the filesystem rejects with `EFBIG` must not revoke the
+        // file's privileges first. A position at or beyond the size limit is
+        // always such a write; leave the decision (and any earlier denial,
+        // such as an immutable inode's `EPERM`) to the backend.
+        let beyond_size_limit =
+            self.inode().node_type() == NodeType::RegularFile && start >= self.max_file_size();
+
+        // Linux `vfs_write()` drops set-UID/set-GID bits and the file
+        // capability attribute before the filesystem sees the data, so a
+        // writable privileged executable cannot keep authority it no longer
+        // matches. The inode lock covers the revocation and the backend
+        // write, so a concurrent `setxattr` cannot install a capability
+        // between them. An empty or doomed write changes no content and takes
+        // no revocation; it still reaches the backend so its own checks report
+        // as before.
+        let revokes_privileges = iter.count() > 0 && !beyond_size_limit && writes;
+        let _inode_guard = if revokes_privileges {
+            match self.write_or_admit_inode(iter, pos, start, cred)? {
+                InodeWriteOutcome::Completed(written) => return Ok(written),
+                InodeWriteOutcome::Admitted(guard) => Some(guard),
             }
-            Ok(written)
+        } else {
+            None
+        };
+
+        let mut iocb = Kiocb::new(self, start);
+        let written = self.operations().write_iter(&mut iocb, iter)?;
+        Ok(self.finish_content_write(pos, iocb.ki_pos(), written))
+    }
+
+    /// Computes the first byte offset of a write.
+    ///
+    /// - `pos`: caller's current position, used for an ordinary positioned write.
+    ///
+    /// Returns: 0 for a stream; the current size for a non-block-device append;
+    /// otherwise `pos`.
+    fn write_start(&self, pos: u64) -> u64 {
+        // Block devices keep the caller's position for appends: Linux
+        // `blkdev_write_iter` writes at `ki_pos` and never repositions to the
+        // capacity end like regular-file append handling does.
+        if self.is_stream() {
+            0
+        } else if self.flags().contains(OpenFlags::APPEND)
+            && self.inode().node_type() != NodeType::BlockDevice
+        {
+            self.size()
+        } else {
+            pos
         }
+    }
+
+    /// Writes through the shared overwrite fast path, or admits the write
+    /// exclusively with privileges revoked.
+    ///
+    /// - `iter`: source iterator; consumed only by the overwrite fast path.
+    /// - `pos`: caller position, advanced only when the fast path completes.
+    /// - `start`: first byte offset of the write.
+    /// - `cred`: writing task's credential for `CAP_FSETID` revocation.
+    ///
+    /// Returns: `Completed(count)` when the fast path finished the whole write;
+    /// `Admitted(guard)` holding the exclusive inode lock after revocation.
+    ///
+    /// Errors: fast-path and revocation errors propagate unchanged.
+    ///
+    /// Locking: caller holds writable-mount admission. Tries the inode lock
+    /// exclusively once for a single-writer inode with overwrite operations;
+    /// on failure the fast path takes the inode lock shared plus the data lock
+    /// shared, and a declined write falls back to the blocking exclusive lock.
+    /// The exclusive guard is returned to the caller. May sleep.
+    fn write_or_admit_inode<'a>(
+        &'a self,
+        iter: &mut IovIterSource<'_>,
+        pos: &mut u64,
+        start: u64,
+        cred: &Cred,
+    ) -> VfsResult<InodeWriteOutcome<'a>> {
+        let inode = self.inode();
+        let mut exclusive = None;
+        if let Some(ops) = self.operations().buffered_overwrite_operations() {
+            // A single open writer usually needs no shared admission. Try once
+            // so concurrent pwrite through that same description can still take
+            // the shared path when the inode is contended.
+            if inode.write_count() == 1 {
+                exclusive = inode.try_lock_inode_exclusive();
+            }
+            if exclusive.is_none()
+                && let Some(written) = self.try_buffered_overwrite(ops, iter, pos, start)?
+            {
+                return Ok(InodeWriteOutcome::Completed(written));
+            }
+        }
+        let guard = exclusive.unwrap_or_else(|| inode.lock_inode_exclusive());
+        self.path().file_remove_privs_locked_inode(inode, cred)?;
+        Ok(InodeWriteOutcome::Admitted(guard))
+    }
+
+    fn try_buffered_overwrite(
+        &self,
+        ops: &dyn BufferedOverwriteOperations,
+        iter: &mut IovIterSource<'_>,
+        pos: &mut u64,
+        start: u64,
+    ) -> VfsResult<Option<usize>> {
+        let count = iter.count();
+        let page_offset = (start % memaddr::PAGE_SIZE_4K as u64) as usize;
+        if count > memaddr::PAGE_SIZE_4K - page_offset {
+            return Ok(None);
+        }
+        let Some(end) = start.checked_add(count as u64) else {
+            return Ok(None);
+        };
+        let inode = self.inode();
+        let Some(_privileges) = inode.lock_unprivileged_write() else {
+            return Ok(None);
+        };
+        let _data = inode.lock_data_shared();
+        let flags = self.flags();
+        if flags
+            .intersects(OpenFlags::APPEND | OpenFlags::DIRECT | OpenFlags::SYNC | OpenFlags::DSYNC)
+            || end > inode.size()
+        {
+            return Ok(None);
+        }
+        inode.check_mutable()?;
+        self.check_write_flags(flags)?;
+        if !ops.can_overwrite(self, start..end)? {
+            return Ok(None);
+        }
+        let written = self.mapping().perform_write(start, iter, count)?;
+        Ok(Some(self.finish_content_write(
+            pos,
+            start + written as u64,
+            written,
+        )))
+    }
+
+    fn finish_content_write(&self, pos: &mut u64, end: u64, written: usize) -> usize {
+        if written != 0 {
+            // Invalidate content-keyed consumers (the exec ELF header cache).
+            self.inode().bump_content_generation();
+        }
+        if !self.is_stream() && written != 0 {
+            *pos = end;
+        }
+        written
     }
 
     pub(crate) fn file_accessed(&self) {
@@ -957,21 +1638,45 @@ impl VfsFile {
     }
 
     pub(crate) fn file_update_time(&self) -> VfsResult<()> {
+        // Regular-file write operations already hold write admission.
+        // Special files need admission while changing inode timestamps.
+        let _write_guard = if self.mode().contains(FMode::WRITER) {
+            None
+        } else {
+            match self.path().lock_writable_mount() {
+                Ok(guard) => Some(guard),
+                Err(error) if error == VfsError::ReadOnlyFilesystem => return Ok(()),
+                Err(error) => return Err(error),
+            }
+        };
         self.path().update_cmtime()
     }
 
     /// Runs directory iteration for this open file description.
+    ///
+    /// Requires sleepable task context with IRQs/preemption enabled, outside
+    /// non-sleepable RCU sections and locks needed by reclaim, IO or filesystem
+    /// callbacks. Directory implementations may allocate with the default
+    /// KERNEL policy.
+    ///
+    /// Directory iteration holds `dir_position` across reading f_pos, calling
+    /// the implementation and committing `ctx.pos()`, including error exits.
+    /// `position` itself is only held for the short read/commit steps; the
+    /// operation lock is what prevents another iterate or llseek from
+    /// interleaving with this sequence. Directory callbacks must not re-enter
+    /// iterate/llseek on the same open description.
     pub fn iterate_dir(&self, ctx: &mut DirContext<'_>) -> VfsResult<usize> {
         if self.inode().node_type() != NodeType::Directory {
             return Err(VfsError::NotADirectory);
         }
         self.verify_mode(FMode::READ)?;
 
+        let _dir_position = self.dir_position.lock();
         ctx.set_pos(self.position());
-        let directory = self
-            .operations()
-            .dir_operations()
-            .ok_or(VfsError::NotADirectory)?;
+        let Some(directory) = self.operations().dir_operations() else {
+            self.set_position(ctx.pos());
+            return Err(VfsError::NotADirectory);
+        };
         let result = directory.iterate_shared(self, ctx);
         self.set_position(ctx.pos());
         result
@@ -986,6 +1691,11 @@ impl VfsFile {
     }
 
     /// Locks this file's `f_pos`.
+    ///
+    /// This is the single position storage, but it is not the directory
+    /// operation lock. Directory position changes must go through
+    /// [`Self::iterate_dir`] or [`Self::llseek`], which hold `dir_position`.
+    /// Direct callers in production must not bypass that sequence.
     pub fn position_lock(&self) -> MutexGuard<'_, u64> {
         self.position.lock()
     }
@@ -1000,6 +1710,10 @@ impl VfsFile {
     }
 
     /// Sets this file's `f_pos`.
+    ///
+    /// Directory iteration is the only production caller; tests may use it
+    /// directly. Other production code must use [`Self::llseek`] so the
+    /// directory operation lock is respected.
     pub fn set_position(&self, position: u64) {
         *self.position_lock() = position;
     }
@@ -1053,9 +1767,116 @@ impl VfsFile {
         self.private_data.lock().get::<T>()
     }
 
-    /// Closes this file reference.
-    pub fn close_file(self: Arc<Self>) -> VfsResult<()> {
-        self.flush()
+    /// Stores a kernel-wide framework object in `slot` on this open file.
+    ///
+    /// A slot is the file-level contract between subsystems that do not share
+    /// types (see [`FileSlot`]); a creator installs it, every reader finds it.
+    pub fn set_slot(&self, slot: FileSlot, value: Arc<dyn Any + Send + Sync>) {
+        self.slots.lock().insert(slot, value);
+    }
+
+    /// Returns the framework object stored in `slot` as a dynamic object.
+    ///
+    /// The caller performs the narrowing it needs (`downcast` for a concrete
+    /// type, or a runtime cast for a trait object), so one slot can be read by
+    /// crates that share no types.
+    pub fn slot_dyn(&self, slot: FileSlot) -> Option<Arc<dyn Any + Send + Sync>> {
+        self.slots.lock().get(slot)
+    }
+
+    /// Returns the framework object stored in `slot`, downcast to `T`.
+    pub fn slot_get<T>(&self, slot: FileSlot) -> Option<Arc<T>>
+    where
+        T: Any + Send + Sync + 'static,
+    {
+        self.slots.lock().get(slot)?.downcast::<T>().ok()
+    }
+
+    /// Closes a descriptor reference for the given files owner. POSIX locks
+    /// are removed even when flush fails; other file references may remain.
+    pub fn close_file(self: Arc<Self>, owner: crate::FileLockOwner) -> VfsResult<()> {
+        let result = self.flush();
+        if !self.is_path() {
+            self.remove_posix_locks(owner);
+        }
+        result
+    }
+
+    /// Queries a record-lock conflict. The request already contains kernel
+    /// offsets and owner identity; no user memory is accessed here.
+    pub fn test_lock(&self, request: &crate::FileLock) -> VfsResult<Option<crate::FileLock>> {
+        self.operations().test_lock(self, request)
+    }
+
+    /// Applies an advisory lock in sleepable task context, with optional
+    /// interruptible waiting. No fd-table lock may be held across this call.
+    pub fn set_lock(&self, request: &crate::FileLock, is_blocking: bool) -> VfsResult<()> {
+        if matches!(request.owner(), crate::FileLockOwner::Flock(_)) {
+            self.operations().flock(self, request, is_blocking)
+        } else {
+            self.operations().lock(self, request, is_blocking)
+        }
+    }
+
+    /// Requests a file lease on this open file description; Linux
+    /// `vfs_setlease` plus the `fcntl(F_SETLEASE)` request construction.
+    ///
+    /// The lease belongs to the open file description (Ofd identity), matching
+    /// Linux using the filp as `fl_owner`. `fd` is reported in the break SIGIO
+    /// and refreshed on every call (Linux `lm_setup`).
+    ///
+    /// # Errors
+    ///
+    /// Returns `LinuxError::EACCES` unless the caller owns the inode or holds
+    /// `CAP_LEASE`; forwards `InvalidInput` from the lease dispatch and
+    /// `WouldBlock` (`EAGAIN`) for open-count or lease conflicts.
+    pub fn set_lease(
+        &self,
+        cred: &Cred,
+        fd: i32,
+        pid: i32,
+        kind: crate::FileLockType,
+    ) -> VfsResult<()> {
+        let inode = self.inode();
+        if cred.fsuid() != inode.metadata().uid && !cred.has_cap(kcred::CAP_LEASE) {
+            return Err(LinuxError::EACCES.into());
+        }
+        // Linux lease_open_conflict: this filp's own contribution to the inode
+        // open counts, as seen by the write-lease exclusivity check.
+        let mode = self.mode();
+        let (self_wcount, self_rcount) = if mode.contains(FMode::WRITE) {
+            (1, 0)
+        } else if mode.contains(FMode::READ) {
+            (0, 1)
+        } else {
+            (0, 0)
+        };
+        let request = crate::FileLock::new(
+            crate::FileLockOwner::ofd(self),
+            pid,
+            kind,
+            0,
+            0, // whole file
+        )?;
+        self.operations()
+            .set_lease(self, &request, fd, self_wcount, self_rcount)
+    }
+
+    /// Reports the lease held by this open file description; Linux
+    /// `fcntl(F_GETLEASE)`. Pending break targets report their post-break type.
+    pub fn get_lease(&self) -> VfsResult<crate::FileLockType> {
+        self.operations().get_lease(self)
+    }
+
+    /// Removes all record locks for an owner. Descriptor close supplies the
+    /// files owner; final release supplies the OFD owner. Cleanup cannot fail
+    /// to the caller and does not allocate in the local lock implementation.
+    pub fn remove_posix_locks(&self, owner: crate::FileLockOwner) {
+        // Close has no lock-error channel and must release even after a failed
+        // filesystem flush. Dispatch through the same operation as acquisition.
+        let _ = self
+            .operations()
+            .lock(self, &crate::FileLock::unlock(owner), false);
     }
 
     /// Flushes this open file.
@@ -1070,23 +1891,61 @@ impl VfsFile {
     /// Returns [`VfsError::BadFileDescriptor`] for a path-only open, otherwise
     /// propagates the file operation's synchronization error unchanged.
     pub fn fsync(&self, data_only: bool) -> VfsResult<()> {
+        self.fsync_range(0..u64::MAX, data_only)
+    }
+
+    /// Synchronizes data in `range` and the required filesystem metadata.
+    ///
+    /// Uses a half-open range; an empty range still dispatches filesystem sync.
+    /// `data_only` may omit metadata unrelated to retrieving the file's data.
+    /// Requires sleepable task context without spinlocks or IRQ/preemption
+    /// guards; no current process is required. Backend errors take precedence
+    /// while this file's independent writeback-error cursor is advanced.
+    ///
+    /// # Errors
+    /// Returns `BadFileDescriptor` for a path-only open, `InvalidInput` for a
+    /// backwards range, nonsleepable context or missing filesystem capability,
+    /// otherwise the backend or a recorded writeback error.
+    pub fn fsync_range(&self, range: Range<u64>, data_only: bool) -> VfsResult<()> {
         if self.is_path() {
             return Err(VfsError::BadFileDescriptor);
         }
-        self.operations().fsync(self, data_only)
+        if range.start > range.end {
+            return Err(VfsError::InvalidInput);
+        }
+        if !ktask::is_sleepable_context() {
+            return Err(VfsError::InvalidInput);
+        }
+        let result = self.operations().fsync(self, range, data_only);
+        let recorded = self
+            .mapping()
+            .writeback_errors()
+            .check_and_advance(&mut self.writeback_error_cursor.lock());
+        result.and(recorded)
     }
 
     /// Changes this open file offset.
+    ///
+    /// Directory seeks take the same `dir_position` operation lock as
+    /// [`Self::iterate_dir`], so a seek cannot land between iteration's f_pos
+    /// read and commit. The callback still owns the actual position update.
     pub fn llseek(&self, offset: i64, whence: i32) -> VfsResult<u64> {
         if !self.mode().contains(FMode::LSEEK) {
             return Err(VfsError::from(LinuxError::ESPIPE));
         }
+        let is_directory = self.inode().node_type() == NodeType::Directory;
+        let _dir_position = if is_directory {
+            Some(self.dir_position.lock())
+        } else {
+            None
+        };
         self.operations().llseek(self, offset, whence)
     }
 
-    /// Dispatches an ioctl to this open file.
-    pub fn ioctl(&self, cmd: u32, arg: usize) -> VfsResult<usize> {
-        self.operations().ioctl(self, cmd, arg)
+    /// Dispatches an ioctl using the current caller's subjective credentials.
+    /// The caller must supply its current snapshot, not the opening credential.
+    pub fn ioctl(&self, cred: &Cred, cmd: u32, arg: usize) -> VfsResult<usize> {
+        self.operations().ioctl(self, cred, cmd, arg)
     }
 
     /// Creates a mapping for this open file.
@@ -1095,13 +1954,99 @@ impl VfsFile {
     }
 
     /// Applies filesystem-specific space allocation or range-shift operations.
-    pub fn fallocate(&self, mode: u32, offset: u64, len: u64) -> VfsResult<()> {
-        self.operations().fallocate(self, mode, offset, len)
+    ///
+    /// - `flags`: mode bits; must be within the backend's
+    ///   `supported_fallocate_modes` declaration.
+    /// - `offset`: range start in bytes.
+    /// - `len`: range length in bytes.
+    ///
+    /// Returns: `()` once the backend completed the operation.
+    ///
+    /// Errors: `EOPNOTSUPP` when the backend does not declare a requested mode
+    /// bit; backend errors propagate unchanged.
+    ///
+    /// Locking: holds the inode data lock and the address-space invalidate
+    /// lock exclusively across the backend call, like `set_len`; writeback
+    /// samples the visible size under the invalidate read lock, so excluding it
+    /// keeps a batch from carrying a stale size snapshot past a disk-size
+    /// advance.
+    pub fn fallocate(&self, flags: FallocateFlags, offset: u64, len: u64) -> VfsResult<()> {
+        let cred = self.cred();
+        self.fallocate_as(flags, offset, len, cred)
     }
 
-    /// Polls this open file.
+    /// [`Self::fallocate`] with the calling task's credential.
+    ///
+    /// Linux `vfs_fallocate()` calls `file_modified()` after a successful
+    /// backend call, so the privilege revocation uses the current task, not
+    /// the descriptor's opener.
+    pub fn fallocate_as(
+        &self,
+        flags: FallocateFlags,
+        offset: u64,
+        len: u64,
+        cred: &Cred,
+    ) -> VfsResult<()> {
+        let _write_guard = self.path().lock_writable_mount()?;
+        let inode = self.inode();
+        let operations = self.operations();
+        if !operations.supported_fallocate_modes().contains(flags) {
+            return Err(VfsError::from(LinuxError::EOPNOTSUPP));
+        }
+        let _inode_guard = inode.lock_inode_exclusive();
+        // Fileattr publication also takes the inode lock, keeping this
+        // policy stable until the backend completes. Revoke privileges before
+        // taking the data lock, under the inode lock held here.
+        inode.check_mutable()?;
+        if inode.flags().contains(NodeFlags::APPEND_ONLY)
+            && !(flags & !FallocateFlags::KEEP_SIZE).is_empty()
+        {
+            return Err(VfsError::OperationNotPermitted);
+        }
+        // Linux `setattr_prepare()` removes inherited privileges before the
+        // filesystem commits any content or size change; revoke before the
+        // backend can partially allocate and then fail.
+        self.path().file_remove_privs_locked(cred)?;
+        let _data_guard = inode.lock_data();
+        let _invalidate_guard = self.mapping().lock_invalidate_exclusive();
+        let result = operations.fallocate(self, flags, offset, len);
+        // A failed backend may still have committed a prefix (kext4).
+        inode.bump_content_generation();
+        result
+    }
+
+    /// Returns this file's backend fallocate capability mask.
+    ///
+    /// Returns: the declared mask; empty means the backend has no real
+    /// fallocate, so the syscall layer may emulate plain allocation.
+    ///
+    /// Locking: none.
+    pub fn supported_fallocate_modes(&self) -> FallocateFlags {
+        self.operations().supported_fallocate_modes()
+    }
+
+    /// Polls this open file (Linux `vfs_poll`).
+    ///
+    /// A file type without a poll handler reports itself as always ready
+    /// (`DEFAULT_POLLMASK`); `epoll` uses [`Self::can_poll`] to refuse such a
+    /// target instead of falling back.
     pub fn poll(&self) -> IoEvents {
+        self.poll_handler().unwrap_or(IoEvents::IN | IoEvents::OUT)
+    }
+
+    /// Runs this file's poll handler, or `None` when the file type provides
+    /// none (Linux `f_op->poll == NULL`).
+    pub fn poll_handler(&self) -> Option<IoEvents> {
         self.operations().poll(self)
+    }
+
+    /// Returns whether this open file may be registered with `epoll_ctl`.
+    ///
+    /// Mirrors Linux `file_can_poll`: an unpollable target is rejected with
+    /// `EPERM`. The capability is exactly "the file type provides a poll
+    /// handler", so it cannot drift from [`Self::poll_handler`].
+    pub fn can_poll(&self) -> bool {
+        self.poll_handler().is_some()
     }
 
     /// Registers a poll waiter for this open file.
@@ -1124,6 +2069,19 @@ impl VfsFile {
 
 impl Drop for VfsFile {
     fn drop(&mut self) {
+        self.remove_posix_locks(crate::FileLockOwner::ofd(self));
+        // locks_remove_file also drops this description's lease; the error
+        // only reports that no lease was held.
+        if !self.is_path()
+            && let Some(locks) = self.inode().existing_file_locks()
+        {
+            let _ = locks.delete_lease(crate::FileLockOwner::ofd(self));
+        }
+        let _ = self.operations().flock(
+            self,
+            &crate::FileLock::unlock(crate::FileLockOwner::flock(self)),
+            false,
+        );
         let old_mode = self.mode.fetch_and(!FMode::OPENED.bits(), Ordering::AcqRel);
         let old_mode = FMode::from_bits_truncate(old_mode);
         let release_result = if old_mode.contains(FMode::OPENED) {
@@ -1133,6 +2091,13 @@ impl Drop for VfsFile {
         };
         if old_mode.contains(FMode::WRITER) {
             self.inode().release_write_access();
+        }
+        // put_file_access: a read-only opened file released its i_readcount.
+        if old_mode.contains(FMode::OPENED)
+            && old_mode.contains(FMode::READ)
+            && !old_mode.contains(FMode::WRITE)
+        {
+            self.inode().release_read_access();
         }
 
         if let Err(err) = release_result {
@@ -1145,295 +2110,4 @@ impl Drop for VfsFile {
     }
 }
 
-#[unittest::mod_test]
-mod tests {
-    use alloc::{vec, vec::Vec};
-
-    use unittest::{assert_eq, def_test};
-
-    use super::*;
-
-    struct TestInodeOperations;
-
-    impl crate::InodeOperations for TestInodeOperations {}
-
-    fn sync_test_file(operations: Arc<dyn FileOperations>, mode: FMode) -> Arc<VfsFile> {
-        let super_block = crate::nullfs::new_superblock();
-        let mount = crate::Mount::new_root(&super_block);
-        let inode = VfsInode::new_file_with_operations(
-            Arc::new(()),
-            Arc::new(TestInodeOperations),
-            operations.clone(),
-            NodeFlags::PRIVATE,
-            crate::VfsInodeInit::new(
-                2,
-                0,
-                crate::Umode::new(NodeType::RegularFile, crate::NodePermission::default()),
-            ),
-        );
-        let dentry = crate::Dentry::new_file_from_inode(inode, None, "sync-test".into());
-        dentry.bind_super_block(&super_block);
-        VfsFileBuilder::from_path_state(
-            crate::Path::new(mount, dentry),
-            mode,
-            OpenFlags::empty(),
-            operations,
-            kcred::initial_cred(),
-        )
-        .finish()
-        .unwrap()
-    }
-
-    struct PositionLockOperations {
-        is_stream: bool,
-        offsets: Mutex<Vec<u64>>,
-    }
-
-    impl PositionLockOperations {
-        fn check_position_lock(&self, file: &VfsFile, offset: u64) {
-            core::assert_eq!(file.position.try_lock().is_some(), self.is_stream);
-            self.offsets.lock().push(offset);
-        }
-    }
-
-    impl FileOperations for PositionLockOperations {
-        fn read(&self, file: &VfsFile, buf: &mut [u8], offset: u64) -> VfsResult<usize> {
-            self.check_position_lock(file, offset);
-            buf.copy_from_slice(b"io!");
-            Ok(buf.len())
-        }
-
-        fn write(&self, file: &VfsFile, buf: &[u8], offset: u64) -> VfsResult<usize> {
-            self.check_position_lock(file, offset);
-            core::assert_eq!(buf, b"io!");
-            Ok(buf.len())
-        }
-    }
-
-    fn check_sequential_io_position_contract(is_stream: bool) {
-        let operations = Arc::new(PositionLockOperations {
-            is_stream,
-            offsets: Mutex::new(Vec::new()),
-        });
-        let mut mode = FMode::READ | FMode::WRITE | FMode::CAN_READ | FMode::CAN_WRITE;
-        if is_stream {
-            mode |= FMode::STREAM;
-        }
-        let file = sync_test_file(operations.clone(), mode);
-        file.set_position(17);
-
-        let mut bytes = [0; 3];
-        core::assert_eq!(file.read(&mut bytes), Ok(3));
-        core::assert_eq!(&bytes, b"io!");
-        core::assert_eq!(file.position(), if is_stream { 17 } else { 20 });
-
-        bytes.fill(0);
-        let mut dest = iov_iter_kvec_dest(&mut bytes);
-        core::assert_eq!(file.read_iter(&mut dest), Ok(3));
-        core::assert_eq!(dest.count(), 0);
-        core::assert_eq!(&bytes, b"io!");
-        core::assert_eq!(file.position(), if is_stream { 17 } else { 23 });
-
-        core::assert_eq!(file.write(b"io!"), Ok(3));
-        core::assert_eq!(file.position(), if is_stream { 17 } else { 26 });
-
-        let mut source = iov_iter_kvec_source(b"io!");
-        core::assert_eq!(file.write_iter(&mut source), Ok(3));
-        core::assert_eq!(source.count(), 0);
-        core::assert_eq!(file.position(), if is_stream { 17 } else { 29 });
-        core::assert_eq!(
-            *operations.offsets.lock(),
-            if is_stream {
-                vec![0; 4]
-            } else {
-                vec![17, 20, 23, 26]
-            }
-        );
-    }
-
-    #[def_test]
-    fn stream_io_does_not_lock_or_advance_file_position() {
-        check_sequential_io_position_contract(true);
-    }
-
-    #[def_test]
-    fn nonstream_io_serializes_and_advances_file_position() {
-        check_sequential_io_position_contract(false);
-    }
-
-    struct PollCaptureOperations(kpoll::PollSet);
-
-    impl FileOperations for PollCaptureOperations {
-        fn capture_poll_source(
-            &self,
-            _file: &VfsFile,
-        ) -> Result<Option<FilePollSource>, PollRegisterError> {
-            Ok(Some(FilePollSource::new(self.0.downgrade(), IoEvents::IN)))
-        }
-    }
-
-    #[def_test]
-    fn captured_poll_source_filters_cancels_and_expires() {
-        let default = sync_test_file(Arc::new(EmptyFileOperations), FMode::READ);
-        assert!(default.capture_poll_source().unwrap().is_none());
-        let ops = Arc::new(PollCaptureOperations(kpoll::PollSet::new()));
-        let file = sync_test_file(ops.clone(), FMode::READ);
-        let captured = file.capture_poll_source().unwrap().unwrap();
-        let context = core::task::Context::from_waker(core::task::Waker::noop());
-        let mut registrations = kpoll::PollRegistrations::new();
-        captured
-            .register(&mut registrations.context(&context), IoEvents::OUT)
-            .unwrap();
-        assert!(registrations.is_empty());
-        captured
-            .register(&mut registrations.context(&context), IoEvents::IN)
-            .unwrap();
-        assert_eq!(registrations.len(), 1);
-        registrations.clear();
-        assert_eq!(ops.0.wake(), 0);
-        captured
-            .register(&mut registrations.context(&context), IoEvents::IN)
-            .unwrap();
-        assert_eq!(ops.0.wake(), 1);
-        drop(file);
-        drop(ops);
-        captured
-            .register(&mut registrations.context(&context), IoEvents::IN)
-            .unwrap();
-        assert!(registrations.is_empty());
-    }
-
-    struct SyncOperations {
-        intents: Mutex<Vec<bool>>,
-    }
-
-    struct ShortWriteOperations;
-
-    struct InterruptedAfterBlock(AtomicU32);
-
-    impl FileOperations for InterruptedAfterBlock {
-        fn read(&self, _: &VfsFile, buf: &mut [u8], _: u64) -> VfsResult<usize> {
-            if self.0.fetch_add(1, Ordering::Relaxed) != 0 {
-                return Err(VfsError::IoWaitInterrupted);
-            }
-            buf.fill(0x37);
-            Ok(buf.len())
-        }
-
-        fn write(&self, _: &VfsFile, buf: &[u8], _: u64) -> VfsResult<usize> {
-            if self.0.fetch_add(1, Ordering::Relaxed) != 0 {
-                return Err(VfsError::IoWaitInterrupted);
-            }
-            assert!(buf.iter().all(|byte| *byte == 0x37));
-            Ok(buf.len())
-        }
-    }
-
-    #[def_test]
-    fn iterator_progress_overrides_later_file_wait_interruption() {
-        let length = memaddr::PAGE_SIZE_4K + 19;
-        let file = sync_test_file(
-            Arc::new(InterruptedAfterBlock(AtomicU32::new(0))),
-            FMode::READ,
-        );
-        let mut bytes = vec![0; length];
-        let mut iter = iov_iter_kvec_dest(&mut bytes);
-        let mut iocb = Kiocb::new(&file, 3);
-        assert_eq!(
-            file.operations().read_iter(&mut iocb, &mut iter),
-            Ok(memaddr::PAGE_SIZE_4K)
-        );
-        assert_eq!(iter.count(), 19);
-        assert_eq!(iocb.ki_pos(), 3 + memaddr::PAGE_SIZE_4K as u64);
-        assert!(
-            bytes[..memaddr::PAGE_SIZE_4K]
-                .iter()
-                .all(|byte| *byte == 0x37)
-        );
-        assert!(bytes[memaddr::PAGE_SIZE_4K..].iter().all(|byte| *byte == 0));
-        let file = sync_test_file(
-            Arc::new(InterruptedAfterBlock(AtomicU32::new(0))),
-            FMode::WRITE,
-        );
-        bytes.fill(0x37);
-        let mut iter = iov_iter_kvec_source(&bytes);
-        let mut iocb = Kiocb::new(&file, 3);
-        assert_eq!(
-            file.operations().write_iter(&mut iocb, &mut iter),
-            Ok(memaddr::PAGE_SIZE_4K)
-        );
-        assert_eq!(iter.count(), 19);
-        assert_eq!(iocb.ki_pos(), 3 + memaddr::PAGE_SIZE_4K as u64);
-    }
-
-    impl FileOperations for ShortWriteOperations {
-        fn write(&self, _file: &VfsFile, _buf: &[u8], _offset: u64) -> VfsResult<usize> {
-            Ok(2)
-        }
-    }
-
-    #[def_test]
-    fn scalar_write_iter_rewinds_unaccepted_bytes() {
-        let file = sync_test_file(Arc::new(ShortWriteOperations), FMode::WRITE);
-        let mut iocb = Kiocb::new(&file, 7);
-        let mut iter = iov_iter_kvec_source(b"abcdef");
-        assert_eq!(file.operations().write_iter(&mut iocb, &mut iter), Ok(2));
-        assert_eq!(iter.count(), 4);
-        assert_eq!(iocb.ki_pos(), 9);
-    }
-
-    impl FileOperations for SyncOperations {
-        fn fsync(&self, _file: &VfsFile, data_only: bool) -> VfsResult<()> {
-            self.intents.lock().push(data_only);
-            if data_only {
-                Err(VfsError::StorageFull)
-            } else {
-                Err(VfsError::Io)
-            }
-        }
-    }
-
-    #[def_test]
-    fn fsync_keeps_legacy_backend_default_success() {
-        let file = sync_test_file(Arc::new(EmptyFileOperations), FMode::READ);
-        for data_only in [false, true] {
-            assert_eq!(file.fsync(data_only), Ok(()));
-        }
-    }
-
-    #[def_test]
-    fn pipe_and_fifo_operation_tables_reject_sync() {
-        for operations in [
-            crate::pipe::pipe_file_operations(),
-            crate::pipe::fifo_file_operations(),
-        ] {
-            let file = sync_test_file(operations, FMode::READ | FMode::WRITE);
-            for data_only in [false, true] {
-                assert_eq!(file.fsync(data_only), Err(VfsError::InvalidInput));
-            }
-        }
-    }
-
-    #[def_test]
-    fn fsync_preserves_sync_intent_and_backend_errors_on_readonly_file() {
-        let operations = Arc::new(SyncOperations {
-            intents: Mutex::new(Vec::new()),
-        });
-        let file = sync_test_file(operations.clone(), FMode::READ);
-        assert_eq!(file.fsync(false), Err(VfsError::Io));
-        assert_eq!(file.fsync(true), Err(VfsError::StorageFull));
-        assert_eq!(*operations.intents.lock(), vec![false, true]);
-    }
-
-    #[def_test]
-    fn fsync_path_only_file_returns_ebadf_without_calling_backend() {
-        let operations = Arc::new(SyncOperations {
-            intents: Mutex::new(Vec::new()),
-        });
-        let file = sync_test_file(operations.clone(), FMode::PATH);
-        for data_only in [false, true] {
-            assert_eq!(file.fsync(data_only), Err(VfsError::BadFileDescriptor));
-        }
-        assert_eq!(operations.intents.lock().len(), 0);
-    }
-}
+unittest::path_mod_test!(tests, "../ut-tests/file.rs");

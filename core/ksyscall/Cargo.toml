@@ -9,6 +9,8 @@ homepage.workspace = true
 repository.workspace = true
 
 [features]
+cgroup2 = ["dep:cgroup2fs"]
+ebpf = ["dep:posix-bpf", "posix-bpf/cgroup2"]
 vsock = ["posix-net/vsock"]
 tipc = ["dep:tipc", "posix-process/tipc"]
 tee = [
@@ -18,8 +20,13 @@ tee = [
     "posix-process/tee",
     "tipc?/tee",
 ]
+dynamic_apploader = ["posix-process/dynamic_apploader"]
 tee_ta_sign = ["tee_task_iface?/tee_ta_sign"]
-ebpf = ["dep:posix-bpf", "posix-bpf/ebpf"]
+
+[package.metadata.cargo-shear]
+# kaddr_layout, kspin and unittest_support are used by cfg(unittest) fixtures
+# under ut-tests/ (including exec_lifecycle), which cargo-shear ignores.
+ignored = ["kaddr_layout", "kspin", "unittest_support"]
 
 [dependencies]
 pipefs.workspace = true
@@ -32,19 +39,26 @@ kfutex.workspace = true
 kbuild_config = { workspace = true }
 kcred.workspace = true
 kerrno.workspace = true
+kio.workspace = true
+kpm.workspace = true
 khal.workspace = true
 ktime_types.workspace = true
 ktime.workspace = true
 klogger.workspace = true
 kns.workspace = true
+knet.workspace = true
 kpoll.workspace = true
 ktask.workspace = true
 ktimer.workspace = true
 bitflags.workspace = true
-linux-raw-sys = { workspace = true, features = ["ioctl", "loop_device"] }
+linux-raw-sys = { workspace = true, features = ["general", "ioctl", "loop_device"] }
 kprocess.workspace = true
+kcgroup.workspace = true
+kseccomp.workspace = true
+krlimit.workspace = true
 ksignal.workspace = true
 kspin.workspace = true
+memaddr.workspace = true
 memspace.workspace = true
 osvm.workspace = true
 linux_sysno.workspace = true
@@ -55,6 +69,8 @@ kexec.workspace = true
 kuaccess.workspace = true
 ktty.workspace = true
 kvfs.workspace = true
+cgroup2fs = { workspace = true, optional = true }
+kasyncio.workspace = true
 entropy.workspace = true
 posix-fs.workspace = true
 posix-bpf = { workspace = true, optional = true }
@@ -67,7 +83,7 @@ num_enum = { version = "0.7", default-features = false }
 unittest.workspace = true
 unittest_support.workspace = true
 
-[target.'cfg(target_arch = "riscv64")'.dependencies]
+[target.'cfg(any(target_arch = "riscv64", target_arch = "x86_64"))'.dependencies]
 kcpu.workspace = true
 
 [lints]

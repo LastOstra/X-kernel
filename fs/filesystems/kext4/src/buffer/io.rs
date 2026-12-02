@@ -16,7 +16,8 @@ use crate::{
 
 /// Ext4-local adapter for physical metadata I/O.
 ///
-/// Ordinary file contents do not pass through this object. They remain owned
+/// Journaled quota-file payloads use this metadata path. Ordinary file
+/// contents do not pass through this object. They remain owned
 /// by the KFS `FileMapping`/page-cache path once the VFS adapter is connected.
 pub(crate) struct Ext4MetadataIo {
     pub(super) cache: MetadataBlockCache,
@@ -112,11 +113,20 @@ impl Ext4MetadataIo {
     /// boundary that later `fsync` and `syncfs` code can build on.
     #[allow(dead_code)]
     pub(crate) fn checkpoint_committed(&self, commit: &RuntimeTransaction) -> Ext4Result<()> {
+        self.write_checkpoint_committed(commit)?;
+        self.cache.flush_device()
+    }
+
+    /// Writes frozen metadata in transaction order without a durability barrier.
+    ///
+    /// The mount checkpoint coordinator must flush all home-block writes before
+    /// advancing the journal tail. A failure must abort that journal.
+    pub(crate) fn write_checkpoint_committed(&self, commit: &RuntimeTransaction) -> Ext4Result<()> {
         let metadata_blocks = commit.metadata_blocks()?;
         for block in metadata_blocks.iter() {
             self.cache.checkpoint_block(*block, commit.id())?;
         }
-        self.cache.flush_device()
+        Ok(())
     }
 
     /// Captures metadata images that must be emitted into an online JBD2 commit.
@@ -141,6 +151,26 @@ impl Ext4MetadataIo {
     ) -> Ext4Result<()> {
         self.cache
             .replace_checkpoint_bytes(block, transaction, bytes)
+    }
+
+    /// Reclaims retired checkpoint targets without scanning unrelated buffers.
+    ///
+    /// Pinned blocks and blocks with newer metadata ownership remain cached.
+    pub(crate) fn reclaim_checkpointed_blocks(&self, blocks: &[FilesystemBlock]) -> usize {
+        self.cache.reclaim_blocks(blocks)
+    }
+
+    /// Services the metadata cache's retention demand within a scan budget.
+    ///
+    /// Call after a mounted core access has completed, while its mount guard
+    /// still excludes allocation/prefetch mutation. This adds no device I/O.
+    pub(crate) fn reclaim_cache(&self, scan_limit: usize) -> usize {
+        self.cache.reclaim_for_pressure(scan_limit)
+    }
+
+    #[cfg(unittest)]
+    pub(crate) fn cached_block_count(&self) -> usize {
+        self.cache.cached_block_count()
     }
 
     pub(crate) fn reclaim_unused(&self, limit: usize) -> usize {

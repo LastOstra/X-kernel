@@ -12,7 +12,6 @@ use core::{
     any::Any,
     cell::{Cell, UnsafeCell},
     fmt,
-    future::poll_fn,
     mem::ManuallyDrop,
     ops::Deref,
     ptr::NonNull,
@@ -20,18 +19,23 @@ use core::{
     task::Poll,
 };
 
+use kalloc_types::{AllocFlags, KBox};
+use kcompletion::Completion;
 #[cfg(feature = "smp")]
 use kcpu_id_map::KCpuMaskExt;
 use kcpu_id_map::LogicalCpuId;
 use kerrno::KResult;
 use khal::context::TaskContext;
-#[cfg(feature = "tls")]
-use khal::tls::TlsArea;
-use kpoll::{Completion, PollRegistrations, PollSet};
+use kpoll::PollSet;
 use kspin::SpinNoIrq;
 use memaddr::{VirtAddr, align_up_4k};
 
-use crate::{KCpuMask, KTask, KtaskRef, future::block_on, yield_now};
+use crate::{KCpuMask, KTask, KtaskRef, completion::CompletionWait};
+
+enum PreemptCheckOrigin {
+    Task,
+    IrqExit,
+}
 
 enum TaskIdentity {
     Idle,
@@ -40,17 +44,15 @@ enum TaskIdentity {
         task_number: Arc<kidentity::PidHandle>,
     },
     User {
-        task_number: Arc<kidentity::PidHandle>,
         user_runtime: UserRuntimeSlot,
     },
 }
 
 impl TaskIdentity {
-    fn thread_pid(&self) -> Option<&Arc<kidentity::PidHandle>> {
+    fn thread_pid(&self) -> Option<Arc<kidentity::PidHandle>> {
         match self {
-            Self::KernelThread { task_number, .. } | Self::User { task_number, .. } => {
-                Some(task_number)
-            }
+            Self::KernelThread { task_number, .. } => Some(task_number.clone()),
+            Self::User { user_runtime } => user_runtime.get().map(UserTaskRuntime::task_number),
             Self::Idle | Self::Internal => None,
         }
     }
@@ -58,15 +60,23 @@ impl TaskIdentity {
     fn trace_id(&self) -> u64 {
         match self {
             Self::Idle | Self::Internal => 0,
-            Self::KernelThread { task_number, .. } | Self::User { task_number, .. } => {
-                task_number.root_nr() as u64
+            Self::KernelThread { task_number, .. } => task_number.root_nr() as u64,
+            Self::User { user_runtime } => {
+                user_runtime.get().map_or(0, |runtime| runtime.tid() as u64)
             }
+        }
+    }
+
+    fn identity_token(&self) -> Option<kidentity::TaskIdentityToken> {
+        match self {
+            Self::User { user_runtime } => user_runtime.get().map(UserTaskRuntime::identity_token),
+            Self::Idle | Self::Internal | Self::KernelThread { .. } => None,
         }
     }
 
     fn user_runtime(&self) -> Option<&dyn UserTaskRuntime> {
         match self {
-            Self::User { user_runtime, .. } => user_runtime.get(),
+            Self::User { user_runtime } => user_runtime.get(),
             Self::Idle | Self::Internal | Self::KernelThread { .. } => None,
         }
     }
@@ -74,17 +84,32 @@ impl TaskIdentity {
 
 /// The possible states of a task.
 #[repr(u8)]
-#[derive(Debug, Clone, Copy, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum TaskState {
     /// Task is running on some CPU.
-    Running = 1,
+    Running              = 1,
     /// Task is ready to run on some scheduler's ready queue.
-    Ready   = 2,
-    /// Task is blocked (in the wait queue or timer list),
-    /// and it has finished its scheduling process, it can be wake up by `notify()` on any run queue safely.
-    Blocked = 3,
+    Ready                = 2,
+    /// Task waits for an event-source wake, with no direct signal wake.
+    Blocked              = 3,
     /// Task is exited and waiting for being dropped.
-    Exited  = 4,
+    Exited               = 4,
+    /// Task waits for an event or an unblocked signal.
+    BlockedInterruptible = 5,
+    /// Task waits for an event or an uncatchable termination request.
+    BlockedKillable      = 6,
+    /// Held at a cooperative freezer checkpoint; only its owner may release it.
+    Frozen               = 7,
+}
+
+impl TaskState {
+    /// Returns whether the task is sleeping, regardless of its signal policy.
+    pub const fn is_blocked(self) -> bool {
+        matches!(
+            self,
+            Self::Blocked | Self::BlockedInterruptible | Self::BlockedKillable | Self::Frozen
+        )
+    }
 }
 
 /// Scheduler callbacks and type-erased access for a user-task runtime.
@@ -94,15 +119,82 @@ pub enum TaskState {
 /// or depend on ordinary current-process state. Shared state accessed by
 /// callbacks must be synchronized for concurrent scheduler activity.
 pub trait UserTaskRuntime: Send + Sync + Any {
+    /// Reports an unblockable termination request without consuming it.
+    /// Called under scheduler exclusion: must not sleep, allocate or acquire
+    /// scheduler locks. Signal-state locks must be released before task wakeup.
+    fn fatal_signal_pending(&self) -> bool {
+        false
+    }
+
     /// Called on the incoming task after switching stacks, including first entry.
     fn on_enter(&self) {}
     /// Called on the outgoing task before saving its context.
     fn on_leave(&self) {}
+    /// Accounts one periodic accounting tick for the interrupted task.
+    ///
+    /// `user_tick` classifies the interrupted context; `tick_ns` is `TICK_NSEC`.
+    /// Runs in interrupt context for the interrupted task with IRQs masked;
+    /// implementations must be lock-free and non-blocking, and must not settle
+    /// a remote task.
+    fn on_periodic_tick(&self, _user_tick: bool, _tick_ns: u64) {}
+    /// Charges committed scheduler runtime to per-group CPU-timer accounting.
+    ///
+    /// Called on the current task from the run-queue account path with
+    /// `delta_ns`, the runtime advanced since its previous account point. Runs
+    /// with IRQs masked under the run-queue lock: implementations must be
+    /// lock-free and non-blocking. Matches Linux `account_group_exec_runtime`,
+    /// whose delta is real scheduler runtime, not a nominal tick. It never
+    /// changes fair-scheduling state — it is an observation fed to the armed
+    /// CPU-timer running accumulator.
+    fn account_group_runtime(&self, _delta_ns: u64) {}
     /// Marks that the current CPU may retain TLB state for this task's user
     /// address space.
     fn set_user_mm_resident_cpu(&self, _cpu_id: LogicalCpuId) {}
     /// Returns the latest valid hardware user page-table root for switch-in.
     fn switch_page_table_root(&self) -> Option<karch::HwPageTableRoot> {
+        None
+    }
+
+    /// Returns the task's current number binding.
+    ///
+    /// The binding is stable for the life of the task except for an `exec`
+    /// leader takeover, which moves the thread-group number onto the surviving
+    /// thread. Registries key on the task object, not on this number. The
+    /// default is for runtimes that never carry a user-visible number.
+    fn task_number(&self) -> Arc<kidentity::PidHandle> {
+        kidentity::PidHandle::fixed_root(0)
+    }
+
+    /// Returns the current numeric TID as a lock-free snapshot.
+    fn tid(&self) -> u32 {
+        0
+    }
+
+    /// Returns the task's stable identity token.
+    fn identity_token(&self) -> kidentity::TaskIdentityToken {
+        kidentity::TaskIdentityToken::unknown()
+    }
+
+    /// Returns the cgroup `cpu.weight` for this task.
+    ///
+    /// Sampled at activation so tasks forked or moved into a cgroup inherit
+    /// its current weight instead of the scheduler default.
+    fn cpu_weight(&self) -> u32 {
+        100
+    }
+
+    /// Returns the cgroup `cpuset` CPU bound for this task, if any.
+    ///
+    /// The bound is applied when the task is constructed so a child does not
+    /// inherit a stale boot-CPU affinity from its parent.
+    fn cgroup_cpus(&self) -> Option<KCpuMask> {
+        None
+    }
+
+    /// Returns the cgroup CPU bandwidth tracker charged for this task's
+    /// runtime ticks, sampled once at task construction. `None` leaves the
+    /// task outside `cpu.max` accounting.
+    fn cpu_bandwidth(&self) -> Option<alloc::sync::Arc<kbandwidth::Bandwidth>> {
         None
     }
 
@@ -116,11 +208,11 @@ pub trait UserTaskRuntime: Send + Sync + Any {
 /// [`TaskInner::new_user`]); there is no longer an empty state that gets filled
 /// in later, so this is effectively an immutable, single-shot container.
 struct UserRuntimeSlot {
-    value: UnsafeCell<Option<Box<dyn UserTaskRuntime>>>,
+    value: UnsafeCell<Option<KBox<dyn UserTaskRuntime>>>,
 }
 
 impl UserRuntimeSlot {
-    fn ready(user_runtime: Box<dyn UserTaskRuntime>) -> Self {
+    fn ready(user_runtime: KBox<dyn UserTaskRuntime>) -> Self {
         Self {
             value: UnsafeCell::new(Some(user_runtime)),
         }
@@ -130,9 +222,8 @@ impl UserRuntimeSlot {
         // SAFETY: this type does not establish synchronization on its own. Its
         // soundness relies on the surrounding invariant that a `UserRuntimeSlot`
         // is populated by `ready()` before the owning `TaskInner` is shared, and
-        // that sharing happens via `Arc<TaskInner>` publication — the `Arc`
-        // atomic ref-count store provides the happens-before edge that lets
-        // readers on other threads observe the value written here. Once
+        // that the owning KtaskRef is published through synchronized scheduler
+        // queues or subsystem registries before other tasks can access it. Once
         // published the runtime is never replaced, so the returned shared
         // reference remains valid for the task's lifetime.
         unsafe { (&*self.value.get()).as_deref() }
@@ -176,7 +267,9 @@ struct TaskContextCell(UnsafeCell<TaskContext>);
 
 impl TaskContextCell {
     fn new() -> Self {
-        Self(UnsafeCell::new(TaskContext::new()))
+        Self(UnsafeCell::new(TaskContext::new_kernel(
+            *crate::api::KERNEL_PAGE_TABLE_ROOT,
+        )))
     }
 
     fn get_mut(&mut self) -> &mut TaskContext {
@@ -205,17 +298,156 @@ unsafe impl Send for TaskContextCell {}
 // mutate the stored `TaskContext`.
 unsafe impl Sync for TaskContextCell {}
 
+trait OwnedTaskEntry: Send {
+    fn run(self: KBox<Self>);
+}
+
+impl<F: FnOnce() + Send> OwnedTaskEntry for F {
+    fn run(self: KBox<Self>) {
+        KBox::into_inner(self)();
+    }
+}
+
+/// A fallibly prepared, consuming task entry, independent of task publication.
+///
+/// Prepare this owner before irreversible process/thread creation. Taking it
+/// into a task does not allocate callback storage. Cancellation drops captures
+/// in the caller's context; invocation runs in the new task after switch cleanup
+/// and IRQ enablement. Allocation flags do not constrain either operation.
+pub struct PreparedTaskEntry(KBox<dyn OwnedTaskEntry>);
+
+impl PreparedTaskEntry {
+    /// Prepares an entry with KERNEL permissions in sleepable task context.
+    /// No user process is required. Callers must hold no locks required by
+    /// reclaim, I/O or filesystem callbacks. NoMemory drops the unused captures.
+    pub fn new<F: FnOnce() + Send + 'static>(entry: F) -> KResult<Self> {
+        Self::new_with_flags(entry, AllocFlags::KERNEL)
+    }
+
+    /// Prepares an entry without sleeping reclaim. NoMemory drops the captures;
+    /// their destructors and allocator lock order must be safe in this context.
+    /// This does not make task construction IRQ-safe or promise NMI safety.
+    pub fn new_nowait<F: FnOnce() + Send + 'static>(entry: F) -> KResult<Self> {
+        Self::new_with_flags(entry, AllocFlags::NOWAIT)
+    }
+
+    /// Prepares an entry with explicit allocation permissions.
+    ///
+    /// Reclaim-capable flags require the context of [`Self::new`]; otherwise the
+    /// constraints of [`Self::new_nowait`] apply. Flags affect only this owner.
+    /// Unknown bits return InvalidInput; allocation failure returns NoMemory.
+    /// Both errors drop the captures without invoking the entry.
+    pub fn new_with_flags<F: FnOnce() + Send + 'static>(
+        entry: F,
+        flags: AllocFlags,
+    ) -> KResult<Self> {
+        Self::new_with_factory(entry, flags, KBox::new_with_flags)
+    }
+
+    fn new_with_factory<F: FnOnce() + Send + 'static>(
+        entry: F,
+        flags: AllocFlags,
+        allocate: impl FnOnce(F, AllocFlags) -> KResult<KBox<F>>,
+    ) -> KResult<Self> {
+        Ok(Self(allocate(entry, flags)?))
+    }
+
+    fn run(self) {
+        self.0.run();
+    }
+}
+
+enum TaskEntry {
+    Closure(Box<dyn FnOnce()>),
+    Prepared(PreparedTaskEntry),
+    Function(fn()),
+    #[cfg(feature = "smp")]
+    TaskArgument(fn(KtaskRef), KtaskRef),
+}
+
+impl TaskEntry {
+    fn run(self) {
+        match self {
+            Self::Closure(entry) => entry(),
+            Self::Prepared(entry) => entry.run(),
+            Self::Function(entry) => entry(),
+            #[cfg(feature = "smp")]
+            Self::TaskArgument(entry, task) => entry(task),
+        }
+    }
+}
+
+/// CPU affinity split between the mask userspace requested and the mask the
+/// task may actually run on after cgroup `cpuset` constraints.
+///
+/// `requested` is only written by `sched_setaffinity`; `bound` is only written
+/// by the cgroup `cpuset` layer. `effective` is their intersection and is the
+/// value consumed by run-queue placement, idle pull, and migration. Keeping the
+/// two inputs separate lets either layer change without losing the other one.
+#[derive(Clone, Copy)]
+pub(crate) struct TaskAffinity {
+    requested: KCpuMask,
+    bound: KCpuMask,
+    effective: KCpuMask,
+}
+
+impl TaskAffinity {
+    fn new(cpus: KCpuMask) -> Self {
+        Self {
+            requested: cpus,
+            bound: cpus,
+            effective: cpus,
+        }
+    }
+
+    fn with_requested(self, requested: KCpuMask) -> Option<Self> {
+        let effective = requested & self.bound;
+        (!effective.is_empty()).then_some(Self {
+            requested,
+            bound: self.bound,
+            effective,
+        })
+    }
+
+    fn with_bound(self, bound: KCpuMask) -> Option<Self> {
+        let effective = self.requested & bound;
+        (!effective.is_empty()).then_some(Self {
+            requested: self.requested,
+            bound,
+            effective,
+        })
+    }
+}
+
 /// The inner task structure.
 pub struct TaskInner {
     identity: TaskIdentity,
+    // Immutable after publication; callbacks need no task lock or Arc clone.
+    schedule_observer: Option<Arc<dyn kiface_task_api::TaskScheduleObserver>>,
     name: SpinNoIrq<String>,
     is_init: bool,
 
-    entry: Cell<Option<Box<dyn FnOnce()>>>,
-    state: AtomicU8,
+    /// Monotonic timestamp (nanoseconds since boot) taken when the task was
+    /// created. Immutable after construction; reported by procfs as the
+    /// `/proc/[pid]/stat` `starttime` field (converted to clock ticks).
+    start_time_ns: u64,
 
-    /// CPU affinity mask.
-    cpumask: SpinNoIrq<KCpuMask>,
+    entry: Cell<Option<TaskEntry>>,
+    state: AtomicU8,
+    // Shared by task-context request publication and the IRQ-off switch tail.
+    pub(crate) freeze_request: kspin::SpinNoIrq<Option<Arc<crate::freezer::Request>>>,
+    // Only explicit freezer-aware parking opts into request-driven task wakeup.
+    pub(crate) is_freezer_wait: AtomicBool,
+    /// Published on the incoming stack after terminal switch cleanup.
+    pub(crate) is_exit_complete: AtomicBool,
+    pub(crate) is_pm_infrastructure: bool,
+    pub(crate) suspend_registration: klazy::Once<Arc<crate::freezer::system::Registration>>,
+
+    /// Requested, cgroup-bounded, and effective CPU affinity.
+    affinity: SpinNoIrq<TaskAffinity>,
+
+    /// NUMA memory-node mask inherited from the cgroup `cpuset` controller.
+    mems: SpinNoIrq<KCpuMask>,
 
     /// Used to indicate the CPU ID where the task is running or will run.
     cpu_id: AtomicU32,
@@ -235,6 +467,16 @@ pub struct TaskInner {
     /// SeqCst with [`Self::on_cpu`]: see [`Self::arm_wake_enqueue`].
     #[cfg(feature = "smp")]
     wake_enqueue_flags: AtomicU8,
+    /// CPU a deferred wake should enqueue onto. `u32::MAX` means none.
+    ///
+    /// Kept separate from `cpu_id` so the running CPU's scheduler lock remains
+    /// the one that protects the entity until the destination enqueue.
+    #[cfg(feature = "smp")]
+    wake_cpu: AtomicU32,
+    /// Serializes entity updates that can otherwise run under two run-queue locks.
+    ///
+    /// Lock order is the run-queue scheduler lock, then this lock.
+    sched_entity_lock: kspin::SpinRaw<()>,
 
     /// Bitmask of CPUs this task has been scheduled on since the last TLB
     /// shootdown. Used to limit the scope of cross-CPU TLB invalidation.
@@ -243,6 +485,8 @@ pub struct TaskInner {
 
     need_resched: AtomicBool,
     preempt_disable_count: AtomicUsize,
+    pub(crate) rcu_reader: krcu_core::TaskReader,
+    pub(crate) pi_node: krtmutex::PiTaskNode<crate::pi::TaskPiHost>,
     #[cfg(unittest)]
     preempt_check_probe: tests_preempt_check::Probe,
 
@@ -260,12 +504,11 @@ pub struct TaskInner {
     kstack: Option<TaskStack>,
     ctx: TaskContextCell,
 
-    #[cfg(feature = "tls")]
-    tls: TlsArea,
-
     /// Per-task watchdog recording (lock-free/NMI-safe).
     #[cfg(feature = "snapshot")]
     record_lock: PerTaskRecording,
+    #[cfg(feature = "snapshot")]
+    pub(crate) diagnostic_registration: crate::task_registry::Registration,
 }
 
 impl From<u8> for TaskState {
@@ -276,6 +519,9 @@ impl From<u8> for TaskState {
             2 => Self::Ready,
             3 => Self::Blocked,
             4 => Self::Exited,
+            5 => Self::BlockedInterruptible,
+            6 => Self::BlockedKillable,
+            7 => Self::Frozen,
             _ => unreachable!(),
         }
     }
@@ -289,7 +535,29 @@ unsafe impl Send for TaskInner {}
 // interior-mutability primitives that already enforce the task invariants.
 unsafe impl Sync for TaskInner {}
 
+// The owner-key address fallback is only valid because `TaskInner` keeps the
+// low flag bits clear; fail the build if a future layout shrinks that
+// alignment.
+const _: () = assert!(
+    core::mem::align_of::<TaskInner>() as u64 >= ktask_types::OwnerKey::ALIGN,
+    "the owner-key flag bits require TaskInner to keep its low address bits clear"
+);
+
 impl TaskInner {
+    /// Marks pre-publication kernel infrastructure governed by CPU parking.
+    ///
+    /// # Safety
+    /// PM must keep this task's resources available until its CPU acknowledges
+    /// parking, and restore them before release. Recovery must not need any
+    /// lock the task could retain while parked. Never use this for user tasks
+    /// or ordinary business work; it bypasses cooperative task acknowledgment.
+    /// The task cannot check when the platform restores resources or which
+    /// locks recovery will acquire. The caller must establish both conditions.
+    pub unsafe fn with_pm_infrastructure(mut self) -> Self {
+        self.is_pm_infrastructure = true;
+        self
+    }
+
     fn new_with_identity<F>(
         entry: F,
         name: String,
@@ -299,20 +567,53 @@ impl TaskInner {
     where
         F: FnOnce() + Send + 'static,
     {
+        Self::new_with_entry(
+            TaskEntry::Closure(Box::new(entry)),
+            name,
+            stack_size,
+            identity,
+        )
+    }
+
+    fn new_with_entry(
+        entry: TaskEntry,
+        name: String,
+        stack_size: usize,
+        identity: TaskIdentity,
+    ) -> Self {
         let mut t = Self::new_common(identity, name);
         debug!("new task: {}", t.id_name());
         let kstack = TaskStack::alloc(align_up_4k(stack_size));
 
-        #[cfg(feature = "tls")]
-        let tls = VirtAddr::from(t.tls.tls_ptr() as usize);
-        #[cfg(not(feature = "tls"))]
-        let tls = VirtAddr::from(0);
-
-        t.entry = Cell::new(Some(Box::new(entry)));
+        t.entry = Cell::new(Some(entry));
         t.ctx_mut()
-            .init(task_entry as *const () as usize, kstack.top(), tls);
+            .init(task_entry as *const () as usize, kstack.top());
         t.kstack = Some(kstack);
         t
+    }
+
+    /// Creates an internal helper with an inline task argument, without allocating
+    /// a closure owner. Intended for IRQ-disabled affinity migration preparation.
+    /// Requires scheduler task context, not hardirq, serving softirq or NMI;
+    /// no current user process is required. IRQs may remain disabled.
+    ///
+    /// Stack, task bookkeeping and later scheduler-owner allocations retain
+    /// their existing infallible contracts. This is not an allocation-free task
+    /// constructor or a NOFAIL policy. The argument is retained until entry runs
+    /// or the unpublished helper is dropped; neither path duplicates ownership.
+    #[cfg(feature = "smp")]
+    pub(crate) fn new_internal_with_task(
+        entry: fn(KtaskRef),
+        task: KtaskRef,
+        name: String,
+        stack_size: usize,
+    ) -> Self {
+        Self::new_with_entry(
+            TaskEntry::TaskArgument(entry, task),
+            name,
+            stack_size,
+            TaskIdentity::Internal,
+        )
     }
 
     /// Creates a scheduler-internal helper task.
@@ -344,6 +645,27 @@ impl TaskInner {
         Self::new_internal(entry, name, stack_size)
     }
 
+    /// Creates an unpublished PID-less kernel thread from a prepared entry.
+    ///
+    /// Prepare the entry before committing caller-owned startup state. This
+    /// constructor transfers it without another callback allocation or root PID.
+    /// Requires scheduler task context; no current user process is needed.
+    /// Capture destruction on cancellation must be valid in the caller's context.
+    /// Stack, name and scheduler bookkeeping retain their infallible contracts;
+    /// entry allocation permissions do not apply to those allocations.
+    pub fn new_pidless_kthread_with_entry(
+        entry: PreparedTaskEntry,
+        name: String,
+        stack_size: usize,
+    ) -> Self {
+        Self::new_with_entry(
+            TaskEntry::Prepared(entry),
+            name,
+            stack_size,
+            TaskIdentity::Internal,
+        )
+    }
+
     /// Creates a Linux-visible kernel thread in the root/default PID namespace.
     ///
     /// This constructor is for `ktask`-owned kernel-thread creation paths.
@@ -363,6 +685,28 @@ impl TaskInner {
         ))
     }
 
+    /// Creates an unpublished Linux-visible kernel thread from a prepared entry.
+    ///
+    /// Allocates a root PID handle, preserving [`Self::new_kthread`] identity
+    /// semantics without allocating another callback owner. PID allocation
+    /// failure drops the entry and its captures in the caller's context.
+    /// Requires sleepable task context suitable for PID allocation; entry
+    /// allocation flags do not change PID, stack or bookkeeping allocation
+    /// contracts. No task is published or activated by this constructor.
+    pub fn new_kthread_with_entry(
+        entry: PreparedTaskEntry,
+        name: String,
+        stack_size: usize,
+    ) -> KResult<Self> {
+        let task_number = kidentity::allocate_root_pid_handle()?;
+        Ok(Self::new_with_entry(
+            TaskEntry::Prepared(entry),
+            name,
+            stack_size,
+            TaskIdentity::KernelThread { task_number },
+        ))
+    }
+
     /// Creates a user thread with a preallocated thread identity and runtime.
     ///
     /// Callers must allocate the thread identity in the correct PID namespace
@@ -372,28 +716,63 @@ impl TaskInner {
     /// callers cannot weaken that execution invariant.
     /// The runtime is installed during construction;
     /// a user task can therefore never be observed without its runtime.
-    pub fn new_user<F>(
-        entry: F,
+    /// Before making the task runnable, callers must set its saved page-table
+    /// root through [`Self::ctx_mut`] to the address space retained by its runtime.
+    /// The runtime owner is already allocated: accepting it and coercing a
+    /// concrete `KBox` to the runtime trait object do not allocate. After task
+    /// preparation, runtime destruction follows deferred task finalization;
+    /// dropping an unprepared `TaskInner` destroys it in the caller's context.
+    /// Entry ownership must be prepared before committing process/thread state;
+    /// this constructor performs no callback allocation. Stack and task
+    /// bookkeeping allocations retain their existing infallible contracts.
+    /// Requires task context, with no current user process required; runtime
+    /// destruction on cancellation must be valid in the caller's context.
+    pub fn new_user(
+        entry: PreparedTaskEntry,
         name: String,
         task_number: Arc<kidentity::PidHandle>,
-        user_runtime: Box<dyn UserTaskRuntime>,
-    ) -> Self
-    where
-        F: FnOnce() + Send + 'static,
-    {
-        Self::new_with_identity(
-            entry,
+        user_runtime: KBox<dyn UserTaskRuntime>,
+    ) -> Self {
+        if user_runtime.identity_token() != kidentity::TaskIdentityToken::unknown() {
+            assert!(
+                Arc::ptr_eq(&task_number, &user_runtime.task_number()),
+                "a user task's identity must match its runtime number"
+            );
+        }
+        let task = Self::new_with_entry(
+            TaskEntry::Prepared(entry),
             name,
             kbuild_config::KERNEL_STACK_SIZE,
             TaskIdentity::User {
-                task_number,
                 user_runtime: UserRuntimeSlot::ready(user_runtime),
             },
-        )
+        );
+        if let Some(cpus) = task
+            .user_runtime()
+            .and_then(|runtime| runtime.cgroup_cpus())
+        {
+            let _ = task.set_cgroup_cpus(cpus);
+        }
+        task
     }
 
-    /// Returns the shared task-number handle, if the task has one.
-    pub fn task_number(&self) -> Option<&Arc<kidentity::PidHandle>> {
+    /// Returns the live cgroup bandwidth tracker from this task's runtime.
+    ///
+    /// Reading through `UserTaskRuntime` observes a controller enabled after
+    /// task construction, so enabling `+cpu` does not require rebinding every
+    /// existing task.
+    pub fn cpu_bandwidth(&self) -> Option<alloc::sync::Arc<kbandwidth::Bandwidth>> {
+        self.user_runtime()?.cpu_bandwidth()
+    }
+
+    /// Returns the cgroup CPU weight sampled from the task runtime.
+    pub fn cpu_weight(&self) -> u32 {
+        self.user_runtime()
+            .map_or(100, |runtime| runtime.cpu_weight())
+    }
+
+    /// Returns the current task-number handle, if the task has one.
+    pub fn task_number(&self) -> Option<Arc<kidentity::PidHandle>> {
         self.identity.thread_pid()
     }
 
@@ -402,16 +781,52 @@ impl TaskInner {
         self.identity.trace_id()
     }
 
-    /// Returns the scheduler-internal owner key.
+    /// Returns the dense owner identity token.
+    ///
+    /// This is the raw identity, not the flag-aligned key stored in lock
+    /// owner words. The token is never-reused, so it survives an `exec`
+    /// number takeover and cannot alias a later task at a reused address;
+    /// kernel, idle, and internal tasks fall back to their address, and a user
+    /// runtime whose identity token is unknown reads `0`. Locking and scheduler
+    /// running-task slots use the flag-reserved [`ktask_types::OwnerKey`]
+    /// projection instead, and the two domains are never compared.
     pub fn owner_key(&self) -> u64 {
-        self.task_number()
-            .map(|task_number| task_number.root_nr() as u64)
-            .unwrap_or_else(|| self as *const _ as usize as u64)
+        self.identity
+            .identity_token()
+            .map_or(self as *const _ as usize as u64, |token| token.as_u64())
+    }
+
+    /// Returns the flag-reserved owner key for scheduling and locks.
+    ///
+    /// Projects the dense token through [`ktask_types::OwnerKey::from_token`];
+    /// kernel, idle, and internal tasks use their 8-aligned `TaskInner`
+    /// address, whose low flag bits are already clear. Returns `None` for a
+    /// user runtime whose identity token is unknown; callers fall back to the
+    /// task address.
+    pub(crate) fn owner_key_aligned(&self) -> Option<ktask_types::OwnerKey> {
+        self.identity.identity_token().map_or(
+            ktask_types::OwnerKey::from_aligned(self as *const _ as usize as u64),
+            |token| ktask_types::OwnerKey::from_token(token.as_u64()),
+        )
     }
 
     /// Gets the name of the task.
     pub fn name(&self) -> String {
         self.name.lock().clone()
+    }
+
+    /// Copies the longest UTF-8 prefix of the task name that fits in `buffer`.
+    ///
+    /// Returns the number of bytes written, leaving the remaining buffer intact.
+    /// Takes the task-name spinlock without allocating; valid with IRQs disabled.
+    pub fn copy_name(&self, buffer: &mut [u8]) -> usize {
+        let name = self.name.lock();
+        let mut length = name.len().min(buffer.len());
+        while !name.is_char_boundary(length) {
+            length -= 1;
+        }
+        buffer[..length].copy_from_slice(&name.as_bytes()[..length]);
+        length
     }
 
     /// Set the name of the task.
@@ -421,39 +836,94 @@ impl TaskInner {
 
     /// Get a combined string of the task ID and name.
     pub fn id_name(&self) -> alloc::string::String {
-        alloc::format!("Task({}, {:?})", self.owner_key(), self.name())
+        alloc::format!("Task({}, {:?})", self.trace_id(), self.name())
     }
 
     /// Wait for the task to exit, and return the exit code.
     ///
     /// It will return immediately if the task has already exited (but not dropped).
+    /// Otherwise the caller must be in sleepable task context.
+    /// Use [`Self::try_join`] to handle an invalid context without panicking.
+    ///
+    /// # Panics
+    /// Panics if waiting is necessary but the caller cannot sleep.
     pub fn join(&self) -> i32 {
-        let mut registrations = PollRegistrations::new();
-        block_on(poll_fn(|cx| {
-            loop {
-                if self.state() == TaskState::Exited {
-                    return Poll::Ready(self.exit_code.load(Ordering::Acquire));
-                }
-                let mut context = registrations.context(cx);
-                if self.wait_for_exit.register(&mut context).is_err() {
-                    drop(context);
-                    // Under memory pressure, yield and retry rather than
-                    // busy-spinning on `wake_by_ref` without a registration.
-                    yield_now();
-                    continue;
-                }
-                drop(context);
-                if self.state() == TaskState::Exited {
-                    return Poll::Ready(self.exit_code.load(Ordering::Acquire));
-                }
-                return Poll::Pending;
-            }
-        }))
+        match self.try_join() {
+            Ok(code) => code,
+            #[expect(
+                clippy::panic,
+                reason = "CG-021-no-panic-on-reachable-failure: TODO(cg): migrate infallible join \
+                          callers to try_join with teardown ownership retained on error; \
+                          returning an exit code here would falsely report task termination"
+            )]
+            Err(error) => panic!("join requires sleepable task context: {error:?}"),
+        }
+    }
+
+    /// Waits for task exit, returning its exit code only after exit is observed.
+    ///
+    /// # Errors
+    /// Returns `KError::InvalidInput` when waiting is needed but the caller
+    /// cannot sleep. The task remains live; callers must retain resources it
+    /// may access. An already-exited task can be joined in any context.
+    pub fn try_join(&self) -> KResult<i32> {
+        if self.state() != TaskState::Exited {
+            let wait = CompletionWait::prepare()?;
+            wait.wait(&self.wait_for_exit);
+        }
+        Ok(self.exit_code.load(Ordering::Acquire))
     }
 
     /// Returns the runtime attached to this task, if any.
     pub fn user_runtime(&self) -> Option<&dyn UserTaskRuntime> {
         self.identity.user_runtime()
+    }
+
+    /// Attaches CPU-local resource notifications before publishing this task.
+    ///
+    /// The observer is retained for the task's entire lifetime, including a
+    /// nonreturning `exit`. It is not invoked if the task is never activated.
+    /// Consumers with a shorter resource lifetime keep an inactive state in
+    /// their observer after explicitly stopping their resources. This is not
+    /// a user-address-space hook and does not alter task identity.
+    pub fn with_schedule_observer(
+        mut self,
+        observer: Arc<dyn kiface_task_api::TaskScheduleObserver>,
+    ) -> Self {
+        self.schedule_observer = Some(observer);
+        self
+    }
+
+    pub(crate) fn notify_schedule_in(&self) {
+        if let Some(observer) = &self.schedule_observer {
+            debug_assert!(!karch::local_irq_enabled());
+            debug_assert!(core::ptr::eq(self, &***crate::current()));
+            // SAFETY: only first task entry and the resumed scheduler stack
+            // call here, after current installation and handoff cleanup, with
+            // IRQs masked. Scheduler ownership serializes this task's callbacks.
+            unsafe { observer.schedule_in(khal::percpu::this_cpu_id()) };
+        }
+    }
+
+    pub(crate) fn notify_schedule_out(&self, state: TaskState) {
+        use kiface_task_api::ScheduleOutReason;
+
+        if let Some(observer) = &self.schedule_observer {
+            debug_assert!(!karch::local_irq_enabled());
+            debug_assert!(core::ptr::eq(self, &***crate::current()));
+            let reason = match state {
+                TaskState::Running | TaskState::Ready => ScheduleOutReason::Runnable,
+                TaskState::Blocked
+                | TaskState::BlockedInterruptible
+                | TaskState::BlockedKillable
+                | TaskState::Frozen => ScheduleOutReason::Blocked,
+                TaskState::Exited => ScheduleOutReason::Exited,
+            };
+            // SAFETY: switch_to calls here only for an actual switch, while
+            // self is current with IRQs masked and before transferring its
+            // CPU ownership. state is the committed outgoing decision.
+            unsafe { observer.schedule_out(khal::percpu::this_cpu_id(), reason) };
+        }
     }
 
     /// Returns a mutable reference to the task context.
@@ -485,21 +955,99 @@ impl TaskInner {
         LogicalCpuId::new(self.cpu_id.load(Ordering::Acquire) as usize)
     }
 
-    /// Gets the cpu affinity mask of the task.
+    /// Gets the effective CPU affinity mask of the task.
     ///
-    /// Returns the cpu affinity mask of the task in type [`KCpuMask`].
+    /// This is `requested ∩ cgroup bound` and is the only mask that placement
+    /// and migration decisions may consult.
     #[inline]
     pub fn cpumask(&self) -> KCpuMask {
-        *self.cpumask.lock()
+        self.affinity.lock().effective
     }
 
-    /// Sets the cpu affinity mask of the task.
+    /// Gets the CPU affinity mask last requested by userspace.
     ///
-    /// # Arguments
-    /// `cpumask` - The cpu affinity mask to be set in type [`KCpuMask`].
+    /// Unlike [`Self::cpumask`], this is not restricted by `cpuset`.
+    #[inline]
+    pub fn requested_cpus(&self) -> KCpuMask {
+        self.affinity.lock().requested
+    }
+
+    /// Gets the CPU mask imposed by the task's cgroup `cpuset` ancestors.
+    #[inline]
+    pub fn cgroup_cpus(&self) -> KCpuMask {
+        self.affinity.lock().bound
+    }
+
+    /// Gets the NUMA memory-node mask imposed by cgroup `cpuset`.
+    #[inline]
+    pub fn mems(&self) -> KCpuMask {
+        *self.mems.lock()
+    }
+
+    /// Replaces the requested CPU mask and recomputes the effective mask.
+    ///
+    /// Returns `false` without modifying any mask when the request does not
+    /// intersect the cgroup bound.
+    #[inline]
+    pub fn set_requested_cpus(&self, requested: KCpuMask) -> bool {
+        let mut affinity = self.affinity.lock();
+        let Some(next) = affinity.with_requested(requested) else {
+            return false;
+        };
+        *affinity = next;
+        true
+    }
+
+    /// Replaces the cgroup CPU bound and recomputes the effective mask.
+    ///
+    /// Returns `false` without modifying any mask when the bound does not
+    /// intersect the requested mask.
+    #[inline]
+    pub fn set_cgroup_cpus(&self, bound: KCpuMask) -> bool {
+        let mut affinity = self.affinity.lock();
+        let Some(next) = affinity.with_bound(bound) else {
+            return false;
+        };
+        *affinity = next;
+        true
+    }
+
+    /// Sets the NUMA memory-node mask imposed by cgroup `cpuset`.
+    #[inline]
+    pub fn set_mems(&self, mems: KCpuMask) {
+        *self.mems.lock() = mems
+    }
+
+    /// Sets all three affinity masks at once.
+    ///
+    /// Kernel-internal pinning uses this when no cgroup constraint applies.
     #[inline]
     pub fn set_cpumask(&self, cpumask: KCpuMask) {
-        *self.cpumask.lock() = cpumask
+        *self.affinity.lock() = TaskAffinity::new(cpumask)
+    }
+
+    /// Restores only the effective mask after a failed migration.
+    ///
+    /// The requested mask belongs to userspace and the bound to cpuset; a
+    /// transient stop failure must not overwrite either of them. Only the
+    /// SMP migration path (`run_queue::migrate`) calls this, so it shares
+    /// that module's `smp` gate.
+    #[cfg(feature = "smp")]
+    #[inline]
+    pub(crate) fn restore_effective_cpus(&self, cpumask: KCpuMask) {
+        self.affinity.lock().effective = cpumask;
+    }
+
+    /// Copies the placement inherited by a forked or cloned task.
+    ///
+    /// The child starts with the parent's split affinity and memory-node bound;
+    /// a later cgroup move or `sched_setaffinity` updates it independently.
+    #[inline]
+    pub fn inherit_placement(&self, parent: &Self) {
+        let affinity = *parent.affinity.lock();
+        let mems = *parent.mems.lock();
+        *self.affinity.lock() = affinity;
+        *self.mems.lock() = mems;
     }
 
     /// Polls whether the task has been interrupted.
@@ -652,12 +1200,20 @@ impl TaskInner {
 
         Self {
             identity,
+            schedule_observer: None,
             name: SpinNoIrq::new(name),
             is_init: false,
+            start_time_ns: khal::time::monotonic_time_nanos(),
             entry: Cell::new(None),
             state: AtomicU8::new(TaskState::Ready as u8),
+            freeze_request: kspin::SpinNoIrq::new(None),
+            is_freezer_wait: AtomicBool::new(false),
+            is_exit_complete: AtomicBool::new(false),
+            is_pm_infrastructure: false,
+            suspend_registration: klazy::Once::new(),
             // By default, the task is allowed to run on all CPUs.
-            cpumask: SpinNoIrq::new(cpumask),
+            affinity: SpinNoIrq::new(TaskAffinity::new(cpumask)),
+            mems: SpinNoIrq::new(KCpuMask::one_shot(0)),
             cpu_id: AtomicU32::new(0),
             #[cfg(feature = "smp")]
             on_cpu: AtomicBool::new(false),
@@ -666,9 +1222,14 @@ impl TaskInner {
             #[cfg(feature = "smp")]
             wake_enqueue_flags: AtomicU8::new(0),
             #[cfg(feature = "smp")]
+            wake_cpu: AtomicU32::new(u32::MAX),
+            sched_entity_lock: kspin::SpinRaw::new(()),
+            #[cfg(feature = "smp")]
             on_cpu_mask: SpinNoIrq::new(KCpuMask::new()),
             need_resched: AtomicBool::new(false),
             preempt_disable_count: AtomicUsize::new(0),
+            rcu_reader: krcu_core::TaskReader::new(),
+            pi_node: krtmutex::PiTaskNode::new(),
             #[cfg(unittest)]
             preempt_check_probe: tests_preempt_check::Probe::new(),
             wake_sync_depth: AtomicUsize::new(0),
@@ -678,10 +1239,10 @@ impl TaskInner {
             wait_for_exit: Completion::new(),
             kstack: None,
             ctx: TaskContextCell::new(),
-            #[cfg(feature = "tls")]
-            tls: TlsArea::alloc(),
             #[cfg(feature = "snapshot")]
             record_lock: PerTaskRecording::new(),
+            #[cfg(feature = "snapshot")]
+            diagnostic_registration: crate::task_registry::Registration::new(),
         }
     }
 
@@ -691,8 +1252,8 @@ impl TaskInner {
     /// As it is the current task, no other task can switch to it until it
     /// switches out.
     ///
-    /// And there is no need to set the `entry`, `kstack` or `tls` fields, as
-    /// they will be filled automatically when the task is switches out.
+    /// The task already runs on the CPU's boot stack, so it needs no entry
+    /// closure or owned stack. Its context is saved on the first switch out.
     pub(crate) fn new_boot(name: String) -> Self {
         let mut t = Self::new_common(TaskIdentity::Internal, name);
         t.is_init = true;
@@ -701,11 +1262,15 @@ impl TaskInner {
         t
     }
 
-    pub(crate) fn new_idle<F>(entry: F, name: String, stack_size: usize) -> Self
-    where
-        F: FnOnce() + Send + 'static,
-    {
-        Self::new_with_identity(entry, name, stack_size, TaskIdentity::Idle)
+    /// Prepares an idle task with an inline function pointer and no closure owner.
+    /// Boot callers may have IRQs disabled; stack allocation remains infallible.
+    pub(crate) fn new_idle(entry: fn(), name: String, stack_size: usize) -> Self {
+        Self::new_with_entry(
+            TaskEntry::Function(entry),
+            name,
+            stack_size,
+            TaskIdentity::Idle,
+        )
     }
 
     pub(crate) fn new_current_idle(name: String) -> Self {
@@ -717,18 +1282,55 @@ impl TaskInner {
     }
 
     pub(crate) fn into_arc(self) -> KtaskRef {
-        Arc::new(KTask::new(self))
+        Self::prepare_owner(KTask::new(self))
     }
 
     /// Wrap as the per-CPU Idle class task. Fair tasks use [`Self::into_arc`].
     pub(crate) fn into_arc_kernel(self, class: ksched::KernelClass) -> KtaskRef {
-        Arc::new(KTask::new_kernel(self, class))
+        Self::prepare_owner(KTask::new_kernel(self, class))
+    }
+
+    fn prepare_owner(task: KTask) -> KtaskRef {
+        assert!(
+            !kirq::context::is_in_nmi()
+                && !kirq::context::is_in_hardirq()
+                && !kirq::context::is_serving_softirq(),
+            "task preparation requires boot/task context"
+        );
+        // SAFETY: runtime installs the provider after allocator, per-CPU and
+        // trap setup, before constructing any Task. These preparation paths
+        // already allocate stacks and permit IRQ-safe allocator locking; the
+        // check above excludes hardirq, serving softirq and NMI callers.
+        match unsafe { kfinalize::service::new_integration(task) } {
+            Ok(owner) => {
+                if !owner.is_idle() {
+                    owner
+                        .suspend_registration
+                        .call_once(|| Arc::new(crate::freezer::system::Registration::new(&owner)));
+                }
+                owner
+            }
+            #[expect(
+                clippy::panic,
+                reason = "CG-021-no-panic-on-reachable-failure: TODO(cg): task owner preparation \
+                          has no error channel; propagate finalizer NoMemory through task \
+                          constructors and add admission rollback before making it recoverable"
+            )]
+            Err((error, _task)) => panic!("task finalization preparation failed: {error:?}"),
+        }
     }
 
     /// Returns the current state of the task.
     #[inline]
     pub fn state(&self) -> TaskState {
         self.state.load(Ordering::Acquire).into()
+    }
+
+    /// Returns the monotonic timestamp (nanoseconds since boot) at which the
+    /// task was created.
+    #[inline]
+    pub fn start_time_ns(&self) -> u64 {
+        self.start_time_ns
     }
 
     #[inline]
@@ -769,6 +1371,23 @@ impl TaskInner {
     #[inline]
     pub(crate) const fn is_idle(&self) -> bool {
         matches!(self.identity, TaskIdentity::Idle)
+    }
+
+    /// Borrows this task's reader state for audited RCU host integration.
+    ///
+    /// This is not public consumer admission to RCU-protected objects.
+    ///
+    /// # Safety
+    /// Observer snapshots may inspect retained tasks, including non-current
+    /// tasks; snapshots alone do not authorize mutation or protected access.
+    /// Scope entry and exit must use only the current task, including strictly
+    /// nested handlers permitted by the host's context and watching contracts.
+    /// Enrollment and cleanup must obey the core reader contracts, including
+    /// exclusion, original-node lifetime, and exclusive stopped-task ownership
+    /// where required. The caller must retain the task for every use and must
+    /// not let this reference grant unrelated consumers read-side admission.
+    pub unsafe fn rcu_reader_for_integration(&self) -> &krcu_core::TaskReader {
+        &self.rcu_reader
     }
 
     #[inline]
@@ -825,9 +1444,28 @@ impl TaskInner {
     }
 
     pub(crate) fn current_check_preempt_pending() {
+        Self::check_preempt_pending_from(PreemptCheckOrigin::Task);
+    }
+
+    /// Checks the completed normal IRQ tail, with IRQs still masked and the
+    /// architecture exception marker suspended. Outer guards still exclude
+    /// scheduling; this entry only exempts the tail's own IRQ mask.
+    pub(crate) fn current_check_preempt_pending_at_irq_exit() {
+        Self::check_preempt_pending_from(PreemptCheckOrigin::IrqExit);
+    }
+
+    fn check_preempt_pending_from(origin: PreemptCheckOrigin) {
         use kspin::NoPreemptIrqSave;
+        // Effective NMI scopes cannot enter the scheduler, even when the
+        // controller classified an IRQ-on entry rather than a dedicated trap.
+        if kirq::context::is_in_nmi() {
+            return;
+        }
+        #[cfg(unittest)]
+        crate::current().preempt_check_probe.record_check();
         loop {
             let curr = crate::current();
+            krcu_core::RcuContextIf::check_reader_cleanup();
             let need_resched = curr.need_resched.load(Ordering::Acquire);
             crate::run_queue::record_preempt_pending_check(need_resched);
             if !need_resched {
@@ -840,9 +1478,18 @@ impl TaskInner {
             if !can_preempt || in_exception {
                 return;
             }
+            // A plain IRQ-off region is an implicit RCU read-side region and
+            // must not be split by releasing an inner preemption guard. Only
+            // the completed IRQ tail may schedule under its entry IRQ mask.
+            if matches!(origin, PreemptCheckOrigin::Task) && !karch::local_irq_enabled() {
+                return;
+            }
 
             let mut rq = crate::current_run_queue::<NoPreemptIrqSave>();
-            if curr.need_resched.load(Ordering::Acquire) && !khal::context::in_exception_context() {
+            if curr.need_resched.load(Ordering::Acquire)
+                // SAFETY: the run-queue guard retains IRQ exclusion through the query.
+                && !unsafe { khal::context::in_exception_context_irqoff() }
+            {
                 rq.preempt_resched()
             }
             #[cfg(unittest)]
@@ -861,6 +1508,7 @@ impl TaskInner {
     pub(crate) fn notify_exit(&self, exit_code: i32) {
         self.exit_code.store(exit_code, Ordering::Release);
         self.set_state(TaskState::Exited);
+        // Registry retirement and freezer notification follow actual switch-out.
         self.wait_for_exit.complete_all();
     }
 
@@ -878,6 +1526,39 @@ impl TaskInner {
     pub(crate) fn set_cpu_id(&self, cpu_id: LogicalCpuId) {
         self.cpu_id
             .store(cpu_id.as_usize() as u32, Ordering::Release);
+    }
+
+    /// Lock the scheduler entity.
+    ///
+    /// [`kspin::SpinRaw`] does not disable IRQs or preemption. The caller
+    /// must already have both disabled, and must already hold this task's
+    /// run-queue scheduler lock, or be `task_rq_lock`, which takes that lock
+    /// first. Lock order is the scheduler lock, then this lock. Boot reaches
+    /// this lock from `publish_task` / `install_running` only after
+    /// `run_queue::init` or `init_secondary` has disabled local IRQs.
+    #[inline]
+    pub(crate) fn lock_sched_entity(&self) -> kspin::SpinRawGuard<'_, ()> {
+        self.sched_entity_lock.lock()
+    }
+
+    /// Remember the CPU a deferred wake should enqueue onto.
+    #[cfg(feature = "smp")]
+    #[inline]
+    pub(crate) fn set_wake_cpu(&self, cpu_id: LogicalCpuId) {
+        self.wake_cpu
+            .store(cpu_id.as_usize() as u32, Ordering::Release);
+    }
+
+    /// Take the deferred wake CPU, if a waker stored one.
+    #[cfg(feature = "smp")]
+    #[inline]
+    pub(crate) fn take_wake_cpu(&self) -> Option<LogicalCpuId> {
+        let raw = self.wake_cpu.swap(u32::MAX, Ordering::Acquire);
+        if raw == u32::MAX {
+            None
+        } else {
+            Some(LogicalCpuId::new(raw as usize))
+        }
     }
 
     /// Returns whether the task is running on a CPU.
@@ -1022,6 +1703,7 @@ impl fmt::Debug for TaskInner {
 
 impl Drop for TaskInner {
     fn drop(&mut self) {
+        crate::freezer::system::retire(self);
         debug!("task drop: {}", self.id_name());
     }
 }
@@ -1073,12 +1755,12 @@ pub struct CurrentTask(ManuallyDrop<KtaskRef>);
 
 impl CurrentTask {
     pub(crate) fn try_get() -> Option<Self> {
-        let ptr: *const super::KTask = khal::percpu::current_task_ptr();
+        let ptr: *const super::KTask = khal::context::current_task_ptr().cast();
         if !ptr.is_null() {
-            // SAFETY: the percpu current-task pointer is installed from
-            // `Arc::into_raw` in `init_current`/`set_current` and stays valid
+            // SAFETY: the architecture current-task pointer is installed from
+            // `KtaskRef::into_raw` in `init_current`/`prepare_switch` and stays valid
             // while it is the current task pointer for this CPU.
-            Some(Self(unsafe { ManuallyDrop::new(KtaskRef::from_raw(ptr)) }))
+            Some(Self(unsafe { KtaskRef::borrow_raw(ptr) }))
         } else {
             None
         }
@@ -1100,47 +1782,48 @@ impl CurrentTask {
 
     /// Returns `true` if the current task is the same as `other`.
     pub fn ptr_eq(&self, other: &KtaskRef) -> bool {
-        Arc::ptr_eq(&self.0, other)
+        KtaskRef::ptr_eq(&self.0, other)
     }
 
     /// # Safety
     ///
     /// Call once during this CPU's scheduler initialization, with its per-CPU
     /// area installed and no current task yet. Exclude interrupts and migration
-    /// until publication completes; `init_task` must be this CPU's initial task
-    /// with its TLS initialized when enabled.
+    /// until publication completes; `init_task` must be this CPU's initial task.
     pub(crate) unsafe fn init_current(init_task: KtaskRef) {
         assert!(init_task.is_init());
-        #[cfg(all(feature = "tls", target_os = "none"))]
-        // SAFETY: the initial task's TLS block is fully constructed before the
-        // task becomes current, and this writes the current CPU's thread pointer.
+        #[cfg(feature = "smp")]
+        crate::lock_owner::note_cpu_running_task(
+            khal::percpu::this_cpu_id(),
+            crate::lock_owner::holder_key(&init_task),
+        );
+        let ptr = KtaskRef::into_raw(init_task);
+        // SAFETY: `ptr` originates from `KtaskRef::into_raw` and becomes the owning
+        // architecture current-task pointer for this CPU.
         unsafe {
-            khal::asm::write_thread_pointer(init_task.tls.tls_ptr() as usize)
-        };
-        let ptr = Arc::into_raw(init_task);
-        // SAFETY: `ptr` originates from `Arc::into_raw` and becomes the owning
-        // percpu current-task pointer for this CPU.
-        unsafe {
-            khal::percpu::set_current_task_ptr(ptr);
+            khal::context::set_current_task_ptr(ptr.cast());
         }
     }
 
+    /// Transfers task ownership for a switch without publishing current.
+    ///
+    /// Returns the outgoing owner and the incoming owning raw pointer.
+    ///
     /// # Safety
     ///
-    /// `prev` must represent this CPU's owning current-task reference, consumed
-    /// exactly once. Exclude interrupts, migration, and observers of the slot
-    /// during replacement. Keep another strong reference to the previous task
-    /// until its stack and context are no longer in use, and coordinate this
-    /// publication with the context switch to `next`.
-    pub(crate) unsafe fn set_current(prev: Self, next: KtaskRef) {
-        let Self(arc) = prev;
-        ManuallyDrop::into_inner(arc); // `call Arc::drop()` to decrease prev task reference count.
-        let ptr = Arc::into_raw(next);
-        // SAFETY: `ptr` originates from `Arc::into_raw` and replaces the
-        // owning percpu current-task pointer for this CPU.
-        unsafe {
-            khal::percpu::set_current_task_ptr(ptr);
-        }
+    /// `self` must represent this CPU's current owner, consumed exactly once.
+    /// Exclude normal IRQs and migration until the architecture switch publishes
+    /// the incoming pointer. Retain the returned outgoing owner until its stack
+    /// is inactive, and transfer the incoming pointer to current exactly once.
+    /// For same-task republication, the replacement owner may retain the stack.
+    #[must_use = "transfer both owners to the switch and its cleanup"]
+    pub(crate) unsafe fn prepare_switch(self, next: KtaskRef) -> (KtaskRef, *const ()) {
+        let previous = KtaskRef::as_ptr(&self.0);
+        // SAFETY: the caller transfers this CPU's single raw current owner
+        // exactly once. The borrowed self view does not consume that count.
+        let prev = unsafe { KtaskRef::from_raw(previous) };
+        let ptr = KtaskRef::into_raw(next);
+        (prev, ptr.cast())
     }
 }
 
@@ -1156,83 +1839,34 @@ extern "C" fn task_entry() -> ! {
     if let Some(runtime) = crate::current().user_runtime() {
         runtime.on_enter();
     }
-    #[cfg(feature = "smp")]
     // SAFETY: this runs as the first code on a scheduled task after the
-    // context switch, which is exactly when the previous-task on-CPU marker
-    // must be cleared for this CPU.
+    // context switch, with IRQs disabled and the outgoing stack inactive.
     unsafe {
-        // Clear the prev task on CPU before running the task entry function.
-        // SAFETY: a first-run task reaches this point with IRQs disabled and
-        // owns its current CPU's run queue after the context switch.
-        let run_queue = crate::run_queue::current_run_queue_ref();
-        crate::run_queue::clear_prev_task_on_cpu(run_queue);
+        crate::run_queue::finish_task_switch();
     }
+    crate::current().notify_schedule_in();
     // Enable irq (if feature "irq" is enabled) before running the task entry function.
     karch::enable_local_irq();
+    // Fresh task entry owns no ordinary-task resources.
+    let _ = crate::freezer::checkpoint();
     let task = crate::current();
     if let Some(entry) = task.entry.take() {
-        entry()
+        entry.run()
     }
     crate::exit(0);
 }
 
 #[cfg(unittest)]
-#[path = "tests/preempt_check.rs"]
-mod tests_preempt_check;
+unittest::path_mod_test!(tests_preempt_check, "../ut-tests/tests/preempt_check.rs");
+
+#[cfg(unittest)]
+unittest::path_mod_test!(tests_current_task, "../ut-tests/tests/current_task.rs");
+
+#[cfg(unittest)]
+unittest::path_mod_test!(tests_rcu_reader, "../ut-tests/tests/rcu_reader.rs");
 
 #[cfg(all(feature = "smp", unittest))]
-mod tests_on_cpu_mask {
-    use unittest::{assert, assert_eq, def_test};
+unittest::path_mod_test!(tests_on_cpu_mask, "../ut-tests/task/tests_on_cpu_mask.rs");
 
-    use super::*;
-
-    fn new_test_task() -> TaskInner {
-        TaskInner::new_common(TaskIdentity::Internal, "test".into())
-    }
-
-    #[def_test]
-    fn test_on_cpu_mask_initially_empty() {
-        let task = new_test_task();
-        assert!(task.on_cpu_mask().is_empty());
-    }
-
-    #[def_test]
-    fn test_set_on_cpu_mask_bit() {
-        if kcpu_id_map::nr_cpus() >= 2 {
-            let task = new_test_task();
-            task.set_on_cpu_mask_bit(LogicalCpuId::new(0));
-            assert!(task.on_cpu_mask().get(0));
-            assert!(!task.on_cpu_mask().get(1));
-        }
-    }
-
-    #[def_test]
-    fn test_reset_on_cpu_mask() {
-        if kcpu_id_map::nr_cpus() >= 3 {
-            let task = new_test_task();
-            task.set_on_cpu_mask_bit(LogicalCpuId::new(0));
-            task.set_on_cpu_mask_bit(LogicalCpuId::new(1));
-            task.reset_on_cpu_mask(LogicalCpuId::new(2));
-            let mask = task.on_cpu_mask();
-            assert!(!mask.get(0));
-            assert!(!mask.get(1));
-            assert!(mask.get(2));
-        }
-    }
-
-    #[def_test]
-    fn test_on_cpu_mask_multiple_bits() {
-        if kcpu_id_map::nr_cpus() >= 4 {
-            let task = new_test_task();
-            task.set_on_cpu_mask_bit(LogicalCpuId::new(0));
-            task.set_on_cpu_mask_bit(LogicalCpuId::new(2));
-            task.set_on_cpu_mask_bit(LogicalCpuId::new(3));
-            let mask = task.on_cpu_mask();
-            assert_eq!(mask.len(), 3);
-            assert!(mask.get(0));
-            assert!(!mask.get(1));
-            assert!(mask.get(2));
-            assert!(mask.get(3));
-        }
-    }
-}
+#[cfg(unittest)]
+unittest::path_mod_test!(tests_owner_key, "../ut-tests/owner_key.rs");

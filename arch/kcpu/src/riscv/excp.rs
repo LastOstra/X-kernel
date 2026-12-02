@@ -49,6 +49,8 @@ fn handle_page_fault(tf: &mut ExceptionContext, access_flags: PageFaultFlags) {
     );
 }
 
+// SAFETY: RISC-V trap assembly resolves this unique Rust ABI symbol and passes a live
+// ExceptionContext reference after saving the trap frame.
 /// Architecture-specific trap entry point.
 #[unsafe(no_mangle)]
 fn riscv_trap_handler(tf: &mut ExceptionContext) {
@@ -63,7 +65,9 @@ fn riscv_trap_handler(tf: &mut ExceptionContext) {
             }
             Trap::Exception(E::Breakpoint) => handle_breakpoint(&mut tf.sepc),
             Trap::Interrupt(_) => {
-                handle_trap!(IRQ, scause.bits());
+                // SAFETY: supervisor trap entry cleared SIE; the captured
+                // interrupt cause and stack remain valid through the IRQ tail.
+                unsafe { handle_trap!(IRQ, scause.bits()) };
             }
             _ => {
                 panic!(

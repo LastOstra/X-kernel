@@ -9,11 +9,14 @@ homepage.workspace = true
 repository.workspace = true
 
 [dependencies]
+kalloc-types.workspace = true
 kcgroup.workspace = true
 kcred.workspace = true
 klazy.workspace = true
 kprocess.workspace = true
+memacct.workspace = true
 ksync.workspace = true
+ktask.workspace = true
 kvfs.workspace = true
 macros.workspace = true
 unittest.workspace = true

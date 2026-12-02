@@ -10,8 +10,9 @@
 //! `kdma` is the kernel's DMA memory layer: [`allocate_dma_memory`] and
 //! [`deallocate_dma_memory`] manage coherent, device-reachable memory;
 //! [`map_dma_buffer`] / [`unmap_dma_buffer`] stage ordinary buffers
-//! through a coherent bounce pool for temporary transactions; [`p2b`] /
-//! [`b2p`] convert between physical and bus addresses. See
+//! through a coherent bounce pool for temporary transactions;
+//! [`cancel_dma_mapping`] releases a mapping that was never published. [`p2b`]
+//! / [`b2p`] convert between physical and bus addresses. See
 //! `docs/design.md` for the full boundary contracts.
 //!
 //! # Example
@@ -50,11 +51,37 @@ mod dma;
 
 use core::{alloc::Layout, ptr::NonNull};
 
-use alloc_engine::AllocResult;
-pub use dma::DmaPageTableIf;
+use alloc_engine::{AllocError, AllocResult};
 use memaddr::PhysAddr;
 
 use self::dma::ALLOCATOR;
+#[cfg(unittest)]
+pub use self::dma::DmaTestStats;
+
+/// Returns a read-only snapshot of in-use DMA resources.
+///
+/// This exists only for unit-test baselines. It does not change allocation or
+/// release paths.
+#[cfg(unittest)]
+pub fn dma_test_stats() -> DmaTestStats {
+    ALLOCATOR.lock().test_stats()
+}
+
+/// Attempts to prepare the fixed streaming pool before driver discovery.
+///
+/// Must run in task context with local IRQs enabled, after MM and CPU services
+/// are initialized. Subsequent map/unmap operations never modify page tables.
+/// Repeated calls reuse the prepared pool.
+///
+/// # Errors
+/// Returns an allocation/preparation error, including `InvalidInput` for an
+/// IRQ-off or interrupt/BH caller. The host may continue booting on failure.
+/// A later streaming map in sleepable task context retries preparation once;
+/// IRQ/BH mappings fail while backing is unavailable. Unrelated drivers do not
+/// require a prepared streaming pool.
+pub fn init_streaming_pool() -> AllocResult<()> {
+    dma::ensure_bounce_pool()
+}
 
 /// Converts a physical address to a bus address.
 ///
@@ -76,7 +103,7 @@ pub fn b2p(baddr: DmaBusAddress) -> PhysAddr {
 /// Allocates **coherent** memory that meets Direct Memory Access (DMA)
 /// requirements.
 ///
-/// This function allocates a block of memory through the global allocator. The
+/// This function allocates a block through the existing DMA32 allocator. The
 /// memory pages must be contiguous, undivided, and have consistent read and
 /// write access.
 ///
@@ -87,10 +114,15 @@ pub fn b2p(baddr: DmaBusAddress) -> PhysAddr {
 /// memory, such as the starting address and size. If it's not possible to
 /// allocate memory meeting the criteria, returns [`None`].
 ///
+/// Requires sleepable task context. Page allocation, mapping
+/// transitions and platform hooks run outside the DMA metadata lock. Callers
+/// must not hold locks required by remote CPUs to complete a TLB shootdown.
+///
 /// # Errors
 ///
-/// Returns `AllocError::NoMemory` when pages cannot be allocated, the
-/// mapping-attribute update fails, or the platform `prepare` hook fails.
+/// Returns `AllocError::InvalidInput` for non-sleepable callers,
+/// and `AllocError::NoMemory` when pages, mapping updates or platform preparation
+/// fail. Failed preparation retains private pages rather than publishing them.
 ///
 /// # Safety
 ///
@@ -99,31 +131,68 @@ pub fn b2p(baddr: DmaBusAddress) -> PhysAddr {
 /// returned bus address to devices that are allowed to DMA that buffer.
 #[track_caller]
 pub unsafe fn allocate_dma_memory(layout: Layout) -> AllocResult<DmaInfo> {
-    // SAFETY: forwards the caller's DMA allocation preconditions to the global DMA allocator.
-    unsafe { ALLOCATOR.lock().allocate_dma_memory(layout) }
+    dma::allocate_dma_memory(layout)
 }
 
-/// Frees coherent memory previously allocated.
+/// Allocates contiguous DMA memory whose CPU mapping stays **cacheable**.
 ///
-/// This function releases the memory block that was previously allocated and
-/// marked as coherent. It ensures proper deallocation and management of resources
-/// associated with the memory block.
+/// Same pages and bus address as [`allocate_dma_memory`], minus the
+/// non-cacheable re-protection. Use this when the buffer has to be shared with
+/// userspace as ordinary memory — a dma-buf from the heap, for instance — and
+/// the caller performs cache maintenance explicitly.
+///
+/// Requires sleepable task context with local IRQs enabled. Platform preparation
+/// runs outside the DMA metadata lock, as in [`allocate_dma_memory`].
+///
+/// # Errors
+///
+/// Same as [`allocate_dma_memory`].
+///
+/// # Safety
+///
+/// The caller must free the returned allocation exactly once with
+/// [`deallocate_dma_memory`] using the same `layout`, must clean the buffer
+/// before any device reads it and invalidate it before reading what a device
+/// wrote, and must only expose the bus address to devices allowed to DMA it.
+#[track_caller]
+pub unsafe fn allocate_dma_memory_cacheable(layout: Layout) -> AllocResult<DmaInfo> {
+    // SAFETY: the safe-typed `Layout` establishes size and alignment validity.
+    // The remaining preconditions are this unsafe function's own contract and
+    // are established by its caller: release the returned allocation exactly
+    // once with this same layout, clean before a device reads and invalidate
+    // before the CPU reads device writes, and expose the bus address only to
+    // devices permitted to DMA that range. The callee allocates the pages and
+    // leaves their Normal mapping in place; it performs no cache maintenance
+    // and cannot restrict which devices receive the address.
+    unsafe { dma::alloc_dma_pages_cacheable(layout) }
+}
+
+/// Frees memory from [`allocate_dma_memory`] or [`allocate_dma_memory_cacheable`].
+///
+/// Requires sleepable task context.
+/// An invalid context, failed platform release, or mapping restoration error
+/// is logged and retains the pages rather than reusing them. TLB invalidation
+/// itself completes synchronously before restoration returns.
 ///
 /// - `dma_info`: An instance of [`DmaInfo`] containing the details of the memory
 ///   block to be freed, such as its starting address and size.
 ///
 /// # Safety
 ///
-/// `dma` must come from a prior successful [`allocate_dma_memory`] call, and
-/// `layout` must exactly match that allocation.
+/// `dma` must come from a prior successful [`allocate_dma_memory`] or
+/// [`allocate_dma_memory_cacheable`] call, and `layout` must exactly match that
+/// allocation. The allocation must still be live, device access must have
+/// stopped, and it must be released exactly once.
 #[track_caller]
 pub unsafe fn deallocate_dma_memory(dma: DmaInfo, layout: Layout) {
-    // SAFETY: forwards the caller's matching deallocation contract to the global DMA allocator.
-    unsafe { ALLOCATOR.lock().deallocate_dma_memory(dma, layout) }
+    // SAFETY: the caller supplies the live DmaInfo from one of the allocation
+    // functions and its exact Layout, releases it once, and has stopped device
+    // access. These establish the native allocator's provenance and exclusive-release contract.
+    unsafe { dma::deallocate_dma_memory(dma, layout) }
 }
 
 /// Direction for a temporary DMA mapping of an existing buffer.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum DmaDirection {
     /// The device reads data the CPU produced (e.g. a TX descriptor ring).
     DriverToDevice,
@@ -136,16 +205,23 @@ pub enum DmaDirection {
 /// Maps an existing buffer for temporary DMA access.
 ///
 /// The current backend always stages the mapping through pooled coherent bounce
-/// memory. Keeping this behind `kdma` lets future implementations restore
-/// direct-map optimizations with stricter page-granularity safety checks
-/// without changing driver code.
+/// memory and copies the original bytes for every direction. The host must
+/// attempt pool preparation with [`init_streaming_pool`] before driver discovery;
+/// mapping returns an error if the pool is unavailable.
+/// If backing is missing, a sleepable task retries preparation once outside
+/// the metadata lock. IRQ/BH and IRQ-off mappings return an error instead of
+/// entering MM or waiting for another CPU. A prepared pool never grows.
+/// Keeping this behind `kdma` lets future implementations restore direct-map optimizations
+/// with stricter page-granularity safety checks without changing driver code.
 ///
 /// # Errors
 ///
 /// Returns `AllocError::InvalidInput` for a zero-length buffer or a bus
 /// address that is already actively mapped, and
 /// `AllocError::NoMemory` when the bounce pool cannot satisfy the
-/// request.
+/// request or task-context pool preparation fails. Returns `AllocError::InvalidInput`
+/// if preparation is required in a non-sleepable context. After preparation,
+/// mapping/unmapping supports ordinary IRQ and BH contexts, but not NMI.
 ///
 /// # Safety
 ///
@@ -156,8 +232,16 @@ pub unsafe fn map_dma_buffer(
     buffer: NonNull<[u8]>,
     direction: DmaDirection,
 ) -> AllocResult<DmaInfo> {
-    // SAFETY: forwards the caller's exclusive-buffer contract to the DMA mapper.
-    unsafe { ALLOCATOR.lock().map_dma_buffer(buffer, direction) }
+    // SAFETY: the caller keeps the buffer exclusively owned through unmap.
+    let result = unsafe { ALLOCATOR.lock().map_dma_buffer(buffer, direction) };
+    if matches!(result, Err(AllocError::NotInitialized)) {
+        // The metadata guard has ended. Only a sleepable caller may prepare
+        // coherent pool backing, which changes mappings and waits for TLBs.
+        dma::ensure_bounce_pool()?;
+        // SAFETY: the failed attempt did not publish or retain this buffer.
+        return unsafe { ALLOCATOR.lock().map_dma_buffer(buffer, direction) };
+    }
+    result
 }
 
 /// Unmaps a previously mapped DMA buffer and synchronizes data back if needed.
@@ -183,7 +267,7 @@ pub unsafe fn unmap_dma_buffer(
     buffer: NonNull<[u8]>,
     direction: DmaDirection,
 ) {
-    // SAFETY: forwards the caller's matching mapping contract to the DMA mapper.
+    // SAFETY: the caller provides the exact active mapping and stopped DMA.
     unsafe {
         ALLOCATOR
             .lock()
@@ -191,11 +275,35 @@ pub unsafe fn unmap_dma_buffer(
     }
 }
 
+/// Releases a mapping that was never handed to a device.
+///
+/// Unlike [`unmap_dma_buffer`], this performs no copy-back: mapping stages the
+/// original bytes for both read and write directions, and only an actual
+/// device transfer may change them. Use this for rollback when the mapping
+/// cannot be published, so a failed device-read mapping cannot clobber the
+/// caller's buffer.
+///
+/// # Safety
+///
+/// `dma_addr` must be the still-active address previously returned by
+/// [`map_dma_buffer`], `len` must equal the mapped length, and the mapping must
+/// be cancelled exactly once. No device may have accessed the address.
+/// # Panics
+///
+/// Panics when `dma_addr` is not active or `len` does not match; both are
+/// caller contract violations.
+pub unsafe fn cancel_dma_mapping(dma_addr: DmaBusAddress, len: usize) {
+    // SAFETY: the caller supplies the still-active address from map_dma_buffer
+    // with its original length, cancels it once, and guarantees no device access.
+    // The allocator lock serializes consuming that exact unpublished mapping.
+    unsafe { ALLOCATOR.lock().cancel_dma_mapping(dma_addr, len) }
+}
+
 /// A bus memory address.
 ///
 /// It's a wrapper type around an [`u64`].
 #[repr(transparent)]
-#[derive(Copy, Clone, Default, Ord, PartialOrd, Eq, PartialEq)]
+#[derive(Clone, Copy, Default, Eq, Ord, PartialEq, PartialOrd)]
 pub struct DmaBusAddress(u64);
 
 impl DmaBusAddress {
@@ -224,8 +332,11 @@ impl core::fmt::Debug for DmaBusAddress {
     }
 }
 
-/// Represents information related to a DMA operation.
-#[derive(Debug, Clone, Copy)]
+/// DMA addresses, not a clonable ownership handle.
+///
+/// Coherent allocations are released once with their original address/Layout
+/// pair. Streaming mappings retain their pool extent in DMA bookkeeping.
+#[derive(Clone, Copy, Debug)]
 pub struct DmaInfo {
     /// The address at which the CPU accesses this memory region. This address
     /// is a virtual memory address used by the CPU to access memory.

@@ -16,18 +16,25 @@
 //!
 //! # PMR‑mode DAIF.I invariant
 //!
-//! Once `pmr::is_ready()` returns `true` on a CPU, **`DAIF.I` must always
-//! remain 0 (Unmasked)**.  Normal IRQ masking is performed exclusively by
-//! PMR; `DAIF.I` is held open so pseudo‑NMIs (whose priority exceeds
+//! During normal kernel execution after CPU bring-up, **`DAIF.I` must
+//! remain 0 (Unmasked)** when `pmr::is_ready()` is true. Normal IRQ masking
+//! is performed by PMR; `DAIF.I` is held open so pseudo‑NMIs (whose priority exceeds
 //! `pmr::NMI_ONLY`) can preempt the current context.  Do **not** write
 //! `DAIF.I` directly via `asm!` or raw register access in PMR mode —
 //! [`disable_local_irq`] and [`enable_local_irq`] will silently overwrite
 //! the bit without restoring a caller‑set value.
 //!
-//! The one deliberate exception is [`disable_local_exceptions`], the
-//! terminal-path helper behind the park in [`super::cpu::stop_cpu`]: it
-//! masks all four DAIF exception classes and is never followed by a
-//! restore, so no restore path exists.
+//! Readiness means PMR can be accessed, not that interrupt delivery has been
+//! opened. During boot, `pmr::initialize_masked()` publishes readiness with
+//! DAIF.I still set and PMR blocking normal IRQs. The first explicit IRQ
+//! enable/disable helper establishes the normal DAIF.I invariant; source
+//! activation and IRQ enablement remain separate runtime operations.
+//!
+//! Other deliberate exceptions are the terminal [`disable_local_exceptions`] path,
+//! the final EL0 handoff in [`prepare_enter_user_irq`], and the bounded
+//! [`super::cpu::idle_wait`] sequence. Idle temporarily masks I/F at the CPU
+//! while opening PMR so pending interrupts can wake WFI, then restores PMR
+//! before DAIF. No ordinary IRQ helper runs inside that temporary state.
 
 //! # Hardware‑NMI ALLINT invariant
 //!
@@ -41,6 +48,9 @@
 //!   Superpriority NMI can preempt a normal IRQ handler while ordinary IRQs
 //!   stay masked by `DAIF.I`.  The NMI path keeps ALLINT set, so NMIs do
 //!   not preempt NMIs.
+//!
+//! Before restoring ELR/SPSR, the exception exit path sets ALLINT again via
+//! `allint_set`, preventing nested entry from overwriting the return state.
 //!
 //! Exception entry saves the *pre‑entry* PSTATE into `SPSR_EL1` before
 //! setting ALLINT, so exception handling must never modify the saved SPSR;
@@ -138,6 +148,23 @@ pub fn allint_clear() {
     unsafe { asm!("msr s3_0_c4_c3_0, xzr", options(nomem, nostack)) };
 }
 
+/// Mask IRQs and hardware NMIs for the final exception-return transaction.
+///
+/// No-op unless FEAT_NMI is active on this CPU. Keep the mask set until
+/// `eret` restores the interrupted PSTATE; do not modify the saved SPSR.
+#[cfg(feature = "nmi-hardware")]
+#[inline]
+pub fn allint_set() {
+    if !allint_active() {
+        return;
+    }
+    // SAFETY: The readiness flag proves FEAT_NMI is enabled. This changes
+    // only the live ALLINT mask; the saved exception return state is untouched.
+    unsafe {
+        asm!("msr s3_0_c4_c3_0, {}", in(reg) ALLINT_MASK, options(nostack, preserves_flags));
+    }
+}
+
 /// Enable normal IRQs on the current CPU.
 ///
 /// In PMR mode: sets PMR to [`pmr::ALL`] (unmasking all IRQs), then clears
@@ -194,14 +221,17 @@ pub fn disable_local_irq() {
 /// timer IRQs remain blocked for user code. This helper is called from the
 /// AArch64 user-entry assembly while still on a kernel stack: it masks `DAIF.I`
 /// for the remaining EL1 register-restore window, then restores PMR to
-/// [`pmr::ALL`]. The final EL0 interrupt state is taken from `SPSR_EL1` by
-/// `eret`.
+/// [`pmr::ALL`]. Hardware NMI is also masked with ALLINT when enabled: SP_EL0
+/// will hold the user stack rather than kernel current during this window.
+/// Call before replacing SP_EL0 and do not re-enable interrupts or call Rust
+/// after that replacement. `eret` restores the final EL0 mask from SPSR_EL1.
 #[inline]
 pub fn prepare_enter_user_irq() {
+    #[cfg(feature = "nmi-hardware")]
+    allint_set();
+    DAIF.modify(DAIF::I::Masked);
     #[cfg(feature = "nmi-pseudo")]
     if pmr::is_ready() {
-        // `modify` sets only the DAIF.I bit, preserving the D/A/F masks.
-        DAIF.modify(DAIF::I::Masked);
         pmr::write(pmr::ALL);
     }
 }
@@ -254,7 +284,16 @@ pub fn save_irq_and_disable() -> usize {
     #[cfg(feature = "nmi-pseudo")]
     if pmr::is_ready() {
         let prev = pmr::read();
-        pmr::write(pmr::NMI_ONLY);
+        // PMR writes are self-synchronizing: an identical mask is already effective.
+        // Arm IHI 0069, ICC_PMR_EL1, specifies this synchronization property.
+        // Arm's "Critical Interrupt Prioritization" (September 2014), Example 1,
+        // also permits conditional masking based on the current PMR value.
+        // Linux arch/arm64/include/asm/irqflags.h::__pmr_local_irq_save likewise
+        // skips the write when the saved priority mask already disables IRQs.
+        // Skip only that redundant write; restore still writes the saved value.
+        if prev != pmr::NMI_ONLY {
+            pmr::write(pmr::NMI_ONLY);
+        }
         // PMR is an 8-bit register; the token encoding stores it in
         // bits 0-7 with TOKEN_BIT (bit 31) as the discriminator.
         return TOKEN_BIT | (prev as usize);
@@ -334,14 +373,24 @@ pub mod pmr {
             .load(core::sync::atomic::Ordering::Relaxed)
     }
 
-    /// Mark the current CPU's PMR interface as initialised.
+    /// Establishes a masked PMR before enabling PMR-based IRQ helpers.
     ///
-    /// Idempotent (writes `true` to a per‑CPU flag); safe to call multiple
-    /// times during boot and per‑CPU bringup.  After the first call,
-    /// [`is_ready`] returns `true` and the fast IRQ mask/unmask path
-    /// (PMR‑based instead of DAIF) is active on this CPU.
+    /// Call once during CPU bring-up after successful GICv3 interface setup,
+    /// with DAIF.I set and before activating local interrupt sources. Release
+    /// controller initialization guards before this transition. DAIF is left
+    /// unchanged; this does not enable pseudo-NMI delivery or normal IRQs.
+    /// Unlike a readiness flag setter, this programs the hardware mask and
+    /// must not be used as a runtime readiness check.
+    #[cfg(feature = "nmi-pseudo")]
     #[inline]
-    pub fn mark_ready() {
+    pub fn initialize_masked() {
+        use aarch64_cpu::registers::Readable;
+
+        debug_assert!(super::DAIF.is_set(super::DAIF::I));
+        debug_assert!(!is_ready());
+        // CPU-interface setup may have left PMR fully open. Install the
+        // effective mask before any helper can save a PMR-mode token.
+        write(NMI_ONLY);
         READY
             .current_shared()
             .store(true, core::sync::atomic::Ordering::Relaxed);

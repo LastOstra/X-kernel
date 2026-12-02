@@ -5,21 +5,24 @@
 //! KVFS integration for ext4 mount and inode-private objects.
 
 use alloc::{string::String, sync::Arc, vec, vec::Vec};
+use core::ops::Range;
 
 use iov_iter::{IovIterDest, IovIterSource};
 use kerrno::LinuxError;
 use ktime_types::SystemTime;
 use kvfs::{
-    AddressSpace, AddressSpaceOperations, Dentry, DeviceId, DirContext, FMode, FiemapExtentFlags,
-    FiemapExtentInfo, FiemapFlags, FileDirOperations, FileMappingOperations, FileOperations,
-    InodeAttributeOperations, InodeDirOperations, InodeFiemapOperations, InodeOperations,
-    InodeSymlinkOperations, InodeTimes, Kiocb, LockedDentry, Metadata, MetadataUpdate,
-    NodePermission, NodeType, ReadaheadControl, RenameFlags, StatFs, SuperBlock, SuperBlockFlags,
-    SuperBlockOperations, Umode, VfsError, VfsFile, VfsInode, VfsInodeInit, VfsResult,
-    WriteBeginRequest, WriteEndRequest, WritebackControl, XattrName, XattrNameRef, XattrNameSink,
-    XattrSetFlags, default_evict_inode, inode_init_owner,
+    AddressSpace, AddressSpaceOperations, BatchWriteRunTail, BatchedWriteOperations,
+    BufferedOverwriteOperations, Dentry, DeviceId, DirContext, FMode, FallocateFlags,
+    FiemapExtentFlags, FiemapExtentInfo, FiemapFlags, FileDirOperations, FileMappingOperations,
+    FileOperations, InodeAttributeOperations, InodeDirOperations, InodeFiemapOperations,
+    InodeOperations, InodeSymlinkOperations, InodeTimes, InodeUpdateTime, Kiocb, LockedDentry,
+    Metadata, MetadataUpdate, NodePermission, NodeType, ReadaheadControl, RenameFlags, StatFs,
+    SuperBlock, SuperBlockFlags, SuperBlockOperations, Umode, VfsError, VfsFile, VfsFileBuilder,
+    VfsInode, VfsInodeInit, VfsResult, WriteBeginRequest, WriteEndRequest, WriteReservation,
+    WritebackControl, XattrName, XattrNameRef, XattrNameSink, XattrSetFlags, default_evict_inode,
+    inode_init_owner,
 };
-use pagecache::Folio;
+use pagecache::FolioRead;
 
 use crate::{
     BlockMapping, BlockMappingFlags, DirectoryFileType, Ext4DeviceId, Ext4DirEntryRef, Ext4DirPos,
@@ -28,7 +31,6 @@ use crate::{
     Ext4XattrSetMode, InodeKind, InodeNumber, LogicalBlock,
     disk::inode::EXT4_ROOT_INO,
     superblock::{Ext4SbInfo, Ext4StatFsMode},
-    sync::{self, RwLock},
 };
 
 // Bounds phased eviction to at most 1 MiB of block-allocation work per
@@ -43,6 +45,15 @@ const XATTR_SECURITY_PREFIX: &[u8] = b"security.";
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub(crate) struct Ext4MountOptions {
     pub(crate) statfs_mode: Option<Ext4StatFsMode>,
+    pub(crate) quota_types: Option<u8>,
+}
+
+/// Detached quota headers and inode policy awaiting a successful remount.
+/// File references are released only after mount and quota guards have dropped.
+#[derive(Default)]
+pub(crate) struct PreparedInternalQuotas {
+    pub(crate) quota: kquota::QuotaInfo<Arc<VfsInode>>,
+    pub(crate) inodes: Vec<Arc<Ext4Inode>>,
 }
 
 impl Ext4MountOptions {
@@ -58,6 +69,10 @@ impl Ext4MountOptions {
                 b"" => {}
                 b"minixdf" => options.statfs_mode = Some(Ext4StatFsMode::Minix),
                 b"bsddf" => options.statfs_mode = Some(Ext4StatFsMode::Bsd),
+                b"usrquota" | b"quota" => *options.quota_types.get_or_insert(0) |= 1,
+                b"grpquota" => *options.quota_types.get_or_insert(0) |= 2,
+                b"prjquota" => *options.quota_types.get_or_insert(0) |= 4,
+                b"noquota" => options.quota_types = Some(0),
                 // Linux accepts these explicit positive defaults. KExt4 has no
                 // per-mount state to change for either compatibility spelling.
                 b"acl" | b"user_xattr" => {}
@@ -161,11 +176,15 @@ fn into_xattr_vfs_err(err: Ext4Error) -> VfsError {
     }
 }
 
-fn into_vfs_err(error: Ext4Error) -> VfsError {
+pub(super) fn into_vfs_err(error: Ext4Error) -> VfsError {
     let linux_error = match error {
-        Ext4Error::NoSpace => LinuxError::ENOSPC,
+        Ext4Error::Allocation(error) => error.into(),
+        Ext4Error::Quota(error) => error,
+        Ext4Error::NoSpace | Ext4Error::InsufficientJournalCredits => LinuxError::ENOSPC,
+        Ext4Error::JournalAborted => LinuxError::EROFS,
         Ext4Error::AlreadyExists => LinuxError::EEXIST,
         Ext4Error::NotFound => LinuxError::ENOENT,
+        Ext4Error::CrossProject => LinuxError::EXDEV,
         Ext4Error::DirectoryNotEmpty => LinuxError::ENOTEMPTY,
         Ext4Error::InvalidName
         | Ext4Error::InvalidBufferLength { .. }
@@ -181,8 +200,6 @@ fn into_vfs_err(error: Ext4Error) -> VfsError {
         Ext4Error::Device(_)
         | Ext4Error::InvalidDelayedAllocationState
         | Ext4Error::InvalidInodeState
-        | Ext4Error::JournalAborted
-        | Ext4Error::InsufficientJournalCredits
         | Ext4Error::InvalidJournalTransaction
         | Ext4Error::Overflow
         | Ext4Error::NeedsRecovery
@@ -252,6 +269,9 @@ fn ext4_timestamp_to_system_time(timestamp: Ext4Timestamp) -> SystemTime {
         .expect("Ext4Timestamp normalizes sub-second nanoseconds")
 }
 
+/// Returns the timestamp a metadata update publishes.
+///
+/// - `inode`: VFS inode providing the tick-granular current filesystem time.
 #[cfg(feature = "times")]
 fn current_ext4_timestamp(inode: &VfsInode) -> Ext4Timestamp {
     system_time_to_ext4(inode.current_time())
@@ -260,14 +280,6 @@ fn current_ext4_timestamp(inode: &VfsInode) -> Ext4Timestamp {
 #[cfg(not(feature = "times"))]
 fn current_ext4_timestamp(_inode: &VfsInode) -> Ext4Timestamp {
     Ext4Timestamp::new(0, 0)
-}
-
-fn node_flags_from_inode(inode: &Ext4Inode) -> kvfs::NodeFlags {
-    let (is_immutable, is_append_only) = inode.inode_attr_flags();
-    let mut flags = kvfs::NodeFlags::empty();
-    flags.set(kvfs::NodeFlags::IMMUTABLE, is_immutable);
-    flags.set(kvfs::NodeFlags::APPEND_ONLY, is_append_only);
-    flags
 }
 
 fn metadata_from_inode(inode: &Ext4Inode, block_size: u64) -> Metadata {
@@ -308,22 +320,35 @@ fn applied_metadata_update(requested: MetadataUpdate, applied: Ext4InodeStat) ->
     }
 }
 
-type SharedExt4SbInfo = RwLock<Ext4SbInfo>;
+mod mount;
+mod quota;
+pub(crate) use quota::can_bypass_quota_limits;
+mod read;
 
-fn ext4_private(super_block: &SuperBlock) -> VfsResult<&SharedExt4SbInfo> {
-    super_block.private::<SharedExt4SbInfo>()
+mod writeback;
+pub(crate) use mount::Ext4Mount;
+
+fn ext4_private(super_block: &SuperBlock) -> VfsResult<&Ext4Mount> {
+    super_block.private::<Ext4Mount>()
 }
 
 /// Static ext4 superblock operation table.
 ///
-/// Mount-private identity lives only in the `Ext4SbInfo` installed as KVFS
-/// superblock private data, matching Linux's separate `s_op` and `s_fs_info`.
+/// Mount-private identity lives in the `Ext4Mount` installed as KVFS superblock
+/// private data. The operation table remains shared across mounts.
 pub(crate) struct Ext4SuperOperations;
 
-static EXT4_SUPER_OPERATIONS: Ext4SuperOperations = Ext4SuperOperations;
+pub(crate) static EXT4_SUPER_OPERATIONS: Ext4SuperOperations = Ext4SuperOperations;
 
 impl Ext4SuperOperations {
     /// Fills a newly reserved ext4 superblock from its canonical block device.
+    ///
+    /// Requires sleepable mount context. The prepared private owner uses NOWAIT
+    /// while holding the nascent device reservation, not an ext4 state lock.
+    /// Replay determines mount capabilities before private-owner installation.
+    /// Orphan cleanup then uses that owner before the root is published.
+    /// Owner allocation failure returns NoMemory before orphan cleanup; prior
+    /// replay and nested allocations retain their existing contracts.
     pub(crate) fn fill_super(
         super_block: &Arc<SuperBlock>,
         options: Ext4MountOptions,
@@ -337,46 +362,54 @@ impl Ext4SuperOperations {
             .block_device()
             .expect("get_tree_bdev must set s_bdev before fill_super")
             .clone();
-        let device: Arc<dyn block::BlockDeviceOperations> = device;
         let statfs_mode = options.mount_statfs_mode();
         let is_read_only = super_block.flags().contains(SuperBlockFlags::RDONLY);
-        let mount_fn = |device| Ext4SbInfo::prepare_mount_with_statfs_mode(device, statfs_mode);
-        let state = match mount_fn(device.clone()) {
-            Ok(state) => state,
-            Err(Ext4Error::NeedsRecovery) => {
-                if let Err(error) = Ext4SbInfo::recover(device.clone()) {
-                    error!("KExt4 recovery failed: {error:?}");
-                    return Err(into_vfs_err(error));
-                }
-                match mount_fn(device) {
-                    Ok(state) => state,
-                    Err(error) => {
-                        error!("KExt4 mount after filesystem recovery failed: {error:?}");
-                        return Err(into_vfs_err(error));
-                    }
-                }
-            }
-            Err(error) => {
-                error!("KExt4 core mount failed: {error:?}");
-                return Err(into_vfs_err(error));
-            }
-        };
+        let mut state = Ext4SbInfo::open(device, true).map_err(into_vfs_err)?;
+        state.set_statfs_mode(statfs_mode);
+        state.quota_mount_options = options.quota_types.unwrap_or(0);
+        if state.quota_mount_options & 4 != 0 && !state.superblock().features().has_project() {
+            return Err(VfsError::InvalidInput);
+        }
+        state.vfs_superblock = Arc::downgrade(super_block);
+        if !is_read_only {
+            state.ensure_writable().map_err(into_vfs_err)?;
+        }
+        let replay = state.prepare_recovery().map_err(into_vfs_err)?;
         let block_size = u64::from(state.layout().block_size());
         let max_file_size = state.extent_max_file_size().map_err(into_vfs_err)?;
-        let ext4 = RwLock::new(state);
+        let ext4 = Ext4Mount::new(state);
         super_block.initialize_with_private(
             &EXT4_SUPER_OPERATIONS,
-            ext4,
+            kalloc_types::KBox::new_nowait(ext4)?,
             block_size,
             max_file_size,
             |super_block| {
+                let needs_quota_recovery = {
+                    let state = ext4_private(super_block)?.read();
+                    state.ensure_quota_feature_supported().is_ok()
+                        && state.quota_recovery_needed().map_err(into_vfs_err)?
+                };
+                if !is_read_only || needs_quota_recovery {
+                    Self::activate_internal_quotas(super_block)?;
+                }
+                ext4_private(super_block)?
+                    .write(super_block)
+                    .finish_recovery(replay)
+                    .map_err(into_vfs_err)?;
+                if is_read_only {
+                    Self::deactivate_internal_quotas(super_block)?;
+                    if needs_quota_recovery {
+                        ext4_private(super_block)?.sync_filesystem(super_block, false)?;
+                    }
+                }
                 let root_inode = Self::iget(super_block, InodeNumber::new(EXT4_ROOT_INO))
                     .inspect_err(|error| {
                         error!("KExt4 root inode VFS initialization failed: {error:?}")
                     })?;
                 let root = Dentry::new_dir_from_inode(root_inode, None, String::new());
                 if !is_read_only {
-                    sync::write_lock(ext4_private(super_block)?)
+                    ext4_private(super_block)?
+                        .write(super_block)
                         .persist_directory_hash_policy()
                         .map_err(into_vfs_err)?;
                 }
@@ -385,17 +418,128 @@ impl Ext4SuperOperations {
         )
     }
 
+    pub(crate) fn deactivate_internal_quotas(super_block: &SuperBlock) -> VfsResult<()> {
+        let ext4 = ext4_private(super_block)?;
+        // Completion captures can outlive failed writeback. Drain them before
+        // quota ownership is removed, without holding mount mutation protection.
+        super_block.for_each_inode(|inode| {
+            let private = inode.private::<Ext4Inode>()?;
+            private.writeback_io().drain();
+            private
+                .writeback_io()
+                .flush_completions()
+                .map_err(into_vfs_err)
+        })?;
+        let mut result = Ok(());
+        for kind in kquota::QuotaType::ALL {
+            let release = ext4.disable_internal_quota(super_block, kind);
+            result = result.and(release.map_err(into_vfs_err));
+        }
+        result
+    }
+
+    pub(crate) fn activate_internal_quotas(super_block: &Arc<SuperBlock>) -> VfsResult<()> {
+        let mut prepared = Self::prepare_internal_quotas(super_block)?;
+        if prepared.inodes.is_empty() {
+            return Ok(());
+        }
+        let ext4 = ext4_private(super_block)?;
+        let state = ext4.write(super_block);
+        state.ensure_writable().map_err(into_vfs_err)?;
+        let mut quota = super_block.quota_info();
+        quota
+            .prepare_reconfigure(&mut prepared.quota, false, None)?
+            .apply();
+        for inode in &prepared.inodes {
+            inode.set_noquota(true);
+        }
+        Ok(())
+    }
+
+    pub(crate) fn prepare_internal_quotas(
+        super_block: &Arc<SuperBlock>,
+    ) -> VfsResult<PreparedInternalQuotas> {
+        let ext4 = ext4_private(super_block)?;
+        let mut files = Vec::new();
+        let mut prepared = PreparedInternalQuotas::default();
+        {
+            let state = ext4.read();
+            if !state.has_quota_feature() || state.ensure_quota_feature_supported().is_err() {
+                return Ok(prepared);
+            }
+            state
+                .validate_internal_quota_inodes()
+                .map_err(into_vfs_err)?;
+            for kind in kquota::QuotaType::ALL {
+                if super_block.quota_info().info(kind).is_some() {
+                    continue;
+                }
+                let number = state.superblock().quota_inode(kind);
+                if number == 0 {
+                    continue;
+                }
+                let number = InodeNumber::new(number);
+                if number.get() == EXT4_ROOT_INO
+                    || state
+                        .superblock()
+                        .journal()
+                        .inode()
+                        .is_some_and(|journal| journal.get() == number.get())
+                    || state
+                        .superblock()
+                        .orphan_file_inode()
+                        .is_some_and(|orphan| orphan.get() == number.get())
+                    || !state.is_inode_allocated(number).map_err(into_vfs_err)?
+                {
+                    return Err(VfsError::InvalidData);
+                }
+                let private = state.special_iget(number).map_err(into_vfs_err)?;
+                if private.kind() != InodeKind::RegularFile {
+                    return Err(VfsError::InvalidData);
+                }
+                files.push((kind, private));
+            }
+        }
+        for (kind, private) in files {
+            let number = private.number();
+            let file = super_block.get_or_try_init_inode(u64::from(number.get()), || {
+                Self::new_vfs_inode(super_block, ext4, private)
+            })?;
+            let inode = file.downcast::<Ext4Inode>()?;
+            ext4.write(super_block)
+                .prepare_internal_quota(&mut prepared.quota, kind, &file)
+                .map_err(into_vfs_err)?;
+            prepared.inodes.push(inode);
+        }
+        Ok(prepared)
+    }
+
     fn iget(super_block: &Arc<SuperBlock>, number: InodeNumber) -> VfsResult<Arc<VfsInode>> {
         let ext4 = ext4_private(super_block)?;
+        if !ext4.read().is_public_inode_number(number) {
+            return Err(VfsError::OperationNotSupported);
+        }
         super_block.get_or_try_init_inode(u64::from(number.get()), || {
-            let private = sync::read_lock(ext4)
+            let private = ext4
+                .read()
                 .load_inode_private(number)
                 .map_err(into_vfs_err)?;
             Self::new_vfs_inode(super_block, ext4, private)
         })
     }
 
-    fn iget_from_private(
+    /// Builds the VFS inode for an already-loaded ext4 inode.
+    ///
+    /// - `super_block`: mounted ext4 superblock.
+    /// - `private`: ext4 inode payload handed to the new VFS inode.
+    ///
+    /// Returns: the cached VFS inode for `private.number()`, initialized on
+    /// first use.
+    ///
+    /// Errors: inode construction errors propagate unchanged.
+    ///
+    /// Locking: none; may sleep while the VFS inode is initialized.
+    pub(crate) fn iget_from_private(
         super_block: &Arc<SuperBlock>,
         private: Ext4Inode,
     ) -> VfsResult<Arc<VfsInode>> {
@@ -408,11 +552,10 @@ impl Ext4SuperOperations {
 
     fn new_vfs_inode(
         super_block: &Arc<SuperBlock>,
-        ext4: &SharedExt4SbInfo,
+        ext4: &Ext4Mount,
         private: Ext4Inode,
     ) -> VfsResult<Arc<VfsInode>> {
         let node_type = inode_kind_to_vfs(private.kind());
-        let flags = node_flags_from_inode(&private);
         let metadata = metadata_from_inode(&private, super_block.block_size());
         let init = VfsInodeInit::new(
             u64::from(private.number().get()),
@@ -427,9 +570,10 @@ impl Ext4SuperOperations {
             metadata.atime,
             metadata.mtime,
             metadata.ctime,
-        );
+        )
+        .with_extended_attributes(private.has_extended_attributes());
         let cached_link = if node_type == NodeType::Symlink {
-            match sync::read_lock(ext4).fast_symlink_target(&private) {
+            match ext4.read().fast_symlink_target(&private) {
                 Ok(Some(target)) => core::str::from_utf8(&target).ok().map(String::from),
                 _ => None,
             }
@@ -438,7 +582,6 @@ impl Ext4SuperOperations {
         };
         let inode = VfsInode::new_with_inode_attribute_operations(
             Arc::new(private),
-            flags,
             &EXT4_ADDRESS_SPACE_OPERATIONS,
             init,
         );
@@ -448,16 +591,41 @@ impl Ext4SuperOperations {
         Ok(inode)
     }
 
-    fn max_file_size(ext4: &SharedExt4SbInfo, super_block: &SuperBlock, inode: &Ext4Inode) -> u64 {
-        if inode.has_extents() {
-            super_block.max_file_size()
-        } else {
-            sync::read_lock(ext4).bitmap_max_file_size()
-        }
+    fn max_file_size(ext4: &Ext4Mount, super_block: &SuperBlock, inode: &Ext4Inode) -> u64 {
+        crate::inode::inode_max_file_size(inode.flags(), super_block.max_file_size(), || {
+            ext4.bitmap_max_file_size()
+        })
     }
 }
 
 impl SuperBlockOperations for Ext4SuperOperations {
+    fn show_options(&self, super_block: &SuperBlock) -> String {
+        let mut options = String::new();
+        if let Ok(mount) = ext4_private(super_block) {
+            let types = mount.read().quota_mount_options;
+            if types & 1 != 0 {
+                options.push_str(",usrquota");
+            }
+            if types & 2 != 0 {
+                options.push_str(",grpquota");
+            }
+            if types & 4 != 0 {
+                options.push_str(",prjquota");
+            }
+        }
+        options
+    }
+
+    fn quota_operations(&self) -> Option<&dyn kvfs::QuotaOperations> {
+        Some(self)
+    }
+
+    fn put_super(&self, super_block: &SuperBlock) -> VfsResult<()> {
+        let quota_result = Self::deactivate_internal_quotas(super_block);
+        let filesystem_result = ext4_private(super_block)?.sync_filesystem(super_block, false);
+        quota_result.and(filesystem_result)
+    }
+
     fn timestamp_limits(&self, super_block: &SuperBlock) -> kvfs::TimestampLimits {
         #[expect(
             clippy::expect_used,
@@ -466,13 +634,13 @@ impl SuperBlockOperations for Ext4SuperOperations {
         )]
         let ext4 = ext4_private(super_block)
             .expect("ext4 fill_super must install private state before timestamp capabilities");
-        sync::read_lock(ext4).timestamp_limits()
+        ext4.timestamp_limits()
     }
 
-    fn statfs(&self, super_block: &SuperBlock) -> VfsResult<StatFs> {
+    fn statfs(&self, super_block: &SuperBlock, dentry: &kvfs::Dentry) -> VfsResult<StatFs> {
         let ext4 = ext4_private(super_block)?;
-        let stat = sync::read_lock(ext4).statfs().map_err(into_vfs_err)?;
-        Ok(StatFs {
+        let stat = ext4.read().statfs().map_err(into_vfs_err)?;
+        let mut result = StatFs {
             fs_type: 0xef53,
             block_size: stat.block_size,
             blocks: stat.blocks,
@@ -482,45 +650,87 @@ impl SuperBlockOperations for Ext4SuperOperations {
             free_file_count: stat.files_free,
             name_length: stat.max_name_len,
             fragment_size: stat.fragment_size,
-        })
+        };
+        let inode = dentry.inode_ref();
+        let private = inode.private::<Ext4Inode>()?;
+        // Keep the filesystem-wide statistics if the project record is unavailable.
+        let _ = quota::apply_project_statfs(super_block, private, &mut result);
+        Ok(result)
     }
 
     fn sync_fs(&self, super_block: &SuperBlock) -> VfsResult<()> {
-        sync::write_lock(ext4_private(super_block)?)
-            .sync_filesystem()
+        ext4_private(super_block)?.sync_filesystem(super_block, true)
+    }
+
+    fn write_inode(&self, inode: &VfsInode, _control: &mut WritebackControl) -> VfsResult<()> {
+        let private = inode.private::<Ext4Inode>()?;
+        let super_block = inode.super_block()?;
+        ext4_private(&super_block)?
+            .write(&super_block)
+            .write_inode_timestamps(private)
             .map_err(into_vfs_err)
     }
 
     fn evict_inode(&self, inode: &VfsInode) -> VfsResult<()> {
-        default_evict_inode(inode)?;
         let private = inode.private::<Ext4Inode>()?;
-        let super_block = inode.super_block()?;
-        let ext4 = ext4_private(&super_block)?;
-        sync::read_lock(ext4)
-            .release_all_delalloc(private)
-            .map_err(into_vfs_err)?;
-        if inode.link_count() != 0 {
-            return Ok(());
-        }
-        let timestamp = current_ext4_timestamp(inode);
-        sync::write_lock(ext4)
-            .eviction_prepare(private)
-            .map_err(into_vfs_err)?;
-        loop {
-            let (_, is_done) = sync::write_lock(ext4)
-                .eviction_release_batch(private, EVICTION_BATCH_BLOCKS)
-                .map_err(into_vfs_err)?;
-            if is_done {
-                break;
+        let result = (|| {
+            default_evict_inode(inode)?;
+            let _writeback_guard = private.lock_writeback();
+            let super_block = inode.super_block()?;
+            let ext4 = ext4_private(&super_block)?;
+            let state = ext4.read();
+            if state.is_quota_inode(private.number()) {
+                return Ok(());
             }
-        }
-        sync::write_lock(ext4)
-            .eviction_finish(private, timestamp)
-            .map_err(into_vfs_err)
+            // Drop the spaces on every eviction, link count included: unlink comes
+            // through here too, and only this call releases the group twin's strong
+            // owner reference. Must run before release_all_delalloc: the latter can
+            // fail, and a space must never outlive its owner. Linux:
+            // `ext4_discard_preallocations` at its eviction sites.
+            //
+            // Unconditional on purpose: this is the last guarantee that a twin
+            // cannot outlive its owner, and a "no inode-side entry" short-circuit
+            // would trust an invariant that drift only logs in release builds.
+            state.release_preallocs(private);
+            state.release_all_delalloc(private).map_err(into_vfs_err)?;
+            drop(state);
+            if inode.link_count() != 0 {
+                ext4.write(&super_block)
+                    .write_inode_timestamps(private)
+                    .map_err(into_vfs_err)?;
+                return Ok(());
+            }
+            let timestamp = current_ext4_timestamp(inode);
+            ext4.write(&super_block)
+                .eviction_prepare(private)
+                .map_err(into_vfs_err)?;
+            loop {
+                let (_, is_done) = ext4
+                    .write(&super_block)
+                    .eviction_release_batch(private, EVICTION_BATCH_BLOCKS)
+                    .map_err(into_vfs_err)?;
+                if is_done {
+                    break;
+                }
+            }
+            ext4.write(&super_block)
+                .eviction_finish(private, timestamp)
+                .map_err(into_vfs_err)
+        })();
+        private.drop_quota_records(None);
+        result
     }
 }
 
 impl InodeAttributeOperations for Ext4Inode {
+    fn flags(&self) -> kvfs::NodeFlags {
+        self.node_flags()
+    }
+
+    fn is_immutable(&self) -> bool {
+        self.immutable_flag()
+    }
+
     fn fill_metadata(&self, inode_number: u64, block_size: u64) -> Metadata {
         debug_assert_eq!(inode_number, u64::from(self.number().get()));
         metadata_from_inode(self, block_size)
@@ -841,7 +1051,7 @@ fn ensure_same_super_block(left: &Arc<SuperBlock>, right: &Arc<SuperBlock>) -> V
 }
 
 fn check_write_limit(
-    ext4: &SharedExt4SbInfo,
+    ext4: &Ext4Mount,
     super_block: &SuperBlock,
     inode: &Ext4Inode,
     pos: u64,
@@ -850,6 +1060,7 @@ fn check_write_limit(
     if *count == 0 {
         return Ok(());
     }
+    ext4.read().ensure_writable().map_err(into_vfs_err)?;
     let max_file_size = Ext4SuperOperations::max_file_size(ext4, super_block, inode);
     if pos >= max_file_size {
         return Err(VfsError::FileTooLarge);
@@ -860,54 +1071,95 @@ fn check_write_limit(
     Ok(())
 }
 
+/// Reserves delayed-allocation space for one buffered write.
+///
+/// - `ext4`: mount holding the delayed-allocation accounting.
+/// - `inode`: regular file receiving the write.
+/// - `pos`: file byte offset of the write range.
+/// - `len`: byte length of the write range.
+/// - `block_size`: filesystem block size in bytes.
+///
+/// Returns: a reservation listing the half-open byte ranges newly reserved here.
+/// Ranges already covered by an existing reservation, or a write proven to fall
+/// inside the initialized extent prefix, yield an empty reservation.
+///
+/// Errors: `ReadOnly` for a read-only mount, quota/ENOSPC admission failures and
+/// corruption propagate unchanged; `InvalidInput` on byte/block overflow.
+///
+/// Locking: takes the mount read guard and the inode-state lock internally.
 fn reserve_delalloc_range(
-    ext4: &SharedExt4SbInfo,
+    ext4: &Ext4Mount,
     inode: &Ext4Inode,
     pos: u64,
     len: usize,
     block_size: u64,
-) -> VfsResult<()> {
+) -> VfsResult<WriteReservation> {
     let Some((first, block_count)) = logical_block_range(pos, len, block_size)? else {
-        return Ok(());
+        return Ok(WriteReservation::new());
     };
-    // read lock: the mount lock only borrows &Ext4SbInfo here. Scan-to-insert
-    // atomicity comes from the per-inode Ext4InodeState write lock held across
+    ext4.ensure_writable().map_err(into_vfs_err)?;
+    if inode
+        .check_initialized_overwrite(
+            LogicalBlock::new(first),
+            block_count,
+            block_size as u32,
+            ext4.has_huge_file(),
+        )
+        .map_err(into_vfs_err)?
+    {
+        return Ok(WriteReservation::new());
+    }
+    // Cache misses still need mapping and accounting validation under mount
+    // protection. Scan-to-insert atomicity comes from the inode-state lock held across
     // Ext4Inode::reserve_delalloc_range, so reserves on different inodes never
     // queue behind each other. Holders of the mount write lock (writeback,
     // fsync, set_len) still exclude this shared guard.
-    sync::read_lock(ext4)
-        .reserve_delalloc_range(inode, LogicalBlock::new(first), block_count)
-        .map_err(into_vfs_err)
+    let reserved = ext4
+        .read()
+        .reserve_delalloc_range_into(inode, LogicalBlock::new(first), block_count)
+        .map_err(into_vfs_err)?;
+    let mut ranges = Vec::with_capacity(reserved.len());
+    for (start, end) in reserved {
+        let start_byte = start
+            .checked_mul(block_size)
+            .ok_or(VfsError::InvalidInput)?;
+        let end_byte = end.checked_mul(block_size).ok_or(VfsError::InvalidInput)?;
+        ranges.push((start_byte, end_byte));
+    }
+    Ok(WriteReservation::from_ranges(ranges))
 }
 
-fn release_delalloc_range(
-    ext4: &SharedExt4SbInfo,
-    inode: &Ext4Inode,
+/// Releases a buffered write's unaccepted tail: the reservation this write
+/// still owns beyond the accepted prefix.
+///
+/// - `mapping`: address space whose inode owns the reservation; its filesystem
+///   context is resolved only when the accepted prefix leaves a tail to settle.
+/// - `pos`: write or run start byte offset.
+/// - `len`: reserved byte count of the write or run.
+/// - `accepted`: bytes accepted (per-folio) or published (batched), at most
+///   `len`.
+/// - `reservation`: byte ranges the matching admission newly reserved; ranges
+///   it does not list belong to earlier writes and stay reserved.
+///
+/// Errors: accounting-invariant and overflow errors propagate unchanged.
+///
+/// Locking: takes the mount read guard and the inode-state lock per release.
+fn finish_delalloc_write(
+    mapping: &AddressSpace,
     pos: u64,
     len: usize,
-    block_size: u64,
-) -> VfsResult<()> {
-    let Some((first, block_count)) = logical_block_range(pos, len, block_size)? else {
-        return Ok(());
-    };
-    sync::read_lock(ext4)
-        .release_delalloc_range(inode, LogicalBlock::new(first), block_count)
-        .map_err(into_vfs_err)
-}
-
-fn finish_delalloc_write(
-    ext4: &SharedExt4SbInfo,
-    inode: &Ext4Inode,
-    request: WriteEndRequest,
     accepted: usize,
-    block_size: u64,
+    reservation: &WriteReservation,
 ) -> VfsResult<()> {
-    if accepted >= request.len() {
+    if accepted >= len {
         return Ok(());
     }
-    let Some((first, requested_blocks)) =
-        logical_block_range(request.pos(), request.len(), block_size)?
-    else {
+    let vfs_inode = mapping.inode().ok_or(VfsError::InvalidInput)?;
+    let inode = vfs_inode.private::<Ext4Inode>()?;
+    let super_block = vfs_inode.super_block()?;
+    let ext4 = ext4_private(&super_block)?;
+    let block_size = super_block.block_size();
+    let Some((first, requested_blocks)) = logical_block_range(pos, len, block_size)? else {
         return Ok(());
     };
     let requested_end = first
@@ -916,26 +1168,127 @@ fn finish_delalloc_write(
     let release_start = if accepted == 0 {
         first
     } else {
-        let accepted_end = request
-            .pos()
-            .checked_add(accepted as u64)
-            .ok_or(VfsError::InvalidInput)?;
+        let accepted_end = pos + accepted as u64;
         first_logical_block_after_len(accepted_end, block_size)
     };
     if release_start >= requested_end {
         return Ok(());
     }
-    sync::read_lock(ext4)
-        .release_delalloc_range(
-            inode,
-            LogicalBlock::new(release_start),
-            requested_end - release_start,
-        )
-        .map_err(into_vfs_err)
+    for (range_start, range_end) in reservation.ranges() {
+        let Some((extent_first, extent_count)) =
+            logical_block_range(*range_start, (range_end - range_start) as usize, block_size)?
+        else {
+            continue;
+        };
+        let extent_end = extent_first
+            .checked_add(extent_count)
+            .ok_or(VfsError::InvalidInput)?;
+        let owned_start = extent_first.max(release_start);
+        let owned_end = extent_end.min(requested_end);
+        if owned_start >= owned_end {
+            continue;
+        }
+        ext4.read()
+            .release_delalloc_range(
+                inode,
+                LogicalBlock::new(owned_start),
+                owned_end - owned_start,
+            )
+            .map_err(into_vfs_err)?;
+    }
+    Ok(())
 }
 
 impl InodeOperations for Ext4Inode {
+    fn fileattr_get(&self, _inode: &VfsInode) -> VfsResult<kvfs::FileAttr> {
+        const VISIBLE_FLAGS: u32 = 0x725b_dfff;
+        let mut flags = self.flags() & VISIBLE_FLAGS;
+        if self.kind() == InodeKind::RegularFile {
+            flags &= !crate::disk::inode::EXT4_PROJINHERIT_FL;
+        }
+        Ok(kvfs::FileAttr {
+            flags,
+            project_id: self.project_id(),
+            flags_valid: true,
+        })
+    }
+
+    fn fileattr_set(&self, inode: &VfsInode, attributes: kvfs::FileAttr) -> VfsResult<()> {
+        use crate::disk::inode::{
+            EXT4_APPEND_FL, EXT4_EXTENTS_FL, EXT4_IMMUTABLE_FL, EXT4_NOATIME_FL,
+            EXT4_PROJINHERIT_FL,
+        };
+
+        const VISIBLE_FLAGS: u32 = 0x725b_dfff;
+        const MODIFIABLE_FLAGS: u32 = 0x624b_c0ff;
+        const SUPPORTED_FLAGS: u32 = EXT4_NOATIME_FL
+            | 0x0000_0040
+            | EXT4_PROJINHERIT_FL
+            | EXT4_IMMUTABLE_FL
+            | EXT4_APPEND_FL
+            | EXT4_EXTENTS_FL;
+        if attributes.flags & !VISIBLE_FLAGS != 0 {
+            return Err(VfsError::OperationNotSupported);
+        }
+        let old = self.flags();
+        let requested_flags = attributes.flags & MODIFIABLE_FLAGS;
+        let flags = (old & !SUPPORTED_FLAGS) | (attributes.flags & SUPPORTED_FLAGS);
+        if self.kind().mask_flags(requested_flags) != requested_flags {
+            return Err(VfsError::OperationNotSupported);
+        }
+        let super_block = inode.super_block()?;
+        let ext4 = ext4_private(&super_block)?;
+        if old & requested_flags & EXT4_IMMUTABLE_FL != 0
+            && ((old ^ requested_flags) & !EXT4_IMMUTABLE_FL != 0
+                || ext4.read().superblock().features().has_project()
+                    && self.project_id() != attributes.project_id)
+        {
+            return Err(VfsError::OperationNotPermitted);
+        }
+        if (old ^ requested_flags) & MODIFIABLE_FLAGS & !SUPPORTED_FLAGS != 0 {
+            return Err(VfsError::OperationNotSupported);
+        }
+        let mut state = ext4.write(&super_block);
+        let timestamp = current_ext4_timestamp(inode);
+        if (old ^ flags) & EXT4_EXTENTS_FL != 0 {
+            state
+                .migrate_inode_mapping(self, flags, timestamp)
+                .map_err(into_vfs_err)?;
+        } else {
+            state
+                .set_inode_user_flags(self, flags, timestamp)
+                .map_err(into_vfs_err)?;
+        }
+        state
+            .set_inode_project_id(self, attributes.project_id, timestamp)
+            .map_err(into_vfs_err)
+    }
+
+    fn update_time(
+        &self,
+        idmap: &kvfs::MountIdmap,
+        dentry: &Dentry,
+        inode: &VfsInode,
+        timestamp: SystemTime,
+        update: InodeUpdateTime,
+    ) -> VfsResult<()> {
+        if update == InodeUpdateTime::ChangeAndModification {
+            let super_block = dentry.super_block().ok_or(VfsError::InvalidInput)?;
+            ext4_private(&super_block)?
+                .read()
+                .ensure_writable()
+                .map_err(into_vfs_err)?;
+            // The resident state owns both values and their dirty bits, so no
+            // VFS snapshot or separate attribute-setter locks are needed.
+            if self.update_regular_write_timestamps(system_time_to_ext4(timestamp)) {
+                return Ok(());
+            }
+        }
+        kvfs::generic_update_time(self, idmap, dentry, inode, timestamp, update)
+    }
+
     fn set_len(&self, vfs_inode: &VfsInode, len: u64) -> VfsResult<()> {
+        let _writeback_guard = self.lock_writeback();
         let super_block = vfs_inode.super_block()?;
         let ext4 = ext4_private(&super_block)?;
         if len > Ext4SuperOperations::max_file_size(ext4, &super_block, self) {
@@ -945,18 +1298,21 @@ impl InodeOperations for Ext4Inode {
         let is_visible_shrink = len < visible_size;
         let is_disk_shrink = len < disk_size;
         {
-            let mut state = sync::write_lock(ext4);
+            let mut state = ext4.write(&super_block);
             state
                 .prepare_regular_inode_truncate(self, len, current_ext4_timestamp(vfs_inode))
                 .map_err(into_vfs_err)?
         }
         vfs_inode.truncate_setsize(len)?;
-        let mut state = sync::write_lock(ext4);
+        let mut state = ext4.write(&super_block);
         if is_visible_shrink {
             let first_unneeded = first_logical_block_after_len(len, super_block.block_size());
             state
                 .truncate_delalloc_range(self, LogicalBlock::new(first_unneeded))
                 .map_err(into_vfs_err)?;
+            // A space at or past the new EOF can never be written through
+            // again, so clip there; the prefix below it stays usable.
+            state.clip_preallocs_from_logical(self, first_unneeded);
         }
         if is_disk_shrink {
             state
@@ -993,9 +1349,16 @@ impl InodeOperations for Ext4Inode {
         _request_mask: kvfs::GetattrRequestMask,
         _query_flags: kvfs::GetattrQueryFlags,
     ) -> VfsResult<Metadata> {
-        path.map(kvfs::Path::inode)
+        let mut metadata = path
+            .map(kvfs::Path::inode)
             .map(|inode| inode.metadata())
-            .ok_or(VfsError::InvalidInput)
+            .ok_or(VfsError::InvalidInput)?;
+        if self.kind() == InodeKind::RegularFile {
+            metadata.blocks = self
+                .blocks_with_delalloc(metadata.block_size)
+                .map_err(into_vfs_err)?;
+        }
+        Ok(metadata)
     }
 
     fn setattr(
@@ -1009,7 +1372,7 @@ impl InodeOperations for Ext4Inode {
         }
         let super_block = dentry.super_block().ok_or(VfsError::InvalidInput)?;
         let ext4 = ext4_private(&super_block)?;
-        let mut state = sync::write_lock(ext4);
+        let mut state = ext4.write(&super_block);
 
         let ctime = update
             .ctime
@@ -1043,7 +1406,7 @@ impl InodeOperations for Ext4Inode {
         let (namespace, suffix) = parse_xattr_name(name)?;
         let super_block = ext4_super_block(inode)?;
         let ext4 = ext4_private(&super_block)?;
-        sync::read_lock(ext4)
+        ext4.read()
             .get_xattr(self, namespace, suffix)
             .map_err(into_xattr_vfs_err)?
             .ok_or_else(|| VfsError::from(LinuxError::ENODATA))
@@ -1061,7 +1424,7 @@ impl InodeOperations for Ext4Inode {
             inner: sink,
             error: None,
         };
-        sync::read_lock(ext4)
+        ext4.read()
             .list_xattrs(self, &mut sink)
             .map_err(into_xattr_vfs_err)?;
         sink.finish()
@@ -1079,7 +1442,7 @@ impl InodeOperations for Ext4Inode {
         let super_block = ext4_super_block(inode)?;
         let ext4 = ext4_private(&super_block)?;
         let mode = xattr_set_mode(flags);
-        sync::write_lock(ext4)
+        ext4.write(&super_block)
             .set_xattr_with_mode(
                 self,
                 namespace,
@@ -1095,7 +1458,7 @@ impl InodeOperations for Ext4Inode {
         let (namespace, suffix) = parse_xattr_name(name)?;
         let super_block = ext4_super_block(inode)?;
         let ext4 = ext4_private(&super_block)?;
-        sync::write_lock(ext4)
+        ext4.write(&super_block)
             .remove_xattr(self, namespace, suffix, current_ext4_timestamp(inode))
             .map_err(into_xattr_vfs_err)
     }
@@ -1132,7 +1495,7 @@ impl InodeFiemapOperations for Ext4Inode {
                 block_size,
             },
             |logical| {
-                sync::read_lock(ext4)
+                ext4.read()
                     .report_mapping(self, LogicalBlock::new(logical))
                     .map_err(into_vfs_err)
             },
@@ -1151,7 +1514,8 @@ impl InodeSymlinkOperations for Ext4Inode {
         let super_block = ext4_super_block(inode)?;
         let ext4 = ext4_private(&super_block)?;
         let mut target = vec![0; usize::try_from(self.size()).map_err(|_| VfsError::InvalidInput)?];
-        let read = sync::read_lock(ext4)
+        let read = ext4
+            .read()
             .read_link_at(self, 0, &mut target)
             .map_err(into_vfs_err)?;
         target.truncate(read);
@@ -1169,10 +1533,7 @@ impl InodeDirOperations for Ext4Inode {
         let super_block = dir.super_block()?;
         let ext4 = ext4_private(&super_block)?;
         let name = dentry.name();
-        let entry = match sync::read_lock(ext4)
-            .lookup(self, name)
-            .map_err(into_vfs_err)?
-        {
+        let entry = match ext4.read().lookup(self, name).map_err(into_vfs_err)? {
             Some(entry) => entry,
             None => return Ok(None),
         };
@@ -1197,7 +1558,7 @@ impl InodeDirOperations for Ext4Inode {
         let ext4 = ext4_private(&super_block)?;
         let (mode, uid, gid) = inode_init_owner(dir, mode, cred);
         let child = {
-            let mut state = sync::write_lock(ext4);
+            let mut state = ext4.write(&super_block);
             state
                 .create_regular_file(
                     self,
@@ -1226,7 +1587,7 @@ impl InodeDirOperations for Ext4Inode {
         let name = dentry.name();
         let (mode, uid, gid) = inode_init_owner(dir, mode, cred);
         let child = {
-            let mut state = sync::write_lock(ext4);
+            let mut state = ext4.write(&super_block);
             state
                 .create_directory(
                     self,
@@ -1262,7 +1623,7 @@ impl InodeDirOperations for Ext4Inode {
         };
         let (mode, uid, gid) = inode_init_owner(dir, mode, cred);
         let child = {
-            let mut state = sync::write_lock(ext4);
+            let mut state = ext4.write(&super_block);
             state
                 .create_special_file(
                     self,
@@ -1299,7 +1660,7 @@ impl InodeDirOperations for Ext4Inode {
             cred,
         );
         let child = {
-            let mut state = sync::write_lock(ext4);
+            let mut state = ext4.write(&super_block);
             state
                 .create_symlink(
                     self,
@@ -1328,7 +1689,7 @@ impl InodeDirOperations for Ext4Inode {
         let name = dentry.name();
         let target: Arc<Self> = old_dentry.downcast()?;
         {
-            let mut state = sync::write_lock(ext4);
+            let mut state = ext4.write(&super_block);
             state
                 .link(self, name.as_bytes(), &target, current_ext4_timestamp(dir))
                 .map_err(into_vfs_err)?
@@ -1345,7 +1706,7 @@ impl InodeDirOperations for Ext4Inode {
         let name = dentry.name();
         let child: Arc<Self> = dentry.downcast()?;
         {
-            let mut state = sync::write_lock(ext4);
+            let mut state = ext4.write(&super_block);
             if dentry.is_dir() {
                 state
                     .remove_directory(self, name.as_bytes(), &child, current_ext4_timestamp(dir))
@@ -1383,7 +1744,7 @@ impl InodeDirOperations for Ext4Inode {
             None
         };
         {
-            let mut state = sync::write_lock(ext4);
+            let mut state = ext4.write(&old_super_block);
             state
                 .rename(
                     self,
@@ -1404,42 +1765,64 @@ struct Ext4AddressSpaceOperations;
 
 static EXT4_ADDRESS_SPACE_OPERATIONS: Ext4AddressSpaceOperations = Ext4AddressSpaceOperations;
 
-fn read_backing_at(mapping: &AddressSpace, buf: &mut [u8], offset: u64) -> VfsResult<()> {
-    let vfs_inode = mapping.inode().ok_or(VfsError::InvalidInput)?;
-    let inode = vfs_inode.private::<Ext4Inode>()?;
-    let super_block = vfs_inode.super_block()?;
-    let ext4 = ext4_private(&super_block)?;
-    // Invalidation excludes shrink. Growth after this snapshot must not turn
-    // a completed read into an error; bytes not read are the zero-filled tail.
-    let expected = inode.size().saturating_sub(offset).min(buf.len() as u64) as usize;
-    let read = match inode.kind() {
-        InodeKind::RegularFile => sync::read_lock(ext4)
-            .read_at(inode, offset, buf)
-            .map_err(into_vfs_err),
-        InodeKind::Symlink => sync::read_lock(ext4)
-            .read_link_at(inode, offset, buf)
-            .map_err(into_vfs_err),
-        _ => Err(VfsError::InvalidInput),
-    }?;
-    if read < expected || read > buf.len() {
-        return Err(VfsError::Io);
+impl AddressSpaceOperations for Ext4AddressSpaceOperations {
+    fn read_folio(&self, mapping: &AddressSpace, folio: FolioRead) -> VfsResult<()> {
+        read::submit_folios(mapping, core::iter::once(folio))
     }
-    buf[read..].fill(0);
-    Ok(())
+
+    fn write_begin(
+        &self,
+        mapping: &AddressSpace,
+        request: WriteBeginRequest,
+    ) -> VfsResult<WriteReservation> {
+        <Self as BatchedWriteOperations>::batch_write_begin(self, mapping, request)
+    }
+
+    fn write_end(
+        &self,
+        mapping: &AddressSpace,
+        request: WriteEndRequest,
+        reservation: &WriteReservation,
+    ) -> VfsResult<usize> {
+        let accepted = request.copied();
+        let accepted_end = request.pos() + accepted as u64;
+        finish_delalloc_write(mapping, request.pos(), request.len(), accepted, reservation)?;
+        if accepted != 0 {
+            // The accepted prefix may still be dirty if size publication fails.
+            mapping.write_end_set_size(accepted_end)?;
+        }
+        Ok(accepted)
+    }
+
+    fn batched_write_ops(&self) -> Option<&'static dyn BatchedWriteOperations> {
+        Some(&EXT4_ADDRESS_SPACE_OPERATIONS)
+    }
+
+    fn writepages(&self, mapping: &AddressSpace, control: &mut WritebackControl) -> VfsResult<()> {
+        writeback::writepages(mapping, control)
+    }
+
+    fn readahead(&self, control: &mut ReadaheadControl<'_>) -> VfsResult<()> {
+        if control.count() == 0 {
+            return Ok(());
+        }
+        let mapping = control.mapping();
+        read::submit_folios(mapping, core::iter::from_fn(|| control.next_folio()))
+    }
 }
 
-impl AddressSpaceOperations for Ext4AddressSpaceOperations {
-    fn read_folio(&self, mapping: &AddressSpace, folio: &mut Folio) -> VfsResult<()> {
-        let offset = folio
-            .index()
-            .checked_mul(PAGE_SIZE_4K as u64)
-            .ok_or(VfsError::InvalidInput)?;
-        read_backing_at(mapping, folio.data(), offset)
-    }
-
-    fn write_begin(&self, mapping: &AddressSpace, request: WriteBeginRequest) -> VfsResult<()> {
+impl BatchedWriteOperations for Ext4AddressSpaceOperations {
+    fn batch_write_begin(
+        &self,
+        mapping: &AddressSpace,
+        request: WriteBeginRequest,
+    ) -> VfsResult<WriteReservation> {
         let vfs_inode = mapping.inode().ok_or(VfsError::InvalidInput)?;
         let inode = vfs_inode.private::<Ext4Inode>()?;
+        // The kind check is lock-free; reservation re-validates the same
+        // regular-file capability inside its inode-state critical section, except
+        // on the proven-prefix fast path, which can only be published after that
+        // check already passed.
         if inode.kind() != InodeKind::RegularFile {
             return Err(VfsError::InvalidInput);
         }
@@ -1449,88 +1832,96 @@ impl AddressSpaceOperations for Ext4AddressSpaceOperations {
         reserve_delalloc_range(ext4, inode, request.pos(), request.len(), block_size)
     }
 
-    fn write_end(&self, mapping: &AddressSpace, request: WriteEndRequest) -> VfsResult<usize> {
-        let vfs_inode = mapping.inode().ok_or(VfsError::InvalidInput)?;
-        let inode = vfs_inode.private::<Ext4Inode>()?;
-        let super_block = vfs_inode.super_block()?;
-        let ext4 = ext4_private(&super_block)?;
-        let block_size = super_block.block_size();
-        let accepted = request.copied();
-        let accepted_end = match request.pos().checked_add(accepted as u64) {
-            Some(end) => end,
-            None => {
-                release_delalloc_range(ext4, inode, request.pos(), request.len(), block_size)?;
-                return Err(VfsError::InvalidInput);
-            }
-        };
-        finish_delalloc_write(ext4, inode, request, accepted, block_size)?;
-        if accepted != 0 {
-            // The accepted prefix may still be dirty if size publication fails.
-            mapping.write_end_set_size(accepted_end)?;
-        }
-        Ok(accepted)
+    fn release_write_run_tail(
+        &self,
+        mapping: &AddressSpace,
+        tail: BatchWriteRunTail,
+        reservation: &WriteReservation,
+    ) -> VfsResult<()> {
+        // Published bytes are final; only the reservation tail inside this
+        // run's token is released, and no size is published (the run never
+        // grows past the visible size).
+        finish_delalloc_write(
+            mapping,
+            tail.pos(),
+            tail.len_bytes(),
+            tail.published(),
+            reservation,
+        )
     }
+}
 
-    fn writepages(&self, mapping: &AddressSpace, control: &mut WritebackControl) -> VfsResult<()> {
-        let vfs_inode = mapping.inode().ok_or(VfsError::InvalidInput)?;
-        let inode = vfs_inode.private::<Ext4Inode>()?;
-        let _writeback_guard = inode.lock_writeback();
-        let super_block = vfs_inode.super_block()?;
-        let ext4 = ext4_private(&super_block)?;
-        let intent = Ext4SyncIntent::from_data_only(control.is_data_only());
-        let timestamp = current_ext4_timestamp(&vfs_inode);
-
-        // A cache miss may enter `read_folio()` while the PageCache mapping lock is
-        // held. Keep the core mutex out of PageCache traversal so writeback
-        // cannot acquire the same locks in the opposite order.
-        mapping.writeback_cached_ranges(control, MAX_WRITEBACK_BYTES, |offset, data| {
-            // A filesystem-wide sync may reach this inode while another task
-            // is still extending it, so sample the visible size per batch.
-            let visible_size = vfs_inode.size();
-            let disk_size = inode.disk_size();
-            let write_end = offset.saturating_add(data.len() as u64);
-            let mut state = sync::write_lock(ext4);
-            state
-                .writeback_ordered_at(inode, offset, data, visible_size, timestamp, intent)
-                .map_err(|failure| {
-                    error!(
-                        "KExt4 inode {} writeback at offset {offset} for {} bytes failed: \
-                         completed {} bytes, visible size {visible_size}, disk size {disk_size}, \
-                         write end {write_end}: {:?}",
-                        inode.number().get(),
-                        data.len(),
-                        failure.completed_bytes(),
-                        failure.error()
-                    );
-                    (failure.completed_bytes(), into_vfs_err(failure.error()))
-                })
-        })?;
-        Ok(())
+impl Ext4Inode {
+    /// Checks format-selected size limits before journal admission.
+    /// KVFS has already checked live immutable/append-only policy under the
+    /// inode data lock before invoking the preparation callback.
+    ///
+    /// - `pos`: requested write offset in bytes.
+    /// - `count`: requested byte count; zero skips the size check.
+    /// - `extent_max_size`: extent-mapped size limit in bytes.
+    /// - `bitmap_max_size`: bitmap-mapped size limit in bytes.
+    ///
+    /// Returns: `true` when a nonempty in-range request may proceed to
+    /// admission; `false` for an empty request, which the caller finishes
+    /// without journal admission or timestamp publication.
+    ///
+    /// Errors: `FileTooLarge` when `pos` is at or beyond the inode's
+    /// format-selected size limit.
+    ///
+    /// Locking: lock-free; reads published flags and caller-supplied limits.
+    fn ext4_write_check_limits(
+        &self,
+        pos: u64,
+        count: usize,
+        extent_max_size: u64,
+        bitmap_max_size: u64,
+    ) -> VfsResult<bool> {
+        if count == 0 {
+            return Ok(false);
+        }
+        let max_size =
+            crate::inode::inode_max_file_size(self.flags(), extent_max_size, || bitmap_max_size);
+        if pos >= max_size {
+            return Err(VfsError::FileTooLarge);
+        }
+        Ok(true)
     }
+}
 
-    fn readahead(&self, control: &mut ReadaheadControl<'_, '_>) -> VfsResult<()> {
-        if control.count() == 0 {
-            return Ok(());
+impl BufferedOverwriteOperations for Ext4Inode {
+    fn can_overwrite(&self, file: &VfsFile, range: Range<u64>) -> VfsResult<bool> {
+        let sb = ext4_super_block(file.inode())?;
+        if sb.block_size() != PAGE_SIZE_4K as u64
+            || range.end > sb.max_file_size()
+            || !self.has_extents()
+        {
+            return Ok(false);
         }
-
-        let offset = control
-            .index()
-            .checked_mul(PAGE_SIZE_4K as u64)
-            .ok_or(VfsError::InvalidInput)?;
-        let len = control
-            .count()
-            .checked_mul(PAGE_SIZE_4K)
-            .ok_or(VfsError::InvalidInput)?;
-        let mut data = vec![0u8; len];
-        read_backing_at(control.mapping(), &mut data, offset)?;
-        for page in data.chunks_exact(PAGE_SIZE_4K) {
-            control.complete_folio(page)?;
-        }
-        Ok(())
+        ext4_private(&sb)?.ensure_writable().map_err(into_vfs_err)?;
+        let timestamp = system_time_to_ext4(file.inode().current_time());
+        Ok(self.can_overwrite_cached_block(
+            LogicalBlock::new(range.start / sb.block_size()),
+            PAGE_SIZE_4K as u32,
+            timestamp,
+        ))
     }
 }
 
 impl FileOperations for Ext4Inode {
+    fn buffered_overwrite_operations(&self) -> Option<&dyn BufferedOverwriteOperations> {
+        (self.kind() == InodeKind::RegularFile).then_some(self)
+    }
+
+    fn open(self: Arc<Self>, inode: &VfsInode, file: &mut VfsFileBuilder) -> VfsResult<()> {
+        if file.mode().contains(FMode::WRITE) {
+            let super_block = inode.super_block()?;
+            let mut state = ext4_private(&super_block)?.write(&super_block);
+            state.ensure_writable().map_err(into_vfs_err)?;
+            state.initialize_inode_quotas(&self).map_err(into_vfs_err)?;
+        }
+        Ok(())
+    }
+
     fn mapping_operations(&self) -> Option<&dyn FileMappingOperations> {
         (self.kind() == InodeKind::RegularFile).then_some(self)
     }
@@ -1563,21 +1954,55 @@ impl FileOperations for Ext4Inode {
         if self.kind() == InodeKind::RegularFile {
             let super_block = ext4_super_block(iocb.file().inode())?;
             let ext4 = ext4_private(&super_block)?;
-            iocb.generic_file_write_iter_with_checks(iter, |pos, count| {
-                check_write_limit(ext4, &super_block, self, pos, count)
+            iocb.generic_file_write_iter_with_prepare(iter, |iocb, count| {
+                let file = iocb.file();
+                // KVFS checks live inode policy before this callback under the
+                // same data lock. Size limits still precede the journal check;
+                // `prepare_buffered_write` clamps count and updates timestamps.
+                if !self.ext4_write_check_limits(
+                    iocb.ki_pos(),
+                    *count,
+                    super_block.max_file_size(),
+                    ext4.bitmap_max_file_size(),
+                )? {
+                    return Ok(());
+                }
+                // A journal abort must be rejected before timestamp publication,
+                // so this stays ahead of `prepare_buffered_write` even though the
+                // per-page reservation repeats it. Mount writability was
+                // established at VFS write admission (`lock_writable_mount` plus
+                // `verify_write_area_locked`), so it does not repeat here.
+                ext4.ensure_writable().map_err(into_vfs_err)?;
+                *count = self
+                    .prepare_buffered_write(
+                        iocb.ki_pos(),
+                        *count,
+                        super_block.max_file_size(),
+                        ext4.bitmap_max_file_size(),
+                        // Match file_update_time/page_mkwrite even without
+                        // `times`: VFS owns clock sampling and range clipping.
+                        system_time_to_ext4(file.inode().current_time()),
+                    )
+                    .ok_or(VfsError::FileTooLarge)?;
+                Ok(())
             })
         } else {
             Err(VfsError::InvalidInput)
         }
     }
 
-    fn fsync(&self, file: &VfsFile, data_only: bool) -> VfsResult<()> {
-        kvfs::libfs::simple_fsync_noflush(file, data_only)?;
+    fn fsync(&self, file: &VfsFile, range: Range<u64>, data_only: bool) -> VfsResult<()> {
+        // Each caller waits for its data before selecting a metadata target;
+        // only the transaction layer can reuse an earlier commit's progress.
+        file.mapping().write_and_wait_range(range)?;
         let super_block = ext4_super_block(file.inode())?;
         let ext4 = ext4_private(&super_block)?;
-        sync::write_lock(ext4)
-            .sync_inode(self, Ext4SyncIntent::from_data_only(data_only))
-            .map_err(into_vfs_err)
+        ext4.sync_inode(
+            &super_block,
+            self,
+            Ext4SyncIntent::from_data_only(data_only),
+        )
+        .map_err(into_vfs_err)
     }
 
     fn release(&self, inode: &VfsInode, file: &VfsFile) -> VfsResult<()> {
@@ -1587,9 +2012,18 @@ impl FileOperations for Ext4Inode {
         if inode.write_count() != 1 {
             return Ok(());
         }
+        let _writeback_guard = self.lock_writeback();
         let super_block = ext4_super_block(inode)?;
         let ext4 = ext4_private(&super_block)?;
-        sync::write_lock(ext4)
+        let mut state = ext4.write(&super_block);
+        // Spaces survive the close while delalloc reservations still expect to
+        // allocate through them; writeback settlement or eviction reclaims
+        // whatever remains. Linux: `ext4_release_file` gates the discard on
+        // `i_reserved_data_blocks`.
+        if !self.has_delalloc_reservations() {
+            state.release_preallocs(self);
+        }
+        state
             .discard_regular_inode_preallocations(self)
             .inspect_err(|error| {
                 error!(
@@ -1600,6 +2034,75 @@ impl FileOperations for Ext4Inode {
             .map_err(into_vfs_err)?;
         Ok(())
     }
+
+    /// Declares plain allocation plus `KEEP_SIZE`; `UNSHARE_RANGE` needs
+    /// reflink, which ext4 lacks.
+    ///
+    /// Returns: `KEEP_SIZE`.
+    fn supported_fallocate_modes(&self) -> FallocateFlags {
+        FallocateFlags::KEEP_SIZE
+    }
+
+    /// Preallocates unwritten extents for a regular file.
+    ///
+    /// - `file`: the open file; its inode supplies the VFS and ext4 state.
+    /// - `flags`: must be within `supported_fallocate_modes`.
+    /// - `offset`: range start in bytes.
+    /// - `len`: range length in bytes; `0` is a no-op.
+    ///
+    /// Returns: `()`; the visible size is published here when the request
+    /// grows the file.
+    ///
+    /// Errors: `EOPNOTSUPP` for non-regular inodes, `EFBIG` past the
+    /// filesystem size bound; core errors propagate unchanged.
+    ///
+    /// Locking: called with the inode data lock and the address-space
+    /// invalidate lock held; takes the ext4 write lock and publishes size
+    /// through `truncate_setsize`. May sleep on device I/O.
+    fn fallocate(
+        &self,
+        file: &VfsFile,
+        flags: FallocateFlags,
+        offset: u64,
+        len: u64,
+    ) -> VfsResult<()> {
+        if self.kind() != InodeKind::RegularFile {
+            return Err(VfsError::from(LinuxError::EOPNOTSUPP));
+        }
+        let keep_size = flags.contains(FallocateFlags::KEEP_SIZE);
+        if len == 0 {
+            return Ok(());
+        }
+        let end = offset.checked_add(len).ok_or(VfsError::FileTooLarge)?;
+        let vfs_inode = file.inode();
+        let super_block = ext4_super_block(vfs_inode)?;
+        let ext4 = ext4_private(&super_block)?;
+        if end > Ext4SuperOperations::max_file_size(ext4, &super_block, self) {
+            return Err(VfsError::FileTooLarge);
+        }
+        let timestamp = current_ext4_timestamp(vfs_inode);
+        let mut committed_end = 0u64;
+        let result = ext4
+            .fallocate_regular_inode_preallocate(
+                &super_block,
+                self,
+                offset,
+                len,
+                keep_size,
+                timestamp,
+                &mut committed_end,
+            )
+            .map_err(into_vfs_err);
+        // Publish the committed prefix on success and partial failure so the
+        // writeback `visible_size < disk_size` guard stays satisfiable; `0`
+        // (KEEP_SIZE / first-batch failure) and the `> size` check skip it.
+        if committed_end > self.size() {
+            // Dispatch holds the data and invalidate locks, so writeback is
+            // excluded while `disk_size` already leads the visible size.
+            vfs_inode.truncate_setsize(committed_end)?;
+        }
+        result
+    }
 }
 
 impl FileMappingOperations for Ext4Inode {
@@ -1607,7 +2110,10 @@ impl FileMappingOperations for Ext4Inode {
         let super_block = ext4_super_block(file.inode())?;
         let ext4 = ext4_private(&super_block)?;
         check_write_limit(ext4, &super_block, self, pos, &mut len)?;
-        reserve_delalloc_range(ext4, self, pos, len, super_block.block_size())
+        // The fault has no write_end settlement step, so the reservation token
+        // is not threaded; the blocks remain reserved until writeback consumes
+        // them or a later write cancels them.
+        reserve_delalloc_range(ext4, self, pos, len, super_block.block_size()).map(|_| ())
     }
 }
 
@@ -1616,7 +2122,7 @@ impl FileDirOperations for Ext4Inode {
         let super_block = ext4_super_block(file.inode())?;
         let ext4 = ext4_private(&super_block)?;
         let mut sink = KvfsDirSink { ctx, count: 0 };
-        sync::read_lock(ext4)
+        ext4.read()
             .read_dir_from(self, Ext4DirPos::new(sink.ctx.pos()), &mut sink)
             .map_err(into_vfs_err)?;
         Ok(sink.count)
@@ -1652,426 +2158,15 @@ impl Ext4DirSink for KvfsDirSink<'_, '_> {
     }
 }
 
-#[unittest::mod_test]
-mod tests {
-    use alloc::vec::Vec;
+#[cfg(unittest)]
+unittest::path_mod_test!(hook_tests, "../ut-tests/vfs/hook_tests.rs");
 
-    use kerrno::LinuxError;
-    use ktime_types::SystemTime;
-    use kvfs::{
-        FiemapExtentFlags, FiemapExtentInfo, FiemapExtentWriter, FiemapFlags, MetadataUpdate,
-        NodePermission, RenameFlags, VfsError, VfsResult, XattrName, XattrSetFlags,
-    };
-    use unittest::def_test;
+#[cfg(unittest)]
+unittest::path_mod_test!(read_tests, "../ut-tests/vfs/read_tests.rs");
 
-    use super::{
-        Ext4MountOptions, ExtentWalkQuery, applied_metadata_update, parse_xattr_name,
-        supports_rename_flags, walk_file_extents, xattr_set_mode,
-    };
-    use crate::{
-        BlockCount, BlockMapping, BlockMappingFlags, Ext4InodeStat, Ext4Timestamp,
-        Ext4XattrNamespace, Ext4XattrSetMode, PhysicalBlock, superblock::Ext4StatFsMode,
-    };
+unittest::path_mod_test!(tests, "../ut-tests/vfs/tests.rs");
 
-    #[def_test]
-    fn setattr_result_uses_post_encoding_inode_values() {
-        let requested_timestamp = SystemTime::from_unix_parts(2_147_483_648, 123_456_789).unwrap();
-        let applied_timestamp = Ext4Timestamp::new(i32::MAX as i64, 0);
-        let requested = MetadataUpdate {
-            mode: Some(NodePermission::from_bits_truncate(0o777)),
-            owner: Some((1000, 1001)),
-            atime: Some(requested_timestamp),
-            mtime: Some(requested_timestamp),
-            ctime: Some(requested_timestamp),
-            ..Default::default()
-        };
-        let applied = applied_metadata_update(
-            requested,
-            Ext4InodeStat {
-                mode: 0o100640,
-                uid: 2000,
-                gid: 2001,
-                size: 0,
-                blocks: 0,
-                rdev: None,
-                links_count: 1,
-                atime: applied_timestamp,
-                ctime: applied_timestamp,
-                mtime: applied_timestamp,
-            },
-        );
-        let applied_system_time = SystemTime::from_unix_seconds(i32::MAX as i64);
+unittest::path_mod_test!(writeback_tests, "../ut-tests/vfs/writeback_tests.rs");
 
-        assert_eq!(applied.mode.map(|mode| mode.bits()), Some(0o640));
-        assert_eq!(applied.owner, Some((2000, 2001)));
-        assert_eq!(applied.atime, Some(applied_system_time));
-        assert_eq!(applied.mtime, Some(applied_system_time));
-        assert_eq!(applied.ctime, Some(applied_system_time));
-    }
-
-    #[def_test]
-    fn statfs_mount_options_default_to_bsddf() {
-        assert_eq!(Ext4MountOptions::parse(None).unwrap().statfs_mode, None);
-        assert_eq!(
-            Ext4MountOptions::parse(None).unwrap().mount_statfs_mode(),
-            Ext4StatFsMode::Bsd
-        );
-        assert_eq!(
-            Ext4MountOptions::parse(Some(b"\0"))
-                .unwrap()
-                .mount_statfs_mode(),
-            Ext4StatFsMode::Bsd
-        );
-    }
-
-    #[def_test]
-    fn last_statfs_mount_option_wins() {
-        assert_eq!(
-            Ext4MountOptions::parse(Some(b"bsddf,minixdf\0"))
-                .unwrap()
-                .mount_statfs_mode(),
-            Ext4StatFsMode::Minix
-        );
-        assert_eq!(
-            Ext4MountOptions::parse(Some(b"minixdf,,bsddf\0"))
-                .unwrap()
-                .mount_statfs_mode(),
-            Ext4StatFsMode::Bsd
-        );
-    }
-
-    #[def_test]
-    fn linux_default_acl_and_user_xattr_options_are_accepted() {
-        for option in [
-            &b"acl\0"[..],
-            &b"user_xattr\0"[..],
-            &b"acl,user_xattr\0"[..],
-        ] {
-            assert_eq!(
-                Ext4MountOptions::parse(Some(option)).unwrap(),
-                Ext4MountOptions::default()
-            );
-        }
-        assert_eq!(
-            Ext4MountOptions::parse(Some(b"acl,minixdf,user_xattr\0"))
-                .unwrap()
-                .mount_statfs_mode(),
-            Ext4StatFsMode::Minix
-        );
-    }
-
-    #[def_test]
-    fn unsupported_mount_options_are_rejected() {
-        for option in [&b"garbage\0"[..], &b"discard\0"[..], &b"nodelalloc\0"[..]] {
-            assert_eq!(
-                Ext4MountOptions::parse(Some(option)).unwrap_err(),
-                VfsError::InvalidInput
-            );
-        }
-    }
-
-    #[def_test]
-    fn bytes_after_mount_data_terminator_are_ignored() {
-        assert_eq!(
-            Ext4MountOptions::parse(Some(b"minixdf\0\xff"))
-                .unwrap()
-                .mount_statfs_mode(),
-            Ext4StatFsMode::Minix
-        );
-    }
-
-    #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-    struct CollectedExtent {
-        logical: u64,
-        physical: u64,
-        length: u64,
-        flags: FiemapExtentFlags,
-    }
-
-    #[derive(Default)]
-    struct CollectingWriter {
-        extents: Vec<CollectedExtent>,
-    }
-
-    impl FiemapExtentWriter for CollectingWriter {
-        fn write_extent(
-            &mut self,
-            index: u32,
-            logical: u64,
-            physical: u64,
-            length: u64,
-            flags: FiemapExtentFlags,
-        ) -> VfsResult<()> {
-            assert_eq!(usize::try_from(index).ok(), Some(self.extents.len()));
-            self.extents.push(CollectedExtent {
-                logical,
-                physical,
-                length,
-                flags,
-            });
-            Ok(())
-        }
-    }
-
-    fn collect_extents(
-        query: ExtentWalkQuery,
-        capacity: u32,
-        map_blocks: impl FnMut(u64) -> VfsResult<BlockMapping>,
-    ) -> VfsResult<Vec<CollectedExtent>> {
-        let mut writer = CollectingWriter::default();
-        {
-            let mut info = FiemapExtentInfo::new(FiemapFlags::empty(), capacity, &mut writer);
-            walk_file_extents(query, map_blocks, &mut info)?;
-        }
-        Ok(writer.extents)
-    }
-    #[def_test]
-    fn rename_support_is_limited_to_move_and_noreplace() {
-        assert!(supports_rename_flags(RenameFlags::empty()));
-        assert!(supports_rename_flags(RenameFlags::NOREPLACE));
-        assert!(!supports_rename_flags(RenameFlags::EXCHANGE));
-        assert!(!supports_rename_flags(RenameFlags::WHITEOUT));
-    }
-
-    #[def_test]
-    fn fiemap_reports_mapped_and_unwritten_extents_but_skips_holes() {
-        let extents = collect_extents(
-            ExtentWalkQuery {
-                start_block: 0,
-                end_block: 6,
-                block_size: 4096,
-            },
-            u32::MAX,
-            |logical| match logical {
-                0 => Ok(BlockMapping::Mapped {
-                    physical: PhysicalBlock::new(10),
-                    len: BlockCount::new(2),
-                    flags: BlockMappingFlags::empty(),
-                }),
-                2 => Ok(BlockMapping::Hole {
-                    len: BlockCount::new(2),
-                    flags: BlockMappingFlags::empty(),
-                }),
-                4 => Ok(BlockMapping::Unwritten {
-                    physical: PhysicalBlock::new(20),
-                    len: BlockCount::new(2),
-                    flags: BlockMappingFlags::empty(),
-                }),
-                _ => unreachable!("the mapping walk should advance by complete runs"),
-            },
-        )
-        .expect("fiemap walk should succeed");
-
-        assert_eq!(extents.len(), 2);
-        assert_eq!(extents[0].logical, 0);
-        assert_eq!(extents[0].physical, 10 * 4096);
-        assert_eq!(extents[0].length, 2 * 4096);
-        assert!(extents[0].flags.is_empty());
-        assert_eq!(extents[1].logical, 4 * 4096);
-        assert!(extents[1].flags.contains(FiemapExtentFlags::UNWRITTEN));
-        assert!(extents[1].flags.contains(FiemapExtentFlags::LAST));
-    }
-
-    #[def_test]
-    fn fiemap_reports_delayed_allocation_with_unknown_location() {
-        let extents = collect_extents(
-            ExtentWalkQuery {
-                start_block: 0,
-                end_block: 6,
-                block_size: 4096,
-            },
-            u32::MAX,
-            |logical| match logical {
-                0 => Ok(BlockMapping::Hole {
-                    len: BlockCount::new(2),
-                    flags: BlockMappingFlags::empty(),
-                }),
-                2 => Ok(BlockMapping::Hole {
-                    len: BlockCount::new(2),
-                    flags: BlockMappingFlags::DELAYED,
-                }),
-                4 => Ok(BlockMapping::Hole {
-                    len: BlockCount::new(2),
-                    flags: BlockMappingFlags::empty(),
-                }),
-                _ => unreachable!("the mapping walk should advance by complete runs"),
-            },
-        )
-        .expect("delayed mapping walk should succeed");
-
-        assert_eq!(extents.len(), 1);
-        assert_eq!(extents[0].logical, 2 * 4096);
-        assert_eq!(extents[0].length, 2 * 4096);
-        assert!(
-            extents[0]
-                .flags
-                .contains(FiemapExtentFlags::DELALLOC | FiemapExtentFlags::UNKNOWN)
-        );
-        assert!(extents[0].flags.contains(FiemapExtentFlags::LAST));
-    }
-
-    #[def_test]
-    fn fiemap_reports_separate_delayed_runs() {
-        let extents = collect_extents(
-            ExtentWalkQuery {
-                start_block: 0,
-                end_block: 4,
-                block_size: 4096,
-            },
-            u32::MAX,
-            |logical| match logical {
-                0 | 2 => Ok(BlockMapping::Hole {
-                    len: BlockCount::new(1),
-                    flags: BlockMappingFlags::empty(),
-                }),
-                1 | 3 => Ok(BlockMapping::Hole {
-                    len: BlockCount::new(1),
-                    flags: BlockMappingFlags::DELAYED,
-                }),
-                _ => unreachable!("the mapping walk should advance by complete runs"),
-            },
-        )
-        .expect("delayed mappings inside one hole should succeed");
-
-        assert_eq!(extents.len(), 2);
-        assert_eq!(extents[0].logical, 4096);
-        assert_eq!(extents[1].logical, 3 * 4096);
-    }
-
-    #[def_test]
-    fn fiemap_does_not_mark_a_full_partial_result_as_last() {
-        let extents = collect_extents(
-            ExtentWalkQuery {
-                start_block: 0,
-                end_block: 3,
-                block_size: 4096,
-            },
-            1,
-            |logical| match logical {
-                0 => Ok(BlockMapping::Mapped {
-                    physical: PhysicalBlock::new(10),
-                    len: BlockCount::new(1),
-                    flags: BlockMappingFlags::empty(),
-                }),
-                1 => Ok(BlockMapping::Hole {
-                    len: BlockCount::new(1),
-                    flags: BlockMappingFlags::empty(),
-                }),
-                2 => Ok(BlockMapping::Mapped {
-                    physical: PhysicalBlock::new(20),
-                    len: BlockCount::new(1),
-                    flags: BlockMappingFlags::empty(),
-                }),
-                _ => unreachable!("the mapping walk should stop at the query end"),
-            },
-        )
-        .expect("bounded fiemap walk should succeed");
-
-        assert_eq!(extents.len(), 1);
-        assert!(!extents[0].flags.contains(FiemapExtentFlags::LAST));
-    }
-
-    #[def_test]
-    fn fiemap_merges_contiguous_legacy_block_runs() {
-        let extents = collect_extents(
-            ExtentWalkQuery {
-                start_block: 0,
-                end_block: 4,
-                block_size: 4096,
-            },
-            u32::MAX,
-            |logical| match logical {
-                0 => Ok(BlockMapping::Mapped {
-                    physical: PhysicalBlock::new(10),
-                    len: BlockCount::new(2),
-                    flags: BlockMappingFlags::MERGED,
-                }),
-                2 => Ok(BlockMapping::Mapped {
-                    physical: PhysicalBlock::new(12),
-                    len: BlockCount::new(2),
-                    flags: BlockMappingFlags::MERGED,
-                }),
-                _ => unreachable!("the mapping walk should advance by complete runs"),
-            },
-        )
-        .expect("legacy fiemap walk should succeed");
-
-        assert_eq!(extents.len(), 1);
-        assert_eq!(extents[0].length, 4 * 4096);
-        assert!(
-            extents[0]
-                .flags
-                .contains(FiemapExtentFlags::MERGED | FiemapExtentFlags::LAST)
-        );
-    }
-
-    #[def_test]
-    fn fiemap_clips_mapping_runs_to_the_query_end() {
-        let extents = collect_extents(
-            ExtentWalkQuery {
-                start_block: 0,
-                end_block: 2,
-                block_size: 4096,
-            },
-            u32::MAX,
-            |_| {
-                Ok(BlockMapping::Mapped {
-                    physical: PhysicalBlock::new(10),
-                    len: BlockCount::new(8),
-                    flags: BlockMappingFlags::empty(),
-                })
-            },
-        )
-        .expect("bounded fiemap walk should succeed");
-
-        assert_eq!(extents.len(), 1);
-        assert_eq!(extents[0].length, 2 * 4096);
-        assert!(extents[0].flags.contains(FiemapExtentFlags::LAST));
-    }
-
-    #[def_test]
-    fn xattr_name_mapping_accepts_public_ext4_namespaces() {
-        for (name, namespace) in [
-            (&b"user.key"[..], Ext4XattrNamespace::User),
-            (&b"trusted.key"[..], Ext4XattrNamespace::Trusted),
-            (&b"security.key"[..], Ext4XattrNamespace::Security),
-        ] {
-            let name = XattrName::new(name.to_vec()).unwrap();
-            assert_eq!(parse_xattr_name(&name), Ok((namespace, &b"key"[..])));
-        }
-
-        for name in [&b"user."[..], &b"trusted."[..], &b"security."[..]] {
-            let name = XattrName::new(name.to_vec()).unwrap();
-            assert!(matches!(
-                parse_xattr_name(&name),
-                Err(err) if LinuxError::from(err) == LinuxError::EINVAL
-            ));
-        }
-
-        let acl = XattrName::new(b"system.posix_acl_access".to_vec()).unwrap();
-        assert!(matches!(
-            parse_xattr_name(&acl),
-            Err(err) if LinuxError::from(err) == LinuxError::EOPNOTSUPP
-        ));
-    }
-
-    #[def_test]
-    fn xattr_set_flags_preserve_all_four_combinations() {
-        assert_eq!(
-            xattr_set_mode(XattrSetFlags::empty()),
-            Ext4XattrSetMode::CreateOrReplace
-        );
-        assert_eq!(
-            xattr_set_mode(XattrSetFlags::CREATE),
-            Ext4XattrSetMode::Create
-        );
-        assert_eq!(
-            xattr_set_mode(XattrSetFlags::REPLACE),
-            Ext4XattrSetMode::Replace
-        );
-        assert_eq!(
-            xattr_set_mode(XattrSetFlags::CREATE | XattrSetFlags::REPLACE),
-            Ext4XattrSetMode::CreateAndReplace
-        );
-    }
-}
+#[cfg(unittest)]
+unittest::path_mod_test!(quota_tests, "../ut-tests/vfs/quota_tests.rs");

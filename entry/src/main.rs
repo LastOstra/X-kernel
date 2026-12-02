@@ -11,6 +11,7 @@ extern crate klogger;
 
 extern crate alloc;
 extern crate kfeat;
+extern crate kpm;
 extern crate kruntime;
 extern crate kuaccess;
 #[cfg(feature = "unittest")]
@@ -23,7 +24,9 @@ extern crate kworkqueue_ng;
 mod image_metadata;
 mod runtime;
 #[cfg(feature = "unittest")]
-mod unittest_simple;
+mod unittest_hang;
+#[cfg(feature = "unittest")]
+unittest::path_mod_test!(unittest_simple, "../ut-tests/simple.rs");
 
 #[kiface::provide]
 impl kruntime::SystemInitEntry {
@@ -75,6 +78,11 @@ fn print_boot_info() {
     image_metadata::print();
 }
 
+#[cfg(all(not(feature = "unittest"), target_arch = "aarch64"))]
+fn launch_dynamic_ta(image: alloc::vec::Vec<u8>) -> kerrno::KResult {
+    posix_process::spawn_dynamic_ta(image, ksyscall::handle_syscall)
+}
+
 #[cfg(not(feature = "unittest"))]
 fn kernel_main() {
     use alloc::{borrow::ToOwned, vec::Vec};
@@ -84,6 +92,9 @@ fn kernel_main() {
     runtime::init_runtime();
 
     kruntime::run_boot_benchmarks();
+
+    #[cfg(target_arch = "aarch64")]
+    apploader_service::start(launch_dynamic_ta);
 
     let args = CMDLINE
         .iter()
@@ -205,11 +216,17 @@ fn kernel_main() {
         // Run serial tests sequentially first
         if !serial_tests.is_empty() {
             unittest::ktest_println!("  Running {} serial test(s)...", serial_tests.len());
-            for test in &serial_tests {
+            // A stuck serial test stops every later result line, so watch the
+            // phase and dump all task backtraces instead of leaving CI with a
+            // silent timeout.
+            let stuck_watch = unittest_hang::StuckTestWatch::start(serial_tests);
+            for (index, test) in stuck_watch.tests().iter().enumerate() {
                 let module_name = test.module;
                 let test_name = test.name();
                 print_test_start(module_name, test_name);
+                stuck_watch.enter(index);
                 let result = test.run();
+                stuck_watch.leave();
                 print_test_result(module_name, test_name, result);
                 match result {
                     TestResult::Ok => {
@@ -323,11 +340,22 @@ fn kernel_main() {
         ktask::yield_now();
     }
 
-    info!("Writing LLVM coverage data to /.llvm-cov/default.profraw ...");
     let mut cov = Vec::new();
-    if let Err(e) = xcover::write_profraw(&mut cov) {
-        error!("write_profraw failed: {:?}", e);
-    } else if !cov.is_empty() {
+    let profile_ready = match xcover::write_profraw(&mut cov) {
+        Ok(()) => true,
+        // The unittest image carries no instrumentation, so there is nothing
+        // to persist. Skipping the write also skips the filesystem sync below,
+        // which flushes every mounted filesystem and dominates runtime on
+        // emulated guests.
+        Err(xcover::ProfileError::NotEnabled) => false,
+        Err(e) => {
+            error!("write_profraw failed: {:?}", e);
+            false
+        }
+    };
+
+    if profile_ready && !cov.is_empty() {
+        info!("Writing LLVM coverage data to /.llvm-cov/default.profraw ...");
         let fs_struct = fs_context::init_fs().lock().clone_for_process();
         let cred = kcred::initial_cred();
         let write_result = (|| -> kvfs::VfsResult<()> {

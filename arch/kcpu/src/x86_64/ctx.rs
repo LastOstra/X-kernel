@@ -9,17 +9,19 @@
 
 //! x86_64 context structures for traps and task switching.
 
-use core::{
-    arch::naked_asm,
-    fmt::{self, Debug, Formatter},
-};
+use core::{arch::naked_asm, fmt::Debug};
 
 use memaddr::VirtAddr;
-use x86_64::registers::mxcsr::MxCsr;
+use x86_64::{
+    PrivilegeLevel,
+    registers::{mxcsr::MxCsr, segmentation::SegmentSelector},
+};
+
+use super::xstate::ExtendedState;
 
 /// Saved registers when a trap (interrupt or exception) occurs.
 #[repr(C)]
-#[derive(Debug, Clone, Copy)]
+#[derive(Clone, Copy, Debug)]
 pub struct ExceptionContext {
     /// General-purpose register rax.
     pub rax: u64,
@@ -143,6 +145,14 @@ impl ExceptionContext {
         self.rip = rip as _;
     }
 
+    /// Returns whether this trap interrupted user mode (CPL 3).
+    ///
+    /// The saved `CS` RPL equals [`PrivilegeLevel::Ring3`], the same privilege
+    /// the user code selector (`gdt::UCODE64`) is built with.
+    pub fn user_mode(&self) -> bool {
+        SegmentSelector(self.cs as u16).rpl() == PrivilegeLevel::Ring3
+    }
+
     /// Gets the stack pointer.
     pub const fn sp(&self) -> usize {
         self.rsp as _
@@ -262,7 +272,7 @@ struct ContextSwitchFrame {
 ///
 /// See <https://www.felixcloutier.com/x86/fxsave> for more details.
 #[repr(C, align(16))]
-#[derive(Debug, Clone, Copy)]
+#[derive(Clone, Copy, Debug)]
 pub struct FxStateBlock {
     /// FPU control word.
     pub fpu_ctrl: u16,
@@ -331,51 +341,12 @@ impl FxStateBlock {
     }
 }
 
-/// Extended state of a task, such as FP/SIMD states.
-pub struct ExtendedState {
-    /// Memory region for the FXSAVE/FXRSTOR instruction.
-    pub fxsave_area: FxStateBlock,
-}
-
-#[cfg(feature = "fp-simd")]
-impl ExtendedState {
-    /// Saves the current extended states from CPU to this structure.
-    #[inline]
-    pub fn save(&mut self) {
-        // SAFETY: `fxsave_area` is a valid 512-byte `FxStateBlock` with 16-byte alignment, matching FXSAVE64 requirements.
-        unsafe { core::arch::x86_64::_fxsave64(&mut self.fxsave_area as *mut _ as *mut u8) }
-    }
-
-    /// Restores the extended states from this structure to CPU.
-    #[inline]
-    pub fn restore(&self) {
-        // SAFETY: `fxsave_area` contains previously saved FXSAVE state with valid layout.
-        unsafe { core::arch::x86_64::_fxrstor64(&self.fxsave_area as *const _ as *const u8) }
-    }
-
-    /// Returns the extended state with initialized values.
-    pub const fn default() -> Self {
-        Self {
-            fxsave_area: FxStateBlock::initial(),
-        }
-    }
-}
-
-impl Debug for ExtendedState {
-    fn fmt(&self, f: &mut Formatter) -> fmt::Result {
-        f.debug_struct("The struct ExtendedState")
-            .field("fxsave_block is", &self.fxsave_area)
-            .finish()
-    }
-}
-
 /// Saved hardware states of a task.
 ///
 /// The context usually includes:
 ///
 /// - Callee-saved registers
 /// - Stack pointer register
-/// - Thread pointer register (for kernel-space thread-local storage)
 /// - FP/SIMD registers
 ///
 /// On context switch, current task saves its context from CPU to memory,
@@ -394,8 +365,6 @@ pub struct TaskContext {
     pub kstack_top: VirtAddr,
     /// `RSP` after all callee-saved registers are pushed.
     pub rsp: u64,
-    /// Thread pointer (FS segment base address)
-    pub fs_base: usize,
     /// Extended states, i.e., FP/SIMD states.
     #[cfg(feature = "fp-simd")]
     pub ext_state: ExtendedState,
@@ -434,19 +403,19 @@ impl TaskContext {
         frame_ptr as u64
     }
 
-    /// Creates a dummy context for a new task.
+    /// Creates a kernel-only context using the permanent kernel page-table root.
     ///
-    /// Note the context is not initialized, it will be filled by [`switch_to`]
-    /// (for initial tasks) and [`init`] (for regular tasks) methods.
-    ///
-    /// [`init`]: TaskContext::init
-    /// [`switch_to`]: TaskContext::switch_to
-    pub fn new() -> Self {
+    /// `kernel_root` must retain the kernel mappings for the task's lifetime.
+    /// This constructor does not read the creator's active address-space root.
+    /// Call [`Self::init`] before first execution; a boot context instead has
+    /// its execution state saved by [`Self::switch_to`] when first switched out.
+    /// User-task callers must install their own retained root through
+    /// [`Self::set_page_table_root`] before making the task runnable.
+    pub fn new_kernel(kernel_root: karch::HwPageTableRoot) -> Self {
         Self {
             kstack_top: va!(0),
             rsp: 0,
-            fs_base: 0,
-            cr3: karch::read_kernel_page_table(),
+            cr3: kernel_root,
             #[cfg(feature = "fp-simd")]
             ext_state: ExtendedState::default(),
         }
@@ -454,7 +423,7 @@ impl TaskContext {
 
     /// Initializes the context for a new task, with the given entry point and
     /// kernel stack.
-    pub fn init(&mut self, entry: usize, kstack_top: VirtAddr, tls_area: VirtAddr) {
+    pub fn init(&mut self, entry: usize, kstack_top: VirtAddr) {
         // SAFETY: `kstack_top` is a valid kernel stack top provided by the caller.
         unsafe {
             // x86_64 calling convention: the stack must be 16-byte aligned before
@@ -463,7 +432,6 @@ impl TaskContext {
             self.rsp = Self::prepare_initial_frame(entry, kstack_top);
         }
         self.kstack_top = kstack_top;
-        self.fs_base = tls_area.as_usize();
     }
 
     /// Returns the saved frame pointer and instruction pointer from a
@@ -498,13 +466,22 @@ impl TaskContext {
     ///
     /// It first saves the current task's context from CPU to this place, and then
     /// restores the next task's context from `next_ctx` to CPU.
-    pub fn switch_to(&mut self, next_ctx: &Self) {
-        #[cfg(feature = "tls")]
-        // SAFETY: Reading/writing FS base (TLS pointer) is a per-CPU operation. Interrupts are off during `switch_to`.
-        unsafe {
-            self.fs_base = karch::read_thread_pointer();
-            karch::write_thread_pointer(next_ctx.fs_base);
-        }
+    ///
+    /// Publishes `next_task` immediately before the low-level stack switch.
+    /// This function does not acquire or release task references.
+    ///
+    /// # Safety
+    ///
+    /// Exclude normal IRQs, migration and concurrent execution of either
+    /// context. `self` must be the running context; `next_ctx` must be a
+    /// distinct, initialized context belonging to the live `next_task`.
+    /// Retain both tasks and stacks through the switch and keep the incoming
+    /// task owned while current. Release the outgoing owner on the incoming
+    /// stack, not on the suspended continuation. Local NMI observers must
+    /// finish before interrupted execution resumes.
+    pub unsafe fn switch_to(&mut self, next_ctx: &Self, next_task: *const ()) {
+        debug_assert!(!karch::local_irq_enabled());
+        debug_assert!(!next_task.is_null());
         #[cfg(feature = "fp-simd")]
         {
             self.ext_state.save();
@@ -520,6 +497,9 @@ impl TaskContext {
                 // writing to CR3 has flushed the TLB
             }
         }
+        // SAFETY: the scheduler retains both tasks across publication and
+        // excludes migration; next_task belongs to the incoming context.
+        unsafe { super::set_current_task_ptr(next_task) };
         // SAFETY: `context_switch` is a naked function that saves/restores callee-saved registers and swaps stack pointers. Both `self.rsp` and `next_ctx.rsp` are valid stack pointers.
         unsafe { context_switch(&mut self.rsp, &next_ctx.rsp) }
     }
@@ -532,7 +512,9 @@ impl TaskContext {
 /// `*_next_stack` must point to a live `ContextSwitchFrame` made by a prior
 /// switch or `prepare_initial_frame`, with a valid return address and ABI
 /// stack alignment. Keep both stacks and context slots live until resumed,
-/// with the next task's TLS, FP state and address space already installed.
+/// with the next task's FP state and address space already installed.
+// SAFETY: The scheduler passes writable current-rsp storage in rdi and a valid next-rsp pointer
+// in rsi; the naked body only pushes/pops callee-saved registers and switches stacks.
 #[unsafe(naked)]
 unsafe extern "C" fn context_switch(_current_stack: &mut u64, _next_stack: &u64) {
     naked_asm!(

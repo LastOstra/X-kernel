@@ -16,6 +16,7 @@ use kbuild_config::ARCH;
 use kerrno::{KError, KResult};
 use khal::mem;
 use kprocess::current_user_process;
+use ktime_types::TimeSpan;
 use linux_raw_sys::{
     ctypes::c_char,
     general::{
@@ -101,9 +102,24 @@ pub(crate) fn sys_uname(name: UserPtr<new_utsname>) -> KResult<isize> {
     Ok(0)
 }
 
-/// Get general system information such as process count and memory unit
+/// Convert elapsed boot time to Linux sysinfo seconds, rounding up.
+///
+/// Linux `do_sysinfo()` adds one second when the nanosecond part is nonzero.
+/// Unlike `clock_gettime(CLOCK_BOOTTIME)`, this ABI has no nanosecond field:
+/// its value can exceed `timespec.tv_sec` by one for the same instant.
+/// See <https://github.com/torvalds/linux/blob/v6.6/kernel/sys.c#L2601-L2611>.
+fn sysinfo_uptime_seconds(elapsed: TimeSpan) -> isize {
+    elapsed
+        .as_secs()
+        .saturating_add(u64::from(elapsed.subsec_nanos() != 0))
+        .min(isize::MAX as u64) as isize
+}
+
+/// Get general system information such as uptime, process count and memory unit
 pub(crate) fn sys_sysinfo(info: UserPtr<k_sysinfo>) -> KResult<isize> {
     let mut kinfo = k_sysinfo::default();
+    // Keep uptime on the same clock source as CLOCK_BOOTTIME.
+    kinfo.uptime = sysinfo_uptime_seconds(ktime::boottime().span_since_origin()) as _;
     kinfo.procs = kprocess::system_view::process_count() as _;
     kinfo.mem_unit = 1;
 
@@ -117,14 +133,114 @@ pub(crate) fn sys_sysinfo(info: UserPtr<k_sysinfo>) -> KResult<isize> {
     Ok(0)
 }
 
-/// Access kernel log buffer (syslog)
-pub(crate) fn sys_syslog(_type: i32, _buf: *mut c_char, _len: usize) -> KResult<isize> {
-    Ok(0)
+/// `syslog(2)` action: return the whole kernel log buffer (Linux
+/// `SYSLOG_ACTION_READ_ALL`).
+const SYSLOG_ACTION_READ_ALL: i32 = 3;
+/// `syslog(2)` action: like `READ_ALL`, then drop the bytes that were returned.
+const SYSLOG_ACTION_READ_CLEAR: i32 = 4;
+/// `syslog(2)` action: empty the buffer.
+const SYSLOG_ACTION_CLEAR: i32 = 5;
+/// `syslog(2)` action: return how many bytes are unread.
+const SYSLOG_ACTION_SIZE_UNREAD: i32 = 9;
+/// `syslog(2)` action: return the buffer's total size.
+const SYSLOG_ACTION_SIZE_BUFFER: i32 = 10;
+
+/// Whether `action` needs privilege, mirroring Linux's `syslog_action_restricted`.
+///
+/// With `dmesg_restrict` off (Linux's default, and X-Kernel has no restrict
+/// knob) Linux keeps `READ_ALL` and `SIZE_BUFFER` open to every caller, so
+/// `dmesg` works for an unprivileged user; clearing the log, read-and-clear and
+/// the unread count stay restricted. Unknown actions count as restricted, which
+/// is also how Linux reaches `EPERM` before it reaches its `EINVAL` default.
+///
+/// The privilege predicate is `CAP_SYSLOG`, as in Linux: capability sets exist,
+/// so a non-root caller that holds the capability may read-and-clear and clear
+/// the log, and root is trusted only when its capability set says so.
+fn action_needs_privilege(action: i32) -> bool {
+    !matches!(action, SYSLOG_ACTION_READ_ALL | SYSLOG_ACTION_SIZE_BUFFER)
+}
+
+/// Accesses the kernel log buffer (`dmesg`).
+///
+/// Only the read side is implemented, which is what `dmesg` uses; the console
+/// verbosity controls (`SYSLOG_ACTION_CONSOLE_*`) stay with
+/// `/proc/sys/kernel/printk`, whose value domain is X-Kernel's (higher = more
+/// verbose), so reusing Linux's inverted numbering here would be a trap.
+///
+/// Both read actions return the **newest** whole records that fit, in log order —
+/// the shape Linux's `syslog_print_all` produces (it walks back from the newest
+/// record until the requested size fits, and starts the copy at a record
+/// boundary; if even the newest record does not fit, it returns 0 rather than a
+/// fragment). `READ_CLEAR` then advances past everything it returned, which is
+/// also what Linux does with `clear_seq`: records older than the returned window
+/// were skipped by the same cursor, so the whole unread range is consumed. A
+/// caller that wants the entire buffer sizes it from `SIZE_BUFFER`, as `dmesg`
+/// does. A zero length returns 0 without touching the ring (Linux returns before
+/// `syslog_print_all` for `len == 0`).
+///
+/// `len` is decoded at the ABI width: Linux declares it `int`, so the register
+/// is truncated to `i32` and a negative value is rejected with `InvalidInput`
+/// before the buffer or the ring is touched — the same result as Linux's
+/// `len < 0` check, for both the sign-extended and the zero-extended register
+/// encodings a caller can produce.
+///
+/// `buf` arrives as the typed [`UserPtr`] the dispatch arm builds, like every
+/// other pointer argument in this crate; the actions that do not use it simply
+/// ignore it.
+pub(crate) fn sys_syslog(action: i32, buf: UserPtr<u8>, len: i32) -> KResult<isize> {
+    // Privilege is decided per action and before the action is validated, the
+    // order Linux's `check_syslog_permissions` uses: reading the log is open to
+    // any caller, while mutating it (or asking for the unread count) is not.
+    if action_needs_privilege(action) && !kprocess::current_cred().has_cap(kcred::CAP_SYSLOG) {
+        return Err(KError::OperationNotPermitted);
+    }
+    match action {
+        SYSLOG_ACTION_SIZE_BUFFER => Ok(klogger::LOGBUF_SIZE as isize),
+        SYSLOG_ACTION_SIZE_UNREAD => Ok(klogger::logbuf_len() as isize),
+        SYSLOG_ACTION_CLEAR => {
+            klogger::logbuf_clear();
+            Ok(0)
+        }
+        SYSLOG_ACTION_READ_ALL | SYSLOG_ACTION_READ_CLEAR => {
+            if len < 0 {
+                return Err(KError::InvalidInput);
+            }
+            let user = buf;
+            if user.is_null() {
+                // A null destination is invalid whatever the length, as in Linux.
+                return Err(KError::InvalidInput);
+            }
+            if len == 0 {
+                // Nothing to deliver and nothing to consume.
+                return Ok(0);
+            }
+            let len = len as usize;
+            // Bound the kernel buffer by the caller's length and the ring size,
+            // never by a separate `logbuf_len` sample: a record published between
+            // that sample and the read would make the buffer too small for the
+            // newest record and turn the read into a spurious 0.
+            let mut kbuf = alloc::vec![0u8; len.min(klogger::LOGBUF_SIZE)];
+            let (copied, newest) = klogger::logbuf_read_newest_seq(&mut kbuf);
+            user.write_vm_slice(&kbuf[..copied])?;
+            if action == SYSLOG_ACTION_READ_CLEAR && copied > 0 {
+                // Only after a successful copy that delivered something, and only
+                // up to the newest record the window covered: records logged
+                // after the snapshot (during the user copy, say) stay buffered,
+                // which is Linux's `clear_seq` cursor behaviour. This also drops
+                // the older records the window skipped.
+                klogger::logbuf_clear_through(newest);
+            }
+            Ok(copied as isize)
+        }
+        _ => Err(KError::InvalidInput),
+    }
 }
 
 /// Sets the hostname in the calling process's UTS namespace.
 pub(crate) fn sys_sethostname(name: UserConstPtr<u8>, len: usize) -> KResult<isize> {
-    if !kprocess::current_cred().is_privileged() {
+    let cred = kprocess::current_cred();
+    let uts_ns = kprocess::current_user_process().uts_ns()?;
+    if !cred.has_cap_in(uts_ns.owner(), kcred::CAP_SYS_ADMIN) {
         return Err(KError::OperationNotPermitted);
     }
     if len > MAX_HOSTNAME_LEN {
@@ -149,7 +265,7 @@ pub(crate) fn sys_sethostname(name: UserConstPtr<u8>, len: usize) -> KResult<isi
 
 /// Applies a Linux reboot control command supported by the current platform.
 ///
-/// Requires a privileged credential and a valid reboot magic pair
+/// Requires `CAP_SYS_BOOT` and a valid reboot magic pair
 /// (`LINUX_REBOOT_MAGIC1` plus one of the `MAGIC2*` values), matching the
 /// `reboot(2)` ABI. `HALT`, `POWER_OFF`, the `CAD_ON`/`CAD_OFF` toggles,
 /// and `SW_SUSPEND` are handled here; `HALT` stops all CPUs and keeps the
@@ -165,7 +281,7 @@ pub(crate) fn sys_reboot(
     command: u32,
     _argument: UserConstPtr<c_char>,
 ) -> KResult<isize> {
-    if !kprocess::current_cred().is_privileged() {
+    if !kprocess::current_cred().has_cap(kcred::CAP_SYS_BOOT) {
         return Err(KError::OperationNotPermitted);
     }
     if magic1 != LINUX_REBOOT_MAGIC1
@@ -199,12 +315,12 @@ pub(crate) fn sys_reboot(
             khal::power::power_off()
         }
         LINUX_REBOOT_CMD_SW_SUSPEND => {
-            // TODO: flush/sync filesystems and quiesce devices before
-            // suspending; the orderly-shutdown supervisor owns that
-            // cleanup. A successful return means the platform slept and
-            // was resumed.
+            // The PM coordinator freezes producers, quiesces supported
+            // devices and restores CPU/time/device state before thawing.
+            // A successful return means the guest entered platform sleep
+            // and resumed through that complete recovery sequence.
             warn!("reboot: suspending to RAM (command {command:#x})");
-            khal::power::suspend_to_ram()?;
+            kpm::suspend_guest()?;
             Ok(0)
         }
         _ => Err(KError::InvalidInput),
@@ -305,108 +421,5 @@ pub fn sys_getrandom(buf: *mut u8, len: usize, flags: u32) -> KResult<isize> {
 
     Ok(written as _)
 }
-
-// Linux UAPI operation numbers; these differ from the prctl mode numbers.
-const SECCOMP_SET_MODE_STRICT: u32 = 0;
-const SECCOMP_SET_MODE_FILTER: u32 = 1;
-const SECCOMP_GET_ACTION_AVAIL: u32 = 2;
-const SECCOMP_GET_NOTIF_SIZES: u32 = 3;
-
-/// Rejects seccomp requests until enforcement and queries are implemented.
-///
-/// # Errors
-///
-/// Unknown `op` values return `EINVAL`. Recognized Linux operations return
-/// `ENOSYS`, this kernel's unimplemented-feature policy. Flags and pointed-to
-/// arguments are not inspected, and no task state or user memory is changed.
-/// `op` and flags retain Linux's `unsigned int` ABI width at dispatch.
-pub(crate) fn sys_seccomp(op: u32, _flags: u32, _args: *const ()) -> KResult<isize> {
-    if !matches!(
-        op,
-        SECCOMP_SET_MODE_STRICT
-            | SECCOMP_SET_MODE_FILTER
-            | SECCOMP_GET_ACTION_AVAIL
-            | SECCOMP_GET_NOTIF_SIZES
-    ) {
-        return Err(KError::InvalidInput);
-    }
-    Err(KError::from(kerrno::LinuxError::ENOSYS))
-}
-
-#[unittest::mod_test]
-mod tests_seccomp {
-    use kerrno::KError;
-    use linux_raw_sys::prctl::{PR_GET_NO_NEW_PRIVS, PR_GET_SECCOMP};
-    use unittest::{assert_eq, def_test};
-
-    use super::{
-        SECCOMP_GET_ACTION_AVAIL, SECCOMP_GET_NOTIF_SIZES, SECCOMP_SET_MODE_FILTER,
-        SECCOMP_SET_MODE_STRICT, sys_seccomp,
-    };
-    use crate::task::sys_prctl;
-
-    // These tests call the handlers directly; they do not exercise syscall dispatch.
-    #[def_test(user, serial)]
-    fn seccomp_rejects_unknown_operations_without_accessing_args() {
-        let nnp_before = sys_prctl(PR_GET_NO_NEW_PRIVS, 0, 0, 0, 0);
-        for op in [4, 999, 1 << 31, u32::MAX] {
-            for flags in [0, 1, u32::MAX] {
-                for addr in [0, 1, usize::MAX] {
-                    assert_eq!(
-                        sys_seccomp(op, flags, addr as *const ()),
-                        Err(KError::InvalidInput)
-                    );
-                    assert_eq!(sys_prctl(PR_GET_SECCOMP, 0, 0, 0, 0), Ok(0));
-                    assert_eq!(sys_prctl(PR_GET_NO_NEW_PRIVS, 0, 0, 0, 0), nnp_before);
-                }
-            }
-        }
-    }
-
-    #[def_test(user, serial)]
-    fn seccomp_known_operations_require_implementation() {
-        let nnp_before = sys_prctl(PR_GET_NO_NEW_PRIVS, 0, 0, 0, 0);
-        for op in [
-            SECCOMP_SET_MODE_STRICT,
-            SECCOMP_SET_MODE_FILTER,
-            SECCOMP_GET_ACTION_AVAIL,
-            SECCOMP_GET_NOTIF_SIZES,
-        ] {
-            for addr in [0, 1, usize::MAX] {
-                assert_eq!(
-                    sys_seccomp(op, 0, addr as *const ()),
-                    Err(KError::from(kerrno::LinuxError::ENOSYS))
-                );
-                assert_eq!(sys_prctl(PR_GET_SECCOMP, 0, 0, 0, 0), Ok(0));
-                assert_eq!(sys_prctl(PR_GET_NO_NEW_PRIVS, 0, 0, 0, 0), nnp_before);
-            }
-        }
-    }
-}
-
-#[unittest::mod_test]
-mod tests_sysinfo {
-    use alloc::vec;
-    use core::mem::{offset_of, size_of};
-
-    use posix_types::{UserPtr, system::k_sysinfo};
-    use unittest::def_test;
-    use unittest_support::TestUserBuffer;
-
-    use super::sys_sysinfo;
-
-    #[def_test(user)]
-    fn test_sysinfo_zeroes_abi_padding() {
-        let size = size_of::<k_sysinfo>();
-        let buf = TestUserBuffer::new(size).unwrap();
-        buf.write_bytes(&vec![0x5a; size]).unwrap();
-
-        sys_sysinfo(UserPtr::from(buf.as_user_ptr::<k_sysinfo>())).unwrap();
-
-        let bytes = buf.read_bytes(size).unwrap();
-        let gap = offset_of!(k_sysinfo, pad) + size_of::<u16>()..offset_of!(k_sysinfo, totalhigh);
-        let tail = offset_of!(k_sysinfo, mem_unit) + size_of::<u32>()..size;
-        assert!(bytes[gap].iter().all(|&byte| byte == 0));
-        assert!(bytes[tail].iter().all(|&byte| byte == 0));
-    }
-}
+unittest::path_mod_test!(tests_sysinfo, "../ut-tests/sys/tests_sysinfo.rs");
+unittest::path_mod_test!(tests_syslog, "../ut-tests/sys/tests_syslog.rs");

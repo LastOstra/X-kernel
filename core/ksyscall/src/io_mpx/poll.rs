@@ -16,12 +16,18 @@ use kpoll::IoEvents;
 use ksignal::SignalSet;
 use ktask::future::{self, block_on, poll_io};
 use ktime_types::TimeSpan;
-use linux_raw_sys::general::{POLLNVAL, pollfd, timespec};
+use linux_raw_sys::general::{POLLNVAL, RLIMIT_NOFILE, pollfd, timespec};
 use posix_types::{TimeSpanLike, UserConstPtr, UserPtr, k_sigset};
 
 use super::FdPollSet;
 
-/// Monitor multiple file descriptors for I/O events with optional timeout
+/// Monitors the current user thread's descriptors with an optional timeout.
+///
+/// Negative descriptors are ignored and return zero `revents`. Invalid
+/// nonnegative descriptors report `POLLNVAL` alongside other ready entries;
+/// the result counts every entry with nonzero `revents`. Unrecognized request
+/// bits are ignored. Only error and hangup events bypass the requested mask;
+/// a peer write-half closure (`POLLRDHUP`) must be explicitly requested.
 fn do_poll(
     poll_fds: &mut [pollfd],
     timeout: Option<TimeSpan>,
@@ -29,32 +35,27 @@ fn do_poll(
 ) -> KResult<isize> {
     debug!("do_poll fds={poll_fds:?} timeout={timeout:?}");
 
-    let mut res = 0isize;
+    let mut invalid_count = 0usize;
     let mut fds = Vec::with_capacity(poll_fds.len());
     let mut revents = Vec::with_capacity(poll_fds.len());
     for fd in poll_fds.iter_mut() {
-        if fd.fd == -1 {
-            // Skip -1
+        fd.revents = 0;
+        if fd.fd < 0 {
             continue;
         }
-        match kprocess::current_resources().get_file(fd.fd) {
+        match kprocess::current_files().get_file(fd.fd) {
             Ok(f) => {
                 fds.push((
                     f,
-                    IoEvents::from_bits(fd.events as _).ok_or(KError::InvalidInput)?
-                        | IoEvents::ALWAYS_POLL,
+                    IoEvents::from_bits_truncate(fd.events as _) | IoEvents::ALWAYS_POLL,
                 ));
                 revents.push(&mut fd.revents);
             }
             Err(_) => {
-                // If the fd is invalid, set revents to POLLNVAL
                 fd.revents = POLLNVAL as _;
-                res += 1;
+                invalid_count += 1;
             }
         }
-    }
-    if res > 0 {
-        return Ok(res);
     }
     let fds = FdPollSet(fds);
 
@@ -62,7 +63,9 @@ fn do_poll(
         match block_on(future::timeout(
             timeout,
             poll_io(&fds, IoEvents::empty(), false, || {
-                let mut res = 0usize;
+                // Invalid entries make the call ready, but valid entries still
+                // need their current events reported in the same result.
+                let mut res = invalid_count;
                 for ((fd, events), revents) in fds.0.iter().zip(revents.iter_mut()) {
                     let mut result = fd.poll();
                     if result.contains(IoEvents::IN) {
@@ -73,8 +76,7 @@ fn do_poll(
                     }
                     // POSIX: POLLHUP and POLLERR are always reported in revents,
                     // even if not requested in events. They must NOT be masked out.
-                    let always_report =
-                        result & (IoEvents::HUP | IoEvents::ERR | IoEvents::RDHUP | IoEvents::NVAL);
+                    let always_report = result & (IoEvents::HUP | IoEvents::ERR | IoEvents::NVAL);
                     result &= *events;
                     result |= always_report;
 
@@ -96,47 +98,75 @@ fn do_poll(
     })
 }
 
-/// Poll file descriptors with millisecond timeout
-#[cfg(target_arch = "x86_64")]
-pub(crate) fn sys_poll(fds: UserPtr<pollfd>, nfds: u32, timeout: i32) -> KResult<isize> {
-    let mut poll_fds = fds.load_vm_vec(nfds as usize)?;
-    let timeout = if timeout < 0 {
-        None
+fn do_sys_poll(
+    fds: UserPtr<pollfd>,
+    nfds: u32,
+    timeout: Option<TimeSpan>,
+    sigmask: Option<SignalSet>,
+) -> KResult<isize> {
+    let limit_fds = kprocess::current_user_process()
+        .resources()?
+        .rlimit(RLIMIT_NOFILE)?
+        .current;
+    if u64::from(nfds) > limit_fds {
+        return Err(KError::InvalidInput);
+    }
+    let mut poll_fds = if nfds == 0 {
+        Vec::new()
     } else {
-        Some(TimeSpan::from_millis(timeout as u64))
+        fds.load_vm_vec(nfds as usize)?
     };
-    let result = do_poll(&mut poll_fds, timeout, None);
-    if result.is_ok() {
+    let result = do_poll(&mut poll_fds, timeout, sigmask)?;
+    if nfds != 0 {
         fds.write_vm_slice(&poll_fds)?;
     }
-    result
+    Ok(result)
+}
+
+/// Poll file descriptors with millisecond timeout
+#[cfg(target_arch = "x86_64")]
+pub(crate) fn sys_poll(fds: UserPtr<pollfd>, nfds: u32, timeout_ms: i32) -> KResult<isize> {
+    let timeout = if timeout_ms < 0 {
+        None
+    } else {
+        Some(TimeSpan::from_millis(timeout_ms as u64))
+    };
+    do_sys_poll(fds, nfds, timeout, None)
 }
 
 /// Poll file descriptors with high-precision timeout and signal masking
 pub(crate) fn sys_ppoll(
     fds: UserPtr<pollfd>,
-    nfds: i32,
+    nfds: u32,
     timeout: UserConstPtr<timespec>,
     sigmask: UserConstPtr<k_sigset>,
     sigsetsize: usize,
 ) -> KResult<isize> {
-    posix_types::check_sigset_size(sigsetsize)?;
-    let nfds = nfds.try_into().map_err(|_| KError::InvalidInput)?;
-    let mut poll_fds = fds.load_vm_vec(nfds)?;
     let timeout = if timeout.is_null() {
         None
     } else {
         Some(timeout.read_vm()?.try_into_time_span()?)
     };
-    // TODO: handle signal
     let sigmask = if sigmask.is_null() {
         None
     } else {
+        posix_types::check_sigset_size(sigsetsize)?;
         Some(sigmask.read_vm()?.into())
     };
-    let result = do_poll(&mut poll_fds, timeout, sigmask);
-    if result.is_ok() {
-        fds.write_vm_slice(&poll_fds)?;
-    }
-    result
+    do_sys_poll(fds, nfds, timeout, sigmask)
 }
+
+unittest::path_mod_test!(
+    tests_poll_results,
+    "../../ut-tests/io_mpx/poll/tests_poll_results.rs"
+);
+
+unittest::path_mod_test!(
+    tests_ppoll_sigmask,
+    "../../ut-tests/io_mpx/poll/tests_ppoll_sigmask.rs"
+);
+
+unittest::path_mod_test!(
+    tests_poll_null_array,
+    "../../ut-tests/io_mpx/poll/tests_poll_null_array.rs"
+);

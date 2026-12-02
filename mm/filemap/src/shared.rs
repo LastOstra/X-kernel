@@ -3,6 +3,7 @@
 // See LICENSES for license details.
 
 use alloc::{sync::Arc, vec, vec::Vec};
+use core::ops::Range;
 
 use kerrno::{KError, KResult};
 use khal::paging::{MappingFlags, PageSize, PageTableMut, PagingError};
@@ -11,8 +12,8 @@ use kvfs::{FMode, VfsFile};
 use memaddr::{MemoryAddr, PAGE_SIZE_4K, VirtAddr, VirtAddrRange};
 use memfs::shmem;
 use memspace::{
-    FaultContext, ForkCloneTarget, InvalidateHandle, MmSpace, MsyncPolicy, MsyncRuntimeResult,
-    VmArea, VmBackingInfo, VmBackingKind, VmRuntimeOps, VmRuntimeRef,
+    FaultContext, ForkCloneTarget, InvalidateHandle, MmSpace, VmBackingInfo, VmBackingKind,
+    VmRuntimeOps, VmRuntimeRef,
     backend::{FaultCompletion, FaultCompletionResult, map_paging_err, pages_in},
 };
 
@@ -68,7 +69,7 @@ impl FileSharedRuntimeInner {
         missing
     }
 
-    fn register_writable_shared_range(&self, range: VirtAddrRange) -> KResult {
+    fn register_writable_shared_range(&self, range: VirtAddrRange, is_new: bool) -> KResult {
         let mut ranges = self.writable_shared_ranges.lock();
         let missing = Self::missing_writable_ranges(range, &ranges);
         let pages = missing
@@ -77,7 +78,11 @@ impl FileSharedRuntimeInner {
             .sum();
         let file = self.source.file();
         file.verify_mode(FMode::WRITE)?;
-        shmem::register_writable_shared_pages(file.path(), pages)?;
+        if is_new {
+            shmem::register_writable_shared_pages(file.path(), pages)?;
+        } else {
+            shmem::duplicate_writable_shared_pages(file.path(), pages)?;
+        }
         ranges.extend(missing);
         Ok(())
     }
@@ -170,6 +175,7 @@ impl FileSharedRuntime {
 
     fn check_shared_writable_mapping_allowed(&self, flags: MappingFlags) -> KResult {
         if flags.contains(MappingFlags::WRITE) {
+            self.0.source.file().check_shared_writable_mapping()?;
             shmem::check_shared_writable_mapping_allowed(self.0.source.file().path())?;
         }
         Ok(())
@@ -187,6 +193,8 @@ impl FileSharedRuntime {
     fn cloned_runtime(
         &self,
         new_start: VirtAddr,
+        new_len: usize,
+        offset_page: u64,
         new_mm_id: u64,
         new_aspace: &Arc<Mutex<MmSpace>>,
         invalidate: Option<InvalidateHandle>,
@@ -199,8 +207,8 @@ impl FileSharedRuntime {
                 SharedFileSourceSpec {
                     mm_id: new_mm_id,
                     start: new_start,
-                    len: self.0.source.len(),
-                    offset_page: self.0.source.offset_page(),
+                    len: new_len,
+                    offset_page,
                     invalidate: invalidate.clone(),
                 },
             ),
@@ -235,7 +243,7 @@ impl FileSharedRuntime {
         self.check_shared_writable_mapping_allowed(flags)?;
         self.0.register_shared_range(range)?;
         if flags.contains(MappingFlags::WRITE)
-            && let Err(err) = self.0.register_writable_shared_range(range)
+            && let Err(err) = self.0.register_writable_shared_range(range, true)
         {
             self.0.unregister_shared_range(range);
             return Err(err);
@@ -267,7 +275,7 @@ impl FileSharedRuntime {
         self.check_flags(new_flags)?;
         self.check_shared_writable_mapping_allowed(new_flags)?;
         if new_flags.contains(MappingFlags::WRITE) {
-            self.0.register_writable_shared_range(range)?;
+            self.0.register_writable_shared_range(range, true)?;
         } else {
             self.0.unregister_writable_shared_range(range);
         }
@@ -298,8 +306,13 @@ impl FileSharedRuntime {
                     && !page_flags.contains(MappingFlags::WRITE)
                 {
                     self.check_shared_write_fault_allowed()?;
-                    self.0.source.file().page_mkwrite(pn, |_folio| {
-                        pgtbl.remap(addr, paddr, flags).map_err(map_paging_err)?;
+                    self.0.source.file().page_mkwrite(pn, |folio| {
+                        if folio.paddr() != paddr {
+                            return Err(KError::BadAddress);
+                        }
+                        pgtbl
+                            .remap_raw(addr, paddr, flags)
+                            .map_err(map_paging_err)?;
                         populated = 1;
                         KResult::Ok(())
                     })?;
@@ -307,47 +320,42 @@ impl FileSharedRuntime {
                     populated = 1;
                 }
             }
-            Err(PagingError::NotMapped) => {
-                address_space.with_folio_or_create(pn, |folio| {
-                    pgtbl
-                        .map(
-                            addr,
-                            folio.paddr(),
-                            PageSize::Size4K,
-                            flags - MappingFlags::WRITE,
-                        )
-                        .map_err(map_paging_err)?;
+            Err(PagingError::NotMapped) if ctx.access_flags().contains(MappingFlags::WRITE) => {
+                self.check_shared_write_fault_allowed()?;
+                self.0.source.file().page_mkwrite(pn, |folio| {
+                    let reference = folio.try_clone_mapping_ref()?;
+                    pgtbl.map(addr, reference, flags).map_err(map_paging_err)?;
                     populated = 1;
-                    Ok(())
+                    KResult::Ok(())
+                })?;
+            }
+            Err(PagingError::NotMapped) => {
+                address_space.with_invalidate_read(|| {
+                    address_space.with_folio_or_create(pn, |folio| {
+                        let reference = folio.try_clone_mapping_ref()?;
+                        let read_flags = flags - MappingFlags::WRITE;
+                        let has_access =
+                            read_flags.intersects(MappingFlags::READ | MappingFlags::EXECUTE);
+                        pgtbl
+                            .map(
+                                addr,
+                                reference,
+                                if has_access {
+                                    read_flags
+                                } else {
+                                    MappingFlags::empty()
+                                },
+                            )
+                            .map_err(map_paging_err)?;
+                        populated = usize::from(has_access);
+                        Ok(())
+                    })
                 })?;
             }
             Err(_) => return Err(KError::BadAddress),
         }
 
         Ok(FaultCompletion::from_populate((populated, None)))
-    }
-
-    fn msync_impl(
-        &self,
-        vma: &VmArea,
-        range: VirtAddrRange,
-        policy: MsyncPolicy,
-    ) -> KResult<MsyncRuntimeResult> {
-        // MS_ASYNC (and MS_INVALIDATE) are no-ops at the VMA level —
-        // Linux never actually evicts or zaps pages for MS_INVALIDATE
-        // because the page cache is globally coherent.
-        if !policy.is_sync() {
-            return Ok(MsyncRuntimeResult::Synced);
-        }
-        let object_start = vma
-            .file_offset_for(range.start)
-            .ok_or(KError::InvalidInput)?;
-        self.0.source.file().writeback_mapping_range(
-            object_start,
-            range.size(),
-            policy.is_data_only(),
-        )?;
-        Ok(MsyncRuntimeResult::Synced)
     }
 }
 
@@ -360,8 +368,28 @@ impl VmRuntimeOps for FileSharedRuntime {
         self.map_impl(range, flags, pgtbl)
     }
 
+    fn open(&self, range: VirtAddrRange, flags: MappingFlags) -> KResult {
+        self.0.register_shared_range(range)?;
+        let result = (|| {
+            if flags.contains(MappingFlags::WRITE) {
+                self.0.register_writable_shared_range(range, false)?;
+            }
+            self.0.source.extend_view_to(range.end)
+        })();
+        if result.is_err() {
+            self.0.unregister_shared_range(range);
+            self.0.unregister_writable_shared_range(range);
+        }
+        result
+    }
+
     fn unmap(&self, range: VirtAddrRange, pgtbl: &mut PageTableMut) -> KResult {
         self.unmap_impl(range, pgtbl)
+    }
+
+    fn on_mapping_retired(&self, range: VirtAddrRange) {
+        self.0.unregister_shared_range(range);
+        self.0.unregister_writable_shared_range(range);
     }
 
     fn on_protect(
@@ -382,35 +410,50 @@ impl VmRuntimeOps for FileSharedRuntime {
         self.handle_fault_impl(ctx, flags, pgtbl)
     }
 
-    fn msync(
-        &self,
-        vma: &VmArea,
-        range: VirtAddrRange,
-        policy: MsyncPolicy,
-    ) -> KResult<MsyncRuntimeResult> {
-        self.msync_impl(vma, range, policy)
+    fn wait_for_fault(&self) -> KResult<()> {
+        self.0.source.file().wait_for_shared_mapping_write();
+        Ok(())
+    }
+
+    fn msync(&self, file_range: Range<u64>) -> KResult {
+        self.0.source.file().fsync_range(file_range, true)?;
+        Ok(())
     }
 
     fn relocate_for_mremap(
         &self,
+        source_range: VirtAddrRange,
         new_start: VirtAddr,
+        new_len: usize,
         new_mm_id: u64,
         aspace: &Arc<Mutex<MmSpace>>,
         invalidate: Option<InvalidateHandle>,
     ) -> KResult<Arc<dyn VmRuntimeOps>> {
-        Ok(self.cloned_runtime(new_start, new_mm_id, aspace, invalidate))
+        let offset_page = self.0.source.offset_page()
+            + ((source_range.start - self.0.source.start()) / PAGE_SIZE_4K) as u64;
+        Ok(self.cloned_runtime(
+            new_start,
+            new_len,
+            offset_page,
+            new_mm_id,
+            aspace,
+            invalidate,
+        ))
     }
 
     fn clone_for_fork(
         &self,
-        _range: VirtAddrRange,
+        range: VirtAddrRange,
         _flags: MappingFlags,
         _old_pgtbl: &mut PageTableMut,
         _new_pgtbl: &mut PageTableMut,
         target: ForkCloneTarget<'_>,
     ) -> KResult<Arc<dyn VmRuntimeOps>> {
         Ok(self.cloned_runtime(
-            self.0.source.start(),
+            range.start,
+            range.size(),
+            self.0.source.offset_page()
+                + ((range.start - self.0.source.start()) / PAGE_SIZE_4K) as u64,
             target.new_mm_id,
             target.new_aspace,
             target.invalidate,
@@ -446,138 +489,4 @@ pub(crate) fn new_shared_runtime(spec: FileSharedRuntimeSpec) -> VmRuntimeRef {
     VmRuntimeRef::new_file_shared(Arc::new(FileSharedRuntime(inner)))
 }
 
-#[unittest::mod_test]
-mod tests {
-    use alloc::{vec, vec::Vec};
-
-    use khal::paging::{MappingFlags, PageSize};
-    use ksync::Mutex;
-    use memaddr::{PAGE_SIZE_4K, VirtAddr};
-    use memspace::VmBackingKind;
-    use unittest::def_test;
-    use vmobj::VmObjectId;
-
-    use super::FileSharedRuntimeInner;
-    use crate::{
-        new_file_private_vma, runtime::SharedFileSourceAdapter, test_support::page_cache_file,
-    };
-
-    #[def_test]
-    fn cached_file_read_observes_inode_mapping_write() {
-        let file = page_cache_file("cached-read-mapping-write");
-        let mut pos = 0;
-        file.write_from(&b"old"[..], &mut pos).expect("seed file");
-        file.mapping()
-            .with_folio_or_create(0, |folio| {
-                folio.data()[..3].copy_from_slice(b"new");
-                folio.mark_dirty();
-                Ok(())
-            })
-            .expect("page-cache write");
-
-        let mut out = [0u8; 3];
-        let mut pos = 0;
-        let read = file
-            .read_from(&mut out, &mut pos)
-            .expect("cached read from mapping");
-
-        assert_eq!(read, 3);
-        assert_eq!(&out, b"new");
-    }
-
-    #[def_test]
-    fn cached_file_write_updates_inode_mapping() {
-        let file = page_cache_file("cached-write-mapping");
-        let mut pos = 0;
-        file.write_from(&b"mapping-owned"[..], &mut pos)
-            .expect("cached write");
-
-        let mut out = [0u8; 13];
-        let out_len = out.len();
-        let read = file
-            .mapping()
-            .with_folio_or_create(0, |folio| {
-                out.copy_from_slice(&folio.data()[..out_len]);
-                Ok(out_len)
-            })
-            .expect("mapping read");
-
-        assert_eq!(read, out.len());
-        assert_eq!(&out, b"mapping-owned");
-    }
-
-    #[def_test]
-    fn shared_and_private_runtime_share_same_file_source_object() {
-        let file = page_cache_file("shared-private-same-source");
-        let payload = vec![0x5au8; PAGE_SIZE_4K];
-        let mut pos = 0;
-        let written = file
-            .write_from(&payload[..], &mut pos)
-            .expect("seed cached file with one page");
-        assert_eq!(written, PAGE_SIZE_4K);
-        let shared = FileSharedRuntimeInner {
-            source: SharedFileSourceAdapter::new_without_view(
-                file.clone(),
-                1,
-                VirtAddr::from_usize(0x10000),
-                PAGE_SIZE_4K,
-                0,
-            ),
-            shared_ranges: Mutex::new(Vec::new()),
-            writable_shared_ranges: Mutex::new(Vec::new()),
-        };
-        let (_vma, private) = new_file_private_vma(
-            VirtAddr::from_usize(0x20000),
-            PAGE_SIZE_4K,
-            PageSize::Size4K,
-            file,
-            0,
-            Some(PAGE_SIZE_4K as u64),
-            MappingFlags::READ | MappingFlags::WRITE,
-        )
-        .expect("private file vma");
-
-        let shared_object = shared.object_id();
-        let VmBackingKind::FilePrivate {
-            file_object,
-            anon_object,
-            ..
-        } = private.backing_info().kind()
-        else {
-            panic!("expected file-private backing kind");
-        };
-
-        assert_eq!(shared_object, file_object);
-        assert!(matches!(shared_object, VmObjectId::File(_)));
-        assert!(matches!(anon_object, VmObjectId::Anon(_)));
-        assert_ne!(shared_object, anon_object);
-    }
-
-    #[def_test]
-    fn shared_file_source_adapter_and_private_runtime_agree_on_file_object() {
-        let file = page_cache_file("shared-source-adapter-same-file-object");
-        let adapter = SharedFileSourceAdapter::new_without_view(
-            file.clone(),
-            7,
-            VirtAddr::from_usize(0x30000),
-            PAGE_SIZE_4K,
-            0,
-        );
-        let (_vma, private) = new_file_private_vma(
-            VirtAddr::from_usize(0x40000),
-            PAGE_SIZE_4K,
-            PageSize::Size4K,
-            file,
-            0,
-            Some(PAGE_SIZE_4K as u64),
-            MappingFlags::READ | MappingFlags::WRITE,
-        )
-        .expect("private file vma");
-
-        let VmBackingKind::FilePrivate { file_object, .. } = private.backing_info().kind() else {
-            panic!("expected file-private backing kind");
-        };
-
-        assert_eq!(adapter.object(), file_object);
-    }
-}
+unittest::path_mod_test!(tests, "../ut-tests/shared.rs");

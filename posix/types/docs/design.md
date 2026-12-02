@@ -8,10 +8,10 @@ buffers (`io/`), multiplexing bitsets and sized argument wrappers (`io_mpx.rs`),
 System V IPC structures (`ipc.rs`), signal ABI carriers (`signal.rs`), time
 conversion traits and structures (`time/`), netlink/vsock socket addresses
 and message-header trait attachments (`net/`), the robust futex list layout
-(`sync.rs`), and `UserRead`/`UserWrite` trait attachments for
-`linux_raw_sys` structures (`fs.rs`, `process.rs`,
-`system.rs`, `task.rs`). `lib.rs` re-exports the domain modules and the derive
-macros, and defines the `Pid`/`Tid` scalar carriers.
+(`sync.rs`), `UserRead`/`UserWrite` trait attachments for `linux_raw_sys`
+structures (`fs.rs`, `process.rs`, `system.rs`, and `task.rs`), and the locally
+defined `CapUserData` carrier (`task.rs`). `lib.rs` re-exports the domain modules
+and the derive macros, and defines the `Pid`/`Tid` scalar carriers.
 
 The crate owns temporary buffers and carriers only. It does not own processes,
 file objects, namespaces, or timers; identity semantics for the scalar carriers
@@ -20,6 +20,14 @@ flag, length, identity, and reserved-field validation after copying. User
 memory is accessed exclusively through `osvm`'s current-address-space provider.
 
 ## Architecture and interfaces
+
+`UserConstPtr::load_vm_kbox` and `load_vm_kbox_with_flags` reserve a fallible
+KBox slice before copying user values. They share the `UserRead` validity
+contract and `osvm` provider with existing pointer helpers. Allocation flags
+control reservation only: NOWAIT does not prevent user faults or sleeping.
+KERNEL requires reclaim-safe sleepable task context. Callers bound element
+counts and enforce syscall-specific null policies. Empty and zero-sized copies
+do not access user memory. Errors use KError; existing Vec APIs are unchanged.
 
 ```text
 syscall adapter ──UserPtr/UserConstPtr──> osvm checked copy ──> kernel value
@@ -47,6 +55,14 @@ compile-time assertions pin their size, alignment, and field offsets to the
 `k_epoll_event` is re-exported at the crate root through `io`, while
 `k_sysinfo` and `k_flock64` stay under `system` and `fs`.
 
+Signal union carriers require a separate construction proof: `k_sigval` and
+`k_sigevent` are read-only at the user boundary because writing a short union
+member may leave bytes uninitialized. `k_siginfo` seals its raw field and
+requires an unsafe constructor for a raw record. The `ksignal::SignalInfo`
+path zeroes the whole record before updating the selected union fields.
+The `k_sigaltstack` carrier's `sp, flags, abi_pad, size` fields match Linux
+`stack_t` offsets and are also used for `ucontext.uc_stack` in signal frames.
+
 `IoVec::load_from_user` copies descriptor arrays; `IoVectorBuf::from_iovecs`
 enforces the Linux `IOV_MAX`-style bound (at most 1024 descriptors), rejects
 negative segment lengths, and checks total-length overflow before any user
@@ -60,7 +76,7 @@ rolled back on error. `IoVectorBufIo` is the kernel-side cursor with
 carrier and then clears bits at or above `nfds` (`nfds >= FD_SETSIZE` leaves it
 unchanged), and a null pointer yields `Ok(None)`. `SignalSetWithSize` carries
 the `pselect6` mask pointer plus its `sigsetsize`, checked by
-`check_sigset_size` (exactly 8 bytes).
+`check_sigset_size` (zero or exactly 8 bytes; any other size returns `InvalidInput`).
 
 Time conversion is trait-based: `TimeSpanLike` (relative) and `SystemTimeLike`
 (absolute) convert ABI `timespec`/`timeval` variants after `tv_nsec`/`tv_usec`
@@ -101,3 +117,36 @@ split from semantic validation: the traits make copying sound, while the
 adapters keep the judgment calls (fd bounds, identity selectors such as
 negative `pid_t` values, permission checks) — this is the central design
 decision of the crate, and it is what keeps `osvm` free of ABI knowledge.
+
+## Kernel unit-test layout
+
+Guest test sources live in `ut-tests/` and are mounted at their original
+module boundaries with `unittest::path_mod_test!`. They use `#[def_test]`
+and run in the configured kernel with `make unittest`, not host Cargo tests.
+The migration preserves module visibility, feature gates and execution modes.
+
+- `ut-tests/io_vector_buf.rs`: mounted by `src/io/vector_buf.rs` as `tests`.
+- `ut-tests/io_iovec.rs`: mounted by `src/io/iovec.rs` as `tests`.
+- `ut-tests/ptr.rs`: mounted by `src/ptr.rs` as `tests`; covers fallible owner
+  reservation, empty/overflow inputs, invalid flags and reservation mismatch.
+- `ut-tests/time_abi.rs`: mounted by `src/time/abi.rs` as `tests`.
+- `ut-tests/time_itimer.rs`: mounted by `src/time/itimer.rs` as `tests`.
+- `ut-tests/time_clock_ticks.rs`: mounted by `src/time/clock_ticks.rs` as `tests`.
+
+## Disk quota ABI
+
+`quota` defines the classic if_dqblk, nextdqblk, if_dqinfo and extended disk-quota
+status/record carriers. Classic limits use 1 KiB; extended space fields use
+512-byte basic blocks. Counter, timestamp, identifier and validity semantics
+are interpreted by posix-fs, not by these representation-only carriers.
+Compile-time size checks protect the 64-bit layouts.
+
+
+## File-read destination cursor
+
+`IoVectorBufIo` implements `iov_iter::IovSink` directly. Nofault copies reuse the
+current segment, offset and remaining length, delegating user access to a
+transient `VmBytesMut`. A segment fault stops the copy at its successful prefix;
+an error in a later segment preserves earlier progress. Fault preparation skips
+empty descriptors and prepares the current segment without advancing its cursor.
+There is no additional iterator state or second copy of the iovec descriptors.

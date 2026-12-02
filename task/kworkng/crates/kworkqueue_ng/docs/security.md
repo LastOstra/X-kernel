@@ -1,5 +1,51 @@
 # Workqueue Security
 
+## Unit-Test Storage Ownership
+
+Fixed Work batches are stack-pinned arrays retained through cancellation and
+joined execution. Tests that destroy Work during terminal notification retain
+a pinned KBox owner; the late-cancel fixture transfers ownership with
+KBox::into_raw and recovers it exactly once with KBox::from_raw after all Work
+borrows end. Production queue pointers only borrow this storage and do not
+reconstruct a Box owner.
+
+The test-only consuming cleanup adapter stores an Option of the concrete
+FnOnce capture in a KBox-backed FnMut closure. Consuming the adapter takes and
+invokes that capture once; abandoning it drops the capture without invocation.
+This preserves callbacks that move resources or observer tokens during cleanup.
+Erased callback and retained Work allocations use NOWAIT because some fixtures
+run with preemption disabled or inside dispatch. Failure panics before admission;
+NOWAIT does not relax the callbacks' own execution-context requirements.
+
+## Partition Initialization Ownership
+
+PreparedQueue keeps CPU configuration and reserved partition storage inseparable.
+The private initializer holds exclusive access and records a slot only after
+writing its value. Its drop path destroys exactly that initialized prefix.
+Successful completion disarms the guard before converting the fully initialized
+slice, preserving address, length and single ownership. No uninitialized slot
+is read or dropped as an Arc. Tests cover empty/partial/full prefix cleanup,
+successful transfer, invalid flags and preservation of storage and CPU order.
+
+Sources remain detached until normal submission. Binding can still allocate
+infallible Arc owners and register weak diagnostics. Expired diagnostic entries
+are pruned later; cleanup does not promise directory rollback or panic recovery
+for running workers. The prefix guard is not a global OOM recovery mechanism.
+
+## Configuration Reservation Boundary
+
+CPU-set storage is reserved before a QueueConfig can escape. Allocation failure
+returns QueueConfigError::Allocation without publishing a queue or starting a
+worker. The default KERNEL allocation requires a sleepable, reclaim-safe caller;
+NOWAIT only excludes sleeping reclaim for this allocation and promises neither
+reserve capacity, bounded latency nor NMI safety. NOIO and NOFS may still sleep.
+Nested partition Arc and worker allocations retain their previous behavior;
+this boundary does not make full service preparation OOM-safe.
+
+Tests inject failure into the same private reservation operation used by the
+constructors, check early validation skips reservation, and verify sorting keeps
+the reserved address and does not mutate input. This is not global OOM injection.
+
 ## Scope And Boundaries
 
 The unsafe service::prepare_retiring_work boundary accepts a trusted provider's
@@ -8,9 +54,11 @@ repeated publication or outstanding references can cause leaks/double-free/UAF.
 The provider must bind a valid cross-CPU pair, retain publication, publish at most
 once and exclude other accesses/cancellation before freeing storage. Work's
 private immutable Retirement pair implements Send/Sync under that contract.
-Work::run_claimed and the test equivalent copy it while Work is valid, end
-all Work borrows, complete independent notifications, then invoke it. No Work
-access follows. Ordinary Work constructors never install this hook. Completion
+Work::run_claimed and the test equivalent copy it before clearing running, end
+all Work borrows, complete independent notifications, then invoke it. A new
+cancel_sync can observe an empty running slot and permit storage release before
+those notifications; retaining a pointer until notification is not sufficient.
+No Work access follows. Ordinary Work constructors never install this hook. Completion
 does not wait for the hook, and the action must retain its own context until use.
 
 Queue is exported through service.rs with flush and close_and_drain. These
@@ -39,11 +87,17 @@ Diagnostic assets exist only with stall-check. Each partition owns an optional
 Arc<StallRecord>; the registry holds Weak references and the monitor temporarily
 upgrades one at a time. Record identity is copied kernel data. It has no Queue,
 Work, business capture or callback reference and no handwritten unsafe operation.
+Names occupy inline ArrayString storage with a 31-byte limit. Copying stops
+before a character that would exceed capacity, preserving UTF-8 without unsafe
+conversion or a separate allocation. Truncation can make labels ambiguous but
+cannot alias queue ownership, routing or lifecycle authority. This is not a
+claim that record Arc allocation or directory Vec growth is recoverable on OOM.
 
 Threat: monitoring races queue destruction and dereferences freed memory.
 Mitigation: ordinary Arc/Weak ownership retains only diagnostic storage during
 inspection. No unregister wait or raw node lifetime protocol is required. The
-record/name can be freed by the final owner, including the task-context monitor;
+last strong owner, including the task-context monitor, drops the record value.
+Weak owners retain its allocation and inline name storage until pruning;
 dead weak allocations are removed on registration or inspection. If monitoring
 and registration both stop, weak slots may remain until directory destruction.
 
@@ -79,7 +133,7 @@ notification for each allowed CPU, keep execution available through drain and
 detach sources before stopping services. Queue owns those source registrations;
 the provider owns execution lifetime. No safe production submission API is added.
 
-Covers src/queue.rs, src/queue/**, src/work.rs, src/work/** and src/diagnostics/**.
+Covers src/service.rs, src/queue.rs, src/queue/**, src/work.rs, src/work/** and src/diagnostics/**.
 Kernel unit tests exercise private state and real execution providers, not a
 production submission API. No raw user, device, network, file or FFI inputs are
 accepted. Trusted kernel inputs include configuration, callbacks, resource payloads,
@@ -103,7 +157,7 @@ does not install production services or justify a remote wake/IRQ-allocation cla
 | --- | --- |
 | queue/partition/pending.rs intrusive list | Non-owning UnsafeRef nodes require stable caller-owned Work; partition lock serializes membership |
 | work.rs pending_ptr, claim_pending_node, release_pending_node | Constructor binds concrete layout/function pair; pointers derive from the whole Work allocation; no storage release during access |
-| work/execution.rs erased Execution | Unique claim, matching callback type and live storage through callback/cleanup; no Work access after terminal notification |
+| work/execution.rs erased Execution | Unique claim, matching callback type and live storage through callback/cleanup; snapshot terminal metadata before clearing running, with no subsequent Work access |
 | queue/submission.rs and queue/partition.rs admission/removal | Partition -> Work locking, owner/phase revalidation and external lifetime contract |
 | queue/partition/delayed.rs queue_due | Caller retains stable Work through execution; owner and timer placement are revalidated under partition -> Work protection before intrusive insertion; current Queue payload supplies the color |
 | work/delayed.rs arm_on, deliver and DelayedTimerHandler | Pin fixes the inline Work address; constructor pairs its concrete layout with the erased function; release/acquire publishes the immutable non-owning pointer; external owner retains storage and captures through all calls and both drains |
@@ -124,15 +178,25 @@ does not install production services or justify a remote wake/IRQ-allocation cla
 | QueueInFlight counts and observer chains | Original partition/color obligation survives detached cleanup; terminal notification outside locks |
 | Queue.sealed_colors and control color bits | Sleepable serializer owns cutoff/setup/reuse; atomic update preserves closure; admission and retirement never take this mutex |
 | ColorCompletion locals | One-shot independent receipts; all locals must be terminal before reuse; no Queue/Work back-reference or duplicated count |
-| CleanupWait and queue drain receipts | Waiter-owned registrations prepared before effects; no Work/Queue back-reference |
+| CleanupWait and queue drain receipts | Waiter-owned receipts prepared before effects; allocation-free task wait validation; no Work/Queue back-reference |
 | queue/source.rs QueueSource | Partition-protected publication; weak Queue payload avoids cycles; only service kick leaves protection |
-| Immutable QueuePartition source binding and detach receipt | Retained through repeated shutdown; prepare registrations before closure, detach after work drain and wait outside management locks |
+| Immutable QueuePartition source binding and detach receipt | Retained through repeated shutdown; prepare receipts and validate context before closure, detach after work drain and wait outside management locks |
 
 Execution no longer carries a temporary Queue/source borrow. Its private raw
-constructor relies on unsafe publication to preserve Work through consumption;
+terminal boundary also ends all shared Work cleanup calls before publishing idle.
+Partition finish accepts only the original raw state-lock projection and retains
+its independent partition owner. The lock acquisition call returns before the
+guard clears running; after unlocking, old execution uses only detached slot,
+accounting and notification owners. A late cancel_sync may observe idle and
+destroy storage before these notifications without overlapping a whole-Work or
+whole-lock shared function parameter. Successor access requires its own pending
+publication and must not reuse the old execution's access permission.
+
+Execution's private raw constructor relies on unsafe publication to preserve Work
+through consumption;
 only test-local typed claims retain a BorrowedExecution lifetime. The explicit
 Send/Sync implementations belong to the Retirement pair described above; execution
-does not add its own implementations. kspin, kpoll, intrusive-collections, kworkerpool_ng,
+does not add its own implementations. kspin, kcompletion, intrusive-collections, kworkerpool_ng,
 ksync and ktask are trusted providers. Queue flush adds no unsafe operation.
 The inventory above and threat responses below cover this crate's unsafe boundaries;
 provider internals are covered by their own crate security documents.
@@ -157,11 +221,11 @@ provider internals are covered by their own crate security documents.
 | Registration retains Queue strongly | Permanent reference cycle | Weak Queue in adapter; kick must not capture Queue/Work/registration |
 | Shutdown detaches before accepted Work drains | Lost execution progress | Detach only after all ordinary color receipts complete |
 | Concurrent shutdown observes unpublication but an inspection remains | Premature teardown | Every caller waits on the same permanent source receipt, covering inspection reference release |
-| Invalid context or direct self-wait | Hang / invalid scheduling | PreparedTaskWait validates context; optional task comparison rejects Work flush/cancel/disable and own Queue flush/shutdown before effects; indirect dependencies remain excluded |
+| Invalid context or direct self-wait | Hang / invalid scheduling | CompletionWait validates context; optional task comparison rejects Work flush/cancel/disable and own Queue flush/shutdown before effects; indirect dependencies remain excluded |
 | Reuse before a late old-color commit | Early return / teardown | Final admission sample stays under the partition guard; setup crosses every guard and holds the flush serializer until all visits finish |
 | Numeric slot reuse redirects an old waiter | Wait includes unrelated work or ends early | Retain immutable receipt Arcs, compare snapshot identity before effects, never reset/retarget receipts |
-| All colors occupied | Admission starvation or deadlock | Wait on registered old receipts outside the serializer; shutdown is independent of that mutex and color space |
-| Registration/Waker reentry under flush mutex | Deadlock / partial capture | Prepare registrations unlocked, revalidate snapshot, deliver empty notifications after unlock; no recoverable failure after publication |
+| All colors occupied | Admission starvation or deadlock | Allocation-free predicate wait observes any terminal retained color outside the serializer; observers publish completion before notifying the independent progress queue; admission and shutdown remain independent |
+| Task wakeup or receipt release under flush mutex | Deadlock / partial capture | Prepare receipts unlocked, snapshot and publish under one guard, deliver empty notifications after unlock; no recoverable failure after publication |
 | Concurrent submission changes a Work flush scope | Early return or unbounded wait | Capture under one Work lock after observer-capacity recheck; receipts follow only captured occurrences through cleanup, not later successors |
 | Allocation exhaustion during preparation | Fatal OOM | Accepted/deferred to kernel-wide effort by user decision; no recovery claim |
 
@@ -193,8 +257,9 @@ borrowed captures, repeated cancel/reuse, validation failures and cancellation o
 running predecessor with a timer-side successor. They do not prove global
 system integration. Pending absolute retime tests
 cover ready/waiting withdrawal, observer boundaries, retained resources, timer-only
-adjustment, unchanged failure and claim-first behavior. A source/observer Waker
-reacquires partition protection to check that withdrawal notifications are unlocked.
+adjustment, unchanged failure and claim-first behavior. Source notification probes
+reacquire partition protection to check that withdrawal notifications are unlocked;
+observer waits now exercise the task-bound completion path rather than arbitrary Wakers.
 Private modify_after tests cover empty-slot acceptance, pending modification,
 claim-first successor admission, route-sampling competing admission, disabled/
 closed/conflicting-owner rejection and zero expedition with IRQs masked. Zero
@@ -229,7 +294,8 @@ a fatal invariant violation, not silent loss of accepted work. No unwind recover
 is provided. Delayed delivery adds no unsafe Send/Sync implementation or owning
 callback cycle; the separate Retirement contract is described above.
 
-Registration and context failures precede stop/closure/cutoff effects. Once effects occur,
+Context failures precede stop/closure/cutoff effects. Completion registration is
+allocation-free and infallible. Once effects occur,
 waits have no recoverable interruption or timeout. Callback/destructor panic recovery
 is not supplied. Tests cover cancellation, cleanup, independent disables, concurrent
 waiters, ownership, partition/color drain and pointer provenance at earlier checkpoints.
@@ -241,10 +307,61 @@ task joins. Its test-only admission pause spins under the partition guard while
 another explicitly pinned CPU publishes the cutoff; it never parks under that
 guard and skips when fewer than two CPUs boot. The handshake begins only after
 flush's self-wait preflight releases partition locks. This validates a controlled
-cross-CPU schedule, not exhaustive concurrency or allocator behavior.
+cross-CPU schedule, not exhaustive concurrency or allocator behavior. It runs
+serially with respect to other unit tests so a parallel shootdown cannot pin the
+flusher's CPU while waiting for the IRQ-masked producer. Producer and flusher
+joins end the artificial pause before the harness starts parallel MM tests.
 
 Disabling self-wait-check compiles out callback identity storage and entry/exit
 checks, but not context validation or cleanup accounting. Direct self-waits then
 remain invalid usage. Destructor-originated and indirect dependency deadlocks are
 not diagnosed. Callback panic/task exit is forbidden by the execution contract;
 this diagnostic does not provide panic recovery or a task-exit cleanup mechanism.
+
+Completion waits validate sleepable context before capture, disable or closure;
+optional self-wait checks also precede effects. The task adapter allocates no waiter
+storage and exposes no registration failures. Receipt Arc/Vec preparation remains
+wait-resource allocation: ordinary Work needs three allocations for one observed
+slot or four for two, per preparation attempt; idle preparation needs none.
+Final owned-handle reclamation calls this same drain, so allocator exhaustion can
+still fail reclamation. Whole drain allocation freedom is not claimed. Queue and
+delayed-flush allocation counts are listed in design.md.
+Sequential waits use permanent complete_all receipts, so earlier
+completion cannot be lost. Waits and terminal notifications run outside management
+locks; receipt ownership does not retain Work or Queue storage.
+
+## Reversible Dispatch Exclusion
+
+The freeze boundary trusts boot-initialized sleepable context and live timer IRQs.
+It owns dispatch exclusion only for its queue, not devices, IRQ producers, physical
+timer delivery, task freezing, other queues or provider terminal retirement hooks.
+A successful guard confirms that every earlier claim has ended its callback and
+occurrence resource cleanup. External Work storage/captures still require their
+existing unsafe publication and final cancellation/drain lifetime protocol.
+
+Claim/install/count changes share the partition lock. `running` is bounded by
+reserved `active` allowance; a queued or delayed successor is never counted as a
+running callback. Completion releases Work resources and clears the running slot
+before decrementing the partition count. Notifications occur unlocked and carry
+only independent progress state. Freeze adds no raw pointer or intrusive-list
+operation. Its sole new unsafe operation starts an owned timer after context
+validation; the handler only notifies an allocation-free completion wait queue,
+and timer Drop drains delivery before the caller may stop clocks.
+
+Threat: cancellation or timeout reopens execution during device recovery.
+Mitigation: only failed attempts roll back; a returned task-bound FrozenQueue owns
+all partition pauses until Drop. Later cancellation cannot thaw it. Callers must
+retain it until callbacks' dependencies are restored. Guard leakage is a denial of
+service, not permission to reclaim borrowed Work.
+
+Threat: thaw loses old ready demand or reopens permanent shutdown.
+Mitigation: thaw republishes both existing-ready and newly-released demand under
+partition protection, kicks unlocked and leaves the independent closed bit alone.
+Concurrent shutdown can wait until the guard is released. Flush/drain or same-queue
+work waits while owning a guard can deadlock; release first. Self-wait diagnostics
+are optional and do not establish arbitrary callback dependency safety.
+
+Intentional freezing suppresses stall backlog reports and resets their interval
+on thaw; monitoring should not treat this as proof that hardware is suspended.
+Timeout/cancel, IRQ admission, delayed expiry, self-requeue and shared-service tests
+exercise the boundary without freezing live devices, worker tasks or clocks.

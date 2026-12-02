@@ -172,7 +172,8 @@ impl PacketBuf {
     }
 
     pub(crate) fn set_ifindex(&mut self, ifindex: i32) {
-        Arc::make_mut(&mut self.inner).ifindex = ifindex;
+        let inner = Arc::make_mut(&mut self.inner);
+        inner.ifindex = ifindex;
     }
 
     pub(crate) fn packet_type(&self) -> PacketType {
@@ -214,23 +215,41 @@ impl PacketBuf {
         self.inner.network_offset
     }
 
+    /// Mutably borrows network bytes, invalidating downstream bounds and validation.
     pub(crate) fn network_packet_mut(&mut self) -> Option<&mut [u8]> {
         let offset = self.inner.network_offset?;
         let inner = Arc::make_mut(&mut self.inner);
+        inner.transport_offset = None;
+        inner.checksum_state = ChecksumState::Unverified;
         inner.udp_metadata = None;
         inner.data.get_mut(offset..inner.tail)
     }
 
+    /// Shrinks the network packet and invalidates downstream bounds and validation.
     pub(crate) fn truncate_network_packet(&mut self, len: usize) -> Option<()> {
         let offset = self.inner.network_offset?;
         let tail = offset.checked_add(len)?;
-        if tail > self.inner.data.len() {
+        if tail > self.inner.tail {
             return None;
         }
         let inner = Arc::make_mut(&mut self.inner);
         inner.tail = tail;
+        inner.transport_offset = None;
+        inner.checksum_state = ChecksumState::Unverified;
         inner.udp_metadata = None;
         Some(())
+    }
+
+    /// Returns bytes from the recorded next-layer boundary to the packet end.
+    ///
+    /// The protocol layer establishes this boundary after checking network bounds.
+    /// IPv4 fragments expose fragment data here, not a complete transport packet.
+    pub(crate) fn transport_packet(&self) -> Option<&[u8]> {
+        let offset = self.inner.transport_offset?;
+        if offset < self.inner.network_offset? {
+            return None;
+        }
+        self.inner.data.get(offset..self.inner.tail)
     }
 
     #[cfg(unittest)]
@@ -255,20 +274,6 @@ impl PacketBuf {
 
     pub(crate) fn udp_metadata(&self) -> Option<UdpPacketMetadata> {
         self.inner.udp_metadata
-    }
-
-    /// Drops stamped UDP metadata from a uniquely owned handle.
-    ///
-    /// Used after `NetRx` fails to match a socket, so the same packet can stay
-    /// on the shared queue for the task poller without being picked up again.
-    /// The handle is unique on that path, so `make_mut` does not allocate.
-    pub(crate) fn clear_udp_metadata(&mut self) {
-        debug_assert_eq!(
-            Arc::strong_count(&self.inner),
-            1,
-            "NetRx unmatched UDP must uniquely own the packet handle"
-        );
-        Arc::make_mut(&mut self.inner).udp_metadata = None;
     }
 
     #[cfg(unittest)]
@@ -305,110 +310,4 @@ fn packet_type(dst_addr: MacAddress, local_addr: MacAddress) -> PacketType {
     }
 }
 
-#[unittest::mod_test]
-mod tests {
-    use alloc::vec;
-
-    use unittest::def_test;
-
-    use super::*;
-    use crate::link::wire::{EtherType, MacAddress};
-
-    const LOCAL_MAC: MacAddress = MacAddress([0x02, 0, 0, 0, 0, 1]);
-    const REMOTE_MAC: MacAddress = MacAddress([0x02, 0, 0, 0, 0, 2]);
-
-    #[def_test]
-    fn test_ip_packet_records_network_offset_and_owner() {
-        let packet = PacketBuf::from_ip_packet_vec(
-            2,
-            vec![
-                0x45, 0, 0, 20, 0, 0, 0, 0, 64, 17, 0, 0, 127, 0, 0, 1, 127, 0, 0, 1,
-            ],
-            PacketOwner::Loopback,
-        );
-
-        assert_eq!(packet.ifindex(), 2);
-        assert_eq!(packet.owner(), PacketOwner::Loopback);
-        assert_eq!(packet.network_offset(), Some(0));
-        assert!(packet.is_ip_packet());
-        assert_eq!(packet.network_packet().unwrap(), packet.data());
-    }
-
-    #[def_test]
-    fn test_ethernet_frame_records_link_metadata_and_packet_type() {
-        let frame = [
-            LOCAL_MAC.0[0],
-            LOCAL_MAC.0[1],
-            LOCAL_MAC.0[2],
-            LOCAL_MAC.0[3],
-            LOCAL_MAC.0[4],
-            LOCAL_MAC.0[5],
-            REMOTE_MAC.0[0],
-            REMOTE_MAC.0[1],
-            REMOTE_MAC.0[2],
-            REMOTE_MAC.0[3],
-            REMOTE_MAC.0[4],
-            REMOTE_MAC.0[5],
-            0x08,
-            0x00,
-            0x45,
-            0,
-        ];
-        let packet = PacketBuf::from_ethernet_frame(
-            3,
-            &frame,
-            LOCAL_MAC,
-            REMOTE_MAC,
-            EtherType::Ipv4,
-            LOCAL_MAC,
-            PacketOwner::DeviceRx,
-        );
-
-        assert_eq!(packet.ifindex(), 3);
-        assert_eq!(packet.packet_type(), PacketType::Host);
-        assert_eq!(packet.network_offset(), Some(14));
-        assert_eq!(packet.network_packet().unwrap(), &[0x45, 0]);
-        assert_eq!(packet.link_metadata().unwrap().protocol, EtherType::Ipv4);
-    }
-
-    #[def_test]
-    fn test_packet_copy_preserves_offsets_and_metadata() {
-        let mut packet =
-            PacketBuf::from_ip_packet_vec(1, vec![0x60, 0, 0, 0], PacketOwner::DeviceRx);
-        packet.set_transport_offset(40);
-        packet.set_owner(PacketOwner::DeviceTx);
-
-        let copy = packet.copy_packet();
-
-        assert_eq!(copy.owner(), PacketOwner::DeviceTx);
-        assert_eq!(copy.transport_offset(), Some(40));
-        assert_eq!(copy.data(), packet.data());
-    }
-
-    #[def_test]
-    fn test_packet_handle_is_pointer_sized_and_uses_copy_on_write() {
-        let packet = PacketBuf::from_ip_packet_vec(1, vec![0x45, 0, 0, 20], PacketOwner::DeviceRx);
-        let mut copy = packet.clone();
-
-        assert_eq!(
-            core::mem::size_of::<PacketBuf>(),
-            core::mem::size_of::<usize>()
-        );
-        assert!(packet.shares_storage_with(&copy));
-
-        copy.network_packet_mut().unwrap()[0] = 0x60;
-
-        assert!(!packet.shares_storage_with(&copy));
-        assert_eq!(packet.network_packet().unwrap()[0], 0x45);
-        assert_eq!(copy.network_packet().unwrap()[0], 0x60);
-    }
-
-    #[def_test]
-    fn test_ip_packet_vec_records_device_tx_owner() {
-        let packet = PacketBuf::from_ip_packet_vec(0, vec![0x45, 0, 0, 20], PacketOwner::DeviceTx);
-
-        assert_eq!(packet.owner(), PacketOwner::DeviceTx);
-        assert_eq!(packet.network_offset(), Some(0));
-        assert_eq!(packet.network_packet().unwrap(), &[0x45, 0, 0, 20]);
-    }
-}
+unittest::path_mod_test!(tests, "../../ut-tests/link/buf/tests.rs");

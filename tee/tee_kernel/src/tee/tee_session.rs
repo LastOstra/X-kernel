@@ -2,12 +2,11 @@
 // Copyright 2025 KylinSoft Co., Ltd. <https://www.kylinos.cn/>
 // See LICENSES for license details.
 
-use alloc::{boxed::Box, sync::Arc};
+use alloc::sync::Arc;
 use core::{any::Any, default::Default};
 
-#[cfg(unittest)]
-use kprocess::Thread;
-use kprocess::{self, TeeSessionCtxTrait};
+use kalloc_types::KBox;
+use kprocess::{self, TeeSessionCtxTrait, Thread};
 use ksync::Mutex;
 use slab::Slab;
 use tee_raw_sys::*;
@@ -33,7 +32,7 @@ pub(super) struct TeeSessionCtx {
     pub clnt_id: TEE_Identity,
     pub cancel: bool,
     pub cancel_mask: bool,
-    pub cancel_time: TeeTime,
+    pub cancel_deadline: Option<ktime_types::MonotonicInstant>,
     pub objects: Slab<Arc<Mutex<TeeObj>>>,
     pub storage_enums: Slab<Arc<Mutex<TeeStorageEnum>>>,
     pub cryp_state: Slab<Arc<Mutex<TeeCrypState>>>,
@@ -62,16 +61,36 @@ impl Default for TeeSessionCtx {
                 },
             },
             cancel: false,
-            cancel_mask: false,
-            cancel_time: TeeTime {
-                seconds: 0,
-                millis: 0,
-            },
+            // GP / OP-TEE: a new session starts with cancellation masked and
+            // without an Invoke deadline. A finite deadline is installed only
+            // for the current timed Invoke and cleared when it returns.
+            cancel_mask: true,
+            cancel_deadline: None,
             objects: Slab::new(),
             storage_enums: Slab::new(),
             cryp_state: Slab::new(),
         }
     }
+}
+
+fn ensure_session_with(
+    thread: &Thread,
+    initialize: impl FnOnce() -> TeeResult<KBox<dyn TeeSessionCtxTrait>>,
+) -> TeeResult {
+    thread.with_tee_session_ctx_mut(|slot| {
+        if slot.is_none() {
+            *slot = Some(initialize()?);
+        }
+        Ok(())
+    })
+}
+
+fn ensure_session(thread: &Thread) -> TeeResult {
+    ensure_session_with(thread, || {
+        let context: KBox<dyn TeeSessionCtxTrait> =
+            KBox::new_nowait(TeeSessionCtx::default()).map_err(|_| TEE_ERROR_OUT_OF_MEMORY)?;
+        Ok(context)
+    })
 }
 
 /// Acquire a mutable reference to the current thread's tee_session_ctx
@@ -85,12 +104,17 @@ impl Default for TeeSessionCtx {
 ///
 /// # Note
 /// Creates a default session context if none exists for the current thread
+/// using NOWAIT under the slot mutex. A missing owner's allocation failure
+/// returns TEE_ERROR_OUT_OF_MEMORY without invoking `f` or installing a context.
+/// An existing context requires no owner allocation, including on exit cleanup.
+/// Requires task context and no held session-slot lock; `f` runs under that
+/// lock and must not reenter it or introduce reclaim dependencies on it.
 pub(super) fn with_tee_session_ctx_mut<F, R>(f: F) -> TeeResult<R>
 where
     F: FnOnce(&mut TeeSessionCtx) -> TeeResult<R>,
 {
     kprocess::with_current_user_thread(|thread| {
-        thread.set_tee_session_ctx(Box::new(TeeSessionCtx::default()));
+        ensure_session(thread)?;
 
         thread.with_tee_session_ctx_mut(|lock| {
             let concrete = {
@@ -117,12 +141,17 @@ where
 ///
 /// # Note
 /// Creates a default session context if none exists for the current thread
+/// using NOWAIT under the slot mutex. Missing-owner allocation failure returns
+/// TEE_ERROR_OUT_OF_MEMORY without invoking `f`; existing contexts allocate
+/// nothing for ownership. Requires task context without the session-slot lock
+/// held. The callback runs with that mutex held and must not reenter it or
+/// introduce reclaim dependencies on it.
 pub(super) fn with_tee_session_ctx<F, R>(f: F) -> TeeResult<R>
 where
     F: FnOnce(&TeeSessionCtx) -> TeeResult<R>,
 {
     kprocess::with_current_user_thread(|thread| {
-        thread.set_tee_session_ctx(Box::new(TeeSessionCtx::default()));
+        ensure_session(thread)?;
 
         thread.with_tee_session_ctx(|lock| {
             let concrete = {
@@ -162,175 +191,19 @@ pub fn tee_session_release_state() -> TeeResult {
 }
 
 #[cfg(unittest)]
-pub fn set_tee_session_ctx(thread: &Thread) {
-    thread.set_tee_session_ctx(Box::new(TeeSessionCtx::default()));
+/// Prepares a test thread's session using the normal idempotent NOWAIT path.
+/// Returns TEE_ERROR_OUT_OF_MEMORY before installation if allocation fails.
+pub fn set_tee_session_ctx(thread: &Thread) -> TeeResult {
+    ensure_session(thread)
 }
 
 #[cfg(unittest)]
 pub use exec_fixture::ExecSessionFixture;
 
-#[unittest::mod_test]
-mod exec_fixture {
-    use alloc::sync::Weak;
-    use core::cell::Cell;
-
-    use super::*;
-    use crate::tee::{
-        tee_obj::{tee_obj_add, tee_obj_get},
-        tee_svc_cryp2::{
-            CrypCtx, CrypState, HashContext, tee_cryp_hash_init, tee_cryp_hash_update,
-            tee_cryp_state_alloc, tee_cryp_state_get,
-        },
-        tee_svc_storage::tee_svc_storage_add_enum,
-    };
-
-    /// Real session resources observed across exec without owning the session.
-    pub struct ExecSessionFixture {
-        session_identity: usize,
-        object_id: usize,
-        enum_id: usize,
-        crypto: Arc<Mutex<TeeCrypState>>,
-        object: Weak<Mutex<TeeObj>>,
-        enumerator: Weak<Mutex<TeeStorageEnum>>,
-        live_checks: Cell<usize>,
-    }
-
-    impl ExecSessionFixture {
-        /// Provisions the current fresh thread using normal resource APIs.
-        /// No session/resource guard escapes setup; only crypto has a strong observer.
-        pub fn provision() -> Self {
-            let thread = kprocess::current_user_thread();
-            thread.with_tee_session_ctx(|slot| assert!(slot.is_none()));
-            let object_id = tee_obj_add(TeeObj::default()).unwrap() as usize;
-            let object = Arc::downgrade(&tee_obj_get(object_id as _).unwrap());
-            // These registries are real, but have no persistent backend or open dir.
-            let enum_id = tee_svc_storage_add_enum(TeeStorageEnum {
-                id: 0,
-                dir: None,
-                fops: None,
-            })
-            .unwrap() as usize;
-            let mut crypto_id = 0;
-            tee_cryp_state_alloc(
-                TEE_ALG_SHA256,
-                TEE_OperationMode::TEE_MODE_DIGEST,
-                None,
-                None,
-                &mut crypto_id,
-            )
-            .unwrap();
-            tee_cryp_hash_init(crypto_id).unwrap();
-            tee_cryp_hash_update(crypto_id, b"exec session cleanup").unwrap();
-            let crypto = tee_cryp_state_get(crypto_id).unwrap();
-            let (session_identity, enumerator) = thread.with_tee_session_ctx(|slot| {
-                let ctx = slot
-                    .as_ref()
-                    .unwrap()
-                    .as_any()
-                    .downcast_ref::<TeeSessionCtx>()
-                    .unwrap();
-                (
-                    ctx as *const TeeSessionCtx as usize,
-                    Arc::downgrade(&ctx.storage_enums[enum_id]),
-                )
-            });
-            let fixture = Self {
-                session_identity,
-                object_id,
-                enum_id,
-                crypto,
-                object,
-                enumerator,
-                live_checks: Cell::new(0),
-            };
-            fixture.assert_live(&thread);
-            fixture
-        }
-
-        /// Checks the same session and populated tables without lazy recreation.
-        pub fn assert_live(&self, thread: &Thread) {
-            let crypto_id = self.crypto.lock().id as usize;
-            thread.with_tee_session_ctx(|slot| {
-                let ctx = slot
-                    .as_ref()
-                    .unwrap()
-                    .as_any()
-                    .downcast_ref::<TeeSessionCtx>()
-                    .unwrap();
-                assert_eq!(ctx as *const TeeSessionCtx as usize, self.session_identity);
-                assert_eq!(
-                    (
-                        ctx.objects.len(),
-                        ctx.storage_enums.len(),
-                        ctx.cryp_state.len()
-                    ),
-                    (1, 1, 1)
-                );
-                assert_eq!(
-                    Arc::as_ptr(&ctx.objects[self.object_id - 1]),
-                    self.object.as_ptr()
-                );
-                assert_eq!(
-                    Arc::as_ptr(&ctx.storage_enums[self.enum_id]),
-                    self.enumerator.as_ptr()
-                );
-                assert!(Arc::ptr_eq(&ctx.cryp_state[crypto_id], &self.crypto));
-            });
-            {
-                let crypto = self.crypto.lock();
-                assert_eq!(crypto.algo, TEE_ALG_SHA256);
-                assert_eq!(crypto.state, CrypState::Initialized);
-                assert!(crypto.key1.is_none() && crypto.key2.is_none());
-                assert!(matches!(
-                    crypto.ctx,
-                    CrypCtx::HashCtx(HashContext::Sha256(_))
-                ));
-            }
-            self.live_checks.set(self.live_checks.get() + 1);
-        }
-
-        /// Distinguishes active fatal cleanup from success-only session removal.
-        /// Consumes all strong resource observations before checking reclamation.
-        pub fn finish(self, thread: &Thread, is_fatal: bool, expected_live_checks: usize) {
-            assert_eq!(self.live_checks.get(), expected_live_checks);
-            thread.with_tee_session_ctx(|slot| {
-                if is_fatal {
-                    let ctx = slot
-                        .as_ref()
-                        .unwrap()
-                        .as_any()
-                        .downcast_ref::<TeeSessionCtx>()
-                        .unwrap();
-                    assert_eq!(ctx as *const TeeSessionCtx as usize, self.session_identity);
-                    assert!(
-                        ctx.objects.is_empty()
-                            && ctx.storage_enums.is_empty()
-                            && ctx.cryp_state.is_empty()
-                    );
-                } else {
-                    assert!(slot.is_none());
-                }
-            });
-            {
-                let crypto = self.crypto.lock();
-                if is_fatal {
-                    assert!(matches!(crypto.ctx, CrypCtx::Others));
-                } else {
-                    // Success drops session ownership; it does not call state_free.
-                    assert!(matches!(
-                        crypto.ctx,
-                        CrypCtx::HashCtx(HashContext::Sha256(_))
-                    ));
-                }
-            }
-            assert!(self.object.upgrade().is_none());
-            assert!(self.enumerator.upgrade().is_none());
-            let crypto = Arc::downgrade(&self.crypto);
-            drop(self);
-            assert!(crypto.upgrade().is_none());
-        }
-    }
-}
+unittest::path_mod_test!(
+    exec_fixture,
+    "../../ut-tests/tee/tee_session/exec_fixture.rs"
+);
 
 /// Acquire a mutable reference to the global tee_ta_ctx
 /// Executes the provided closure with the mutable reference
@@ -381,45 +254,5 @@ where
 }
 
 // Test module for TEE session functionality
-// Only compiled when the tee_test feature is enabled
-#[unittest::mod_test]
-pub(super) mod tests_tee_session {
-    use alloc::string::String;
-
-    use unittest::assert_eq;
-
-    use super::*;
-
-    // Test function for with_tee_ta_ctx helper functions
-    #[unittest::def_test(user)]
-    fn test_with_tee_ta_ctx() {
-        let mut uuid_back: String = String::new();
-
-        with_tee_ta_ctx(|ta_ctx| {
-            uuid_back = ta_ctx.uuid.clone();
-            Ok(())
-        })
-        .unwrap();
-        assert_eq!(uuid_back, "00000000-0000-0000-0000-000000000000");
-
-        with_tee_ta_ctx_mut(|ta_ctx| {
-            ta_ctx.uuid = String::from("936da01f-9abd-4d9d-80c7-02af85c822a8");
-            Ok(())
-        })
-        .unwrap();
-
-        let mut uuid_modify: String = String::new();
-        with_tee_ta_ctx(|ta_ctx| {
-            uuid_modify = ta_ctx.uuid.clone();
-            Ok(())
-        })
-        .unwrap();
-        assert_eq!(uuid_modify, "936da01f-9abd-4d9d-80c7-02af85c822a8");
-
-        with_tee_ta_ctx_mut(|ta_ctx| {
-            ta_ctx.uuid = uuid_back;
-            Ok(())
-        })
-        .unwrap();
-    }
-}
+// Compiled only in the cfg(unittest) guest test image.
+unittest::path_mod_test!(pub(super) mod tests_tee_session, "../../ut-tests/tee/tee_session/tests_tee_session.rs");

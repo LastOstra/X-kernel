@@ -14,18 +14,22 @@ extern crate alloc;
 mod filemap;
 mod folio;
 mod folio_batch;
+mod invalidate;
 mod mapping_pages;
 mod readahead;
 mod truncate;
 mod writeback;
+mod writeback_control;
 
-pub use folio::Folio;
-pub(crate) use folio_batch::FolioBatch;
-pub use mapping_pages::MappingPages;
-pub use writeback::WritebackRangeResult;
+pub use folio::{Folio, FolioGuard, FolioRead, FolioReadPart, MappedFolio, PinnedFolio};
+pub use folio_batch::FolioBatch;
+pub use mapping_pages::{CacheResidency, MappingPages};
+pub use writeback::{
+    OwnedWritebackCompletion, WritebackBatch, WritebackCompletion, WritebackRangeResult,
+};
+pub use writeback_control::{WritebackControl, WritebackSyncMode};
 
 /// Page index within a mapping.
 pub type PageIndex = u64;
 
-#[cfg(unittest)]
-mod tests;
+unittest::path_mod_test!(pagecache_unittest, "../ut-tests/pagecache_unittest.rs");

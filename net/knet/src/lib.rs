@@ -28,6 +28,7 @@ mod ip;
 mod link;
 mod netfilter;
 pub mod netlink;
+pub mod netns;
 mod network;
 mod runtime;
 mod socket;
@@ -37,22 +38,30 @@ pub mod unix;
 #[cfg(feature = "vsock")]
 pub mod vsock;
 
-use alloc::{borrow::ToOwned, boxed::Box, sync::Arc};
+use alloc::{borrow::ToOwned, sync::Arc};
 
 pub use control::{
     NetInterfaceInfo, add_ipv4_route, del_ipv4_route, find_interface, interface_ipv4_addr,
     set_interface_flags, set_interface_ipv4_addr, set_interface_ipv4_broadcast,
     set_interface_ipv4_netmask,
 };
+use kalloc_types::KBox;
 #[cfg(feature = "vsock")]
-use kclass::{ClassDevice, VsockDeviceImpl, subscribe_vsock_available, vsock_devices};
-use kclass::{NetDevice, net_devices};
-use kdevice::subscribe_device_removed;
+use kclass::{
+    ClassDevice, VsockDeviceImpl, subscribe_vsock_available, subscribe_vsock_removed, vsock_devices,
+};
+use kclass::{NetDevice, net_devices, subscribe_net_removed};
 #[cfg(feature = "vsock")]
 use kerrno::KError;
+use kerrno::KResult;
 use lazyinit::LazyInit;
 pub(crate) use link::{buf, wire};
 pub use link::{packet, send_link_frame};
+pub use netfilter::compat::iptables_legacy::{
+    EXTENSION_NAME_LEN, ExtensionKind, IptGetEntries, IptGetInfo, IptReplace, LegacyFilterReplace,
+    LegacyFilterTable, LegacyTableHandle, TABLE_NAME_LEN, XtCounters, XtCountersInfo,
+    XtGetRevision,
+};
 pub(crate) use network::ipv4;
 pub(crate) use runtime::{poller, service};
 pub use socket::{
@@ -69,8 +78,11 @@ use crate::{
     device::{EthernetDevice, LoopbackDevice},
     ip::{IpAddress, Ipv4Address, Ipv4Cidr},
     listen_table::ListenTable,
-    network::router::{ROUTE_SCOPE_HOST, ROUTE_SCOPE_UNIVERSE, Rule},
-    router::{Ipv4AddrEntry, Router},
+    network::{
+        interface_address::Ipv4AddrEntry,
+        router::{ROUTE_SCOPE_HOST, ROUTE_SCOPE_UNIVERSE, Rule},
+    },
+    router::Router,
     service::Service,
     socket_set::SocketSetWrapper,
 };
@@ -85,19 +97,34 @@ static SERVICE: LazyInit<Service> = LazyInit::new();
 /// Call once after scheduler and timer IRQ initialization. Publishes the global
 /// service and poller before starting the retained sampling timer.
 ///
+/// # Execution context
+/// Requires reclaim-safe sleepable task context without device/registry locks.
+/// Device storage is reserved with KERNEL permissions.
+///
+/// # Errors
+/// Owner reservation failure precedes NIC notification setup and global stack
+/// publication. Nested allocations retain their existing failure policy.
+///
 /// # Panics
 /// Panics on repeated global initialization or if the initial sampling deadline
 /// exceeds the timer core's nanosecond range.
-pub fn init_network() {
+pub fn init_network() -> KResult<()> {
     info!("Initialize network subsystem...");
 
-    // Prepare stable Work storage before installing NIC notification sources.
+    let mut net_devs = net_devices();
+    let loopback_storage = KBox::<LoopbackDevice>::new_uninit()?;
+    let ethernet_storage = net_devs
+        .pop()
+        .map(|handle| KBox::<EthernetDevice>::new_uninit().map(|storage| (handle, storage)))
+        .transpose()?;
+
     let _ = poller::network_poller();
 
-    let mut net_devs = net_devices();
-
     let mut router = Router::new();
-    let lo_dev = router.add_device(Box::new(LoopbackDevice::new()));
+    let loopback = KBox::write(loopback_storage, LoopbackDevice::new());
+    let lo_dev = router
+        .add_device(loopback)
+        .expect("loopback interface ID must be available");
 
     #[expect(
         clippy::unwrap_used,
@@ -106,16 +133,20 @@ pub fn init_network() {
     )]
     let lo_ip = Ipv4Cidr::new(Ipv4Address::new(127, 0, 0, 1), 8).unwrap();
     router
-        .add_ipv4_addr(Ipv4AddrEntry {
-            dev: lo_dev,
-            addr: lo_ip,
-            scope: ROUTE_SCOPE_HOST,
-            broadcast: None,
-        })
+        .add_ipv4_addr(
+            lo_dev,
+            Ipv4AddrEntry {
+                addr: lo_ip,
+                scope: ROUTE_SCOPE_HOST,
+                broadcast: None,
+                no_prefix_route: false,
+                label: None,
+            },
+        )
         .expect("loopback IPv4 address must fit the interface");
 
-    if let Some(handle) = net_devs.pop() {
-        let device_id = handle.id();
+    if let Some((handle, storage)) = ethernet_storage {
+        let publication = handle.publication_id();
         info!("  use NIC 0: {:?}", handle.name());
 
         let eth0_address = wire::MacAddress(handle.mac().0);
@@ -123,22 +154,29 @@ pub fn init_network() {
             .expect("configured IPv4 prefix length must be valid");
 
         let eth0 = EthernetDevice::new("eth0".to_owned(), handle);
-        let eth0_dev = router.add_device(Box::new(eth0));
+        let eth0 = KBox::write(storage, eth0);
+        let eth0_dev = router
+            .add_device(eth0)
+            .expect("Ethernet interface ID must be available");
 
         router
-            .add_ipv4_addr(Ipv4AddrEntry {
-                dev: eth0_dev,
-                addr: eth0_ip,
-                scope: ROUTE_SCOPE_UNIVERSE,
-                broadcast: None,
-            })
+            .add_ipv4_addr(
+                eth0_dev,
+                Ipv4AddrEntry {
+                    addr: eth0_ip,
+                    scope: ROUTE_SCOPE_UNIVERSE,
+                    broadcast: None,
+                    no_prefix_route: false,
+                    label: None,
+                },
+            )
             .expect("Ethernet IPv4 address must fit the interface");
         #[expect(
             clippy::unwrap_used,
             reason = "CG-021-no-panic-on-reachable-failure: the fixed default-route IPv4 prefix \
                       length 0 is valid"
         )]
-        router.add_rule(Rule::new(
+        router.table.add_rule(Rule::new(
             Ipv4Cidr::new(Ipv4Address::UNSPECIFIED, 0).unwrap().into(),
             Some(IpAddress::Ipv4(
                 GATEWAY.parse().expect("Invalid gateway address"),
@@ -150,12 +188,12 @@ pub fn init_network() {
         info!("eth0:");
         info!("  mac:  {}", eth0_address);
         info!("  ip:   {}", eth0_ip);
-        subscribe_network_unregister(device_id);
+        subscribe_network_unregister(publication);
     } else {
         warn!("  No network device found!");
     }
 
-    for dev in &router.devices {
+    for dev in router.devices.iter() {
         info!("Device: {}", dev.name());
     }
 
@@ -167,15 +205,16 @@ pub fn init_network() {
     udp::init_udp_registry();
     poller::network_poller().start();
     SERVICE.start_timer();
+    Ok(())
 }
 
-fn subscribe_network_unregister(id: kdevice::DeviceId) {
-    subscribe_device_removed(Arc::new(move |removed_id| {
-        if removed_id != id {
+fn subscribe_network_unregister(publication: kdevice::PublicationId) {
+    subscribe_net_removed(Arc::new(move |_, removed| {
+        if removed != publication {
             return;
         }
-        if unregister_netdev(id) {
-            warn!("network: detached removed device {:?}", id);
+        if unregister_netdev(publication) {
+            warn!("network: detached removed publication {:?}", publication);
         }
     }));
 }
@@ -184,12 +223,31 @@ fn subscribe_network_unregister(id: kdevice::DeviceId) {
 ///
 /// Takes [`control::network_config_lock`] so teardown is serialized with
 /// control-plane mutations.
-pub(crate) fn unregister_netdev(id: kdevice::DeviceId) -> bool {
+#[cfg(unittest)]
+pub(crate) fn unregister_netdev_for_test(id: kdevice::DeviceId) -> bool {
     if !SERVICE.is_inited() {
         return false;
     }
     let _network_config_guard = control::network_config_lock();
-    SERVICE.remove_device_by_model_id(id).is_some()
+    let Some(removed) = SERVICE.remove_device_by_model_id_for_test(id) else {
+        return false;
+    };
+    crate::netlink::publish_network_events(removed);
+    true
+}
+
+pub(crate) fn unregister_netdev(publication: kdevice::PublicationId) -> bool {
+    if !SERVICE.is_inited() {
+        return false;
+    }
+    let _network_config_guard = control::network_config_lock();
+    let Some(removed) = SERVICE.remove_device_by_publication(publication) else {
+        return false;
+    };
+    // Publish before releasing the configuration lock so teardown events stay
+    // ordered with respect to later control-plane mutations.
+    crate::netlink::publish_network_events(removed);
+    true
 }
 
 /// Init vsock subsystem by vsock devices.
@@ -215,7 +273,7 @@ pub fn start_vsock_bridge() {
 fn register_vsock_handle(handle: ClassDevice<VsockDeviceImpl>) {
     use crate::vsock::connection_manager::{register_vsock_dev, unregister_vsock_dev};
 
-    let id = handle.id();
+    let publication = handle.publication_id();
     info!(
         "  use vsock 0: {:?} (driver={}, {:?})",
         handle.name(),
@@ -232,9 +290,9 @@ fn register_vsock_handle(handle: ClassDevice<VsockDeviceImpl>) {
     if let Err(e) = crate::vsock::bridge::init() {
         warn!("Failed to initialize vsock-TIPC bridge: {:?}", e);
     }
-    subscribe_device_removed(Arc::new(move |removed_id| {
-        if removed_id == id && unregister_vsock_dev(id) {
-            warn!("vsock: detached removed device {:?}", id);
+    subscribe_vsock_removed(Arc::new(move |_, removed| {
+        if removed == publication && unregister_vsock_dev(publication) {
+            warn!("vsock: detached removed publication {:?}", publication);
         }
     }));
 }

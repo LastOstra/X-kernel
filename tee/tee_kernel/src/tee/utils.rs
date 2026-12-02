@@ -14,8 +14,8 @@ pub(super) const fn bit(nr: u32) -> u32 {
     bit32(nr)
 }
 
-#[inline]
 #[cfg(unittest)]
+#[inline]
 pub(crate) fn shift_u32(v: u32, shift: u32) -> u32 {
     v << shift
 }
@@ -66,16 +66,4 @@ pub(crate) fn random_bytes(data: &mut [u8]) {
     entropy::fill_random(data);
 }
 
-#[unittest::mod_test]
-pub(super) mod tests_utils {
-    use unittest::assert_eq;
-
-    use super::*;
-
-    #[unittest::def_test]
-    fn test_slice_fmt() {
-        let data = [0x12, 0x34, 0x56, 0x78];
-        let result = slice_fmt(&data);
-        assert_eq!(result, "len: 0x4, data: 12345678");
-    }
-}
+unittest::path_mod_test!(pub(super) mod tests_utils, "../../ut-tests/tee/utils/tests_utils.rs");

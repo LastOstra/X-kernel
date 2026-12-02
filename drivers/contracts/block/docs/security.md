@@ -1,72 +1,265 @@
-# block — 安全与可靠性分析
+# block — Security And Reliability
 
 ## Scope
 
-This analysis covers the block-core contract in `src/lib.rs` and
-`src/completion.rs`. The concrete backends (`src/ahci.rs`,
+This analysis covers the block-core contract in `src/lib.rs`,
+`src/completion.rs`, `src/backing_dev.rs`, `src/bio.rs`, `src/queue.rs`, `src/stats.rs`, `src/word_io.rs`, and `src/ioctl.rs`. The concrete backends (`src/ahci.rs`,
 `src/bcm2835sdhci.rs`, `src/sdmmc.rs`, `src/ramdisk*.rs`) are hardware
 adapters excluded from this document and audited separately; the
 registry, validation, and completion invariants below are the core's
 own.
 
+Core regression fixtures live in `ut-tests/lib.rs`; backend fixtures live
+in the corresponding `ut-tests/*.rs` files and retain the backend scope
+above. The static-ramdisk fixture's allocation and slice construction retain
+their local SAFETY contracts. Kernel UT compiles AHCI and BCM2835 SDHCI with
+CPU controller fixtures; production SDKs/probes and SDMMC remain disabled.
 
-## 信任边界
+## Trust Boundaries
 
-driver 报告的 disk identity、初始容量、logical block size 和 I/O completion 跨越
-block-core 边界。
-外部介质内容不可信，格式验证属于使用该设备的文件系统。
+Driver-reported disk identity, initial capacity, logical block size, and I/O
+completion cross the block-core boundary. External media contents are untrusted;
+format validation belongs to the filesystem consuming the device.
 
-## 不变量
+## Invariants
 
-- major 必须非零，minor range 非空且不能溢出或与已发布 disk 重叠；
-- logical block size 必须在 512..=4096 bytes 内且为 2 的幂；
-- `Gendisk` 构造时即关联唯一 `part0` 和 `RequestQueue`，发布不能替换它们；
-- `GendiskRef` 经 part0 保活磁盘，`BlockDevice` 强持有完整 `Gendisk`；内部 disk Arc 不外露；
-- 磁盘只弱引用 part0，最后一个外部拥有引用释放后设备、磁盘和 backend 可完整回收；
-- 每个可借用的磁盘必有 live part0，`disk()` 不返回缺失状态，`part0()` 的 upgrade 必须成功；
-- `BlockDevice` 的 start/capacity 使用 512-byte sector，`num_sectors * 512` 在 `u64` 中可表示；
-- 一个 `dev_t` 在 resident registry 中只对应一个 `BlockDevice`；
-- 一个 canonical `BlockDevice` 同时至多有一个 exclusive holder，claim token 负责释放；
-- 每个 I/O buffer 长度是 logical block size 的整数倍，完整 sector extent 位于当前 capacity 内；
-- block/sector 换算以及 offset/length 的乘加必须 checked；
-- operations object、`Gendisk` 和 `BlockDevice` 都是 `Send + Sync`；
-- registry 锁内不执行 driver I/O 或 callback。
-- backend 固有只读能力由 `Gendisk` 在发布前保存且不可被管理接口清除；
-- 管理只读状态只由 owning `Gendisk` 保存，有效只读状态为两者的并集；
-- 所有 `BlockDevice` 写入在 backend 前检查有效只读状态。
-- `Gendisk` 不实现 driver operations trait；`BlockDevice` 的阶段性同步 trait 实现只委托
-  canonical 方法，不能绕过容量、边界和只读检查。
+- The major must be nonzero; the minor range must be nonempty and must not
+  overflow or overlap an already-published disk.
+- Logical block size must be a power of two in the range 512..=4096 bytes.
+- `Gendisk` is associated with its unique `part0` and `RequestQueue` at
+  construction; publication must not replace them.
+- `GendiskRef` keeps the disk alive through part0. `BlockDevice` strongly owns
+  the complete `Gendisk`; the internal disk Arc is not exposed.
+- The disk holds only a weak reference to part0. Releasing the final external
+  owning reference allows the device, disk, and backend to be fully reclaimed.
+- Every borrowable disk has a live part0. `disk()` cannot return a missing-disk
+  state, and the upgrade in `part0()` must succeed.
+- `BlockDevice` start and capacity use 512-byte sectors; `num_sectors * 512`
+  must be representable in `u64`.
+- One `dev_t` maps to exactly one `BlockDevice` in the resident registry.
+- A canonical `BlockDevice` has at most one exclusive holder identity at a time;
+  same-holder opens are counted until their last close. Weak holder references
+  prevent address reuse without retaining their objects. Successful driver opens
+  close exactly once; failed opens leave existing claims unchanged. Callbacks run
+  under the disk open mutex, outside registry locks; its existing task-owner check
+  rejects recursive locking. Claim release/drop requires sleepable context.
+- Each I/O has a logically aligned starting sector and total byte length;
+  memory-segment boundaries need not be aligned. Its complete sector extent
+  lies within current capacity.
+- Buffer start addresses may be arbitrary. Device alignment, DMA mapping and
+  cache-maintenance requirements belong to the backend and its provider.
+- Block/sector conversions and offset/length multiplication and addition use
+  checked arithmetic.
+- The operations object, `Gendisk`, and `BlockDevice` are all `Send + Sync`.
+- No driver I/O or callback runs while holding the registry lock.
+- The backend's inherent read-only capability is recorded by `Gendisk` before
+  publication and cannot be cleared through the administrative interface.
+- Administrative read-only state belongs only to the owning `Gendisk`;
+  effective read-only state is the union of inherent and administrative state.
+- Every `BlockDevice` write checks effective read-only state before entering
+  the backend.
+- `Gendisk` does not implement the driver operations trait. Consumers retain canonical `BlockDevice` references; only driver implementations
+  implement the operations traits.
 
-## unsafe
+## Unsafe
 
-`drivers/contracts/block/src/lib.rs` 没有 `unsafe` block。具体硬件 backend 的 MMIO/DMA 安全边界由
-各 backend 文档负责。
+`BioVec` in `src/bio.rs` retains stable storage through the unsafe `BioMemory`
+contract. Its private borrowed variants erase a slice lifetime only inside
+`BlockDevice::read_sectors`/`write_sectors`, also used by the logical-block adapters. Those entry points reject unwinding
+builds before publication, wait non-interruptibly, and dispose of vectors before
+returning. Preparation failures occur before device access. Shared write sources
+never produce mutable slices; read submission rejects shared-only storage.
+`into_memory` consumes an owned extent and checks its `Any` type before returning
+the original owner. Borrowed vectors and mismatched types remain unchanged;
+live vector views prevent this transfer through ordinary Rust borrowing.
 
-## 故障处理
+`BioWait` is neither Send nor Sync. Its shared result state outlives an abandoned
+waiting handle until bio completion returns the memory. Host context validation
+precedes submission; infallible waiting-resource allocation may be deferred.
+Result publication and notification enrollment share one lock, with notification
+outside it. Completion before enrollment is observed by the result recheck;
+completion afterwards uses the enrolled permanent signal. No stack pointers or
+additional lifetime erasure are used for this handshake.
 
-`BlockCompletionOperations::process_completed_requests` 是可信驱动回调，必须有限且不睡眠。host 的串行执行
-保证以单一注册为边界，不能为同一目标创建多个注册后假设仍然互斥。完成回调不得
-在持有设备锁时唤醒调用者；目标强引用必须覆盖同步停止，之后才能销毁设备资源。
+`BioVecRef` borrows a vector without exposing its ownership. Safe backends
+cannot move that owner out or complete the Bio while a memory view is live.
+Device DMA uses raw pointers outside Rust borrows; transport implementations
+must retire those pointers before completion under their existing unsafe DMA
+contracts. `BioMemory`
+implementations must retain storage and exclusive access, not merely a reference
+count to concurrently accessible bytes. Concrete DMA/cache boundaries remain
+with their backend and provider.
 
-完成等待契约要求 provider 的 signals 只拥有通知状态，不拥有请求或 DMA 数据。
-调用方在设备/registry 锁外通知；`BlockWaiter` 仅由准备它的任务在可睡眠上下文使用。
-准入等待失败由事务层取消 pending 节点并传递准入机会；终态等待无可恢复错误出口，
-避免尚在 DMA 中的请求随等待错误提前释放。契约本身不实现队列或 DMA 生命周期，
-也不验证设备已经完成；驱动必须先发布真实结果再发终态通知。
+`word_io` uses `driver_os_api::CpuBuffer` for initialized ordinary CPU storage.
+Its unsafe `CpuMemoryOp` implementation contract supplies unique storage of the
+requested length/alignment; the RAII handle releases through its original
+provider after every byte borrow ends. The block adapter contains no unsafe
+memory conversion and has no alternate test-only storage model. Test providers
+inject allocation failure and observe release at the same capability boundary.
+CPU alignment alone does not certify a device's DMA/cache handling; staging
+creates no DMA mapping, bus address, uncached mapping or platform-sharing hook.
+The backend must establish its DMA/cache protocol before submission for both
+aligned and staged buffers. The former statement of backend responsibility
+must not be interpreted as evidence that a legacy HAL supplies cache sync.
 
-| 故障 | 结果 |
+The AHCI SDK translates data pointers directly into PRDT physical addresses;
+the host `flush_dcache` callback is only `dma_read_barrier`, without data-range
+clean/invalidate. The unsafe `AhciHal` contract now makes a coherent-DMA claim
+explicit. A false `DMA_COHERENT` rejects initialization before SDK/MMIO/DMA
+entry, including command initialization; the host reports true only on x86_64.
+Its new CPU fixture tests make SDK entry on a non-coherent HAL fail
+deterministically. Non-coherent AHCI support has not been implemented. Merely
+making unaligned scratch uncached would leave aligned data and SDK command
+allocations unprotected and is deliberately not treated as a fix.
+
+BCM's pinned SDK moves data between the CPU word slice and the MMIO DATA FIFO.
+For that PIO path, device DMA never accesses ordinary CPU scratch. Its cache
+attributes therefore do not require coherent DMA allocation.
+
+The adapter validates geometry and the complete range before I/O. One owned
+buffer, bounded by 64 KiB or one device block, is allocated fallibly before a
+device lock and is reclaimed on every return path. Already aligned requests
+allocate no buffer. Allocation failure returns `NoMemory` without invoking the
+device. Production allocation uses the fallible CPU-memory capability rather
+than the host GlobalAlloc OOM policy. Failed chunks are never guessed to be
+alignment errors or retried.
+Completed chunks may have side effects, so the adapter supplies no rollback or
+failure-atomicity guarantee. Disabled legacy backends require separate dependency
+and hardware validation before re-enablement.
+
+Under `cfg(unittest)`, the actual BCM adapter is compiled with a CPU controller
+fixture. Its `align_to[_mut]::<u32>` views rely on word_io's four-byte alignment,
+initialized owned/borrowed storage and whole-sector lengths. Runtime guards
+reject prefix/suffix residues and incompatible SDK block geometry. Tests cover
+unaligned multi-sector I/O, direct aligned borrowing, failure isolation, release
+and all error mappings. The fixture replaces only the controller, not the
+adapter's unsafe views. It supplies no MMIO/DMA/hardware evidence; production
+SDK/probe paths stay disabled. The explicit remaining checks are listed in
+[legacy-backend-checklist.md](legacy-backend-checklist.md).
+
+## Failure Handling
+
+`BlockCompletionOperations::process_completed_requests` is a trusted driver
+callback and must be finite and non-sleeping. The host's serial-execution
+guarantee applies within one registration; creating multiple registrations for
+the same target must not be assumed to preserve mutual exclusion. Completion
+callbacks must not wake callers while holding a device lock. A strong reference
+to the target must span synchronous stop before device resources are destroyed.
+
+The completion-wait contract requires provider signals to own only notification
+state, never requests or DMA data. Callers notify outside device/registry locks.
+A `BlockWaiter` is used only by the task that prepared it, in sleepable context.
+Context validation can fail before submission. Waiter preparation and task
+enrollment are lazy and infallible; after submission the terminal wait
+must remain non-interruptible and return no recoverable wait error. An abandoned
+waiting handle cannot revoke the driver ownership of the bio or its buffers.
+The contract itself implements neither queues nor DMA lifecycle
+and does not verify device completion; drivers must publish the real result
+before raising terminal notification.
+
+| Failure | Result |
 |---|---|
-| identity/range 冲突 | `AlreadyExists`，不发布半成品 |
-| logical block size 或初始 sector capacity 无效 | `InvalidInput`，不构造半成品 |
-| 已有 exclusive holder | `ResourceBusy`，不建立第二个 holder |
-| 无效、未对齐或越界 I/O | `InvalidInput`，不调用 backend |
-| backend I/O/flush 失败 | 原样传播 `DriverError` |
-| read-only disk 写入 | `ReadOnly`；KVFS 映射为 Linux `EPERM` |
-| 对固有只读 disk 执行 `BLKROSET 0` | `ReadOnlyFilesystem`（Linux `EROFS`），状态保持只读 |
-| 未知 disk-specific ioctl | `NotATty` |
-| disk 撤销后新 open/mount | canonical lookup 失败 |
+| Identity/range conflict | `AlreadyExists`; no partial disk is published |
+| Invalid logical block size or initial sector capacity | `InvalidInput`; no partial object is constructed |
+| Existing exclusive holder | `ResourceBusy`; no second holder is created |
+| Invalid length, block geometry, or range | `InvalidInput`; backend not called |
+| Unaligned buffer address | Backend adapts it; address alone is not an error |
+| Bounce allocation failure | `NoMemory`; no device I/O |
+| Backend I/O/flush failure | `DriverError` propagated unchanged |
+| Write to a read-only disk | `ReadOnly`; KVFS maps it to Linux `EPERM` |
+| `BLKROSET 0` on an inherently read-only disk | Success; administrative state is cleared, inherent read-only remains effective |
+| Unknown disk-specific ioctl | `NotATty` |
+| New open/mount after disk withdrawal | Canonical lookup fails |
 
-## 已知限制
+## Ioctl Boundary
 
-当前没有 partition scan，只发布 whole-disk part0。热移除不会主动冻结已有 mounted
-filesystem；已有引用的后续 I/O 依赖 backend 返回设备错误。
+Generic ioctls copy values using their actual Linux ABI widths, not the size
+bits in the command encoding. Copy faults propagate unchanged. A failed
+`BLKROSET` argument read does not change state, and unknown commands do not access
+arguments before driver dispatch. The block dispatcher requires the host-supplied
+`has_sys_admin` authorization before copy-in; the host derives that value from
+the caller's effective `CAP_SYS_ADMIN`, and this layer does not implement the
+full user-namespace ownership model. The disk sequence is neither
+an access token nor an I/O barrier, and queries do not provide an atomic state
+snapshot across multiple ioctls.
+
+The trusted host must derive the capability value from the current caller;
+passing a boolean does not authenticate an untrusted kernel caller. Command
+policy belongs to the generic dispatcher or the driver owning that command.
+Linux `drivers/block/loop.c::lo_ioctl` does not require CAP_SYS_ADMIN or an owner
+check for SET_FD/CLR_FD; admission relies on device-node access, and SET_FD derives
+read-only mode from the device and backing-file open modes. SET_STATUS requires
+write-open mode or CAP_SYS_ADMIN. X-Kernel follows those checks; its default
+0666 device nodes therefore allow unprivileged loop attachment/detachment.
+This is a development-stage permission policy, not Linux distribution policy;
+production node ownership/modes must restrict device administration.
+BLKRASET/BLKFRASET require CAP_SYS_ADMIN before updating the disk's shared
+readahead budget. Native unsigned-long multiplication and page rounding follow
+Linux; getters reject null with EINVAL and copy exactly a native unsigned long.
+The budget is a default for future opens, not a cache allocation or a change to
+already-open files.
+
+## Known Limitations
+
+Raw block-device mmap returns ENODEV: block-special inodes have empty
+address-space operations, and no canonical block cache with a media-change
+invalidation protocol exists yet. `inc_diskseq` is only an identity operation,
+not an implementation of Linux `disk_force_media_change`. Enabling block mmap
+requires that cache ownership and invalidation together; a devfs-inode-local
+cache would not satisfy the contract.
+
+There is no partition scan today; only whole-disk part0 is published. Hot removal
+does not actively freeze already-mounted filesystems; further I/O through
+existing references relies on the backend returning device errors.
+
+## Bio Submission Boundary
+
+The core validates total length, overall logical-block alignment, view capacity
+and write permission before dispatch, then applies the view's sector offset once.
+Memory-segment boundaries need not be sector-aligned. Flush accepts no vectors
+and no data address. Validation failures use the same terminal callback path.
+
+Bio owns the device and data allocations through completion; Request owns its
+Bio. Drivers may retain requests after submission returns and must retire every
+DMA reference before consuming completion. Dropping a caller's BioWait cannot
+free driver-owned memory. Waiting-resource, range-validation and I/O errors
+return original owners independently of status; reads may be partially modified.
+Request cursor advancement never removes or replaces these owners. Completion callbacks must not sleep and run outside
+device locks. Public asynchronous construction requires owned storage; only the private
+synchronous adapter lends borrowed ranges until terminal completion.
+
+## Inventory and statistics boundaries
+
+Disk names are validated as path components and must be unique at publication.
+Inventory subscription and its initial snapshot share the registry lock; all
+notifications run after unlocking. Subscribers are permanent kernel services.
+They must re-snapshot inventory and cannot assume one callback per transition.
+Statistics never invoke them or take registry locks on the I/O path.
+
+A Bio starts accounting only after full validation, retains its original length
+through backend cursor advances, and owns one in-flight count. Completion
+consumes its start record before publishing a result. Dropping an accepted Bio
+with that record still present retires the count and accounts for elapsed queue
+and busy time. This cleanup neither signals the waiter nor cancels DMA.
+Failed I/O retires in-flight state and records latency without claiming
+transferred sectors. The accounting lock is IRQ-safe because completion
+may run in non-sleepable IRQ/softirq context. The TimeOp provider must never
+allocate or sleep when sampled under this lock. Caller callbacks and notification
+run after unlocking. Snapshot copies retain no lock or borrowed device state.
+
+Counts wrap and elapsed-time totals saturate on overflow. No minimum duration is
+injected to satisfy tests. An uninitialized host clock leaves times at zero;
+production kdriver initializes it before discovery. Merges/discards are absent
+from the current operation model, and sysfs reports their counters as zero.
+The driver still owns truthful completion and eventual completion; statistics
+do not establish durability beyond that existing contract.
+
+### Completion Budget Progress
+
+A driver that leaves visible completed requests behind must return `MorePending`.
+The host retains and schedules that registration even if hardware sends no later
+IRQ. Neither status publishes a BIO result: only descriptor/DMA retirement and
+the request's terminal callback return its original memory. A false progress
+report can stall requests or repeatedly wake an executor; drivers are trusted
+to report it accurately. Host stop still follows admitted-request drain and IRQ
+synchronization, rather than treating `CaughtUp` as device quiescence.

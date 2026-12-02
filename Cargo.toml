@@ -2,18 +2,41 @@
 resolver = "2"
 members = [
     "arch/kcpu_slot",
+    "util/kxarray",
+    "util/krcu-list",
+    "util/kiface/crates/task-api",
+    "util/kiface/crates/mm-api",
+    "util/kiface/crates/logging-api",
+    "util/kiface/crates/console-api",
+    "util/kiface/crates/time-api",
+    "util/kiface/crates/irq-context-api",
+    "util/kiface/crates/cpu-api",
+    "util/kiface/crates/power-api",
+    "util/kiface/crates/task-wait-api",
+    "core/kpm",
+    "drivers/base/pci",
+    "drivers/firmware/fwnode",
     # kernel entry
     "entry",
     # boot and loader
     "boot/*",
+    "task/kbandwidth",
     "task/kworkng/crates/kworkerpool_ng",
     "task/kworkng/crates/kworkqueue_ng",
     "task/kworkng",
     "task/ktimer-core",
+    "sync/krtmutex",
     "tee/tee_crypto",
     "tee/xdice",
 ]
 exclude = [
+    # Published third-party source retains its own manifest and lint policy.
+    "vendor/x2apic",
+    "vendor/arm_pl011",
+    "vendor/uart_16550",
+    "vendor/kvirtiodrivers",
+    "vendor/arm-gic-driver",
+    "vendor/acpi",
     # platform-specific boot code that is not intended to be built as part of the main workspace
     "boot/x86_64-linuxboot",
     # build config tools (std crates, not part of the no_std kernel workspace)
@@ -22,7 +45,28 @@ exclude = [
     "tools/*",
     # TEE user-space apps (built separately with std toolchain)
     "tee_apps/*",
+    # Standalone DRM userspace ABI regression workspace.
+    "io/drmdevice/abi-tests/*",
 ]
+
+[patch.crates-io]
+# Masked LAPIC bring-up; provenance and patch policy: vendor/README.md.
+x2apic = { path = "vendor/x2apic" }
+# Separate UART preparation from RX notification; provenance: vendor/README.md.
+arm_pl011 = { path = "vendor/arm_pl011" }
+uart_16550 = { path = "vendor/uart_16550" }
+# kvirtiodrivers rebased on upstream virtio-drivers; provenance: vendor/README.md.
+kvirtiodrivers = { path = "vendor/kvirtiodrivers" }
+# Locally maintained GIC dependency; provenance and attribution: vendor/README.md.
+arm-gic-driver = { path = "vendor/arm-gic-driver" }
+# AML interpreter with the PCI-config region-base patch; provenance: vendor/README.md.
+acpi = { path = "vendor/acpi" }
+
+[workspace.metadata.cargo-shear]
+# unittest is used only by cfg(unittest) tests under ut-tests; cargo-shear
+# also ignores path-mounted host unit tests under tests/host by layout convention.
+ignored = ["unittest"]
+ignored-paths = ["**/ut-tests/*.rs", "**/tests/host/*.rs"]
 
 [workspace.package]
 version = "0.3.0-dev"
@@ -38,6 +82,11 @@ categories = ["os", "no-std"]
 
 # Lint levels; lint parameters live in clippy.toml.
 [workspace.lints.rust]
+# Keep the production build warning-free: clippy runs with `--cfg unittest`
+# and cannot see dead code that only the production build removes, so a plain
+# `make build` is the gate for these. Fix with cfg(unittest), an
+# architecture/feature cfg, or an `expect` carrying a CG-024 reason.
+warnings = "deny"
 unreachable_pub = "warn"
 unsafe_op_in_unsafe_fn = "deny"
 unexpected_cfgs = { level = "warn", check-cfg = ["cfg(unittest)"] }
@@ -79,7 +128,11 @@ kipi = { path = "arch/kipi" }
 kplat = { path = "platforms/kplat" }
 
 # Internal: boot and loader
-boot_info = { path = "boot/boot-info", package = "boot-info" }
+# Normal kernel consumers inherit boot-info with its cfg(unittest) test module
+# enabled. Standalone boot helpers use explicit path dependencies without this
+# feature because Cargo does not allow member manifests to disable inherited
+# workspace dependency features.
+boot_info = { path = "boot/boot-info", package = "boot-info", features = ["unittest"] }
 firmware_handoff = { path = "boot/firmware-handoff", package = "firmware-handoff" }
 kernel_boot = { path = "boot/kernel-boot", package = "kernel-boot" }
 kernel-elf-parser = { path = "boot/kernel_elf_parser" }
@@ -89,7 +142,13 @@ x86_boot_common = { path = "boot/x86-boot-common", package = "x86-boot-common" }
 # Internal: core runtime and services
 kcred = { path = "process/kcred" }
 kruntime = { path = "core/kruntime" }
+kpm = { path = "core/kpm" }
 klazy = { path = "util/klazy" }
+kxarray = { path = "util/kxarray" }
+kxarray-kernel-tests = { path = "util/kxarray/crates/kernel-tests" }
+krcu-list = { path = "util/krcu-list" }
+krcu-list-kernel-tests = { path = "util/krcu-list/crates/kernel-tests" }
+kfinalize = { path = "util/kfinalize" }
 ktime_types = { path = "util/ktime_types" }
 ktime = { path = "core/ktime" }
 entropy = { path = "util/entropy" }
@@ -97,24 +156,42 @@ entropy = { path = "util/entropy" }
 # Internal: tracing and debugging
 ktracing = { path = "core/ktracing" }
 kbpf = { path = "core/kbpf" }
+kseccomp = { path = "core/kseccomp" }
 kuaccess = { path = "core/kuaccess" }
 
 # Internal: task scheduling and synchronization
+futures-util = { version = "0.3", default-features = false, features = ["alloc", "async-await-macro"] }
 kpoll = { path = "task/kpoll" }
+kcompletion = { path = "sync/kcompletion" }
+kmutex = { path = "sync/kmutex" }
+krtmutex = { path = "sync/krtmutex" }
+kiface-task-api = { path = "util/kiface/crates/task-api" }
+kiface-mm-api = { path = "util/kiface/crates/mm-api" }
+kiface-logging-api = { path = "util/kiface/crates/logging-api" }
+kiface-console-api = { path = "util/kiface/crates/console-api" }
+kiface-time-api = { path = "util/kiface/crates/time-api" }
+kiface-irq-context-api = { path = "util/kiface/crates/irq-context-api" }
+kiface-power-api = { path = "util/kiface/crates/power-api" }
+kiface-cpu-api = { path = "util/kiface/crates/cpu-api" }
+kiface-task-wait-api = { path = "util/kiface/crates/task-wait-api" }
+krcu = { path = "sync/krcu" }
+krcu-core = { path = "sync/krcu/crates/krcu-core" }
+kbandwidth = { path = "task/kbandwidth" }
 kspin = { path = "task/kspin" }
 ksync = { path = "task/ksync" }
 kworkerpool_ng = { path = "task/kworkng/crates/kworkerpool_ng" }
 kworkqueue_ng = { path = "task/kworkng/crates/kworkqueue_ng" }
 kworkng = { path = "task/kworkng" }
 ktask = { path = "task/ktask" }
+ktask-types = { path = "task/ktask-types" }
 ktimer_core = { path = "task/ktimer-core", package = "ktimer-core" }
 ksched = { path = "task/ksched" }
-linked_list_r4l = "0.3"
 intrusive-collections = { version = "=0.10.2", default-features = false, features = ["alloc", "nightly"] }
 
 # Internal: process management
 kfutex = { path = "process/kfutex" }
 fs_context = { path = "process/fs_context" }
+kasyncio = { path = "process/kasyncio" }
 kfd = { path = "process/kfd" }
 kfd_objects = { path = "process/kfd_objects" }
 kexec = { path = "process/kexec" }
@@ -138,11 +215,13 @@ posix-bpf = { path = "posix/bpf" }
 # Internal: memory and filesystem
 alloc-engine = { path = "mm/alloc-engine" }
 kvfs = { path = "fs/kvfs" }
+kquota = { path = "fs/quota" }
 anon_inodefs = { path = "fs/filesystems/anon_inodefs" }
 bpffs = { path = "fs/filesystems/bpffs" }
 memfs = { path = "fs/filesystems/memfs" }
 kaddr_layout = { path = "mm/kaddr_layout" }
 kalloc = { path = "mm/kalloc" }
+kalloc-types = { path = "mm/kalloc-types" }
 fat = { path = "fs/filesystems/fat" }
 fs_block = { path = "fs/block" }
 fs_boot = { path = "fs/boot" }
@@ -151,13 +230,16 @@ sysfs = { path = "fs/filesystems/sysfs" }
 pipefs = { path = "fs/filesystems/pipefs" }
 cgroup2fs = { path = "fs/filesystems/cgroup2fs" }
 devfs = { path = "fs/filesystems/devfs" }
+devpts = { path = "fs/filesystems/devpts" }
 p9 = { path = "net/9p", default-features = false }
 v9fs = { path = "fs/filesystems/9p" }
 memaddr = { path = "mm/memaddr" }
+memacct = { path = "mm/memacct" }
 anon = { path = "mm/anon" }
 memspace = { path = "mm/memspace" }
 filemap = { path = "mm/filemap" }
 pagecache = { path = "mm/pagecache" }
+page-meta = { path = "mm/page-meta" }
 page_table = { path = "mm/page_table" }
 vmobj = { path = "mm/vmobj" }
 kext4 = { path = "fs/filesystems/kext4", default-features = false }
@@ -165,6 +247,8 @@ kext4 = { path = "fs/filesystems/kext4", default-features = false }
 # Internal: IO and network subsystem
 fbdevice = { path = "io/fbdevice" }
 drmdevice = { path = "io/drmdevice" }
+dmabuf = { path = "io/dmabuf" }
+rknpu-drm = { path = "io/rknpu" }
 inputdev = { path = "io/inputdev" }
 kdma = { path = "io/kdma" }
 kio = { path = "io/kio" }
@@ -179,9 +263,12 @@ hwrng = { path = "drivers/contracts/hwrng" }
 char_driver = { path = "drivers/contracts/char" }
 display = { path = "drivers/contracts/display" }
 driver_base = { path = "drivers/contracts/driver_base" }
-device_res = { path = "drivers/contracts/device-res", package = "device-res" }
-kclass = { path = "drivers/contracts/kclass" }
-kdevice = { path = "drivers/contracts/kdevice" }
+fwnode = { path = "drivers/firmware/fwnode" }
+driver_os_api = { path = "drivers/base/os-api", package = "driver-os-api" }
+irq_types = { path = "arch/irq-types", package = "irq-types" }
+kclass = { path = "drivers/base/kclass" }
+kdevice = { path = "drivers/base/kdevice" }
+pci_base = { path = "drivers/base/pci", package = "pci-base" }
 input = { path = "drivers/contracts/input" }
 net = { path = "drivers/contracts/net" }
 vsock = { path = "drivers/contracts/vsock" }
@@ -190,7 +277,7 @@ vsock = { path = "drivers/contracts/vsock" }
 virtio = { path = "drivers/devices/virtio" }
 
 # Internal: driver adapters and integration
-device_res_xkernel = { path = "drivers/adapters/xkernel/device-res", package = "device-res-xkernel" }
+driver_os_api_xkernel = { path = "drivers/adapters/xkernel/provider", package = "driver-os-api-xkernel" }
 kdriver = { path = "drivers/integration/kdriver" }
 kdevice_uevent = { path = "drivers/integration/kdevice-uevent", package = "kdevice-uevent" }
 
@@ -198,14 +285,15 @@ kdevice_uevent = { path = "drivers/integration/kdevice-uevent", package = "kdevi
 aarch64-pmuv3 = { path = "drivers/platform/aarch64-pmuv3" }
 console_driver = { path = "drivers/platform/console", package = "console-driver" }
 pci = { path = "drivers/platform/pci" }
-rs_fdtree = { path = "drivers/platform/rs-fdtree" }
-acpi = { path = "drivers/platform/acpi" }
-of = { path = "drivers/platform/of" }
+rs_fdtree = { path = "drivers/firmware/rs-fdtree" }
+fdtree_parser = { path = "drivers/firmware/rs-fdtree", package = "rs_fdtree" }
+acpi = { path = "drivers/firmware/acpi" }
+acpi-rs = { package = "acpi", version = "=6.1.1", default-features = false }
 dice_driver = { path = "drivers/platform/dice", package = "dice-driver" }
 irq_driver = { path = "drivers/platform/irq", package = "irq-driver" }
 rtc_driver = { path = "drivers/platform/rtc", package = "rtc-driver" }
 timer_driver = { path = "drivers/platform/timer", package = "timer-driver" }
-x86_apic = { path = "drivers/platform/x86-apic", package = "x86-apic" }
+x86_apic = { path = "arch/x86-apic", package = "x86-apic" }
 
 # Internal: platform variants
 kplat-aarch64 = { path = "platforms/kplat-aarch64", default-features = false }
@@ -214,7 +302,7 @@ kplat-riscv64 = { path = "platforms/kplat-riscv64" }
 kplat-x86_64 = { path = "platforms/kplat-x86_64" }
 
 # Internal: tee
-tee_crypto = { version = "=0.1.4", default-features = false }
+tee_crypto = { version = "=0.1.5", default-features = false }
 tee_kernel = { path = "tee/tee_kernel" }
 tee_raw_sys = { path = "tee/tee_raw_sys" }
 tee_task_iface = { path = "tee/tee_task_iface" }
@@ -225,7 +313,6 @@ xdice = { path = "tee/xdice", default-features = false, features = ["nostd"] }
 kvmm = { path = "virt/kvmm" }
 kvmm-api = { path = "virt/kvmm-api" }
 vdev-core = { path = "virt/vdev/core" }
-vdev-test-mmio = { path = "virt/vdev/test-mmio" }
 vdev-uart16550 = { path = "virt/vdev/uart16550" }
 vdev-virtio = { path = "virt/vdev/virtio" }
 vdev-virtio-blk = { path = "virt/vdev/virtio-blk" }
@@ -235,6 +322,7 @@ vdev-vpl011 = { path = "virt/vdev/vpl011" }
 # Internal: Trusty IPC
 tipc = { path = "tee/tipc" }
 tipc_handle = { path = "tee/tipc_handle" }
+apploader_service = { path = "tee/apploader_service" }
 
 # Internal: utilities and tooling
 backtrace = { path = "util/backtrace" }
@@ -254,7 +342,9 @@ klockstat-macros = { path = "util/klockstat-macros" }
 # External crates
 aarch64-cpu = "10.0"
 arm-gic-driver = "0.17.13"
+arrayvec = { version = "0.7.8", default-features = false }
 bitflags = "2.10"
+crc = "3.4"
 ringbuf = { version = "0.4.8", default-features = false, features = ["alloc"] }
 bytemuck = { version = "1.23", features = ["unsound_ptr_pod_impl"] }
 cfg-if = "1.0"
@@ -275,12 +365,14 @@ linux-raw-sys = { version = "0.11", default-features = false, features = [
     "general",
     "net",
     "prctl",
+    "ptrace",
     "system",
 ] }
 linux_sysno = { path = "api/linux_sysno", default-features = false }
 linkme = "0.3.33"
 lock_api = { version = "0.4", default-features = false }
 log = "0.4"
+sha2 = { version = "0.11", default-features = false }
 int_ratio = "0.1"
 ouroboros = { version = "0.18.5", default-features = false }
 paste = "1.0"
@@ -295,12 +387,12 @@ smoltcp = { version = "=0.13.0", default-features = false }
 smccc = "0.2.3"
 strum = { version = "0.27", default-features = false, features = ["derive"] }
 syn = { version = "2.0", features = ["full"] }
-virtio-drivers = { version = "0.13.4", default-features = false, package = "kvirtiodrivers" }
+virtio-drivers = { version = "=0.13.5", default-features = false, package = "kvirtiodrivers" }
 # Pinned: 0.15.5's `nightly`->`step_trait` (pulled in by `x2apic`) needs Step methods absent from rustc 1.95.0; bump after nightly-2026-07-10+.
 x86_64 = { version = "=0.15.4", features = ["instructions"] }
+raw-cpuid = { version = "11.6", default-features = false }
 ktracepoint = "0.5"
 static-keys = "0.8"
-flatten_objects = "0.2.4"
 weak-map = "0.1.1"
 tock-registers = "0.10.1"
 xmas-elf = { version = "0.9", default-features = false }

@@ -11,27 +11,23 @@
 //! `vruntime ≤ V` — it has not run ahead of its share. Among eligible tasks,
 //! the earliest deadline runs.
 //!
-//! Ready waiters live in two intrusive RB trees on the same
-//! [`SchedTask`]: deadline order for pick, vruntime order for the eligible
-//! prefix. Links are stored on the entity, so enqueue does not allocate an
-//! index node.
+//! One owning intrusive red-black tree orders waiters by deadline and caches
+//! subtree minimum vruntime. Eligible selection follows one O(log N) path;
+//! the embedded link serves ordering, eligibility and task lifetime together.
 
-use alloc::sync::Arc;
 use core::ptr::NonNull;
 
-use intrusive_collections::{
-    Adapter, DefaultLinkOps, DefaultPointerOps, KeyAdapter, RBTree, RBTreeAtomicLink,
-};
+use intrusive_collections::{Adapter, DefaultLinkOps, KeyAdapter};
 
 use crate::{
     class::{ClassOps, EnqueueKind, LeaveReason},
     clock::RqClock,
     entity::{QueueSeat, RqLocked, SchedTask},
+    fair_tree::{DeadlineKey, FairLink, FairTree, FairTreeAdapter},
+    owner::{OwnerPointerOps, SharedOwner},
+    pelt::{LoadState, Pelt, PeltAvg},
     policy::{NICE_0_WEIGHT, SchedAttr, SchedClass, SchedError},
 };
-
-/// Ready-tree key: `(deadline, enqueue_id)`. Equal deadlines are FIFO.
-type DeadlineKey = (i64, u64);
 
 /// Convert wall-clock nanoseconds into virtual time.
 ///
@@ -66,39 +62,33 @@ fn is_eligible(vruntime: i64, avg_vruntime: i64) -> bool {
     vruntime <= avg_vruntime
 }
 
-/// `intrusive_adapter!` cannot name `SchedTask`'s const-free generic, so the
-/// two field projections share one adapter. `DEADLINE` selects the deadline
-/// tree; otherwise the adapter indexes by vruntime.
-struct FairAdapter<T, const DEADLINE: bool> {
-    link_ops: <RBTreeAtomicLink as DefaultLinkOps>::Ops,
-    pointer_ops: DefaultPointerOps<Arc<SchedTask<T>>>,
+/// Owner-preserving adapter for the deadline-ordered ready tree.
+struct FairAdapter<T, Owner: SharedOwner<SchedTask<T>>> {
+    link_ops: <FairLink as DefaultLinkOps>::Ops,
+    pointer_ops: OwnerPointerOps<SchedTask<T>, Owner>,
 }
 
-impl<T, const D: bool> FairAdapter<T, D> {
+impl<T, Owner: SharedOwner<SchedTask<T>>> FairAdapter<T, Owner> {
     const NEW: Self = Self {
-        link_ops: <RBTreeAtomicLink as DefaultLinkOps>::NEW,
-        pointer_ops: DefaultPointerOps::new(),
+        link_ops: <FairLink as DefaultLinkOps>::NEW,
+        pointer_ops: OwnerPointerOps::new(),
     };
-    const OFFSET: usize = if D {
-        core::mem::offset_of!(SchedTask<T>, fair.deadline_link)
-    } else {
-        core::mem::offset_of!(SchedTask<T>, fair.vruntime_link)
-    };
+    const OFFSET: usize = core::mem::offset_of!(SchedTask<T>, fair.ready_link);
 }
 
-// SAFETY: each adapter projects one actual `RBTreeAtomicLink` field of
+// SAFETY: each adapter projects one actual `FairLink` field of
 // `SchedTask<T>`. `get_link` / `get_value` invert the same field offset
-// inside the live `Arc` allocation and do not change ownership.
-// `DefaultPointerOps` holds each tree's independent `Arc`.
-unsafe impl<T, const D: bool> Adapter for FairAdapter<T, D> {
-    type LinkOps = <RBTreeAtomicLink as DefaultLinkOps>::Ops;
-    type PointerOps = DefaultPointerOps<Arc<SchedTask<T>>>;
+// inside the live entity allocation and do not change ownership.
+// `OwnerPointerOps` holds each tree's independent owner.
+unsafe impl<T, Owner: SharedOwner<SchedTask<T>>> Adapter for FairAdapter<T, Owner> {
+    type LinkOps = <FairLink as DefaultLinkOps>::Ops;
+    type PointerOps = OwnerPointerOps<SchedTask<T>, Owner>;
 
     /// # Safety
     ///
     /// `link` must have been produced by this adapter's `get_link` on a
     /// still-live `SchedTask<T>`.
-    unsafe fn get_value(&self, link: NonNull<RBTreeAtomicLink>) -> *const SchedTask<T> {
+    unsafe fn get_value(&self, link: NonNull<FairLink>) -> *const SchedTask<T> {
         // SAFETY: Adapter requires a link previously projected by this
         // adapter; subtracting the same field offset recovers the live
         // owning allocation.
@@ -108,7 +98,7 @@ unsafe impl<T, const D: bool> Adapter for FairAdapter<T, D> {
     /// # Safety
     ///
     /// `value` must point to a live, initialized `SchedTask<T>`.
-    unsafe fn get_link(&self, value: *const SchedTask<T>) -> NonNull<RBTreeAtomicLink> {
+    unsafe fn get_link(&self, value: *const SchedTask<T>) -> NonNull<FairLink> {
         // SAFETY: Adapter supplies a live entity; OFFSET selects its
         // aligned, initialized link field without creating an exclusive
         // entity reference.
@@ -131,43 +121,47 @@ unsafe impl<T, const D: bool> Adapter for FairAdapter<T, D> {
     }
 }
 
-impl<'a, T, const D: bool> KeyAdapter<'a> for FairAdapter<T, D> {
+impl<'a, T, Owner: SharedOwner<SchedTask<T>>> KeyAdapter<'a> for FairAdapter<T, Owner> {
     type Key = DeadlineKey;
 
     fn get_key(&self, task: &'a SchedTask<T>) -> Self::Key {
         // SAFETY: `KeyAdapter::get_key` is only invoked by
-        // `intrusive_collections` 0.10.2 insert / find / range / cursor
-        // walks. Those run from `FairClass` methods that already hold
+        // the owning FairTree's insert, find and eligibility
+        // queries. Those run from `FairClass` methods that already hold
         // `RqLocked` from the Scheduler entry. Linked sort keys are
         // immutable until the entity is unlinked.
         //
-        // Tree teardown does not call `get_key`: `RBTree::drop` is
-        // `clear()`, and `clear_recurse` only walks `left`/`right`,
-        // `release_link`, and `PointerOps::from_raw`. Cursor types have
-        // no `Drop` impl. So a non-empty `Scheduler` drop without the
-        // RQ lock does not race on `RqCell`. Atomic keys are unnecessary.
+        // Tree teardown reads only topology, releases links and recovers
+        // retained PointerOps owners. It never reads keys or vruntime, so an
+        // unlocked exclusive Scheduler drop does not access RqCell fields.
         let tok = unsafe { RqLocked::assume() };
-        if D {
-            (task.fair().deadline.get(tok), task.fair().tree_id.get(tok))
-        } else {
-            (task.fair().vruntime.get(tok), task.fair().tree_id.get(tok))
-        }
+        (task.fair().deadline.get(tok), task.fair().tree_id.get(tok))
+    }
+}
+
+// SAFETY: the accessor is one non-panicking RqCell read under the owning RQ.
+// FairClass removes a node before changing its key/vruntime and never reenters
+// the tree from either scheduling-field accessor.
+unsafe impl<T, Owner: SharedOwner<SchedTask<T>>> FairTreeAdapter for FairAdapter<T, Owner> {
+    fn vruntime(&self, task: &SchedTask<T>) -> i64 {
+        // SAFETY: augmentation is updated/queried only by FairClass while its
+        // owning RQ is locked. Tree Drop never requests scheduling fields.
+        task.fair().vruntime.get(unsafe { RqLocked::assume() })
     }
 }
 
 /// Per-CPU EEVDF ready queue.
 ///
-/// Waiters sit in two intrusive trees on the same entity: deadline order
-/// for pick, vruntime order for the eligible prefix. The runner stays off
-/// both trees; pick and preemption take it as `curr` when **V** must
-/// include it. Putting the runner back before a preemption probe lets the
+/// Waiters live in one owning augmented tree. The runner stays off the tree;
+/// pick and preemption take it as `curr` when **V** must include it. Putting the runner back before a preemption probe lets the
 /// two swap on deadline repeatedly.
-pub(crate) struct FairClass<T> {
-    ready: RBTree<FairAdapter<T, true>>,
-    vruntime_tree: RBTree<FairAdapter<T, false>>,
-    /// Cached minima: `RBTree::front` itself is O(log N).
-    first_deadline: Option<Arc<SchedTask<T>>>,
-    first_vruntime: Option<Arc<SchedTask<T>>>,
+pub(crate) struct FairClass<T, Owner: SharedOwner<SchedTask<T>>> {
+    pelt: Pelt,
+    /// Last examined key; pinned prefixes must not starve later candidates.
+    balance_cursor: Option<DeadlineKey>,
+    ready: FairTree<FairAdapter<T, Owner>>,
+    /// Cached minimum: finding the leftmost node itself takes O(log N).
+    first_deadline: Option<Owner>,
     queued: usize,
     /// Placement floor. Includes the off-tree runner so an ahead waiter
     /// cannot freeze this above the real average.
@@ -177,7 +171,7 @@ pub(crate) struct FairClass<T> {
     sum_wv: i128,
     total_weight: i64,
     /// Preferred successor at the next pick, if still eligible.
-    next_buddy: Option<Arc<SchedTask<T>>>,
+    next_buddy: Option<Owner>,
     /// The waker is about to sleep. An eligible buddy may take the CPU even
     /// with a later deadline. Cleared when that buddy is picked, or when the
     /// tree is empty; a failed preemption probe must not clear it.
@@ -187,13 +181,13 @@ pub(crate) struct FairClass<T> {
     request_ns: u64,
 }
 
-impl<T> FairClass<T> {
-    pub(crate) const fn new() -> Self {
+impl<T, Owner: SharedOwner<SchedTask<T>>> FairClass<T, Owner> {
+    pub(crate) fn new(now_ns: u64) -> Self {
         Self {
-            ready: RBTree::new(FairAdapter::NEW),
-            vruntime_tree: RBTree::new(FairAdapter::NEW),
+            pelt: Pelt::new(now_ns),
+            balance_cursor: None,
+            ready: FairTree::new(FairAdapter::NEW),
             first_deadline: None,
-            first_vruntime: None,
             queued: 0,
             min_vruntime: 0,
             sum_wv: 0,
@@ -246,6 +240,108 @@ impl<T> FairClass<T> {
         }
     }
 
+    pub(crate) fn pelt_avg(&self) -> PeltAvg {
+        self.pelt.avg
+    }
+
+    /// Scan at most `scan_limit` waiters, refreshing each candidate's history.
+    pub(crate) fn steal_for_balance(
+        &mut self,
+        scan_limit: usize,
+        want: &mut dyn FnMut(&SchedTask<T>, PeltAvg) -> bool,
+        curr: Option<&SchedTask<T>>,
+        clk: &RqClock,
+        tok: RqLocked,
+    ) -> Option<Owner> {
+        let mut last_key = None;
+        let key = self
+            .ready
+            .iter_after(self.balance_cursor)
+            .take(scan_limit)
+            .find_map(|task| {
+                let key = Self::deadline_key(task, tok);
+                last_key = Some(key);
+                if task.is_cgroup_parked() {
+                    return None;
+                }
+                Self::sync_pelt(task, clk.now_ns(), false, tok);
+                want(task, task.fair().load.get(tok).pelt.avg).then_some(key)
+            });
+        // An exhausted suffix wraps on the next pass. Failed partial scans
+        // retain their last key so the work per lock hold stays bounded.
+        self.balance_cursor = last_key;
+        let removed = self.dequeue_key_with_lag(key?, curr, tok)?;
+        self.detach_pelt(&removed, clk.now_ns(), tok);
+        Some(removed)
+    }
+
+    pub(crate) fn update_pelt(&mut self, now_ns: u64, curr: Option<&SchedTask<T>>, tok: RqLocked) {
+        let nr_running = self.queued + usize::from(curr.is_some());
+        self.pelt.update(
+            now_ns,
+            self.load(curr, tok) as u64,
+            nr_running as u64,
+            curr.is_some(),
+            1,
+        );
+        if let Some(curr) = curr {
+            Self::sync_pelt(curr, now_ns, true, tok);
+        }
+    }
+
+    fn sync_pelt(task: &SchedTask<T>, now_ns: u64, running: bool, tok: RqLocked) {
+        task.fair().load.update(tok, |mut load| {
+            load.update(now_ns, Self::weight(task, tok) as u64, running);
+            load
+        });
+    }
+
+    fn activate_pelt(&mut self, task: &SchedTask<T>, now_ns: u64, tok: RqLocked) {
+        let weight = Self::weight(task, tok) as u64;
+        let mut load = task.fair().load.get(tok);
+        load.update(now_ns, weight, false);
+        if !load.is_attached() {
+            if load.state == LoadState::New {
+                load.pelt.seed(&self.pelt, weight);
+            }
+            load.pelt.align(&self.pelt, weight);
+            self.pelt.attach(&load.pelt, weight);
+        }
+        load.state = LoadState::Runnable;
+        task.fair().load.set(load, tok);
+    }
+
+    pub(crate) fn detach_pelt(&mut self, task: &SchedTask<T>, now_ns: u64, tok: RqLocked) {
+        let weight = Self::weight(task, tok) as u64;
+        let mut load = task.fair().load.get(tok);
+        load.update(now_ns, weight, false);
+        if load.is_attached() {
+            self.pelt.detach(&load.pelt, weight);
+            load.state = LoadState::Detached;
+        }
+        task.fair().load.set(load, tok);
+    }
+
+    fn reweight_pelt(
+        &mut self,
+        task: &SchedTask<T>,
+        old_weight: u64,
+        now_ns: u64,
+        is_curr: bool,
+        tok: RqLocked,
+    ) {
+        let mut load = task.fair().load.get(tok);
+        load.update(now_ns, old_weight, is_curr);
+        if load.is_attached() {
+            self.pelt.detach(&load.pelt, old_weight);
+        }
+        load.pelt.reweight(Self::weight(task, tok) as u64);
+        if load.is_attached() {
+            self.pelt.attach(&load.pelt, Self::weight(task, tok) as u64);
+        }
+        task.fair().load.set(load, tok);
+    }
+
     /// Open a request of `request_ns` at `vruntime` (`vd = ve + r/w`).
     fn set_request(task: &SchedTask<T>, vruntime: i64, request_ns: u64, tok: RqLocked) {
         task.fair().vruntime.set(vruntime, tok);
@@ -294,10 +390,7 @@ impl<T> FairClass<T> {
     }
 
     fn update_min_vruntime(&mut self, curr: Option<&SchedTask<T>>, tok: RqLocked) {
-        let tree_min = self
-            .first_vruntime
-            .as_ref()
-            .map(|task| task.fair().vruntime.get(tok));
+        let tree_min = self.ready.min_vruntime();
         let candidate = match (curr, tree_min) {
             (Some(curr), Some(tree_min)) => curr.fair().vruntime.get(tok).min(tree_min),
             (Some(curr), None) => curr.fair().vruntime.get(tok),
@@ -308,49 +401,40 @@ impl<T> FairClass<T> {
     }
 
     fn first_deadline_key(&self, tok: RqLocked) -> Option<DeadlineKey> {
-        self.first_deadline
-            .as_ref()
+        let first = self.first_deadline.as_ref()?;
+        if !first.is_cgroup_parked() {
+            return Some(Self::deadline_key(first, tok));
+        }
+        // The front entity is cgroup-throttled: pick the earliest deadline
+        // among the remaining selectable entities without disturbing order.
+        self.ready
+            .iter()
+            .filter(|task| !task.is_cgroup_parked())
             .map(|task| Self::deadline_key(task, tok))
+            .min()
     }
 
     fn contains(&self, task: &SchedTask<T>, tok: RqLocked) -> bool {
         self.ready
-            .find(&Self::deadline_key(task, tok))
-            .get()
+            .find(Self::deadline_key(task, tok))
             .is_some_and(|found| core::ptr::eq(found, task))
     }
 
-    fn enqueue_tree(
-        &mut self,
-        task: Arc<SchedTask<T>>,
-        curr: Option<&SchedTask<T>>,
-        tok: RqLocked,
-    ) {
+    fn enqueue_tree(&mut self, task: Owner, curr: Option<&SchedTask<T>>, tok: RqLocked) {
         let vruntime = task.fair().vruntime.get(tok);
         let id = self.alloc_enqueue_id();
         task.fair().tree_id.set(id, tok);
-        let deadline = task.fair().deadline.get(tok);
+        let key = Self::deadline_key(&task, tok);
         let weight = Self::weight(&task, tok);
         task.set_seat(QueueSeat::from_sched_class(SchedClass::Fair), tok);
-        debug_assert!(!task.fair().deadline_link.is_linked());
-        debug_assert!(!task.fair().vruntime_link.is_linked());
+        debug_assert!(!task.fair().ready_link.is_linked());
         self.ready.insert(task.clone());
-        self.vruntime_tree.insert(task.clone());
         if self
             .first_deadline
             .as_ref()
-            .is_none_or(|first| (deadline, id) < Self::deadline_key(first, tok))
+            .is_none_or(|first| key < Self::deadline_key(first, tok))
         {
             self.first_deadline = Some(task.clone());
-        }
-        if self.first_vruntime.as_ref().is_none_or(|first| {
-            (vruntime, id)
-                < (
-                    first.fair().vruntime.get(tok),
-                    first.fair().tree_id.get(tok),
-                )
-        }) {
-            self.first_vruntime = Some(task);
         }
         self.queued += 1;
         self.sum_wv += vruntime as i128 * weight as i128;
@@ -360,7 +444,7 @@ impl<T> FairClass<T> {
         }
     }
 
-    fn dequeue_entity(&mut self, key: DeadlineKey, tok: RqLocked) -> Option<Arc<SchedTask<T>>> {
+    fn dequeue_entity(&mut self, key: DeadlineKey, tok: RqLocked) -> Option<Owner> {
         self.dequeue_entity_with_weight(key, None, tok)
     }
 
@@ -369,40 +453,17 @@ impl<T> FairClass<T> {
         key: DeadlineKey,
         queued_weight: Option<i64>,
         tok: RqLocked,
-    ) -> Option<Arc<SchedTask<T>>> {
-        let mut cursor = self.ready.find_mut(&key);
-        let task = cursor.remove()?;
+    ) -> Option<Owner> {
+        let task = self.ready.remove(key)?;
         if self
             .first_deadline
             .as_ref()
-            .is_some_and(|first| Arc::ptr_eq(first, &task))
+            .is_some_and(|first| Owner::ptr_eq(first, &task))
         {
-            self.first_deadline = cursor.as_cursor().clone_pointer();
+            self.first_deadline = self.ready.clone_first();
         }
-        let id = task.fair().tree_id.get(tok);
         let weight = queued_weight.unwrap_or_else(|| Self::weight(&task, tok));
         let vruntime = task.fair().vruntime.get(tok);
-        let mut cursor = self.vruntime_tree.find_mut(&(vruntime, id));
-        assert!(
-            cursor
-                .get()
-                .is_some_and(|found| core::ptr::eq(found, Arc::as_ptr(&task))),
-            "EEVDF vruntime tree out of sync with ready for task {id}"
-        );
-        #[expect(
-            clippy::unwrap_used,
-            reason = "CG-021-no-panic-on-reachable-failure: the preceding assertion proves this \
-                      cursor points to the ready task in the vruntime tree"
-        )]
-        let secondary = cursor.remove().unwrap();
-        if self
-            .first_vruntime
-            .as_ref()
-            .is_some_and(|first| Arc::ptr_eq(first, &task))
-        {
-            self.first_vruntime = cursor.as_cursor().clone_pointer();
-        }
-        drop(secondary);
         task.set_seat(QueueSeat::Detached, tok);
         self.queued = self.queued.saturating_sub(1);
         self.sum_wv -= vruntime as i128 * weight as i128;
@@ -412,17 +473,16 @@ impl<T> FairClass<T> {
 
     fn earliest_eligible(&self, avg: i64, tok: RqLocked) -> Option<DeadlineKey> {
         let first = self.first_deadline.as_ref()?;
-        if is_eligible(first.fair().vruntime.get(tok), avg) {
+        if !first.is_cgroup_parked() && is_eligible(first.fair().vruntime.get(tok), avg) {
             return Some(Self::deadline_key(first, tok));
         }
-        // PLACE_LAG negative lag parks ineligible tasks at the deadline
-        // front, so walking deadline order would be O(n). Scan the
-        // vruntime eligible prefix instead.
-        self.vruntime_tree
-            .iter()
-            .take_while(|task| is_eligible(task.fair().vruntime.get(tok), avg))
-            .map(|task| Self::deadline_key(task, tok))
-            .min()
+        // Walk the deadline-ordered tree until the first eligible entity.
+        // Parked entities are skipped; do not filter the whole tree, which
+        // turns the common pick path into O(n).
+        self.ready.iter().find_map(|task| {
+            (!task.is_cgroup_parked() && is_eligible(task.fair().vruntime.get(tok), avg))
+                .then(|| Self::deadline_key(task, tok))
+        })
     }
 
     fn clear_buddy(&mut self) {
@@ -434,26 +494,25 @@ impl<T> FairClass<T> {
         if self
             .next_buddy
             .as_ref()
-            .is_some_and(|buddy| core::ptr::eq(buddy.as_ref(), task))
+            .is_some_and(|buddy| core::ptr::eq(&**buddy, task))
         {
             self.clear_buddy();
         }
     }
 
     fn is_buddy_eligible(&self, avg: i64, tok: RqLocked) -> bool {
-        self.next_buddy
-            .as_ref()
-            .is_some_and(|buddy| is_eligible(buddy.fair().vruntime.get(tok), avg))
+        self.next_buddy.as_ref().is_some_and(|buddy| {
+            !buddy.is_cgroup_parked() && is_eligible(buddy.fair().vruntime.get(tok), avg)
+        })
     }
 
     fn entity_before(a: &SchedTask<T>, b: &SchedTask<T>, tok: RqLocked) -> bool {
-        let a_deadline = a.fair().deadline.get(tok);
-        let b_deadline = b.fair().deadline.get(tok);
-        a_deadline < b_deadline
-            || (a_deadline == b_deadline && a.fair().tree_id.get(tok) < b.fair().tree_id.get(tok))
+        // The deadline is EEVDF virtual time, not wall time; ties fall back to
+        // enqueue order through the tree id.
+        Self::deadline_key(a, tok) < Self::deadline_key(b, tok)
     }
 
-    fn set_next_buddy(&mut self, wakee: Arc<SchedTask<T>>, tok: RqLocked) {
+    fn set_next_buddy(&mut self, wakee: Owner, tok: RqLocked) {
         if let Some(existing) = self.next_buddy.as_ref()
             && Self::entity_before(existing, &wakee, tok)
         {
@@ -464,9 +523,18 @@ impl<T> FairClass<T> {
 
     /// Prefer the nominated wakee if it is eligible. `has_sync_wake` is a
     /// preemption hint only; async wakes still nominate and must win pick.
-    fn pick_buddy(&mut self, tok: RqLocked) -> Option<Arc<SchedTask<T>>> {
+    fn pick_buddy(&mut self, tok: RqLocked) -> Option<Owner> {
         let avg = self.avg_vruntime(None, tok);
         if !self.is_buddy_eligible(avg, tok) {
+            return None;
+        }
+        if self
+            .next_buddy
+            .as_ref()
+            .is_some_and(|buddy| buddy.is_cgroup_parked())
+        {
+            // Keep the nomination; it becomes selectable again after the
+            // throttle window closes.
             return None;
         }
         let buddy = self.next_buddy.take()?;
@@ -524,13 +592,32 @@ impl<T> FairClass<T> {
         task: &SchedTask<T>,
         curr: Option<&SchedTask<T>>,
         tok: RqLocked,
-    ) -> Option<Arc<SchedTask<T>>> {
+    ) -> Option<Owner> {
         if !self.contains(task, tok) {
             return None;
         }
-        self.clear_buddy_if(task);
-        let lag = self.avg_vruntime(curr, tok) - task.fair().vruntime.get(tok);
-        let removed = self.dequeue_entity(Self::deadline_key(task, tok), tok)?;
+        self.dequeue_key_with_lag(Self::deadline_key(task, tok), curr, tok)
+    }
+
+    fn dequeue_key_with_lag(
+        &mut self,
+        key: DeadlineKey,
+        curr: Option<&SchedTask<T>>,
+        tok: RqLocked,
+    ) -> Option<Owner> {
+        let (lag, is_buddy) = {
+            let task = self.ready.find(key)?;
+            (
+                self.avg_vruntime(curr, tok) - task.fair().vruntime.get(tok),
+                self.next_buddy
+                    .as_ref()
+                    .is_some_and(|buddy| core::ptr::eq(&**buddy, task)),
+            )
+        };
+        if is_buddy {
+            self.clear_buddy();
+        }
+        let removed = self.dequeue_entity(key, tok)?;
         removed.fair().vlag.set(
             Self::clamp_vlag(
                 lag,
@@ -545,7 +632,7 @@ impl<T> FairClass<T> {
 
     fn enqueue_wake(
         &mut self,
-        task: Arc<SchedTask<T>>,
+        task: Owner,
         curr: Option<&SchedTask<T>>,
         sync: bool,
         tok: RqLocked,
@@ -559,7 +646,7 @@ impl<T> FairClass<T> {
         }
     }
 
-    fn requeue_prev(&mut self, prev: Arc<SchedTask<T>>, tok: RqLocked) {
+    fn requeue_prev(&mut self, prev: Owner, tok: RqLocked) {
         // `prev` is inserted first, so `curr = None` still sees it in the tree
         // and an ahead waiter cannot raise `min_vruntime` past it.
         self.enqueue_tree(prev, None, tok);
@@ -581,11 +668,7 @@ impl<T> FairClass<T> {
             reason = "CG-021-no-panic-on-reachable-failure: earliest_eligible returns a key from \
                       this unchanged, locked ready tree"
         )]
-        let peer = self
-            .ready
-            .find(&key)
-            .get()
-            .expect("eligible key is in ready");
+        let peer = self.ready.find(key).expect("eligible key is in ready");
         !is_eligible(curr.fair().vruntime.get(tok), avg) || !Self::entity_before(curr, peer, tok)
     }
 
@@ -608,7 +691,7 @@ impl<T> FairClass<T> {
     }
 }
 
-impl<T> ClassOps<T> for FairClass<T> {
+impl<T, Owner: SharedOwner<SchedTask<T>>> ClassOps<T, Owner> for FairClass<T, Owner> {
     fn class(&self) -> SchedClass {
         SchedClass::Fair
     }
@@ -625,12 +708,13 @@ impl<T> ClassOps<T> for FairClass<T> {
 
     fn enqueue(
         &mut self,
-        task: Arc<SchedTask<T>>,
+        task: Owner,
         kind: EnqueueKind,
         curr: Option<&SchedTask<T>>,
-        _clk: &RqClock,
+        clk: &RqClock,
         tok: RqLocked,
     ) {
+        self.activate_pelt(&task, clk.now_ns(), tok);
         match kind {
             EnqueueKind::New => {
                 self.place_new_entity(&task, curr, tok);
@@ -649,54 +733,57 @@ impl<T> ClassOps<T> for FairClass<T> {
 
     fn dequeue(
         &mut self,
-        task: &SchedTask<T>,
+        task: &Owner,
         curr: Option<&SchedTask<T>>,
-        _clk: &RqClock,
+        clk: &RqClock,
         tok: RqLocked,
-    ) -> Option<Arc<SchedTask<T>>> {
-        self.dequeue_with_lag(task, curr, tok)
+    ) -> Option<Owner> {
+        let removed = self.dequeue_with_lag(task, curr, tok)?;
+        self.detach_pelt(&removed, clk.now_ns(), tok);
+        Some(removed)
     }
 
     fn steal(
         &mut self,
         want: &mut dyn FnMut(&SchedTask<T>) -> bool,
         curr: Option<&SchedTask<T>>,
-        _clk: &RqClock,
+        clk: &RqClock,
         tok: RqLocked,
-    ) -> Option<Arc<SchedTask<T>>> {
-        let mut cursor = self.ready.front();
-        let task = loop {
-            match cursor.get() {
-                Some(queued) if want(queued) => break cursor.clone_pointer()?,
-                Some(_) => cursor.move_next(),
-                None => return None,
-            }
-        };
-        self.dequeue_with_lag(&task, curr, tok)
+    ) -> Option<Owner> {
+        let key = self
+            .ready
+            .iter()
+            .find(|queued| want(queued))
+            .map(|task| Self::deadline_key(task, tok))?;
+        // Removal transfers the tree's owner directly; rejected candidates
+        // never create a temporary owner or change a reference count.
+        let removed = self.dequeue_key_with_lag(key, curr, tok)?;
+        self.detach_pelt(&removed, clk.now_ns(), tok);
+        Some(removed)
     }
 
-    fn pick_next(&mut self, _clk: &RqClock, tok: RqLocked) -> Option<Arc<SchedTask<T>>> {
+    fn pick_next(&mut self, clk: &RqClock, tok: RqLocked) -> Option<Owner> {
         if self.ready.is_empty() {
             self.clear_buddy();
             return None;
         }
         if let Some(picked) = self.pick_buddy(tok) {
+            self.activate_pelt(&picked, clk.now_ns(), tok);
             return Some(picked);
         }
         let avg = self.avg_vruntime(None, tok);
         let key = match self.earliest_eligible(avg, tok) {
             Some(key) => key,
-            None =>
-            {
-                #[expect(
-                    clippy::expect_used,
-                    reason = "CG-021-no-panic-on-reachable-failure: The ready tree was checked \
-                              nonempty and the selected key remains present under the runqueue \
-                              lock"
-                )]
-                self.first_deadline_key(tok)
-                    .expect("ready tree is not empty")
-            }
+            None => match self.first_deadline_key(tok) {
+                Some(key) => key,
+                None => {
+                    // Every queued entity is cgroup-throttled; the class has
+                    // no selectable runner and arbitration falls to a lower
+                    // class (ultimately idle) until a window closes.
+                    self.clear_buddy();
+                    return None;
+                }
+            },
         };
         #[expect(
             clippy::expect_used,
@@ -707,10 +794,12 @@ impl<T> ClassOps<T> for FairClass<T> {
             .dequeue_entity(key, tok)
             .expect("pick key is in the ready tree");
         self.clear_buddy_if(&picked);
+        self.activate_pelt(&picked, clk.now_ns(), tok);
         Some(picked)
     }
 
-    fn set_curr(&mut self, task: &SchedTask<T>, _clk: &RqClock, tok: RqLocked) {
+    fn set_curr(&mut self, task: &SchedTask<T>, clk: &RqClock, tok: RqLocked) {
+        self.activate_pelt(task, clk.now_ns(), tok);
         // Constructor zeros mean the entity was never placed. A runner that
         // already has saved lag must not be re-placed as new.
         if Self::is_unplaced(task, tok) {
@@ -719,13 +808,7 @@ impl<T> ClassOps<T> for FairClass<T> {
         self.update_min_vruntime(Some(task), tok);
     }
 
-    fn put_prev(
-        &mut self,
-        prev: Arc<SchedTask<T>>,
-        reason: LeaveReason,
-        _clk: &RqClock,
-        tok: RqLocked,
-    ) -> bool {
+    fn put_prev(&mut self, prev: Owner, reason: LeaveReason, clk: &RqClock, tok: RqLocked) -> bool {
         self.clear_buddy_if(&prev);
         self.update_min_vruntime(Some(&prev), tok);
         match reason {
@@ -750,14 +833,23 @@ impl<T> ClassOps<T> for FairClass<T> {
                 self.requeue_prev(prev, tok);
                 true
             }
-            LeaveReason::Block | LeaveReason::Migrate => {
-                // Both deactivate without requeue and arm PLACE_LAG. Migrate
-                // stays its own reason so a sleep-only path cannot treat a
-                // task that is about to run on another CPU as blocked.
+            LeaveReason::Block => {
+                prev.fair().load.update(tok, |mut load| {
+                    load.state = LoadState::Blocked;
+                    load
+                });
                 self.update_entity_lag(&prev, tok);
                 false
             }
-            LeaveReason::Exit => false,
+            LeaveReason::Migrate => {
+                self.detach_pelt(&prev, clk.now_ns(), tok);
+                self.update_entity_lag(&prev, tok);
+                false
+            }
+            LeaveReason::Exit => {
+                self.detach_pelt(&prev, clk.now_ns(), tok);
+                false
+            }
         }
     }
 
@@ -824,13 +916,14 @@ impl<T> ClassOps<T> for FairClass<T> {
 
     fn attr_changed(
         &mut self,
-        task: &Arc<SchedTask<T>>,
+        task: &Owner,
         old: SchedAttr,
         is_curr: bool,
-        _clk: &RqClock,
+        clk: &RqClock,
         tok: RqLocked,
     ) {
         let old_weight = i64::from(old.nice.weight());
+        self.reweight_pelt(task, old_weight as u64, clk.now_ns(), is_curr, tok);
         if is_curr {
             Self::rescale_deadline(task, old_weight, tok);
             return;
@@ -858,7 +951,8 @@ impl<T> ClassOps<T> for FairClass<T> {
         Ok(())
     }
 
-    fn switched_from(&mut self, task: &SchedTask<T>, is_curr: bool, _clk: &RqClock, tok: RqLocked) {
+    fn switched_from(&mut self, task: &SchedTask<T>, is_curr: bool, clk: &RqClock, tok: RqLocked) {
+        self.detach_pelt(task, clk.now_ns(), tok);
         if is_curr {
             self.update_entity_lag(task, tok);
             self.update_min_vruntime(None, tok);
@@ -874,7 +968,7 @@ impl<T> ClassOps<T> for FairClass<T> {
 }
 
 #[cfg(unittest)]
-impl<T> FairClass<T> {
+impl<T, Owner: SharedOwner<SchedTask<T>>> FairClass<T, Owner> {
     pub(crate) fn min_vruntime_for_test(&self) -> i64 {
         self.min_vruntime
     }
@@ -884,7 +978,7 @@ impl<T> FairClass<T> {
         unsafe { self.avg_vruntime(curr, RqLocked::assume()) }
     }
 
-    pub(crate) fn inject_ready_for_test(&mut self, task: Arc<SchedTask<T>>) {
+    pub(crate) fn inject_ready_for_test(&mut self, task: Owner) {
         // SAFETY: kernel unittests run on one thread and own this class.
         let tok = unsafe { RqLocked::assume() };
         self.enqueue_tree(task, None, tok);
@@ -897,23 +991,16 @@ impl<T> FairClass<T> {
     pub(crate) fn ready_indices_valid_for_test(&self) -> bool {
         // SAFETY: ksched unittests are single-threaded.
         let tok = unsafe { RqLocked::assume() };
-        let same_members = self.ready.iter().all(|task| {
-            self.vruntime_tree
-                .find(&(task.fair().vruntime.get(tok), task.fair().tree_id.get(tok)))
-                .get()
-                .is_some_and(|other| core::ptr::eq(task, other))
-        });
-        let same_first = |tree_front: Option<&SchedTask<T>>, cached: Option<&Arc<SchedTask<T>>>| {
-            tree_front.map(core::ptr::from_ref) == cached.map(Arc::as_ptr)
-        };
-        same_members
-            && self.ready.iter().count() == self.vruntime_tree.iter().count()
+        self.ready.valid_for_test()
             && self.ready.iter().count() == self.queued
-            && same_first(self.ready.front().get(), self.first_deadline.as_ref())
-            && same_first(
-                self.vruntime_tree.front().get(),
-                self.first_vruntime.as_ref(),
-            )
+            && self.ready.first().map(core::ptr::from_ref)
+                == self.first_deadline.as_ref().map(Owner::as_ptr)
+            && self
+                .ready
+                .iter()
+                .map(|task| task.fair().vruntime.get(tok))
+                .min()
+                == self.ready.min_vruntime()
             && self.total_weight
                 == self
                     .ready

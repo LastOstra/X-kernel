@@ -25,15 +25,107 @@ use ktracepoint::{
 use memaddr::{PAGE_SIZE_4K, VirtAddr};
 
 const TRACE_RECORD_CAPACITY: usize = 4096;
-// Reserve before registering hooks; retention evicts in O(1), without moving
-// thousands of records on every scheduler event.
-static_lock! {
-    static TRACE_RAW_PIPE: SpinNoIrq<VecDeque<Vec<u8>>> = SpinNoIrq::new(VecDeque::new());
+const MAX_RECORD_BYTES: usize = 64;
+const TASK_NAME_BYTES: usize = 16;
+
+const _: () = assert!(mem::size_of::<ktracepoint::TraceEntry>() == 8);
+const _: () = assert!(MAX_RECORD_BYTES >= 8 + 4 * mem::size_of::<u64>());
+
+#[repr(C, align(8))]
+#[derive(Clone, Copy)]
+struct TraceRecord {
+    bytes: [u8; MAX_RECORD_BYTES],
+    length: usize,
+    pid: u32,
+    name: [u8; TASK_NAME_BYTES],
+}
+
+/// Capture counters; the snapshot text header continues to report retained entries.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct TraceCaptureStats {
+    /// Records currently retained, in capture order.
+    pub retained_records: usize,
+    /// Oldest records evicted when the bounded ring was full.
+    pub overwritten_records: usize,
+    /// Records rejected because their bytes exceeded the fixed inline capacity.
+    pub oversized_records: usize,
+    /// Records rejected before initialization reserved the ring storage.
+    pub uninitialized_records: usize,
+}
+
+impl core::fmt::Display for TraceCaptureStats {
+    fn fmt(&self, formatter: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        writeln!(formatter, "retained_records: {}", self.retained_records)?;
+        writeln!(
+            formatter,
+            "overwritten_records: {}",
+            self.overwritten_records
+        )?;
+        writeln!(formatter, "oversized_records: {}", self.oversized_records)?;
+        writeln!(
+            formatter,
+            "uninitialized_records: {}",
+            self.uninitialized_records
+        )
+    }
+}
+
+struct TraceRing {
+    records: VecDeque<TraceRecord>,
+    overwritten_records: usize,
+    oversized_records: usize,
+    uninitialized_records: usize,
+}
+
+impl TraceRing {
+    const fn new() -> Self {
+        Self {
+            records: VecDeque::new(),
+            overwritten_records: 0,
+            oversized_records: 0,
+            uninitialized_records: 0,
+        }
+    }
+
+    fn reserve(&mut self) {
+        self.records.reserve_exact(TRACE_RECORD_CAPACITY);
+    }
+
+    fn push(&mut self, bytes: &[u8], pid: u32, name: [u8; TASK_NAME_BYTES]) {
+        if bytes.len() > MAX_RECORD_BYTES {
+            self.oversized_records = self.oversized_records.saturating_add(1);
+            return;
+        }
+        if self.records.capacity() < TRACE_RECORD_CAPACITY {
+            self.uninitialized_records = self.uninitialized_records.saturating_add(1);
+            return;
+        }
+        let mut record = TraceRecord {
+            bytes: [0; MAX_RECORD_BYTES],
+            length: bytes.len(),
+            pid,
+            name,
+        };
+        record.bytes[..bytes.len()].copy_from_slice(bytes);
+        if self.records.len() == TRACE_RECORD_CAPACITY {
+            self.records.pop_front();
+            self.overwritten_records = self.overwritten_records.saturating_add(1);
+        }
+        self.records.push_back(record);
+    }
+
+    fn stats(&self) -> TraceCaptureStats {
+        TraceCaptureStats {
+            retained_records: self.records.len(),
+            overwritten_records: self.overwritten_records,
+            oversized_records: self.oversized_records,
+            uninitialized_records: self.uninitialized_records,
+        }
+    }
 }
 
 static_lock! {
-    static TRACE_CMDLINE_CACHE: SpinNoIrq<TraceCmdLineCache> =
-        SpinNoIrq::new(TraceCmdLineCache::new(1024));
+    static TRACE_RAW_PIPE: SpinNoIrq<TraceRing> = SpinNoIrq::new(TraceRing::new());
 }
 
 static TRACE_MANAGER: Once<TracingEventsManager<TraceRawLock, Kops>> = Once::new();
@@ -127,7 +219,10 @@ ktracepoint::define_event_trace!(
 /// Initialize global tracepoint manager once.
 pub fn trace_point_manager() -> &'static TracingEventsManager<TraceRawLock, Kops> {
     TRACE_MANAGER.call_once(|| {
-        TRACE_RAW_PIPE.lock().reserve(TRACE_RECORD_CAPACITY);
+        let mut ring = TraceRing::new();
+        ring.reserve();
+        mem::swap(&mut TRACE_RAW_PIPE.lock().records, &mut ring.records);
+        drop(ring);
         static_keys::global_init();
         #[expect(
             clippy::expect_used,
@@ -145,23 +240,24 @@ pub fn trace_point_manager() -> &'static TracingEventsManager<TraceRawLock, Kops
 pub fn dump_trace_records() -> String {
     let manager = trace_point_manager();
     let map = manager.tracepoint_map();
-    let records: Vec<_> = TRACE_RAW_PIPE.lock().iter().cloned().collect();
+    let mut records = Vec::with_capacity(TRACE_RECORD_CAPACITY);
+    records.extend(TRACE_RAW_PIPE.lock().records.iter().copied());
     let mut out = trace_header(records.len());
-    // Consuming a Vec by iteration is linear. The third-party snapshot's pop()
-    // removes index zero and would otherwise make every read quadratic.
-    // Keep each command-cache formatting critical section to one record.
-    // The raw-ring snapshot above still clones all records under its own IRQ
-    // lock. Hoisting the command-cache lock would also mask interrupts while
-    // formatting up to 4096 records.
-    // Per-record acquisition deliberately trades lock overhead for IRQ latency.
-    // Names are best-effort: concurrent cache updates or eviction can change
-    // name resolution between records, including producing missing-name markers.
-    // The generated bytes freeze on open; name lookup has no shared dump epoch.
+    let mut cmdline = TraceCmdLineCache::new(1);
     for event in records {
-        let cmdline = TRACE_CMDLINE_CACHE.lock();
-        out.push_str(&TraceEntryParser::parse::<Kops, _>(&map, &cmdline, &event));
+        cmdline.insert(event.pid, String::from_utf8_lossy(&event.name).into_owned());
+        out.push_str(&TraceEntryParser::parse::<Kops, _>(
+            &map,
+            &cmdline,
+            &event.bytes[..event.length],
+        ));
     }
     out
+}
+
+/// Returns capture and loss counters without initializing tracing or allocating.
+pub fn trace_capture_stats() -> TraceCaptureStats {
+    TRACE_RAW_PIPE.lock().stats()
 }
 
 fn trace_header(record_count: usize) -> String {
@@ -208,7 +304,10 @@ pub fn event_enable_state(subsystem: &str, event: &str) -> Option<String> {
     })
 }
 
-/// Update an event's enable state using the first byte of the user input.
+/// Updates an event's enable state using the first byte of the user input.
+///
+/// Requires sleepable task context after kernel mappings enter runtime mode:
+/// static-key patching changes text permissions through the kernel MM mutex.
 pub fn write_event_enable(subsystem: &str, event: &str, data: &[u8]) -> bool {
     let Some(enable) = data
         .iter()
@@ -241,6 +340,28 @@ pub fn event_id(subsystem: &str, event: &str) -> Option<String> {
     with_event(subsystem, event, |event| event.id_file().read())
 }
 
+#[derive(Debug, Eq, PartialEq)]
+enum TextPatchError<E> {
+    EnableWrite(E),
+    Restore(E),
+}
+
+fn with_writable_text<E>(
+    old_flags: MappingFlags,
+    mut protect: impl FnMut(MappingFlags) -> Result<(), E>,
+    patch: impl FnOnce(),
+) -> Result<(), TextPatchError<E>> {
+    let writable = protect(old_flags | MappingFlags::WRITE);
+    if writable.is_ok() {
+        patch();
+    }
+    // A protection error can follow PTE changes. Restoration is required even
+    // when enabling WRITE failed, and its failure takes precedence over skipping
+    // the patch because execution cannot safely resume with unconfirmed protection.
+    protect(old_flags).map_err(TextPatchError::Restore)?;
+    writable.map_err(TextPatchError::EnableWrite)
+}
+
 pub struct Kops;
 
 impl KernelTraceOps for Kops {
@@ -257,17 +378,15 @@ impl KernelTraceOps for Kops {
     }
 
     fn trace_pipe_push_raw_record(buf: &[u8]) {
-        let mut records = TRACE_RAW_PIPE.lock();
-        if records.len() == TRACE_RECORD_CAPACITY {
-            records.pop_front();
-        }
-        records.push_back(buf.to_vec());
+        let task = current();
+        let mut name = [0; TASK_NAME_BYTES];
+        task.copy_name(&mut name);
+        TRACE_RAW_PIPE
+            .lock()
+            .push(buf, task.trace_id() as u32, name);
     }
 
-    fn trace_cmdline_push(pid: u32) {
-        let comm = current().name();
-        TRACE_CMDLINE_CACHE.lock().insert(pid, comm);
-    }
+    fn trace_cmdline_push(_pid: u32) {}
 
     fn write_kernel_text(ptr: *mut core::ffi::c_void, data: &[u8]) {
         let addr = ptr as usize;
@@ -287,34 +406,45 @@ impl KernelTraceOps for Kops {
             vma.flags()
         };
 
-        // static-keys patches instructions in kernel text, which is normally RX.
-        // Temporarily add WRITE permission for the touched page range.
-        {
-            let mut layout = memspace::kernel_layout().lock();
-            if layout
-                .protect(start_va, span, old_flags | MappingFlags::WRITE)
-                .is_err()
-            {
-                return;
+        let result = with_writable_text(
+            old_flags,
+            |flags| memspace::kernel_layout().protect(start_va, span, flags),
+            || {
+                // SAFETY: the static-key caller selects a live kernel text
+                // range. with_writable_text invokes this closure only after
+                // WRITE protection and its TLB invalidation succeed. The source
+                // and destination ranges do not overlap.
+                unsafe {
+                    core::ptr::copy_nonoverlapping(data.as_ptr(), ptr.cast::<u8>(), data.len())
+                };
+            },
+        );
+        match result {
+            Ok(()) => karch::flush_icache_range(VirtAddr::from(addr), data.len()),
+            Err(TextPatchError::EnableWrite(error)) => {
+                log::warn!(
+                    "ktracing: skipped kernel text patch at {addr:#x}: {error:?}; original \
+                     protection restored"
+                );
+            }
+            #[expect(
+                clippy::panic,
+                reason = "CG-021-no-panic-on-reachable-failure: TODO(cg): \
+                          KernelTraceOps::write_kernel_text has no error-return channel; stop on \
+                          unconfirmed text protection until the TLB completion contract is \
+                          strengthened"
+            )]
+            Err(TextPatchError::Restore(error)) => {
+                panic!(
+                    "ktracing: failed to restore kernel text protection at {start:#x}, \
+                     size={span:#x}: {error:?}"
+                );
             }
         }
-
-        // SAFETY: the destination range is the kernel text range selected by
-        // the static-key patching caller. The page range has been temporarily
-        // made writable above, and the source/destination ranges do not
-        // overlap.
-        unsafe { core::ptr::copy_nonoverlapping(data.as_ptr(), ptr.cast::<u8>(), data.len()) };
-
-        {
-            let mut layout = memspace::kernel_layout().lock();
-            // Patched text cannot be rolled back; restoring protection is best effort.
-            let _ = layout.protect(start_va, span, old_flags);
-        }
-
-        karch::flush_icache_range(VirtAddr::from(addr), data.len());
     }
 }
 
-#[cfg(all(unittest, feature = "smp"))]
-#[path = "test_ktracing.rs"]
-mod tests;
+#[cfg(feature = "smp")]
+unittest::path_mod_test!(ktracing_unittest, "../ut-tests/ktracing_unittest.rs");
+
+unittest::path_mod_test!(tests_text_patch, "../ut-tests/text_patch.rs");

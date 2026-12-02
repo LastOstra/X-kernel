@@ -1,0 +1,27 @@
+[package]
+name = "kdevice"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+description = "Common device model types for x-kernel"
+license.workspace = true
+homepage.workspace = true
+repository.workspace = true
+documentation.workspace = true
+
+[dependencies]
+fwnode.workspace = true
+driver_os_api.workspace = true
+smallvec.workspace = true
+driver_base.workspace = true
+kmutex.workspace = true
+kalloc-types = { workspace = true, features = ["intrusive-collections"] }
+intrusive-collections.workspace = true
+kerrno.workspace = true
+kspin.workspace = true
+lazyinit.workspace = true
+log.workspace = true
+unittest = { workspace = true }
+
+[lints]
+workspace = true

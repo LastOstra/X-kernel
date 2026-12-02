@@ -4,6 +4,15 @@
 not a new cryptographic implementation except where glue code is required for
 TEE-compatible streaming, padding, XTS, or big-number behavior.
 
+## Test Fixture Scope
+
+Private host fixtures under `tests/host/` retain their original module
+parents and `cfg(test)` gates: the PKIX internal suite also requires
+`pkix-internal-tests`, and DER serde tests inherit the parent `serde` gate.
+Existing public-API integration tests and DER fixtures remain in `tests/`.
+The layout change adds no public API, runtime dependency, unsafe boundary,
+or guest registration and does not change cryptographic behavior.
+
 ## Trust Boundaries
 
 Inputs from `rust-libutee`, TA tests, object attributes, and serialized key
@@ -59,6 +68,12 @@ wrong ciphertext algorithm, and wrong digest algorithm use specific
 `Direction` enum. This avoids boolean polarity mistakes at call sites and
 inside mode dispatch.
 
+X25519 shared-secret derivation multiplies by the RFC 7748 clamped integer
+and does not reduce that integer modulo the prime-order subgroup order.
+Reducing it would drop the multiple-of-8 property that sends low-order peer
+public keys to the all-zero u-coordinate. An all-zero result returns
+`VerificationFailed`.
+
 ## Big Numbers
 
 `TeeBigInt` models signed GP TEE arithmetic values. Modular operations reject
@@ -96,6 +111,11 @@ each read site. RSA APIs also keep backend-native `rsa` crate key types behind
 at public boundaries.
 
 ## Error Details
+
+PKIX `DerError` keeps its rendered diagnostic in a `String`. Formatting,
+cloning, and deserializing that string still use the existing infallible
+allocator contract. Removing the conversion to `Box<str>` adds no allocation
+permissions and does not make error construction safe under allocator OOM.
 
 `CryptoError::Backend(BackendError)` records the failing backend operation
 class without storing backend error strings. This keeps the public error model

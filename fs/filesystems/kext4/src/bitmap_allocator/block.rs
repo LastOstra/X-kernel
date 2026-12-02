@@ -134,7 +134,6 @@ impl BlockRunAllocation {
         }
     }
 
-    #[cfg(unittest)]
     pub(crate) const fn group(self) -> BlockGroupNumber {
         self.group
     }
@@ -160,12 +159,27 @@ impl BlockRunAllocation {
     }
 }
 
+/// Returns the exclusive end of the group-relative range containing `bit`.
+/// Callers provide sorted, disjoint half-open ranges, as produced by merging
+/// preallocation and pending-free exclusions for a block group.
+pub(crate) fn range_end_containing(ranges: &[(u32, u32)], bit: u32) -> Option<u32> {
+    ranges
+        .partition_point(|&(start, _)| start <= bit)
+        .checked_sub(1)
+        .and_then(|index| ranges.get(index))
+        .filter(|&&(_, end)| bit < end)
+        .map(|&(_, end)| end)
+}
+
+/// Finds and marks a free run, skipping sorted, disjoint group-relative
+/// half-open `excluded_ranges` without probing their individual bitmap bits.
 pub(crate) fn allocate_block_run_from_bitmap(
     bitmap: &mut [u8],
     range: BlockGroupRange,
     goal: Option<FilesystemBlock>,
     min_len: BlockCount,
     expected_len: BlockCount,
+    excluded_ranges: &[(u32, u32)],
     mut is_protected: impl FnMut(FilesystemBlock) -> bool,
 ) -> Ext4Result<BlockRunAllocation> {
     validate_bitmap_capacity(bitmap, range)?;
@@ -183,6 +197,7 @@ pub(crate) fn allocate_block_run_from_bitmap(
         start,
         min_len,
         expected_len,
+        excluded_ranges,
         &mut is_protected,
     )? {
         set_bitmap_run(
@@ -193,8 +208,15 @@ pub(crate) fn allocate_block_run_from_bitmap(
         return Ok(allocation);
     }
     if start != 0
-        && let Some(allocation) =
-            find_free_run_linear(bitmap, range, 0, min_len, expected_len, &mut is_protected)?
+        && let Some(allocation) = find_free_run_linear(
+            bitmap,
+            range,
+            0,
+            min_len,
+            expected_len,
+            excluded_ranges,
+            &mut is_protected,
+        )?
     {
         set_bitmap_run(
             bitmap,
@@ -234,10 +256,15 @@ fn find_free_run_linear(
     start: u32,
     min_len: u32,
     expected_len: u32,
+    excluded_ranges: &[(u32, u32)],
     is_protected: &mut impl FnMut(FilesystemBlock) -> bool,
 ) -> Ext4Result<Option<BlockRunAllocation>> {
     let mut bit_index = start;
     while bit_index < range.block_count() {
+        if let Some(end) = range_end_containing(excluded_ranges, bit_index) {
+            bit_index = end;
+            continue;
+        }
         if is_bitmap_bit_set(bitmap, bit_index)? {
             bit_index += 1;
             continue;
@@ -248,7 +275,14 @@ fn find_free_run_linear(
             continue;
         }
 
-        let run_len = free_run_len(bitmap, range, bit_index, expected_len, is_protected)?;
+        let run_len = free_run_len(
+            bitmap,
+            range,
+            bit_index,
+            expected_len,
+            excluded_ranges,
+            is_protected,
+        )?;
         if run_len >= min_len {
             return Ok(Some(BlockRunAllocation::new(
                 range,
@@ -269,6 +303,7 @@ fn free_run_len(
     range: BlockGroupRange,
     start: u32,
     expected_len: u32,
+    excluded_ranges: &[(u32, u32)],
     is_protected: &mut impl FnMut(FilesystemBlock) -> bool,
 ) -> Ext4Result<u32> {
     let end = start
@@ -277,7 +312,9 @@ fn free_run_len(
         .min(range.block_count());
     let mut len = 0u32;
     for bit_index in start..end {
-        if is_bitmap_bit_set(bitmap, bit_index)? {
+        if range_end_containing(excluded_ranges, bit_index).is_some()
+            || is_bitmap_bit_set(bitmap, bit_index)?
+        {
             break;
         }
         let block = range.block_at(bit_index)?;
@@ -321,178 +358,4 @@ fn validate_bitmap_capacity(bitmap: &[u8], range: BlockGroupRange) -> Ext4Result
     Ok(())
 }
 
-#[unittest::mod_test]
-mod tests {
-    use unittest::def_test;
-
-    use super::*;
-
-    #[def_test]
-    fn allocation_uses_goal_when_available() {
-        let range =
-            BlockGroupRange::new(BlockGroupNumber::new(2), FilesystemBlock::new(100), 32).unwrap();
-        let mut bitmap = [0xff, 0x0f, 0, 0];
-
-        let allocation = allocate_block_run_from_bitmap(
-            &mut bitmap,
-            range,
-            Some(FilesystemBlock::new(117)),
-            BlockCount::new(1),
-            BlockCount::new(1),
-            |_| false,
-        )
-        .unwrap()
-        .first_block_allocation();
-
-        assert_eq!(allocation.group(), BlockGroupNumber::new(2));
-        assert_eq!(allocation.block(), PhysicalBlock::new(117));
-        assert_eq!(allocation.bitmap_bit(), 17);
-        assert_eq!(bitmap[2] & 0b0000_0010, 0b0000_0010);
-    }
-
-    #[def_test]
-    fn allocation_skips_protected_blocks_and_wraps() {
-        let range =
-            BlockGroupRange::new(BlockGroupNumber::new(0), FilesystemBlock::new(10), 8).unwrap();
-        let mut bitmap = [0b1100_1111];
-
-        let allocation = allocate_block_run_from_bitmap(
-            &mut bitmap,
-            range,
-            Some(FilesystemBlock::new(15)),
-            BlockCount::new(1),
-            BlockCount::new(1),
-            |block| block == FilesystemBlock::new(14),
-        )
-        .unwrap()
-        .first_block_allocation();
-
-        assert_eq!(allocation.block(), PhysicalBlock::new(15));
-        assert_eq!(bitmap, [0b1110_1111]);
-    }
-
-    #[def_test]
-    fn allocation_reports_no_space_without_mutating_bitmap() {
-        let range =
-            BlockGroupRange::new(BlockGroupNumber::new(0), FilesystemBlock::new(10), 4).unwrap();
-        let mut bitmap = [0b0000_1110];
-        let before = bitmap;
-
-        assert_eq!(
-            allocate_block_run_from_bitmap(
-                &mut bitmap,
-                range,
-                None,
-                BlockCount::new(1),
-                BlockCount::new(1),
-                |block| { block == FilesystemBlock::new(10) },
-            ),
-            Err(Ext4Error::NoSpace)
-        );
-        assert_eq!(bitmap, before);
-    }
-
-    #[def_test]
-    fn run_allocation_uses_goal_and_marks_contiguous_bits() {
-        let range =
-            BlockGroupRange::new(BlockGroupNumber::new(0), FilesystemBlock::new(10), 16).unwrap();
-        let mut bitmap = [0b1111_1111, 0];
-
-        let allocation = allocate_block_run_from_bitmap(
-            &mut bitmap,
-            range,
-            Some(FilesystemBlock::new(18)),
-            BlockCount::new(4),
-            BlockCount::new(4),
-            |_| false,
-        )
-        .unwrap();
-
-        assert_eq!(allocation.group(), BlockGroupNumber::new(0));
-        assert_eq!(allocation.first_block(), PhysicalBlock::new(18));
-        assert_eq!(allocation.block_count(), BlockCount::new(4));
-        assert_eq!(allocation.first_bitmap_bit(), 8);
-        assert_eq!(bitmap, [0xff, 0b0000_1111]);
-    }
-
-    #[def_test]
-    fn run_allocation_can_return_partial_run_above_minimum() {
-        let range =
-            BlockGroupRange::new(BlockGroupNumber::new(0), FilesystemBlock::new(10), 16).unwrap();
-        let mut bitmap = [0b1111_1111, 0b1111_1100];
-
-        let allocation = allocate_block_run_from_bitmap(
-            &mut bitmap,
-            range,
-            Some(FilesystemBlock::new(18)),
-            BlockCount::new(2),
-            BlockCount::new(4),
-            |_| false,
-        )
-        .unwrap();
-
-        assert_eq!(allocation.first_block(), PhysicalBlock::new(18));
-        assert_eq!(allocation.block_count(), BlockCount::new(2));
-        assert_eq!(bitmap, [0xff, 0xff]);
-    }
-
-    #[def_test]
-    fn run_allocation_rejects_runs_shorter_than_minimum_without_mutating_bitmap() {
-        let range =
-            BlockGroupRange::new(BlockGroupNumber::new(0), FilesystemBlock::new(10), 16).unwrap();
-        let mut bitmap = [0b1111_1111, 0b1111_1100];
-        let before = bitmap;
-
-        assert_eq!(
-            allocate_block_run_from_bitmap(
-                &mut bitmap,
-                range,
-                Some(FilesystemBlock::new(18)),
-                BlockCount::new(3),
-                BlockCount::new(4),
-                |_| false,
-            ),
-            Err(Ext4Error::NoSpace)
-        );
-        assert_eq!(bitmap, before);
-    }
-
-    #[def_test]
-    fn run_allocation_stops_at_protected_blocks() {
-        let range =
-            BlockGroupRange::new(BlockGroupNumber::new(0), FilesystemBlock::new(10), 16).unwrap();
-        let mut bitmap = [0b0011_1111, 0xff];
-
-        let allocation = allocate_block_run_from_bitmap(
-            &mut bitmap,
-            range,
-            Some(FilesystemBlock::new(16)),
-            BlockCount::new(2),
-            BlockCount::new(4),
-            |block| block == FilesystemBlock::new(18),
-        )
-        .unwrap();
-
-        assert_eq!(allocation.first_block(), PhysicalBlock::new(16));
-        assert_eq!(allocation.block_count(), BlockCount::new(2));
-        assert_eq!(bitmap, [0xff, 0xff]);
-    }
-
-    #[def_test]
-    fn release_clears_allocated_block_and_rejects_duplicate_release() {
-        let range =
-            BlockGroupRange::new(BlockGroupNumber::new(0), FilesystemBlock::new(50), 8).unwrap();
-        let mut bitmap = [0b0000_0100];
-
-        let released =
-            release_block_to_bitmap(&mut bitmap, range, FilesystemBlock::new(52), |_| false)
-                .unwrap();
-
-        assert_eq!(released.block(), PhysicalBlock::new(52));
-        assert_eq!(bitmap, [0]);
-        assert_eq!(
-            release_block_to_bitmap(&mut bitmap, range, FilesystemBlock::new(52), |_| false),
-            Err(Ext4Error::Corrupt(CorruptKind::InvalidBlockBitmap))
-        );
-    }
-}
+unittest::path_mod_test!(tests, "../../ut-tests/bitmap_allocator/block/tests.rs");

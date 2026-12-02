@@ -6,7 +6,7 @@
 
 //! Platform clock-source and clock-event providers for `khal::time`.
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum TimerSource {
     PlatformStatic,
     DeviceTree,
@@ -17,18 +17,8 @@ pub enum TimerSource {
 pub mod arm_generic;
 #[cfg(target_arch = "riscv64")]
 pub mod riscv_sbi;
+pub mod tick_scale;
 #[cfg(target_arch = "x86_64")]
 pub mod x86_lapic_tsc;
 
-#[unittest::mod_test]
-mod tests {
-    use ktime_types::{MonotonicInstant, TimeSpan};
-    use unittest::def_test;
-
-    #[def_test]
-    fn test_timer_deadline_nanos_clamps_large_instant() {
-        let deadline = MonotonicInstant::from_span_since_origin(TimeSpan::MAX);
-
-        assert_eq!(deadline.as_nanos_u64_saturating(), u64::MAX);
-    }
-}
+unittest::path_mod_test!(tests, "../ut-tests/lib.rs");

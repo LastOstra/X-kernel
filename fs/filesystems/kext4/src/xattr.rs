@@ -8,7 +8,10 @@ use crate::{
     ChecksumTarget, CorruptKind, Ext4Error, Ext4Result, Ext4SbInfo, FilesystemBlock, PhysicalBlock,
     UnsupportedKind,
     disk::{checksum, codec, inode as disk_inode, xattr as disk_xattr},
-    inode::{Ext4Inode, Ext4InodeMetadata, Ext4Timestamp, update_inode_ctime_bytes},
+    inode::{
+        Ext4Inode, Ext4InodeMetadata, Ext4Timestamp, update_inode_blocks_bytes,
+        update_inode_ctime_bytes,
+    },
     jbd2::{JournalCredits, JournalHandle},
     superblock::replace_metadata_access_bytes,
 };
@@ -253,7 +256,7 @@ struct ExtraIsizeLayoutCandidate {
     inline_capacity: usize,
 }
 
-impl Ext4SbInfo {
+impl Ext4SbInfo<'_> {
     /// Reads all supported extended attributes stored on an inode.
     pub(crate) fn read_xattrs(&self, inode: &Ext4Inode) -> Ext4Result<Vec<Ext4Xattr>> {
         let mut xattrs = Vec::new();
@@ -340,9 +343,12 @@ impl Ext4SbInfo {
         else {
             return Ok(());
         };
-        let journal = self.metadata_journal_for_mutation(
+        self.initialize_inode_quotas(inode)?;
+        let credits = self.quota_metadata_credits(credits);
+        let journal = self.metadata_journal_for_allocation(
             credits,
             crate::journal::RecoveryFlagPolicy::ClearAfterCheckpoint,
+            u64::from(storage.external_block_action == ExternalXattrBlockAction::Allocate),
         )?;
         let mut handle = journal.begin(credits)?;
         let result = self.update_xattr_in_transaction(inode, timestamp, &mut handle, storage);
@@ -367,9 +373,12 @@ impl Ext4SbInfo {
         else {
             return Ok(());
         };
-        let journal = self.metadata_journal_for_mutation(
+        self.initialize_inode_quotas(inode)?;
+        let credits = self.quota_metadata_credits(credits);
+        let journal = self.metadata_journal_for_allocation(
             credits,
             crate::journal::RecoveryFlagPolicy::ClearAfterCheckpoint,
+            u64::from(storage.external_block_action == ExternalXattrBlockAction::Allocate),
         )?;
         let mut handle = journal.begin(credits)?;
         let result = self.update_xattr_in_transaction(inode, timestamp, &mut handle, storage);
@@ -379,7 +388,7 @@ impl Ext4SbInfo {
     }
 
     fn update_xattr_in_transaction(
-        &mut self,
+        &self,
         inode: &Ext4Inode,
         timestamp: Ext4Timestamp,
         handle: &mut JournalHandle<'_>,
@@ -389,7 +398,7 @@ impl Ext4SbInfo {
     }
 
     fn apply_xattr_storage_plan(
-        &mut self,
+        &self,
         inode: &Ext4Inode,
         plan: InodeXattrStoragePlan,
         preallocated_external_block: Option<FilesystemBlock>,
@@ -397,6 +406,7 @@ impl Ext4SbInfo {
         handle: &mut JournalHandle<'_>,
     ) -> Ext4Result<()> {
         let old_external_block = inode.file_acl_block();
+        self.validate_xattr_storage_transition(inode, &plan)?;
         let new_external_block = match plan.external_block_action {
             ExternalXattrBlockAction::None => {
                 if !plan.storage.external.is_empty() || preallocated_external_block.is_some() {
@@ -432,7 +442,7 @@ impl Ext4SbInfo {
                     self.write_external_xattr_block(block, &plan.storage.external, handle)?;
                     block
                 } else {
-                    self.create_external_xattr_block(&plan.storage.external, handle)?
+                    self.create_external_xattr_block(inode, &plan.storage.external, handle)?
                 };
                 Some(block)
             }
@@ -443,11 +453,35 @@ impl Ext4SbInfo {
             self.drop_external_xattr_block(inode, old_external_block, handle)?;
         }
 
-        let (inode_table_block, inode_table_bytes, updated_inode) =
-            self.prepare_xattr_inode_update(inode, &plan, new_external_block, timestamp)?;
+        let timestamps = inode.pending_timestamps();
+        let (inode_table_block, inode_table_bytes, updated_inode) = self
+            .prepare_xattr_inode_update(inode, &plan, new_external_block, timestamp, timestamps)?;
         let inode_table_access = self.metadata_io.write_access(inode_table_block, handle)?;
-        replace_metadata_access_bytes(&inode_table_access, inode_table_bytes)?;
-        self.publish_inode_metadata(inode, updated_inode)
+        self.replace_inode_table_entry(&inode_table_access, inode.number(), &inode_table_bytes)?;
+        self.publish_inode_metadata_with_timestamps(inode, updated_inode, timestamps)
+    }
+
+    fn validate_xattr_storage_transition(
+        &self,
+        inode: &Ext4Inode,
+        plan: &InodeXattrStoragePlan,
+    ) -> Ext4Result<()> {
+        if inode.file_acl_block() != 0
+            && matches!(
+                plan.external_block_action,
+                ExternalXattrBlockAction::None | ExternalXattrBlockAction::Allocate
+            )
+        {
+            self.validate_free_quota_space(inode, 1)?;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn validate_external_xattr_release(&self, inode: &Ext4Inode) -> Ext4Result<()> {
+        if inode.file_acl_block() != 0 {
+            self.validate_free_quota_space(inode, 1)?;
+        }
+        Ok(())
     }
 
     fn xattr_mutation_plan(
@@ -514,7 +548,13 @@ impl Ext4SbInfo {
         let new_layout = plan.storage.layout();
         let planned_external_block = (!plan.storage.external.is_empty())
             .then_some(FilesystemBlock::new(old_external_block.max(1)));
-        self.prepare_xattr_inode_update(inode, &plan, planned_external_block, Some(timestamp))?;
+        self.prepare_xattr_inode_update(
+            inode,
+            &plan,
+            planned_external_block,
+            Some(timestamp),
+            inode.pending_timestamps(),
+        )?;
         Ok(XattrMutationPlan::Changed {
             credits: JournalCredits::new(xattr_mutation_credit_count(
                 old_layout,
@@ -527,14 +567,13 @@ impl Ext4SbInfo {
 
     /// Best-effort expansion of an existing inode's extra fields.
     ///
-    /// Linux performs this step when an inode is dirtied. KExt4 follows the
-    /// same fallback rule: try `want_extra_isize`, then `min_extra_isize`, and
-    /// keep the current size if neither layout can preserve every xattr.
+    /// Try `want_extra_isize`, then `min_extra_isize`, and keep the current
+    /// size if neither layout can preserve every xattr.
     /// Layout and allocation-space failures leave ordinary inode metadata
     /// updates available; device, checksum, and corruption errors still
     /// propagate because they invalidate the transaction's integrity.
     pub(crate) fn try_expand_inode_extra_isize(
-        &mut self,
+        &self,
         inode: &Ext4Inode,
         handle: &mut JournalHandle<'_>,
     ) -> Ext4Result<()> {
@@ -576,6 +615,15 @@ impl Ext4SbInfo {
             return Ok(());
         }
 
+        match self.validate_xattr_storage_transition(inode, &plan) {
+            Ok(()) => {}
+            Err(Ext4Error::Unsupported(UnsupportedKind::HugeFile)) => {
+                inode.disable_extra_isize_expansion();
+                return Ok(());
+            }
+            Err(error) => return Err(error),
+        }
+
         let total_credits = xattr_mutation_credit_count(
             old_layout,
             plan.storage.layout(),
@@ -593,9 +641,9 @@ impl Ext4SbInfo {
         }
         let preallocated_external_block =
             if plan.external_block_action == ExternalXattrBlockAction::Allocate {
-                match self.allocate_block(None, handle) {
+                match self.allocate_block(inode, None, handle) {
                     Ok(allocation) => Some(FilesystemBlock::new(allocation.block().get())),
-                    Err(Ext4Error::NoSpace) => {
+                    Err(Ext4Error::NoSpace | Ext4Error::Quota(kerrno::LinuxError::EDQUOT)) => {
                         inode.disable_extra_isize_expansion();
                         return Ok(());
                     }
@@ -655,8 +703,8 @@ impl Ext4SbInfo {
         plan: &InodeXattrStoragePlan,
         new_external_block: Option<FilesystemBlock>,
         timestamp: Option<Ext4Timestamp>,
+        timestamps: crate::inode::PendingInodeTimestamps,
     ) -> Ext4Result<(FilesystemBlock, Vec<u8>, Ext4InodeMetadata)> {
-        let old_external_block = inode.file_acl_block();
         let inode_table_block = self.inode_table_entry_block(inode.number())?;
         let mut inode_table_bytes = self
             .read_metadata_block(inode_table_block)?
@@ -690,27 +738,22 @@ impl Ext4SbInfo {
                 encode_inline_xattrs(&plan.storage.inline, inline_xattr_bytes)?;
                 update_inode_xattr_block_bytes(
                     inode_bytes,
-                    &raw,
-                    InodeXattrBlockUpdate {
-                        file_acl: new_external_block.map_or(0, FilesystemBlock::get),
-                        current_blocks: inode.blocks(),
-                        had_external_block: old_external_block != 0,
-                        has_external_block: new_external_block.is_some(),
-                        block_size: self.layout().block_size(),
-                        has_64bit: self.superblock().features().has_64bit(),
-                    },
+                    new_external_block.map_or(0, FilesystemBlock::get),
+                    self.superblock().features().has_64bit(),
                 )?;
+                timestamps.encode(inode_bytes)?;
                 if let Some(timestamp) = timestamp {
                     update_inode_ctime_bytes(inode_bytes, timestamp)?;
                 }
                 Ok(())
             },
         )?;
-        Ok((inode_table_block, inode_table_bytes, updated_inode))
+        Ok((inode_table_block, inode_table_bytes, updated_inode.metadata))
     }
 
     fn create_external_xattr_block(
-        &mut self,
+        &self,
+        inode: &Ext4Inode,
         xattrs: &[Ext4Xattr],
         handle: &mut JournalHandle<'_>,
     ) -> Ext4Result<FilesystemBlock> {
@@ -719,14 +762,14 @@ impl Ext4SbInfo {
         if external_xattr_encoded_len(xattrs)? > block_size {
             return Err(Ext4Error::Unsupported(UnsupportedKind::ExternalXattrBlock));
         }
-        let allocation = self.allocate_block(None, handle)?;
+        let allocation = self.allocate_block(inode, None, handle)?;
         let block = FilesystemBlock::new(allocation.block().get());
         self.write_external_xattr_block(block, xattrs, handle)?;
         Ok(block)
     }
 
     fn write_external_xattr_block(
-        &mut self,
+        &self,
         block: FilesystemBlock,
         xattrs: &[Ext4Xattr],
         handle: &mut JournalHandle<'_>,
@@ -750,7 +793,7 @@ impl Ext4SbInfo {
     }
 
     fn drop_external_xattr_block(
-        &mut self,
+        &self,
         inode: &Ext4Inode,
         block: u64,
         handle: &mut JournalHandle<'_>,
@@ -775,20 +818,24 @@ impl Ext4SbInfo {
                 .metadata_io
                 .write_access(FilesystemBlock::new(block), handle)?;
             replace_metadata_access_bytes(&access, bytes)?;
+            // Each owner releases its charge even while another inode retains
+            // the shared physical block.
+            self.free_quota_space(inode, 1, handle)?;
+            self.sync_inode_quotas(inode, handle)?;
             return Ok(());
         }
 
         let physical = PhysicalBlock::new(block);
         if self.journal_supports_revoke() {
-            self.release_allocated_metadata_block(physical, handle)?;
+            self.release_allocated_metadata_block(inode, physical, handle)?;
         } else {
-            self.release_allocated_metadata_block_without_revoke(physical, handle)?;
+            self.release_allocated_metadata_block_without_revoke(inode, physical, handle)?;
         }
         Ok(())
     }
 
     pub(crate) fn release_external_xattr_block_for_eviction(
-        &mut self,
+        &self,
         inode: &Ext4Inode,
         handle: &mut JournalHandle<'_>,
     ) -> Ext4Result<()> {
@@ -806,25 +853,18 @@ impl Ext4SbInfo {
             &mut inode_table_bytes,
             inode,
             |inode_bytes| {
-                let raw = disk_inode::RawInode::decode(inode_bytes)?;
                 update_inode_xattr_block_bytes(
                     inode_bytes,
-                    &raw,
-                    InodeXattrBlockUpdate {
-                        file_acl: 0,
-                        current_blocks: inode.blocks(),
-                        had_external_block: true,
-                        has_external_block: false,
-                        block_size: self.layout().block_size(),
-                        has_64bit: self.superblock().features().has_64bit(),
-                    },
-                )
+                    0,
+                    self.superblock().features().has_64bit(),
+                )?;
+                self.drop_external_xattr_block(inode, block, handle)?;
+                update_inode_blocks_bytes(inode_bytes, inode.blocks())
             },
         )?;
-        self.drop_external_xattr_block(inode, block, handle)?;
         let inode_table_access = self.metadata_io.write_access(inode_table_block, handle)?;
-        replace_metadata_access_bytes(&inode_table_access, inode_table_bytes)?;
-        self.publish_inode_metadata(inode, updated_inode)
+        self.replace_inode_table_entry(&inode_table_access, inode.number(), &inode_table_bytes)?;
+        self.publish_inode_metadata(inode, updated_inode.metadata)
     }
 
     fn read_inline_xattrs(&self, inode: &Ext4Inode, output: &mut Vec<Ext4Xattr>) -> Ext4Result<()> {
@@ -958,6 +998,21 @@ fn inline_xattr_offset(inode_len: usize, extra_isize: u16) -> Ext4Result<usize> 
         return Err(Ext4Error::Corrupt(CorruptKind::InvalidInode));
     }
     Ok(offset)
+}
+
+/// Returns whether the inline attribute area holds a valid entry header.
+///
+/// The area is a fixed slice of the inode body, so it is never empty and an
+/// emptiness test cannot stand in for "no attributes". ext4 writes the ibody
+/// magic only when at least one inline attribute exists; an unused area stays
+/// all zeroes. Backends use this as the `S_NOSEC`-style probe, which keeps an
+/// ordinary content write from touching the attribute store.
+pub(crate) fn inline_xattrs_present(bytes: &[u8]) -> bool {
+    bytes.len() >= disk_xattr::XATTR_IBODY_HEADER_SIZE
+        && matches!(
+            codec::le_u32(bytes, 0),
+            Ok(magic) if magic == disk_xattr::XATTR_MAGIC
+        )
 }
 
 fn read_inline_xattrs_from_bytes(bytes: &[u8]) -> Ext4Result<Vec<Ext4Xattr>> {
@@ -1316,6 +1371,16 @@ fn external_xattr_block_action(
     }
 }
 
+#[expect(
+    clippy::allow_attributes,
+    reason = "CG-024-lint-exceptions: Dylint lint is unknown to ordinary Clippy"
+)]
+#[allow(
+    unknown_lints,
+    vec_shift_in_loop,
+    reason = "CG-009-vec-shift-in-loop: inline xattrs are bounded by the inode's u16-sized inline \
+              byte region (at most 65,535 bytes)"
+)]
 fn plan_xattr_expansion_storage(
     inline_xattrs: &[Ext4Xattr],
     external_xattrs: &[Ext4Xattr],
@@ -1370,6 +1435,9 @@ fn plan_xattr_expansion_storage(
         let Some((entry_index, _)) = covering_entry.or(fallback_entry) else {
             return Ok(None);
         };
+        // Keep stable order: accepted duplicate keys are observable through
+        // get_xattr, which returns the first matching entry. The fixed inode
+        // inline region bounds this shift (at most 65,535 encoded bytes).
         external_xattrs.push(inline_xattrs.remove(entry_index));
     }
     sort_xattrs(&mut external_xattrs);
@@ -1657,57 +1725,19 @@ fn xattr_block_checksum(block: u64, checksum_seed: u32, bytes: &[u8]) -> Ext4Res
     Ok(actual)
 }
 
-struct InodeXattrBlockUpdate {
-    file_acl: u64,
-    current_blocks: u64,
-    had_external_block: bool,
-    has_external_block: bool,
-    block_size: u32,
-    has_64bit: bool,
-}
-
 fn update_inode_xattr_block_bytes(
     inode_bytes: &mut [u8],
-    raw: &disk_inode::RawInode,
-    update: InodeXattrBlockUpdate,
+    file_acl: u64,
+    has_64bit: bool,
 ) -> Ext4Result<()> {
-    if update.file_acl > u64::from(u32::MAX) && !update.has_64bit {
+    if file_acl > u64::from(u32::MAX) && !has_64bit {
         return Err(Ext4Error::Overflow);
     }
-    if update.file_acl >> 48 != 0 {
+    if file_acl >> 48 != 0 {
         return Err(Ext4Error::Overflow);
     }
-    put_u32(inode_bytes, 0x68, update.file_acl as u32)?;
-    put_u16(inode_bytes, 0x70, (update.file_acl >> 32) as u16)?;
-
-    let block_sectors = u64::from(update.block_size) / 512;
-    let blocks = match (update.had_external_block, update.has_external_block) {
-        (false, true) => {
-            if raw.flags() & disk_inode::EXT4_HUGE_FILE_FL != 0 {
-                return Err(Ext4Error::Unsupported(UnsupportedKind::HugeFile));
-            }
-            update
-                .current_blocks
-                .checked_add(block_sectors)
-                .ok_or(Ext4Error::Overflow)?
-        }
-        (true, false) => {
-            if raw.flags() & disk_inode::EXT4_HUGE_FILE_FL != 0 {
-                return Err(Ext4Error::Unsupported(UnsupportedKind::HugeFile));
-            }
-            update
-                .current_blocks
-                .checked_sub(block_sectors)
-                .ok_or(Ext4Error::Overflow)?
-        }
-        _ => update.current_blocks,
-    };
-    put_u32(inode_bytes, disk_inode::BLOCKS_LO_OFFSET, blocks as u32)?;
-    put_u16(
-        inode_bytes,
-        disk_inode::BLOCKS_HI_OFFSET,
-        (blocks >> 32) as u16,
-    )
+    put_u32(inode_bytes, 0x68, file_acl as u32)?;
+    put_u16(inode_bytes, 0x70, (file_acl >> 32) as u16)
 }
 
 fn encode_xattr_entry(
@@ -1941,794 +1971,10 @@ fn validate_non_overlapping_value_ranges(ranges: &mut [(usize, usize)]) -> Ext4R
     Ok(())
 }
 
-#[unittest::mod_test]
-mod tests {
-    use alloc::{format, vec, vec::Vec};
+unittest::path_mod_test!(tests, "../ut-tests/xattr/tests.rs");
 
-    use unittest::def_test;
-
-    use super::*;
-
-    #[derive(Default)]
-    struct NameCollector(Vec<(Ext4XattrNamespace, Vec<u8>)>);
-
-    impl Ext4XattrNameSink for NameCollector {
-        fn emit(&mut self, name: Ext4XattrNameRef<'_>) -> Ext4Result<()> {
-            self.0
-                .push((name.namespace(), Vec::from(name.name_bytes())));
-            Ok(())
-        }
-    }
-
-    fn put_xattr_entry(
-        bytes: &mut [u8],
-        offset: usize,
-        name_index: u8,
-        name: &[u8],
-        value_offs: u16,
-        value_size: u32,
-    ) -> usize {
-        bytes[offset] = u8::try_from(name.len()).unwrap();
-        bytes[offset + 1] = name_index;
-        bytes[offset + 2..offset + 4].copy_from_slice(&value_offs.to_le_bytes());
-        bytes[offset + 4..offset + 8].copy_from_slice(&0u32.to_le_bytes());
-        bytes[offset + 8..offset + 12].copy_from_slice(&value_size.to_le_bytes());
-        bytes[offset + 12..offset + 16].copy_from_slice(&0u32.to_le_bytes());
-        let name_start = offset + disk_xattr::XATTR_ENTRY_HEADER_SIZE;
-        let name_end = name_start + name.len();
-        bytes[name_start..name_end].copy_from_slice(name);
-        offset + disk_xattr::entry_len(name.len()).unwrap()
-    }
-
-    #[def_test]
-    fn external_xattr_encode_matches_linux_hashes_for_multiple_entries() {
-        // Non-repeating values of lengths 301 and 7 exercise both multi-word
-        // folding and zero-padded final words.
-        let user_value: Vec<u8> = (0u8..=250).cycle().take(301).collect();
-        let security_value = vec![0x10, 0x21, 0x32, 0x43, 0x54, 0x65, 0x76];
-        let xattrs = vec![
-            Ext4Xattr {
-                namespace: Ext4XattrNamespace::Security,
-                name: Vec::from(&b"token"[..]),
-                value: security_value,
-            },
-            Ext4Xattr {
-                namespace: Ext4XattrNamespace::User,
-                name: Vec::from(&b"key"[..]),
-                value: user_value,
-            },
-        ];
-        let mut external = vec![0; 4096];
-
-        encode_external_xattr_block(&xattrs, 42, 0, false, &mut external)
-            .expect("encode external xattr block");
-
-        // These values were cross-checked with e2fsprogs
-        // `ext2fs_ext_attr_hash_entry()` and `ext2fs_ext_attr_block_rehash()`.
-        const USER_HASH: u32 = 0xffff_9614;
-        const SECURITY_HASH: u32 = 0x2610_06a8;
-        const BLOCK_HASH: u32 = 0xb004_f957;
-        let user_entry_offset = disk_xattr::XATTR_HEADER_SIZE;
-        let security_entry_offset = user_entry_offset + disk_xattr::entry_len(3).unwrap();
-        assert_eq!(codec::le_u32(&external, 0x0c).unwrap(), BLOCK_HASH);
-        assert_eq!(
-            codec::le_u32(&external, user_entry_offset + 0x0c).unwrap(),
-            USER_HASH
-        );
-        assert_eq!(
-            codec::le_u32(&external, security_entry_offset + 0x0c).unwrap(),
-            SECURITY_HASH
-        );
-
-        let mut inline = vec![0; 512];
-        encode_inline_xattrs(&xattrs, &mut inline).expect("encode inline xattrs");
-        let inline_user_offset = disk_xattr::XATTR_IBODY_HEADER_SIZE;
-        let inline_security_offset = inline_user_offset + disk_xattr::entry_len(3).unwrap();
-        assert_eq!(
-            codec::le_u32(&inline, inline_user_offset + 0x0c).unwrap(),
-            0
-        );
-        assert_eq!(
-            codec::le_u32(&inline, inline_security_offset + 0x0c).unwrap(),
-            0
-        );
-    }
-
-    #[def_test]
-    fn external_xattr_zero_entry_hash_disables_block_hash() {
-        let mut block_hasher = ExternalXattrBlockHasher::new();
-        block_hasher.update(0x1122_3344);
-        block_hasher.update(0);
-        block_hasher.update(0x5566_7788);
-
-        assert_eq!(block_hasher.finish(), 0);
-    }
-
-    #[def_test]
-    fn external_xattr_header_allows_nonzero_reserved_words() {
-        let mut bytes = vec![0; disk_xattr::XATTR_HEADER_SIZE];
-        put_u32(&mut bytes, 0x00, disk_xattr::XATTR_MAGIC).unwrap();
-        put_u32(&mut bytes, 0x04, 1).unwrap();
-        put_u32(&mut bytes, 0x08, 1).unwrap();
-        put_u32(&mut bytes, 0x14, 0x1122_3344).unwrap();
-        put_u32(&mut bytes, 0x18, 0x5566_7788).unwrap();
-
-        let header =
-            disk_xattr::XattrBlockHeader::decode(&bytes).expect("decode external xattr header");
-
-        validate_xattr_block_header(header)
-            .expect("reserved words are not an ext4 xattr validity requirement");
-    }
-
-    #[def_test]
-    fn xattr_value_ranges_allow_shared_value() {
-        let mut ranges = [(32, 48), (32, 48), (48, 52)];
-
-        validate_non_overlapping_value_ranges(&mut ranges).unwrap();
-    }
-
-    #[def_test]
-    fn xattr_value_ranges_reject_partial_overlap() {
-        let mut ranges = [(32, 48), (40, 52)];
-
-        assert_eq!(
-            validate_non_overlapping_value_ranges(&mut ranges),
-            Err(Ext4Error::Corrupt(CorruptKind::InvalidXattr))
-        );
-    }
-
-    #[def_test]
-    fn external_xattr_entries_must_be_sorted() {
-        let mut bytes = vec![0; 64];
-        let next = put_xattr_entry(&mut bytes, 0, 1, b"z", 0, 0);
-        put_xattr_entry(&mut bytes, next, 1, b"a", 0, 0);
-
-        assert_eq!(
-            decode_xattr_entries(&bytes, 0, XattrEntryOrder::RequireSorted, &mut Vec::new()),
-            Err(Ext4Error::Corrupt(CorruptKind::InvalidXattr))
-        );
-        decode_xattr_entries(&bytes, 0, XattrEntryOrder::Unchecked, &mut Vec::new()).unwrap();
-    }
-
-    #[def_test]
-    fn xattr_entry_names_reject_embedded_nul() {
-        let mut bytes = vec![0; 64];
-        put_xattr_entry(&mut bytes, 0, 1, b"a\0b", 0, 0);
-
-        assert_eq!(
-            decode_xattr_entries(&bytes, 0, XattrEntryOrder::Unchecked, &mut Vec::new()),
-            Err(Ext4Error::Corrupt(CorruptKind::InvalidXattr))
-        );
-    }
-
-    #[def_test]
-    fn inline_xattr_set_replace_and_remove_round_trips() {
-        let mut bytes = vec![0; 128];
-        let mut xattrs = Vec::new();
-
-        set_xattr_value(&mut xattrs, Ext4XattrNamespace::User, b"beta", b"two")
-            .expect("insert first xattr");
-        set_xattr_value(&mut xattrs, Ext4XattrNamespace::Security, b"alpha", b"one")
-            .expect("insert second xattr");
-        set_xattr_value(&mut xattrs, Ext4XattrNamespace::User, b"beta", b"replaced")
-            .expect("replace first xattr");
-        encode_inline_xattrs(&xattrs, &mut bytes).expect("encode inline xattrs");
-
-        let decoded = read_inline_xattrs_from_bytes(&bytes).expect("decode inline xattrs");
-        assert_eq!(decoded.len(), 2);
-        assert!(decoded.iter().any(|xattr| {
-            xattr.namespace() == Ext4XattrNamespace::Security
-                && xattr.name_bytes() == b"alpha"
-                && xattr.value() == b"one"
-        }));
-        assert!(decoded.iter().any(|xattr| {
-            xattr.namespace() == Ext4XattrNamespace::User
-                && xattr.name_bytes() == b"beta"
-                && xattr.value() == b"replaced"
-        }));
-
-        let mut decoded = decoded;
-        remove_xattr_value(&mut decoded, Ext4XattrNamespace::User, b"beta")
-            .expect("remove user xattr");
-        encode_inline_xattrs(&decoded, &mut bytes).expect("encode after remove");
-        let decoded = read_inline_xattrs_from_bytes(&bytes).expect("decode after remove");
-        assert_eq!(decoded.len(), 1);
-        assert_eq!(decoded[0].namespace(), Ext4XattrNamespace::Security);
-        assert_eq!(decoded[0].name_bytes(), b"alpha");
-    }
-
-    #[def_test]
-    fn inline_xattr_listing_emits_only_borrowed_names() {
-        let mut bytes = vec![0; 128];
-        let xattrs = vec![
-            Ext4Xattr {
-                namespace: Ext4XattrNamespace::User,
-                name: Vec::from(&b"alpha"[..]),
-                value: Vec::from(&b"large-value-is-not-returned"[..]),
-            },
-            Ext4Xattr {
-                namespace: Ext4XattrNamespace::Security,
-                name: Vec::from(&b"beta"[..]),
-                value: Vec::new(),
-            },
-        ];
-        encode_inline_xattrs(&xattrs, &mut bytes).expect("encode inline xattrs");
-        let mut names = NameCollector::default();
-
-        list_inline_xattr_names_from_bytes(&bytes, &mut names).expect("list inline xattrs");
-
-        assert_eq!(
-            names.0,
-            vec![
-                (Ext4XattrNamespace::User, Vec::from(&b"alpha"[..])),
-                (Ext4XattrNamespace::Security, Vec::from(&b"beta"[..])),
-            ]
-        );
-    }
-
-    #[def_test]
-    fn xattr_set_mode_enforces_create_and_replace_atomically() {
-        let mut xattrs = Vec::new();
-        set_xattr_value_with_mode(
-            &mut xattrs,
-            Ext4XattrNamespace::User,
-            b"key",
-            b"initial",
-            Ext4XattrSetMode::Create,
-        )
-        .expect("create missing xattr");
-        assert_eq!(
-            set_xattr_value_with_mode(
-                &mut xattrs,
-                Ext4XattrNamespace::User,
-                b"key",
-                b"duplicate",
-                Ext4XattrSetMode::Create,
-            ),
-            Err(Ext4Error::AlreadyExists)
-        );
-        assert_eq!(xattrs[0].value(), b"initial");
-
-        set_xattr_value_with_mode(
-            &mut xattrs,
-            Ext4XattrNamespace::User,
-            b"key",
-            b"replacement",
-            Ext4XattrSetMode::Replace,
-        )
-        .expect("replace existing xattr");
-        assert_eq!(xattrs[0].value(), b"replacement");
-        assert_eq!(
-            set_xattr_value_with_mode(
-                &mut xattrs,
-                Ext4XattrNamespace::User,
-                b"missing",
-                b"value",
-                Ext4XattrSetMode::Replace,
-            ),
-            Err(Ext4Error::NotFound)
-        );
-
-        assert_eq!(
-            set_xattr_value_with_mode(
-                &mut xattrs,
-                Ext4XattrNamespace::User,
-                b"key",
-                b"value",
-                Ext4XattrSetMode::CreateAndReplace,
-            ),
-            Err(Ext4Error::AlreadyExists)
-        );
-        assert_eq!(
-            set_xattr_value_with_mode(
-                &mut xattrs,
-                Ext4XattrNamespace::User,
-                b"missing",
-                b"value",
-                Ext4XattrSetMode::CreateAndReplace,
-            ),
-            Err(Ext4Error::NotFound)
-        );
-    }
-
-    #[def_test]
-    fn replacing_an_identical_xattr_value_is_unchanged() {
-        let mut xattrs = vec![Ext4Xattr {
-            namespace: Ext4XattrNamespace::User,
-            name: Vec::from(&b"key"[..]),
-            value: Vec::from(&b"value"[..]),
-        }];
-
-        assert_eq!(
-            set_xattr_value_with_mode(
-                &mut xattrs,
-                Ext4XattrNamespace::User,
-                b"key",
-                b"value",
-                Ext4XattrSetMode::Replace,
-            ),
-            Ok(XattrMutation::Unchanged)
-        );
-        assert_eq!(xattrs.len(), 1);
-        assert_eq!(xattrs[0].value(), b"value");
-    }
-
-    #[def_test]
-    fn inline_xattr_encode_orders_entries_for_linux_lookup() {
-        let mut bytes = vec![0; 128];
-        let xattrs = vec![
-            Ext4Xattr {
-                namespace: Ext4XattrNamespace::Security,
-                name: Vec::from(&b"b"[..]),
-                value: Vec::from(&b"2"[..]),
-            },
-            Ext4Xattr {
-                namespace: Ext4XattrNamespace::User,
-                name: Vec::from(&b"zz"[..]),
-                value: Vec::from(&b"3"[..]),
-            },
-            Ext4Xattr {
-                namespace: Ext4XattrNamespace::User,
-                name: Vec::from(&b"a"[..]),
-                value: Vec::from(&b"1"[..]),
-            },
-        ];
-
-        encode_inline_xattrs(&xattrs, &mut bytes).expect("encode inline xattrs");
-        let mut parsed = Vec::new();
-        decode_xattr_entries(
-            &bytes,
-            disk_xattr::XATTR_IBODY_HEADER_SIZE,
-            XattrEntryOrder::RequireSorted,
-            &mut parsed,
-        )
-        .expect("encoded entries are sorted");
-        assert_eq!(
-            parsed
-                .iter()
-                .map(|entry| (entry.namespace, entry.name))
-                .collect::<Vec<_>>(),
-            vec![
-                (Ext4XattrNamespace::User, &b"a"[..]),
-                (Ext4XattrNamespace::User, &b"zz"[..]),
-                (Ext4XattrNamespace::Security, &b"b"[..]),
-            ]
-        );
-    }
-
-    #[def_test]
-    fn inline_xattr_encode_reports_external_block_requirement() {
-        let xattrs = vec![Ext4Xattr {
-            namespace: Ext4XattrNamespace::User,
-            name: Vec::from(&b"large"[..]),
-            value: Vec::from(&b"value-too-large-for-inline-body"[..]),
-        }];
-        let mut bytes = vec![0; 32];
-        let error = encode_inline_xattrs(&xattrs, &mut bytes)
-            .expect_err("large value requires external xattr block");
-
-        assert_eq!(
-            error,
-            Ext4Error::Unsupported(UnsupportedKind::ExternalXattrBlock)
-        );
-    }
-
-    fn numbered_xattrs(count: usize) -> Vec<Ext4Xattr> {
-        (0..count)
-            .map(|index| Ext4Xattr {
-                namespace: Ext4XattrNamespace::User,
-                name: format!("{index}").into_bytes(),
-                value: Vec::from(&b"aa"[..]),
-            })
-            .collect()
-    }
-
-    #[def_test]
-    fn xattr_set_uses_inode_and_external_block_without_rebalancing() {
-        let inline = numbered_xattrs(10);
-        let inline_capacity = inline_xattr_encoded_len(&inline).unwrap();
-
-        let PlannedXattrMutation::Changed(plan) = plan_xattr_set_storage(
-            &inline,
-            &[],
-            Ext4XattrNamespace::Security,
-            b"new",
-            b"value",
-            Ext4XattrSetMode::Create,
-            0,
-            inline_capacity,
-            4096,
-            XattrStorageLayout::Inline,
-            1,
-        )
-        .expect("plan mixed xattr storage") else {
-            panic!("new xattr must change storage");
-        };
-
-        assert_eq!(plan.extra_isize, 0);
-        assert_eq!(plan.storage.inline, inline);
-        assert_eq!(plan.storage.external.len(), 1);
-        assert_eq!(
-            plan.external_block_action,
-            ExternalXattrBlockAction::Allocate
-        );
-    }
-
-    #[def_test]
-    fn xattr_set_keeps_current_extra_isize_when_value_moves_external() {
-        let inline = vec![Ext4Xattr {
-            namespace: Ext4XattrNamespace::User,
-            name: Vec::from(&b"key"[..]),
-            value: Vec::from(&b"small"[..]),
-        }];
-        let PlannedXattrMutation::Changed(plan) = plan_xattr_set_storage(
-            &inline,
-            &[],
-            Ext4XattrNamespace::User,
-            b"key",
-            &[0x5a; 88],
-            Ext4XattrSetMode::Replace,
-            16,
-            inline_xattr_encoded_len(&inline).unwrap(),
-            4096,
-            XattrStorageLayout::Inline,
-            1,
-        )
-        .expect("replacement can move to an external block") else {
-            panic!("different value must change storage");
-        };
-
-        assert_eq!(plan.extra_isize, 16);
-        assert!(plan.storage.inline.is_empty());
-        assert_eq!(plan.storage.external.len(), 1);
-        assert_eq!(
-            plan.external_block_action,
-            ExternalXattrBlockAction::Allocate
-        );
-    }
-
-    #[def_test]
-    fn xattr_mutation_reuses_unchanged_shared_external_block_when_disk_is_full() {
-        let old_external = vec![Ext4Xattr {
-            namespace: Ext4XattrNamespace::Security,
-            name: Vec::from(&b"external"[..]),
-            value: vec![0x45; 200],
-        }];
-        let updated_inline = Ext4Xattr {
-            namespace: Ext4XattrNamespace::User,
-            name: Vec::from(&b"inline"[..]),
-            value: Vec::from(&b"updated"[..]),
-        };
-        let inline = vec![Ext4Xattr {
-            namespace: Ext4XattrNamespace::User,
-            name: Vec::from(&b"inline"[..]),
-            value: Vec::from(&b"old"[..]),
-        }];
-        let PlannedXattrMutation::Changed(plan) = plan_xattr_set_storage(
-            &inline,
-            &old_external,
-            Ext4XattrNamespace::User,
-            b"inline",
-            b"updated",
-            Ext4XattrSetMode::Replace,
-            0,
-            256,
-            4096,
-            XattrStorageLayout::External { shared: true },
-            0,
-        )
-        .expect("unchanged shared external block does not need allocation") else {
-            panic!("different value must change storage");
-        };
-
-        assert_eq!(plan.storage.inline, vec![updated_inline]);
-        assert_eq!(plan.storage.external, old_external);
-        assert_eq!(plan.external_block_action, ExternalXattrBlockAction::Reuse);
-    }
-
-    #[def_test]
-    fn xattr_remove_preserves_unrelated_storage_regions() {
-        let removed = Ext4Xattr {
-            namespace: Ext4XattrNamespace::User,
-            name: Vec::from(&b"removed"[..]),
-            value: Vec::from(&b"value"[..]),
-        };
-        let retained_inline = Ext4Xattr {
-            namespace: Ext4XattrNamespace::User,
-            name: Vec::from(&b"inline"[..]),
-            value: Vec::from(&b"value"[..]),
-        };
-        let retained_external = Ext4Xattr {
-            namespace: Ext4XattrNamespace::Security,
-            name: Vec::from(&b"external"[..]),
-            value: vec![0x45; 200],
-        };
-
-        let plan = plan_xattr_remove_storage(
-            &[removed, retained_inline.clone()],
-            core::slice::from_ref(&retained_external),
-            Ext4XattrNamespace::User,
-            b"removed",
-            16,
-            256,
-            4096,
-            XattrStorageLayout::External { shared: true },
-            0,
-        )
-        .expect("removing an inline entry leaves the shared block unchanged");
-
-        assert_eq!(plan.extra_isize, 16);
-        assert_eq!(plan.storage.inline, vec![retained_inline]);
-        assert_eq!(plan.storage.external, vec![retained_external]);
-        assert_eq!(plan.external_block_action, ExternalXattrBlockAction::Reuse);
-    }
-
-    #[def_test]
-    fn extra_isize_layout_falls_back_to_minimum_then_current_size() {
-        let candidates = extra_isize_layout_candidates(256, 0, 80, 16).unwrap();
-        assert_eq!(candidates[0].unwrap().extra_isize, 80);
-        assert_eq!(candidates[0].unwrap().inline_capacity, 48);
-        assert_eq!(candidates[1].unwrap().extra_isize, 16);
-        assert_eq!(candidates[1].unwrap().inline_capacity, 112);
-        assert_eq!(candidates[2].unwrap().extra_isize, 0);
-        assert_eq!(candidates[2].unwrap().inline_capacity, 128);
-    }
-
-    #[def_test]
-    fn extra_isize_expansion_does_not_rebalance_existing_external_xattrs() {
-        let inline = numbered_xattrs(4);
-        let external = vec![Ext4Xattr {
-            namespace: Ext4XattrNamespace::User,
-            name: Vec::from(&b"external"[..]),
-            value: Vec::from(&b"value"[..]),
-        }];
-
-        let plan = plan_xattr_expansion_storage(&inline, &external, 176, 4096)
-            .unwrap()
-            .expect("inline entries already fit expanded inode");
-
-        assert_eq!(plan.inline, inline);
-        assert_eq!(plan.external, external);
-    }
-
-    #[def_test]
-    fn extra_isize_expansion_moves_the_smallest_entry_that_frees_enough_space() {
-        let small = Ext4Xattr {
-            namespace: Ext4XattrNamespace::User,
-            name: Vec::from(&b"small"[..]),
-            value: vec![0x11; 4],
-        };
-        let sufficient = Ext4Xattr {
-            namespace: Ext4XattrNamespace::User,
-            name: Vec::from(&b"sufficient"[..]),
-            value: vec![0x22; 24],
-        };
-        let large = Ext4Xattr {
-            namespace: Ext4XattrNamespace::User,
-            name: Vec::from(&b"large"[..]),
-            value: vec![0x33; 80],
-        };
-        let inline = vec![small.clone(), sufficient.clone(), large.clone()];
-        let capacity = inline_xattr_encoded_len(&inline).unwrap()
-            - xattr_encoded_entry_len(&sufficient).unwrap();
-
-        let plan = plan_xattr_expansion_storage(&inline, &[], capacity, 4096)
-            .unwrap()
-            .expect("one inode-body entry can move externally");
-
-        assert_eq!(plan.external, vec![sufficient]);
-        assert!(plan.inline.contains(&small));
-        assert!(plan.inline.contains(&large));
-    }
-
-    #[def_test]
-    fn extra_isize_expansion_uses_linux_last_entry_fallback() {
-        let entries = [b"aaa", b"bbb", b"ccc"].map(|name| Ext4Xattr {
-            namespace: Ext4XattrNamespace::User,
-            name: Vec::from(&name[..]),
-            value: vec![0x66; 8],
-        });
-        let entry_size = xattr_encoded_entry_len(&entries[0]).unwrap();
-        let capacity = inline_xattr_encoded_len(&entries).unwrap() - 2 * entry_size;
-
-        let plan = plan_xattr_expansion_storage(&entries, &[], capacity, 4096)
-            .unwrap()
-            .expect("moving two entries makes enough inode-body space");
-
-        assert_eq!(
-            plan.external
-                .iter()
-                .map(|xattr| xattr.name.as_slice())
-                .collect::<Vec<_>>(),
-            vec![&b"aaa"[..], &b"ccc"[..]]
-        );
-    }
-
-    #[def_test]
-    fn extra_isize_expansion_keeps_system_data_in_the_inode_body() {
-        let system_data = Ext4Xattr {
-            namespace: Ext4XattrNamespace::System,
-            name: Vec::from(&b"data"[..]),
-            value: vec![0x44; 24],
-        };
-        let user = Ext4Xattr {
-            namespace: Ext4XattrNamespace::User,
-            name: Vec::from(&b"movable"[..]),
-            value: vec![0x55; 24],
-        };
-        let capacity = inline_xattr_encoded_len(core::slice::from_ref(&system_data)).unwrap();
-
-        let plan =
-            plan_xattr_expansion_storage(&[system_data.clone(), user.clone()], &[], capacity, 4096)
-                .unwrap()
-                .expect("the movable entry can leave system.data inline");
-
-        assert_eq!(plan.inline, vec![system_data]);
-        assert_eq!(plan.external, vec![user]);
-    }
-
-    #[def_test]
-    fn storage_plan_rejects_internal_extra_isize_shrink() {
-        assert_eq!(
-            validate_nonshrinking_extra_isize(32, 16),
-            Err(Ext4Error::InvalidInodeState)
-        );
-        validate_nonshrinking_extra_isize(32, 32).unwrap();
-        validate_nonshrinking_extra_isize(32, 64).unwrap();
-    }
-
-    #[def_test]
-    fn xattr_mutation_credits_follow_storage_transition() {
-        assert_eq!(
-            xattr_mutation_credit_count(
-                XattrStorageLayout::Empty,
-                XattrStorageLayout::Inline,
-                ExternalXattrBlockAction::None,
-            ),
-            XATTR_INODE_UPDATE_CREDITS
-        );
-        assert_eq!(
-            xattr_mutation_credit_count(
-                XattrStorageLayout::Inline,
-                XattrStorageLayout::External { shared: false },
-                ExternalXattrBlockAction::Allocate,
-            ),
-            XATTR_INODE_UPDATE_CREDITS + XATTR_EXTERNAL_ALLOC_CREDITS
-        );
-        assert_eq!(
-            xattr_mutation_credit_count(
-                XattrStorageLayout::External { shared: false },
-                XattrStorageLayout::External { shared: false },
-                ExternalXattrBlockAction::Rewrite,
-            ),
-            XATTR_INODE_UPDATE_CREDITS + XATTR_EXTERNAL_REWRITE_CREDITS
-        );
-        assert_eq!(
-            xattr_mutation_credit_count(
-                XattrStorageLayout::External { shared: false },
-                XattrStorageLayout::Inline,
-                ExternalXattrBlockAction::None,
-            ),
-            XATTR_INODE_UPDATE_CREDITS + XATTR_EXTERNAL_RELEASE_CREDITS
-        );
-        assert_eq!(
-            xattr_mutation_credit_count(
-                XattrStorageLayout::External { shared: true },
-                XattrStorageLayout::External { shared: false },
-                ExternalXattrBlockAction::Allocate,
-            ),
-            XATTR_INODE_UPDATE_CREDITS
-                + XATTR_EXTERNAL_ALLOC_CREDITS
-                + XATTR_EXTERNAL_SHARED_REFCOUNT_CREDITS
-        );
-        assert_eq!(
-            xattr_mutation_credit_count(
-                XattrStorageLayout::External { shared: true },
-                XattrStorageLayout::External { shared: false },
-                ExternalXattrBlockAction::Reuse,
-            ),
-            XATTR_INODE_UPDATE_CREDITS
-        );
-    }
-
-    #[def_test]
-    fn settable_xattr_validation_rejects_unsupported_namespace() {
-        validate_settable_xattr(Ext4XattrNamespace::PosixAclAccess, b"").unwrap();
-        validate_settable_xattr(Ext4XattrNamespace::PosixAclDefault, b"").unwrap();
-        assert_eq!(
-            validate_settable_xattr(Ext4XattrNamespace::PosixAclAccess, b"name"),
-            Err(Ext4Error::InvalidName)
-        );
-        assert_eq!(
-            validate_settable_xattr(Ext4XattrNamespace::System, b"posix_acl_access"),
-            Err(Ext4Error::InvalidName)
-        );
-        validate_settable_xattr(Ext4XattrNamespace::Trusted, b"name").unwrap();
-    }
-}
-
-/// QEMU unittest coverage for xattr layout decisions used by metadata writes.
-#[unittest::mod_test]
-mod unittests {
-    use alloc::{vec, vec::Vec};
-
-    use unittest::{assert_eq, def_test};
-
-    use super::*;
-
-    #[def_test]
-    fn mutation_reuses_unchanged_shared_external_block_when_disk_is_full() {
-        let old_external = vec![Ext4Xattr {
-            namespace: Ext4XattrNamespace::Security,
-            name: Vec::from(&b"external"[..]),
-            value: vec![0x45; 200],
-        }];
-        let updated_inline = Ext4Xattr {
-            namespace: Ext4XattrNamespace::User,
-            name: Vec::from(&b"inline"[..]),
-            value: Vec::from(&b"updated"[..]),
-        };
-        let inline = vec![Ext4Xattr {
-            namespace: Ext4XattrNamespace::User,
-            name: Vec::from(&b"inline"[..]),
-            value: Vec::from(&b"old"[..]),
-        }];
-        let PlannedXattrMutation::Changed(plan) = plan_xattr_set_storage(
-            &inline,
-            &old_external,
-            Ext4XattrNamespace::User,
-            b"inline",
-            b"updated",
-            Ext4XattrSetMode::Replace,
-            0,
-            256,
-            4096,
-            XattrStorageLayout::External { shared: true },
-            0,
-        )
-        .unwrap() else {
-            panic!("different value must change storage");
-        };
-
-        assert_eq!(plan.storage.inline, vec![updated_inline]);
-        assert_eq!(plan.storage.external, old_external);
-        assert_eq!(plan.external_block_action, ExternalXattrBlockAction::Reuse);
-        assert_eq!(
-            xattr_mutation_credit_count(
-                XattrStorageLayout::External { shared: true },
-                plan.storage.layout(),
-                plan.external_block_action,
-            ),
-            XATTR_INODE_UPDATE_CREDITS
-        );
-    }
-
-    #[def_test]
-    fn mutation_marks_new_external_block_for_preallocation() {
-        let PlannedXattrMutation::Changed(plan) = plan_xattr_set_storage(
-            &[],
-            &[],
-            Ext4XattrNamespace::User,
-            b"key",
-            &[0x5a; 88],
-            Ext4XattrSetMode::Create,
-            16,
-            0,
-            4096,
-            XattrStorageLayout::Inline,
-            1,
-        )
-        .unwrap() else {
-            panic!("new value must change storage");
-        };
-
-        assert_eq!(plan.extra_isize, 16);
-        assert_eq!(
-            plan.external_block_action,
-            ExternalXattrBlockAction::Allocate
-        );
-    }
-}
+unittest::path_mod_test!(/// QEMU unittest coverage for xattr layout decisions used by metadata writes.
+ mod unittests, "../ut-tests/xattr/unittests.rs");
 
 #[cfg(unittest)]
-mod component_tests;
+unittest::path_mod_test!(component_tests, "../ut-tests/xattr/component_tests.rs");

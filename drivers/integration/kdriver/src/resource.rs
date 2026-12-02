@@ -2,22 +2,22 @@
 // Copyright 2025 KylinSoft Co., Ltd. <https://www.kylinos.cn/>
 // See LICENSES for license details.
 
-//! Driver-facing resource helpers backed by the [`device_res`] provider model.
+//! Driver-facing resource helpers backed by the [`driver_os_api`] provider model.
 //!
-//! The X-Kernel provider implementation lives in `device-res-xkernel`. This
+//! The X-Kernel provider implementation lives in `driver-os-api-xkernel`. This
 //! module keeps the driver orchestration crate's `DriverResult` boundary while
-//! acquiring resources through the OS-neutral `device_res` API.
+//! acquiring resources through the OS-neutral `driver_os_api` API.
 
 use alloc::sync::Arc;
 use core::ptr::NonNull;
 
-use device_res::{
-    DmaSpec, IrqHandler as DevIrqHandler, IrqResource, IrqThreadHandler as DevIrqThreadHandler,
-    MmioRegion, ResError,
-};
-use device_res_xkernel::XKernelResourceProvider;
 use driver_base::{DriverError, DriverResult};
-use kdevice::DeviceObject;
+use driver_os_api::{
+    DmaSpec, IrqHandler as DevIrqHandler, IrqResource, IrqThreadHandler as DevIrqThreadHandler,
+    MmioClaim, MmioRegion, ResError,
+};
+use driver_os_api_xkernel::XKernelResourceProvider;
+use kdevice::ProbeContext;
 
 static XKERNEL_RESOURCE_PROVIDER: XKernelResourceProvider = XKernelResourceProvider::new();
 
@@ -28,54 +28,70 @@ pub(crate) fn resource_provider() -> &'static XKernelResourceProvider {
 pub(crate) fn map_res_err(err: ResError) -> DriverError {
     match err {
         ResError::InvalidResource => DriverError::InvalidInput,
-        ResError::MappingFailed => DriverError::Io,
+        ResError::MappingFailed
+        | ResError::Io
+        | ResError::BadState
+        | ResError::NotFound
+        | ResError::Interrupted => DriverError::Io,
         ResError::NoMemory => DriverError::NoMemory,
-        ResError::Busy => DriverError::ResourceBusy,
+        ResError::Busy | ResError::AlreadyExists => DriverError::ResourceBusy,
         ResError::Unsupported => DriverError::Unsupported,
     }
 }
 
-/// Map an MMIO region and tie its lifetime to `device`.
+/// Claim a physical MMIO range through the framework-owned provider.
 ///
-/// The mapping is released when the device's probe fails or the device is
-/// removed. Returns the virtual base address for the region.
+/// The provider rejects any overlapping live claim with `ResourceBusy` before
+/// the range is accessed. The returned guard releases
+/// the range on drop; callers must retain it until their last register access
+/// has ended. This does not arbitrate against code paths that do not use the
+/// shared claim contract.
+pub(crate) fn claim_mmio_region(region: MmioRegion, name: &'static str) -> DriverResult<MmioClaim> {
+    MmioClaim::claim_with(resource_provider(), region, name).map_err(map_res_err)
+}
+
+/// Map an MMIO region and tie its lifetime to the captured binding of `ctx`.
+///
+/// The mapping is released when that binding's probe fails or the binding is
+/// removed. It is never attached to a later binding that reuses the same
+/// stable object. Returns the virtual base address for the region.
 pub(crate) fn devm_iomap(
-    device: &DeviceObject,
+    ctx: &ProbeContext<'_>,
     region: MmioRegion,
     name: &'static str,
 ) -> DriverResult<NonNull<u8>> {
-    device_res::devm_iomap_with_provider(resource_provider(), device, region, name)
+    kdevice::device::managed::devm_iomap_with_provider(resource_provider(), ctx, region, name)
         .map_err(map_res_err)
 }
 
-/// Register a context-carrying interrupt handler and tie its lifetime to
-/// `device`.
+/// Register a context-carrying interrupt handler and tie its lifetime to the
+/// captured binding of `ctx`.
 ///
-/// The handler is released when the device's probe fails or the device is
+/// The handler is released when that binding's probe fails or the binding is
 /// removed.
 pub(crate) fn devm_request_irq(
-    device: &DeviceObject,
+    ctx: &ProbeContext<'_>,
     irq: IrqResource,
     handler: Arc<dyn DevIrqHandler>,
 ) -> DriverResult<()> {
-    device_res::devm_request_irq_with_provider(resource_provider(), device, irq, handler)
+    kdevice::device::managed::devm_request_irq_with_provider(resource_provider(), ctx, irq, handler)
         .map_err(map_res_err)
 }
 
 /// Register primary and threaded interrupt handlers and tie their lifetime to
-/// `device`.
+/// the captured binding of `ctx`.
 ///
-/// The request is routed through the framework-owned `device_res` IRQ provider.
+/// The request is routed through the framework-owned `driver_os_api` IRQ provider.
 pub(crate) fn devm_request_threaded_irq(
-    device: &DeviceObject,
+    ctx: &ProbeContext<'_>,
     irq: IrqResource,
     primary: Arc<dyn DevIrqHandler>,
     thread: Arc<dyn DevIrqThreadHandler>,
     name: Option<&'static str>,
 ) -> DriverResult<()> {
-    device_res::devm_request_threaded_irq_with_provider(
+    kdevice::device::managed::devm_request_threaded_irq_with_provider(
         resource_provider(),
-        device,
+        ctx,
         irq,
         primary,
         thread,
@@ -85,18 +101,18 @@ pub(crate) fn devm_request_threaded_irq(
 }
 
 /// Register a default-primary threaded interrupt handler and tie its lifetime
-/// to `device`.
+/// to the captured binding of `ctx`.
 ///
-/// The request is routed through the framework-owned `device_res` IRQ provider.
+/// The request is routed through the framework-owned `driver_os_api` IRQ provider.
 pub(crate) fn devm_request_threaded_irq_default(
-    device: &DeviceObject,
+    ctx: &ProbeContext<'_>,
     irq: IrqResource,
     thread: Arc<dyn DevIrqThreadHandler>,
     name: Option<&'static str>,
 ) -> DriverResult<()> {
-    device_res::devm_request_threaded_irq_default_with_provider(
+    kdevice::device::managed::devm_request_threaded_irq_default_with_provider(
         resource_provider(),
-        device,
+        ctx,
         irq,
         thread,
         name,
@@ -104,37 +120,35 @@ pub(crate) fn devm_request_threaded_irq_default(
     .map_err(map_res_err)
 }
 
-/// Allocate a coherent DMA buffer and tie its lifetime to `device`.
+/// Allocate a coherent DMA buffer and tie its lifetime to the captured
+/// binding of `ctx`.
 ///
-/// The buffer is freed when the device's probe fails or the device is removed.
-/// Returns the CPU virtual address and device bus address of the buffer.
+/// The buffer is freed when that binding's probe fails or the binding is
+/// removed. Returns the CPU virtual address and device bus address of the
+/// buffer.
 pub(crate) fn devm_alloc_coherent(
-    device: &DeviceObject,
+    ctx: &ProbeContext<'_>,
     spec: DmaSpec,
 ) -> DriverResult<(NonNull<u8>, u64)> {
-    device_res::devm_alloc_coherent_with_provider(resource_provider(), device, spec)
+    kdevice::device::managed::devm_alloc_coherent_with_provider(resource_provider(), ctx, spec)
         .map_err(map_res_err)
 }
 
 /// Driver-facing device-managed resource methods.
 ///
-/// Drivers use this extension trait to acquire resources from their
-/// [`DeviceObject`] without naming the concrete host provider. The provider is
-/// owned by the driver framework and passed explicitly into `device_res`.
+/// Drivers call these on the `ProbeContext`; the context owns the exact
+/// binding and the stable device, so no separate binding/device pair is
+/// passed. The provider is owned by the driver framework and passed explicitly
+/// into `driver_os_api`.
 pub trait DeviceResourceExt {
-    /// Map an MMIO region and tie its lifetime to this device.
     fn devm_iomap(&self, region: MmioRegion, name: &'static str) -> DriverResult<NonNull<u8>>;
 
-    /// Register a context-carrying interrupt handler and tie its lifetime to
-    /// this device.
     fn devm_request_irq(
         &self,
         irq: IrqResource,
         handler: Arc<dyn DevIrqHandler>,
     ) -> DriverResult<()>;
 
-    /// Register primary and threaded interrupt handlers and tie their lifetime
-    /// to this device.
     fn devm_request_threaded_irq(
         &self,
         irq: IrqResource,
@@ -143,8 +157,6 @@ pub trait DeviceResourceExt {
         name: Option<&'static str>,
     ) -> DriverResult<()>;
 
-    /// Register a default-primary threaded interrupt handler and tie its
-    /// lifetime to this device.
     fn devm_request_threaded_irq_default(
         &self,
         irq: IrqResource,
@@ -152,11 +164,10 @@ pub trait DeviceResourceExt {
         name: Option<&'static str>,
     ) -> DriverResult<()>;
 
-    /// Allocate a coherent DMA buffer and tie its lifetime to this device.
     fn devm_alloc_coherent(&self, spec: DmaSpec) -> DriverResult<(NonNull<u8>, u64)>;
 }
 
-impl DeviceResourceExt for DeviceObject {
+impl<'a> DeviceResourceExt for ProbeContext<'a> {
     fn devm_iomap(&self, region: MmioRegion, name: &'static str) -> DriverResult<NonNull<u8>> {
         devm_iomap(self, region, name)
     }

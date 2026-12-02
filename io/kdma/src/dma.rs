@@ -9,7 +9,8 @@ use core::{alloc::Layout, ptr::NonNull};
 
 use alloc_engine::{AllocError, AllocResult};
 use kalloc::{UsageKind, global_allocator};
-use khal::{mem::v2p, paging::MappingFlags};
+use khal::mem::v2p;
+use kiface_mm_api::{DmaMappingCompletion, DmaMappingIf, DmaMappingMode};
 use kspin::{SpinNoIrq, static_lock};
 use log::error;
 use memaddr::{PAGE_SIZE_4K, PhysAddr, VirtAddr, va};
@@ -20,23 +21,51 @@ use crate::{
     p2b,
 };
 
-/// Interface for updating page table flags.
-/// This breaks the cyclic dependency: kdma -> axmm -> axfs -> axdriver -> kdma.
-#[kiface::interface]
-pub trait DmaPageTableIf {
-    /// Update the mapping flags for the given virtual address range.
-    fn protect(vaddr: VirtAddr, size: usize, flags: MappingFlags) -> kerrno::KResult;
-}
-
 static_lock! {
     pub(crate) static ALLOCATOR: SpinNoIrq<DmaAllocator> = SpinNoIrq::new(DmaAllocator::new());
 }
 
+/// Whether a newly allocated DMA buffer gets a non-cacheable CPU mapping.
+///
+/// The device side is identical either way — the bus address is the same
+/// physical range. Only the CPU's view differs, and with it who owns cache
+/// maintenance.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum CachePolicy {
+    /// Re-protect the pages `UNCACHED | SHARED`, so the CPU and a
+    /// non-snooping device agree without any explicit maintenance.
+    NonCacheable,
+    /// Keep the linear map's Normal cacheable attributes. Requires the caller
+    /// to clean before the device reads and invalidate before the CPU reads.
+    Cacheable,
+}
+
 pub(crate) struct DmaAllocator {
-    bounce_pool: Option<BouncePool>,
+    bounce_pool: BouncePool,
     active_mappings: BTreeMap<u64, BounceMapping>,
     #[cfg(feature = "dma-trace")]
     coherent_allocs: BTreeMap<usize, CoherentAllocation>,
+    /// Test-only in-use coherent allocations, keyed by CPU address.
+    #[cfg(unittest)]
+    test_coherent_allocs: BTreeMap<usize, usize>,
+}
+
+/// Read-only snapshot of in-use DMA resources, for unit-test baselines.
+#[cfg(unittest)]
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct DmaTestStats {
+    /// Number of active streaming (bounce) mappings.
+    pub active_mappings: usize,
+    /// Total bytes of active streaming (bounce) mappings.
+    pub active_mapping_bytes: usize,
+    /// Bounce-pool bytes currently allocated.
+    pub bounce_used_bytes: usize,
+    /// Bounce-pool total size, or zero before it is initialized.
+    pub bounce_total_bytes: usize,
+    /// Number of active coherent allocations.
+    pub coherent_allocations: usize,
+    /// Total bytes of active coherent allocations.
+    pub coherent_bytes: usize,
 }
 
 #[cfg(feature = "dma-trace")]
@@ -55,107 +84,212 @@ struct CoherentAllocation {
     site: TraceSite,
 }
 
+fn can_change_dma_mapping() -> bool {
+    karch::local_irq_enabled()
+        && !kiface_irq_context_api::InterruptContextIf::is_in_interrupt_context()
+        && kiface_task_api::TaskBlockingContextIf::is_sleepable_context()
+}
+
+/// Allocate arbitrary number of bytes. Returns the left bound of the
+/// allocated region.
+///
+/// DMA memory is allocated in page granularity so page-table attributes and
+/// platform share/unshare hooks remain balanced for every allocation.
+///
+/// The returned allocation is private until its caller publishes it to a device.
+#[track_caller]
+pub(crate) fn allocate_dma_memory(layout: Layout) -> AllocResult<DmaInfo> {
+    alloc_coherent_pages(layout)
+}
+
+/// Allocate the same contiguous pages as [`allocate_dma_memory`],
+/// but leave their CPU mapping cacheable.
+///
+/// The caller owns cache maintenance: clean before a device reads the buffer
+/// and invalidate before the CPU reads device writes.
+///
+/// # Safety
+///
+/// The caller must free the returned allocation exactly once with the same
+/// `layout`, must clean the buffer before any device reads it and
+/// invalidate it before reading what a device wrote, and must only expose
+/// the bus address to devices allowed to DMA that range.
+#[track_caller]
+pub(crate) unsafe fn alloc_dma_pages_cacheable(layout: Layout) -> AllocResult<DmaInfo> {
+    alloc_dma_pages(layout, CachePolicy::Cacheable)
+}
+
+#[track_caller]
+fn alloc_coherent_pages(layout: Layout) -> AllocResult<DmaInfo> {
+    alloc_dma_pages(layout, CachePolicy::NonCacheable)
+}
+
+#[track_caller]
+fn alloc_dma_pages(layout: Layout, policy: CachePolicy) -> AllocResult<DmaInfo> {
+    if !can_change_dma_mapping() {
+        return Err(AllocError::InvalidInput);
+    }
+    let num_pages = layout_pages(&layout);
+    let vaddr_raw = global_allocator().alloc_dma_pages(
+        num_pages,
+        PAGE_SIZE_4K.max(layout.align()),
+        UsageKind::Dma,
+    )?;
+    let vaddr = va!(vaddr_raw);
+    if policy == CachePolicy::NonCacheable
+        && let Err(error) = update_mapping_mode(vaddr, num_pages, DmaMappingMode::Coherent)
+    {
+        // The device has not seen this allocation. Preserve mainline's rollback:
+        // return pages only if restoring their normal mapping also succeeds.
+        restore_and_release(vaddr_raw, num_pages);
+        return Err(error);
+    }
+    prepare_platform_dma(v2p(vaddr), num_pages * PAGE_SIZE_4K)?;
+    let dma_info = DmaInfo {
+        // SAFETY: `vaddr_raw` is the start of the freshly allocated DMA mapping
+        // and therefore cannot be null.
+        cpu_addr: unsafe { NonNull::new_unchecked(vaddr_raw as *mut u8) },
+        bus_addr: v2b(vaddr),
+    };
+    {
+        let mut allocator = ALLOCATOR.lock();
+        allocator.trace_coherent_alloc(dma_info, num_pages);
+        #[cfg(unittest)]
+        allocator.test_coherent_allocs.insert(
+            dma_info.cpu_addr.as_ptr() as usize,
+            num_pages * PAGE_SIZE_4K,
+        );
+    }
+    Ok(dma_info)
+}
+
+fn update_mapping_mode(vaddr: VirtAddr, num_pages: usize, mode: DmaMappingMode) -> AllocResult<()> {
+    let expand_size = num_pages * PAGE_SIZE_4K;
+    let mapping = DmaMappingIf::set_mode(vaddr, expand_size, mode).map_err(|_| {
+        error!("change table flag fail");
+        AllocError::NoMemory
+    });
+    confirm_mapping(mapping)
+}
+
+fn prepare_platform_dma(paddr: PhysAddr, size_bytes: usize) -> AllocResult<()> {
+    kplat::dma::prepare(paddr.as_usize(), size_bytes).map_err(|_| {
+        error!("platform dma prepare failed");
+        AllocError::NoMemory
+    })
+}
+
+fn release_platform_dma(paddr: PhysAddr, size_bytes: usize) -> AllocResult<()> {
+    kplat::dma::release(paddr.as_usize(), size_bytes).map_err(|_| {
+        error!("platform dma release failed");
+        AllocError::NoMemory
+    })
+}
+
+/// Gives back the allocated region to the byte allocator.
+///
+/// # Safety
+///
+/// `dma` must come from a prior successful [`allocate_dma_memory`] or
+/// [`alloc_dma_pages_cacheable`] call, and `layout` must exactly match that
+/// allocation. Device access must have stopped, and release must happen once.
+#[track_caller]
+pub(crate) unsafe fn deallocate_dma_memory(dma: DmaInfo, layout: Layout) {
+    if !can_change_dma_mapping() {
+        error!("coherent DMA release requires sleepable task context; retaining pages");
+        return;
+    }
+    debug_assert!(layout.size() != 0);
+    debug_assert!(
+        (dma.cpu_addr.as_ptr() as usize).is_multiple_of(PAGE_SIZE_4K.max(layout.align()))
+    );
+    let num_pages = layout_pages(&layout);
+    // Address and geometry are cheap to check. Exact allocation identity follows
+    // from the unsafe caller contract; no second owner registry is maintained.
+    if !ALLOCATOR.lock().validate_coherent_free(dma, num_pages) {
+        return;
+    }
+    let virt_raw = dma.cpu_addr.as_ptr() as usize;
+    let size = num_pages * PAGE_SIZE_4K;
+    let vaddr = va!(virt_raw);
+
+    let restore = release_platform_dma(v2p(vaddr), size)
+        .and_then(|()| update_mapping_mode(vaddr, num_pages, DmaMappingMode::Normal));
+    if release_after_restore(restore, || {
+        #[cfg(any(feature = "dma-trace", unittest))]
+        {
+            let mut allocator = ALLOCATOR.lock();
+            #[cfg(feature = "dma-trace")]
+            allocator.trace_coherent_free(dma);
+            #[cfg(unittest)]
+            allocator.test_coherent_allocs.remove(&virt_raw);
+        }
+        global_allocator().dealloc_dma_pages(virt_raw, num_pages, UsageKind::Dma);
+    })
+    .is_err()
+    {
+        error!(
+            "quarantining DMA pages after failed release: vaddr={:?}, pages={}",
+            vaddr, num_pages
+        );
+    }
+}
+
+/// Prepares the shared pool without holding metadata across mapping changes.
+pub(crate) fn ensure_bounce_pool() -> AllocResult<()> {
+    if !can_change_dma_mapping() {
+        return Err(AllocError::InvalidInput);
+    }
+    if ALLOCATOR.lock().bounce_pool.is_initialized() {
+        return Ok(());
+    }
+    let layout = layout_for_pages(DMA_BOUNCE_POOL_PAGES);
+    let dma = alloc_coherent_pages(layout)?;
+    let is_installed = {
+        let mut allocator = ALLOCATOR.lock();
+        if allocator.bounce_pool.is_initialized() {
+            false
+        } else {
+            allocator.bounce_pool.initialize(dma, bounce_pool_size());
+            true
+        }
+    };
+    if !is_installed {
+        // SAFETY: this candidate was never published or handed to a device,
+        // and the layout is exactly the one used for its allocation.
+        unsafe { deallocate_dma_memory(dma, layout) };
+    }
+    Ok(())
+}
+
 impl DmaAllocator {
     pub(crate) const fn new() -> Self {
         Self {
-            bounce_pool: None,
+            bounce_pool: BouncePool::new(),
             active_mappings: BTreeMap::new(),
             #[cfg(feature = "dma-trace")]
             coherent_allocs: BTreeMap::new(),
+            #[cfg(unittest)]
+            test_coherent_allocs: BTreeMap::new(),
         }
     }
 
-    /// Allocate arbitrary number of bytes. Returns the left bound of the
-    /// allocated region.
-    ///
-    /// DMA memory is allocated in page granularity so page-table attributes and
-    /// platform share/unshare hooks remain balanced for every allocation.
-    ///
-    /// # Safety
-    ///
-    /// The caller must treat the returned [`DmaInfo`] as coherent DMA memory:
-    /// deallocate it exactly once with the same `layout`, do not forge or
-    /// offset the returned CPU address, and only hand the bus address to a
-    /// device that is allowed to DMA that range.
-    #[track_caller]
-    pub(crate) unsafe fn allocate_dma_memory(&mut self, layout: Layout) -> AllocResult<DmaInfo> {
-        self.alloc_coherent_pages(layout)
-    }
-
-    #[track_caller]
-    fn alloc_coherent_pages(&mut self, layout: Layout) -> AllocResult<DmaInfo> {
-        let num_pages = layout_pages(&layout);
-        let vaddr_raw = global_allocator().alloc_dma_pages(
-            num_pages,
-            PAGE_SIZE_4K.max(layout.align()),
-            UsageKind::Dma,
-        )?;
-        let vaddr = va!(vaddr_raw);
-        let flags = MappingFlags::READ
-            | MappingFlags::WRITE
-            | MappingFlags::UNCACHED
-            | MappingFlags::SHARED;
-        self.update_flags(vaddr, num_pages, flags)?;
-        self.prepare_platform_dma(v2p(vaddr), num_pages * PAGE_SIZE_4K)?;
-        let dma_info = DmaInfo {
-            // SAFETY: `vaddr_raw` is the start of the freshly allocated DMA mapping
-            // and therefore cannot be null.
-            cpu_addr: unsafe { NonNull::new_unchecked(vaddr_raw as *mut u8) },
-            bus_addr: v2b(vaddr),
-        };
-        self.trace_coherent_alloc(dma_info, num_pages);
-        Ok(dma_info)
-    }
-
-    fn update_flags(
-        &mut self,
-        vaddr: VirtAddr,
-        num_pages: usize,
-        flags: MappingFlags,
-    ) -> AllocResult<()> {
-        let expand_size = num_pages * PAGE_SIZE_4K;
-        DmaPageTableIf::protect(vaddr, expand_size, flags).map_err(|_| {
-            error!("change table flag fail");
-            AllocError::NoMemory
-        })
-    }
-
-    fn prepare_platform_dma(&mut self, paddr: PhysAddr, size: usize) -> AllocResult<()> {
-        kplat::dma::prepare(paddr.as_usize(), size).map_err(|_| {
-            error!("platform dma prepare failed");
-            AllocError::NoMemory
-        })
-    }
-
-    fn release_platform_dma(&mut self, paddr: PhysAddr, size: usize) -> AllocResult<()> {
-        kplat::dma::release(paddr.as_usize(), size).map_err(|_| {
-            error!("platform dma release failed");
-            AllocError::NoMemory
-        })
-    }
-
-    /// Gives back the allocated region to the byte allocator.
-    ///
-    /// # Safety
-    ///
-    /// `dma` must come from a prior successful [`allocate_dma_memory`] call on
-    /// this allocator, and `layout` must exactly match that allocation.
-    #[track_caller]
-    pub(crate) unsafe fn deallocate_dma_memory(&mut self, dma: DmaInfo, layout: Layout) {
-        let num_pages = layout_pages(&layout);
-        if !self.trace_coherent_free(dma, num_pages) {
-            return;
+    /// Returns a read-only snapshot of in-use DMA resources for test baselines.
+    #[cfg(unittest)]
+    pub(crate) fn test_stats(&self) -> DmaTestStats {
+        let (bounce_used_bytes, bounce_total_bytes) = self.bounce_pool.test_used_total_bytes();
+        DmaTestStats {
+            active_mappings: self.active_mappings.len(),
+            active_mapping_bytes: self
+                .active_mappings
+                .values()
+                .map(|mapping| mapping.len)
+                .sum(),
+            bounce_used_bytes,
+            bounce_total_bytes,
+            coherent_allocations: self.test_coherent_allocs.len(),
+            coherent_bytes: self.test_coherent_allocs.values().sum(),
         }
-        let virt_raw = dma.cpu_addr.as_ptr() as usize;
-        let size = num_pages * PAGE_SIZE_4K;
-        let vaddr = va!(virt_raw);
-
-        // Deallocation cannot fail; the helper already logs platform release errors.
-        let _ = self.release_platform_dma(v2p(vaddr), size);
-        // Deallocation cannot fail; update_flags already logs restoration errors.
-        let _ = self.update_flags(vaddr, num_pages, MappingFlags::READ | MappingFlags::WRITE);
-
-        global_allocator().dealloc_dma_pages(virt_raw, num_pages, UsageKind::Dma);
     }
 
     /// Maps an existing CPU buffer through the bounce pool for a temporary DMA transaction.
@@ -168,7 +302,7 @@ impl DmaAllocator {
     pub(crate) unsafe fn map_dma_buffer(
         &mut self,
         buffer: NonNull<[u8]>,
-        direction: DmaDirection,
+        _direction: DmaDirection,
     ) -> AllocResult<DmaInfo> {
         use core::sync::atomic::{Ordering, fence};
 
@@ -180,18 +314,20 @@ impl DmaAllocator {
         fence(Ordering::SeqCst);
         let (dma_info, layout) = self.alloc_bounce_buffer(len)?;
 
-        if direction != DmaDirection::DeviceToDriver {
-            // SAFETY: the bounce buffer and source slice are distinct live
-            // regions of `len` bytes established by the caller and allocator.
-            unsafe {
-                core::ptr::copy_nonoverlapping(
-                    buffer.as_ptr() as *const u8,
-                    dma_info.cpu_addr.as_ptr(),
-                    len,
-                );
-            }
-            fence(Ordering::SeqCst);
+        // Stage the current bytes for every direction, including DeviceToDriver.
+        // The device's writes still overwrite them, but a mapping that is
+        // released without device access (queue-setup rollback) then returns
+        // exactly the original data instead of copied-back pool contents.
+        // SAFETY: the bounce buffer and source slice are distinct live regions
+        // of `len` bytes established by the caller and allocator.
+        unsafe {
+            core::ptr::copy_nonoverlapping(
+                buffer.as_ptr() as *const u8,
+                dma_info.cpu_addr.as_ptr(),
+                len,
+            );
         }
+        fence(Ordering::SeqCst);
 
         if self
             .active_mappings
@@ -211,6 +347,38 @@ impl DmaAllocator {
         );
 
         Ok(dma_info)
+    }
+
+    /// Releases a bounced mapping that the device never received.
+    ///
+    /// The mapping must be unpublished: no device may have accessed its bus
+    /// address. Unlike [`Self::unmap_dma_buffer`] this performs no copy-back,
+    /// so rollback cannot overwrite the original buffer with stale or
+    /// uninitialized bounce contents.
+    ///
+    /// # Safety
+    ///
+    /// `dma_addr` must be the still-active mapping returned by
+    /// [`Self::map_dma_buffer`] and must be cancelled exactly once. The device
+    /// must never have been given the address.
+    pub(crate) unsafe fn cancel_dma_mapping(&mut self, dma_addr: DmaBusAddress, len: usize) {
+        #[expect(
+            clippy::panic,
+            reason = "CG-021-no-panic-on-reachable-failure: The Safety contract requires dma_addr \
+                      to be the still-active mapping from map_dma_buffer, cancelled exactly once"
+        )]
+        let mapping = self
+            .active_mappings
+            .remove(&dma_addr.as_u64())
+            .unwrap_or_else(|| panic!("DMA mapping is not active: {:?}", dma_addr));
+
+        assert_eq!(
+            len, mapping.len,
+            "DMA buffer length mismatch for {:?}: expected {}, got {}",
+            dma_addr, mapping.len, len
+        );
+
+        self.recycle_bounce_buffer(mapping.cpu_addr, mapping.layout);
     }
 
     /// Unmaps a previously bounced DMA buffer and synchronizes data back.
@@ -268,29 +436,14 @@ impl DmaAllocator {
     }
 
     fn recycle_bounce_buffer(&mut self, cpu_addr: usize, layout: Layout) {
-        #[expect(
-            clippy::expect_used,
-            reason = "CG-021-no-panic-on-reachable-failure: Active bounce mappings retain the \
-                      bounce pool until their buffers are recycled"
-        )]
-        let pool = self
-            .bounce_pool
-            .as_mut()
-            .expect("DMA bounce pool must exist while mappings are active");
-        pool.deallocate(cpu_addr, layout);
+        self.bounce_pool.deallocate(cpu_addr, layout);
     }
 
     fn bounce_pool_mut(&mut self) -> AllocResult<&mut BouncePool> {
-        if self.bounce_pool.is_none() {
-            let dma = self.alloc_coherent_pages(layout_for_pages(DMA_BOUNCE_POOL_PAGES))?;
-            self.bounce_pool = Some(BouncePool::new(dma, bounce_pool_size()));
+        if !self.bounce_pool.is_initialized() {
+            return Err(AllocError::NotInitialized);
         }
-        #[expect(
-            clippy::unwrap_used,
-            reason = "CG-021-no-panic-on-reachable-failure: the None branch installs the bounce \
-                      pool or returns the allocation error before reaching this expression"
-        )]
-        Ok(self.bounce_pool.as_mut().unwrap())
+        Ok(&mut self.bounce_pool)
     }
 
     #[cfg(feature = "dma-trace")]
@@ -328,7 +481,7 @@ impl DmaAllocator {
 
     #[cfg(feature = "dma-trace")]
     #[track_caller]
-    fn trace_coherent_free(&mut self, dma: DmaInfo, num_pages: usize) -> bool {
+    fn validate_coherent_free(&self, dma: DmaInfo, num_pages: usize) -> bool {
         let cpu_addr = dma.cpu_addr.as_ptr() as usize;
         let site = TraceSite::caller();
 
@@ -348,7 +501,6 @@ impl DmaAllocator {
                 );
                 return false;
             }
-            self.coherent_allocs.remove(&cpu_addr);
             return true;
         }
 
@@ -386,8 +538,14 @@ impl DmaAllocator {
     }
 
     #[cfg(not(feature = "dma-trace"))]
-    fn trace_coherent_free(&mut self, _dma: DmaInfo, _num_pages: usize) -> bool {
+    fn validate_coherent_free(&self, _dma: DmaInfo, _num_pages: usize) -> bool {
         true
+    }
+
+    #[cfg(feature = "dma-trace")]
+    fn trace_coherent_free(&mut self, dma: DmaInfo) {
+        self.coherent_allocs
+            .remove(&(dma.cpu_addr.as_ptr() as usize));
     }
 }
 
@@ -429,3 +587,35 @@ fn layout_for_pages(num_pages: usize) -> Layout {
     )]
     Layout::from_size_align(num_pages * PAGE_SIZE_4K, PAGE_SIZE_4K).unwrap()
 }
+
+/// Normal-mode restoration includes synchronous TLB completion. Failed
+/// preparation never authorizes either bookkeeping removal or physical reuse.
+fn release_after_restore(restore: AllocResult<()>, release: impl FnOnce()) -> AllocResult<()> {
+    restore?;
+    release();
+    Ok(())
+}
+
+fn restore_and_release(virt_raw: usize, num_pages: usize) {
+    let restore = update_mapping_mode(va!(virt_raw), num_pages, DmaMappingMode::Normal);
+    if release_after_restore(restore, || {
+        global_allocator().dealloc_dma_pages(virt_raw, num_pages, UsageKind::Dma);
+    })
+    .is_err()
+    {
+        error!(
+            "quarantining DMA pages after failed allocation rollback: vaddr={:#x}",
+            virt_raw
+        );
+    }
+}
+
+/// The allocation path may expose the bus address only on success.
+fn confirm_mapping(mapping: AllocResult<Option<DmaMappingCompletion>>) -> AllocResult<()> {
+    if let Some(flush) = mapping? {
+        flush.complete();
+    }
+    Ok(())
+}
+
+unittest::path_mod_test!(tests, "../ut-tests/coherent_release.rs");

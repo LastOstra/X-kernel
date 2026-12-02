@@ -1,5 +1,41 @@
 # Prepared Workqueue API Security
 
+## Benchmark Stack Lifetimes
+
+Soak entry allocation happens before any producer is activated, in the
+sleepable, reclaim-safe boot coordinator. Preparation errors release the
+unactivated task references using the existing deferred finalizer and fail the
+run, rather than publish partial success. Nested allocations remain outside
+this fallible-owner boundary.
+
+Stack-pinned benchmark Work never escapes its producer's lexical scope. Its
+capture storage is declared first and remains live through final cancellation
+and drain. The normal and BH callbacks borrow only those retained captures;
+nonblocking cancellation alone is not used as permission to destroy the Work.
+This removes fixture boxing, not the benchmark's other allocation risks.
+
+## Partition Reservation Failure
+
+All three default partition tables are reserved before BH preparation and normal
+startup. Failure drops earlier preparations and leaves registry/actions untouched.
+Independent reservation runs only after context, readiness and CPU coverage
+validation, before source binding. KError converts into the owning error enum;
+there is no automatic NOWAIT fallback or new fatal allocation expectation.
+The existing provider startup and rejected-install stop/join protocols remain.
+Tests inject failure at each default reservation and at independent creation;
+the live tests preserve the permanent registry and prohibit the default startup
+continuation on failure. Independent retry dispatches and drains real Work.
+These do not simulate global allocator OOM or nested Arc/diagnostic failures.
+
+## Default CPU Configuration Reservation
+
+Default CPU sets are prepared as fallible KBox slices before creating any normal
+worker or BH service. QueueConfigError converts storage failure into the existing
+InitError::Configuration channel. Failure drops any earlier local configurations
+and leaves the service registry and softirq actions unchanged. The boot caller's
+fatal startup policy is unchanged; dynamic worker growth and
+nested allocations are not made recoverable by this configuration boundary.
+
 ## Scope And Trust Boundaries
 
 This analysis covers all kworkng production modules, optional diagnostic features
@@ -73,6 +109,14 @@ the gate and releases it before synchronous drain. Last Owner release cannot ove
 another safe handle method because that method retains an Owner borrow. The terminal
 hook invokes no business destructor until callbacks and physical timer tails finish.
 
+The hook's Drain::drain still allocates completion-observation resources: for each
+nonempty preparation attempt, one or two receipt Arcs and two Vec buffers (three
+or four allocations); idle preparation allocates none and growth races can retry.
+These are remaining wait-resource allocations, distinct from allocation-free
+CompletionWait preparation/parking and from the preallocated reclamation Work.
+Allocator exhaustion during final reclamation is not a recoverable drain error;
+this migration does not guarantee allocation-free teardown.
+
 The raw Arc transfer keeps Storage alive through the hook. The publisher independently
 retains Storage until queue_work returns. Reclamation may destroy W before publication
 returns, but never mutates or frees the separate borrowed reclaim node. The core ends
@@ -113,7 +157,7 @@ Their selected Once remains Arc-owned through each reader closure and worker joi
 | Invalid CPU/admission/deadline | No newly accepted work | Core typed error; existing arrangement unchanged except independent concurrency |
 | Shutdown drain error after closure | Admission stays closed | Retry drain; final Drop still retains storage for reclamation |
 | Duplicate init / occupied actions | Candidate not published | Warning and typed error; stop candidate workers unlocked |
-| Allocator exhaustion | Kernel allocation failure | Kernel policy; no recoverable OOM promise |
+| Allocator exhaustion | Fixed worker-table or manager entry preparation returns Normal(NoMemory); other allocations retain kernel failure policy | Join the started CPU prefix before returning; no whole-startup recoverable OOM promise |
 | Reclaimer admission invariant failure | Cannot reclaim normally | Panic while raw strong reference still retains storage; no premature free |
 | Callback/destructor panic or nonreturn | Incomplete cleanup / halted progress | No unwind recovery, cancellation timeout or progress guarantee |
 
@@ -129,3 +173,98 @@ CPU/category binding, atomic action publication, and no waiting/destruction whil
 holding the test fixture selector or admission gate. Live-service tests cover
 boot-installed providers, controlled races and lifecycle outcomes; neither test
 mode proves all concurrent schedules or worst-case latency under arbitrary load.
+
+## Finalization provider boundary
+
+Carrier's UnsafeCell has one pre-publication writer and one post-removal consumer.
+The permanent executor's pending lock synchronizes the handoff. Intrusive list
+ownership retains an Arc; the publishing Arc independently spans notification.
+The intrusive-collections adapter transfers one Arc owner into the list and
+returns it on removal. Embedded LinkedListAtomicLink storage is never used by
+another list and each Prepared is submitted at most once. All list mutations
+remain under the pending lock; the publishing Arc independently protects the
+carrier until notification returns.
+Payload destruction and carrier release occur outside the pending lock.
+
+One static executor owns Work. It remains pinned and live for kernel life,
+cannot be canceled/disabled, and retains the normal default queue. A running
+occurrence can have one queued successor; AlreadyQueued coalesces notification,
+not finalization ownership. Unexpected notification errors retain pending nodes
+and fail fatally. Panic recovery or resumed processing is not promised.
+
+Before binding, the permanent list retains every obligation without executing
+it. Queue publication precedes the binder's locked pending check; producers link
+before checking queue publication. This prevents a missed startup notification
+without a second queue or migration transaction. Failed service candidates never
+publish the finalizer's queue. Permanent boot failure can retain objects forever;
+it is not a promise of reclamation after failed boot.
+Provider installation is serialized primary startup. The unsafe
+kfinalize::service::new_integration entry permits concurrent audited boot/task
+preparation after each CPU's allocation/per-CPU/IRQ-lock prerequisites hold.
+Caller-held locks must permit allocation and metadata release. This grants no
+hardirq, softirq or NMI construction permission.
+
+Consumer callbacks process bounded node batches. No finalization runs inline in
+submit, no enqueue allocates a node, and no callback changes execution category.
+No BH finalization provider is installed. Normal destructors must not
+wait for same-executor finalization: sharing Work introduces serial head-of-line
+blocking in addition to existing shared worker-pool dependencies.
+
+The public identity remains separate, so private queue ownership cannot extend
+Weak upgrade. Metadata frees on the publishing CPU outside NMI; DeferredArc NMI
+release instead uses a preprepared, separate ordinary-IRQ node. This does not
+make arbitrary Work/WorkHandle submission NMI-safe. No RCU grace-period handling,
+guaranteed latency or global deadlock
+detection. Previously recorded host fault/Miri evidence for the per-object Work
+backend must not be attributed to this revised backend.
+
+## Explicit Queue Freezing
+
+NormalQueue exposes the core's reversible dispatch guard for selected private
+queues. It joins previously claimed callbacks and their occurrence payload cleanup,
+without stopping shared worker tasks, physical timer callbacks, IRQ producers or
+other queues. No implicit global selection or kpm integration is added. Guard Drop
+must follow restoration of callback dependencies. Successful guards remain paused
+after cancellation; failed attempts thaw. Queue shutdown remains permanent across
+thaw. Never retain a freeze guard while waiting for held work or closing that queue;
+indirect callback/destructor cycles remain possible despite safe storage ownership.
+The guard does not replace handle shutdown or borrowed Work's retention/drain rules.
+
+## Permanent IRQ Resend Adapter
+
+`irq_resend.rs` owns a kernel-lifetime Work and BH queue Arc in `Once`. Its
+unchecked Pin is justified by permanent static storage: the Work is never moved,
+canceled, disabled, rebound or freed after publication. Unsafe queue submission
+retains that storage and its callback for every queued/running execution. This
+adapter is distinct from the normal-context finalization executor.
+
+The unsafe KIRQ notifier binding occurs only after BH services and the private
+executor are published. Notification is IRQ-safe, non-inline and allocates no
+per-request Work. The same queue owns unfinished submissions; coalescing cannot
+replace KIRQ's retained-Line backlog. Submission errors other than AlreadyQueued
+are invariant failures, not silently successful replay. No queue shutdown or
+runtime unregister is supported. This does not authorize NMI submission.
+
+KIRQ retains Line identity and queue membership without execution admission.
+It checks execution eligibility under the Line lock, then takes an in-flight
+credit before capturing actions. Rejected retired, disabled or action-less
+entries perform no handler or chip access. The queued flag independently blocks
+incompatible flow/source mutation. Kworkng only schedules
+its non-sleeping BH callback, outside queue locks. The callback takes no sleeping
+IRQ management mutex and has no authority to fabricate a hardware claim. The
+existing Tasklet/High actions remain the service owners; a separate resend action
+must not overwrite either slot.
+
+Binding kicks KIRQ's pre-install backlog. Pending entries retain Line Arcs but
+cannot keep IRQ execution drain incomplete: sync/free waits for admitted claims
+and running replay, not pending queue entries. It may return before executor
+binding or execution; a later executor cannot snapshot an already removed action.
+There is no eager queue cancellation. Executor progress remains necessary for
+pending service and eventual queued-owner release, while admitted executions must
+be able to finish during a drain. The retained Arc protects descriptor storage,
+not device resources or authority to use a retired chip binding. Source owners
+must still stop producers and exclude restart before resource release.
+Successful service initialization precedes the current runtime's console input
+preparation and device setup. Physical IRQ delivery, controller
+quiescence and hotplug/affinity correctness are outside the adapter's guarantee;
+no unperformed hardware validation is claimed.

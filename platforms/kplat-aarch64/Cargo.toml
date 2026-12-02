@@ -9,17 +9,20 @@ homepage.workspace = true
 repository.workspace = true
 
 [package.metadata.cargo-shear]
+# kcpu is selected by platform features such as fp-simd and is not referenced
+# directly in every platform configuration.
 ignored = ["kcpu"]
 
 [features]
 default = []
 fp-simd = ["kcpu/fp-simd", "kernel_boot/fp-simd"]
 rtc = ["rtc_driver/pl031"]
-smp = ["kplat/smp"]
+smp = []
+ipi = ["dep:kipi"]
 nmi = ["kplat/nmi"]
 nmi-pseudo = ["nmi", "irq_driver/nmi-pseudo"]
 nmi-hardware = ["nmi", "irq_driver/nmi-hardware"]
-nmi-pmu = ["nmi", "pmu"]
+nmi-pmu = ["nmi", "pmu", "dep:kipi", "dep:kmutex", "dep:kiface-task-api"]
 pmu = ["kplat/pmu", "dep:aarch64-pmuv3", "dep:kirq"]
 console-pl011 = ["console_driver/pl011"]
 console-ns16550-mmio = ["console_driver/ns16550-mmio"]
@@ -32,13 +35,15 @@ log = "0.4"
 console_driver = { workspace = true }
 irq_driver = { workspace = true }
 kirq = { workspace = true, optional = true }
-of = { workspace = true }
+rs_fdtree = { workspace = true, features = ["boot"] }
 khal = { workspace = true }
 ktime = { workspace = true }
 kcpu = { workspace = true }
 kcpu_id_map = { workspace = true }
 kerrno = { workspace = true }
 kiface = { workspace = true }
+fwnode.workspace = true
+kiface-cpu-api.workspace = true
 kplat = { workspace = true }
 kbuild_config = { workspace = true }
 kernel_boot = { workspace = true }
@@ -53,6 +58,9 @@ karch = { workspace = true }
 aarch64-pmuv3 = { workspace = true, optional = true }
 kcpu_slot = { workspace = true }
 kspin = { workspace = true }
+kipi = { workspace = true, optional = true }
+kmutex = { workspace = true, optional = true }
+kiface-task-api = { workspace = true, optional = true }
 
 [package.metadata.docs.rs]
 targets = ["aarch64-unknown-none"]

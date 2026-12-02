@@ -1,7 +1,7 @@
 # Code Guidelines
 
 Machine-checkable code rules, one rule per file, each with the human
-explanation. The YAML frontmatter is read by tooling such as x-review; the body
+explanation. The YAML frontmatter is read by tooling such as xreview; the body
 is written for people. English only.
 
 ## Frontmatter
@@ -12,7 +12,7 @@ is written for people. English only.
 | `level` | `MUST` or `SHOULD`. |
 | `paths` | Glob patterns the rule applies to, e.g. `["**/*.rs"]`. |
 | `checks` | List of `{ backend, lint }`. `backend` is `rustc`, `clippy`, `dylint` or `ai`; `lint` lists the lint names that enforce the rule (cargo JSON `code.code`). |
-| `triggers` | Optional list of case-sensitive ECMAScript regular expressions matched against added/modified diff lines in files matched by `paths`; read by x-review-ng, ignored by lint backends. |
+| `triggers` | Optional list of case-sensitive ECMAScript regular expressions matched against added/modified diff lines in files matched by `paths`; read by xreview (formerly x-review-ng), ignored by lint backends. |
 
 ## Body
 
@@ -25,9 +25,9 @@ belong to the tool's own README.
 
 - [lints.md](lints.md): rustc/Clippy levels, configuration, coverage, pending
   candidates, auxiliary checks, and open questions.
-- `CG-*.md`: the rule registry for all backends, indexed below. Reused ids
-  CG-016, CG-018 and CG-021 receive their AI checks when the stack lands;
-  CG-017 stays the separate Send/Sync argument rule.
+- `CG-*.md`: the rule registry for all backends, indexed below. Rules with
+  mechanical and AI checks state both the enforced condition and the remaining
+  judgment; CG-017 separately covers Send/Sync arguments.
 - [pending.md](pending.md): Dylint candidates; landing a lint removes its row.
   Rustc/Clippy candidates stay in [lints.md](lints.md).
 
@@ -68,6 +68,13 @@ sites. Internal-invariant reasons name the invariant and why it holds. Rustc
 ignores expectations on macro invocation statements such as `panic!();`;
 place them on the smallest containing arm or item instead.
 
+### Vendored code
+
+`vendor/` holds third-party code imported as-is (see
+[vendor/README.md](../../vendor/README.md)). CG rules and the module-docs
+(DD/SD) checks do not apply to it. Hunks that this repository modifies locally
+are reviewed for defects only, not for rule or documentation conformance.
+
 ### Per-crate opt-outs
 
 Keep `#![allow(<lint>, reason = "<rule-id>: case (a)/(b): <specific reason>")]`
@@ -99,9 +106,27 @@ checked through the configured kernel's `make clippy` during this migration.
 | Rule | Level | Backend | Lints |
 | --- | --- | --- | --- |
 | [CG-001-static-spinlock-registration](CG-001-static-spinlock-registration.md) | MUST | dylint | `unregistered_static_spinlock` |
-| [CG-016-safety-comment-substance](CG-016-safety-comment-substance.md) | MUST | clippy | `clippy::undocumented_unsafe_blocks` |
-| [CG-018-uninitialized-storage-model](CG-018-uninitialized-storage-model.md) | MUST | clippy | `clippy::disallowed_methods` |
-| [CG-021-no-panic-on-reachable-failure](CG-021-no-panic-on-reachable-failure.md) | MUST | clippy | `clippy::panic`, `clippy::unwrap_used`, `clippy::expect_used` |
+| [CG-002-static-mutex-registration](CG-002-static-mutex-registration.md) | MUST | dylint | `unregistered_static_lock` |
+| [CG-003-runtime-lock-tracking](CG-003-runtime-lock-tracking.md) | MUST | dylint | `untracked_runtime_lock` |
+| [CG-004-static-mut-option](CG-004-static-mut-option.md) | MUST | dylint | `static_mut_option` |
+| [CG-005-user-abi-layout](CG-005-user-abi-layout.md) | MUST | dylint | `unsound_user_abi_impl` |
+| [CG-006-user-copy-abi-contract](CG-006-user-copy-abi-contract.md) | MUST | dylint | `user_copy_without_abi_contract` |
+| [CG-007-attribute-order](CG-007-attribute-order.md) | MUST | dylint | `derive_not_last`, `unsorted_attributes` |
+| [CG-008-unsafe-attribute-safety](CG-008-unsafe-attribute-safety.md) | MUST | dylint | `undocumented_unsafe_attribute` |
+| [CG-009-vec-shift-in-loop](CG-009-vec-shift-in-loop.md) | SHOULD | dylint | `vec_shift_in_loop` |
+| [CG-010-typed-error-result](CG-010-typed-error-result.md) | SHOULD | dylint | `untyped_error_result` |
+| [CG-011-time-unit-names](CG-011-time-unit-names.md) | SHOULD | dylint | `unitless_time_integer` |
+| [CG-012-private-foreign-items](CG-012-private-foreign-items.md) | SHOULD | dylint | `exported_foreign_item` |
+| [CG-013-no-sleep-under-spinlock](CG-013-no-sleep-under-spinlock.md) | MUST | ai | — |
+| [CG-014-spin-noirq-needs-irq-contender](CG-014-spin-noirq-needs-irq-contender.md) | SHOULD | ai | — |
+| [CG-015-no-split-critical-section](CG-015-no-split-critical-section.md) | MUST | ai | — |
+| [CG-016-safety-comment-substance](CG-016-safety-comment-substance.md) | MUST | clippy, ai | `clippy::undocumented_unsafe_blocks` |
+| [CG-017-unsafe-impl-send-sync-argument](CG-017-unsafe-impl-send-sync-argument.md) | MUST | ai | — |
+| [CG-018-uninitialized-storage-model](CG-018-uninitialized-storage-model.md) | MUST | clippy, ai | `clippy::disallowed_methods` |
+| [CG-019-user-pointers-stop-at-syscall-boundary](CG-019-user-pointers-stop-at-syscall-boundary.md) | MUST | ai | — |
+| [CG-020-raw-output-buffer-capacity](CG-020-raw-output-buffer-capacity.md) | MUST | ai | — |
+| [CG-021-no-panic-on-reachable-failure](CG-021-no-panic-on-reachable-failure.md) | MUST | clippy, ai | `clippy::panic`, `clippy::unwrap_used`, `clippy::expect_used` |
+| [CG-022-log-level-matches-event](CG-022-log-level-matches-event.md) | SHOULD | ai | — |
 | [CG-023-unfinished-implementations](CG-023-unfinished-implementations.md) | MUST | clippy | `clippy::todo`, `clippy::unimplemented` |
 | [CG-024-lint-exceptions](CG-024-lint-exceptions.md) | MUST | clippy | `clippy::allow_attributes`, `clippy::allow_attributes_without_reason` |
 | [CG-025-minimal-unsafe-scope](CG-025-minimal-unsafe-scope.md) | MUST | clippy, rustc | `clippy::multiple_unsafe_ops_per_block`, `unsafe_op_in_unsafe_fn` |
@@ -116,6 +141,38 @@ checked through the configured kernel's `make clippy` during this migration.
 | [CG-034-used-binding-names](CG-034-used-binding-names.md) | SHOULD | clippy | `clippy::used_underscore_binding` |
 | [CG-035-declared-cfgs](CG-035-declared-cfgs.md) | SHOULD | rustc | `unexpected_cfgs` |
 | [CG-036-ordinary-error-propagation](CG-036-ordinary-error-propagation.md) | SHOULD | clippy | `clippy::question_mark` |
+| [CG-037-spin-raw-context-precondition](CG-037-spin-raw-context-precondition.md) | MUST | ai | — |
+| [CG-038-prepare-reusable-work-handles](CG-038-prepare-reusable-work-handles.md) | MUST | ai | — |
+| [CG-039-execution-context-contract](CG-039-execution-context-contract.md) | MUST | ai | — |
+| [CG-040-lock-stat-accounting](CG-040-lock-stat-accounting.md) | MUST | ai | — |
+| [CG-041-reuse-safe-boundary-abstractions](CG-041-reuse-safe-boundary-abstractions.md) | SHOULD | ai | — |
+| [CG-042-abi-carrier-semantic-conversion](CG-042-abi-carrier-semantic-conversion.md) | SHOULD | ai | — |
+| [CG-043-reuse-once-lazy-lifecycle](CG-043-reuse-once-lazy-lifecycle.md) | SHOULD | ai | — |
+| [CG-044-unsafe-precondition-assertions](CG-044-unsafe-precondition-assertions.md) | SHOULD | ai | — |
+| [CG-045-non-time-integer-units](CG-045-non-time-integer-units.md) | SHOULD | ai | — |
+| [CG-046-atomic-ordering-rationale](CG-046-atomic-ordering-rationale.md) | SHOULD | ai | — |
+| [CG-047-kconfig-feature-ownership](CG-047-kconfig-feature-ownership.md) | MUST | ai | — |
+| [CG-048-direct-owner-conversion](CG-048-direct-owner-conversion.md) | SHOULD | ai | — |
+| [CG-049-no-std-box-in-kernel-tests](CG-049-no-std-box-in-kernel-tests.md) | MUST | dylint | `std_box_in_kernel_tests` |
+| [CG-050-scheduler-lock-order](CG-050-scheduler-lock-order.md) | MUST | ai | — |
+
+### Candidates not yet ruled
+
+The second AI batch defers these candidates; their text remains in the skill:
+
+- R02, Name semantics, scans and observable work honestly:
+  [naming-and-structure.md](../ai/skills/code-guidelines/naming-and-structure.md#names),
+  [performance-and-resources.md](../ai/skills/code-guidelines/performance-and-resources.md#performance)
+  and the [SKILL.md checklist](../ai/skills/code-guidelines/SKILL.md#review-checklist).
+- R11, Keep the crate logging facade consistent:
+  [error-handling-and-logging.md](../ai/skills/code-guidelines/error-handling-and-logging.md#logging)
+  and the [SKILL.md checklist](../ai/skills/code-guidelines/SKILL.md#review-checklist).
+- R12, Cite the external behavioral contract:
+  [comments-and-rustdoc.md](../ai/skills/code-guidelines/comments-and-rustdoc.md#comments).
+- R14, Keep contract comments true after behavior changes, and R15, Explain
+  non-obvious intent rather than paraphrase code:
+  [comments-and-rustdoc.md](../ai/skills/code-guidelines/comments-and-rustdoc.md#comments)
+  and its [review checklist](../ai/skills/code-guidelines/comments-and-rustdoc.md#when-reviewing).
 
 ## Adding a rule
 
@@ -124,7 +181,7 @@ root `Cargo.toml`; parameters live in root `clippy.toml`. Validate through
 `make clippy` after preparing a platform defconfig, as described in
 `docs/ai/skills/build-workflow/SKILL.md`. Dylint candidates are listed in
 [pending.md](pending.md); landing one removes its row. AI checks describe judgments the
-lint backends cannot prove. x-review-ng loads only `CG-*.md` and selects rules
+lint backends cannot prove. xreview loads only `CG-*.md` and selects rules
 with an `ai` check; files with only rustc/Clippy checks have no `triggers` and
 are ignored by AI review.
 

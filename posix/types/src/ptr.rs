@@ -17,6 +17,7 @@ use core::{
     ptr, slice,
 };
 
+use kalloc_types::{AllocFlags, KBox};
 use kerrno::{KError, KResult};
 use osvm::{VirtMutPtr, VirtPtr, load_vec_until_null, read_vm_bytes, write_vm_bytes};
 
@@ -78,6 +79,8 @@ macro_rules! impl_user_write_for_scalars {
 }
 
 impl_user_write_for_scalars!(i8, i16, i32, i64, isize, u8, u16, u32, u64, usize);
+// SAFETY: `()` has no bytes, so copying it to user memory writes nothing.
+unsafe impl UserWrite for () {}
 
 // SAFETY: fixed-size arrays are valid when each element upholds the same contract.
 unsafe impl<T: UserRead, const N: usize> UserRead for [T; N] where [T; N]: Copy {}
@@ -160,6 +163,16 @@ impl<T> UserPtr<T> {
     /// # Errors
     ///
     /// Propagates the `osvm` memory-access error for the user source range.
+    #[expect(
+        clippy::allow_attributes,
+        reason = "CG-024-lint-exceptions: Dylint lint is unknown to ordinary Clippy"
+    )]
+    #[allow(
+        unknown_lints,
+        user_copy_without_abi_contract,
+        reason = "CG-006-user-copy-abi-contract: UserPtr::read_uninit forwards opaque bytes as \
+                  MaybeUninit<T>; callers must validate before constructing T"
+    )]
     pub fn read_uninit(self) -> osvm::MemResult<MaybeUninit<T>> {
         self.as_const().read_uninit()
     }
@@ -355,6 +368,57 @@ impl<T> UserConstPtr<T> {
         Ok(unsafe { value.assume_init() })
     }
 
+    /// Fallibly allocates and copies `len` values with `KERNEL` permissions.
+    /// See [`Self::load_vm_kbox_with_flags`] for context and error requirements.
+    pub fn load_vm_kbox(self, len: usize) -> KResult<KBox<[T]>>
+    where
+        T: UserRead,
+    {
+        self.load_vm_kbox_with_flags(len, AllocFlags::KERNEL)
+    }
+
+    /// Reserves an owner before copying `len` values from user memory.
+    ///
+    /// Callers must bound the element count and validate syscall-specific null
+    /// policies. Empty or zero-sized payloads do not access user memory.
+    /// `KERNEL` requires sleepable, reclaim-safe task context without locks
+    /// needed by reclaim. `NOWAIT` constrains only allocation: user copying can
+    /// still fault or sleep. This is not an atomic snapshot of user memory.
+    ///
+    /// # Errors
+    /// Invalid flags or layout overflow return `InvalidInput`; reservation
+    /// failure returns `NoMemory` before accessing user memory. Copy errors
+    /// use the standard `MemError` to `KError` conversion. Failed copies release
+    /// storage without exposing partial initialization.
+    pub fn load_vm_kbox_with_flags(self, len: usize, flags: AllocFlags) -> KResult<KBox<[T]>>
+    where
+        T: UserRead,
+    {
+        self.load_vm_kbox_with(len, flags, KBox::new_uninit_slice_with_flags)
+    }
+
+    fn load_vm_kbox_with(
+        self,
+        len: usize,
+        flags: AllocFlags,
+        reserve: impl FnOnce(usize, AllocFlags) -> KResult<KBox<[MaybeUninit<T>]>>,
+    ) -> KResult<KBox<[T]>>
+    where
+        T: UserRead,
+    {
+        let mut storage = reserve(len, flags)?;
+        if storage.len() != len {
+            return Err(KError::InvalidInput);
+        }
+        let bytes = spare_as_uninit_bytes(&mut storage);
+        if !bytes.is_empty() {
+            read_vm_bytes(self.0.cast::<u8>(), bytes)?;
+        }
+        // SAFETY: a successful copy initialized every byte and UserRead makes
+        // every bit pattern valid. Empty and ZST slices require no byte writes.
+        Ok(unsafe { storage.assume_init() })
+    }
+
     /// Allocates and copies `len` values from the current user address space.
     ///
     /// `len` is an element count. Callers must enforce a resource limit before
@@ -478,3 +542,5 @@ impl UserConstPtr<c_char> {
         Err(KError::OutOfRange)
     }
 }
+
+unittest::path_mod_test!(mod tests, "../ut-tests/ptr.rs");

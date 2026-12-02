@@ -3,19 +3,23 @@
 // See LICENSES for license details.
 
 use alloc::{collections::VecDeque, string::ToString, sync::Arc, vec, vec::Vec};
+use core::sync::atomic::{AtomicBool, Ordering};
 
 use bitmaps::Bitmap;
 use inputdev::{InputEndpoint, InputEventListener, TimedInputEvent};
 use kclass::{
-    ClassDevice,
+    ABS_CNT, AbsInfo, ClassDevice, PROP_BITMAP_LEN,
     prelude::{Event, EventType, InputDevice, InputDeviceImpl},
 };
 use kerrno::{KError, KResult};
+use khal::time::monotonic_time;
 use kpoll::{IoEvents, PollContext, PollRegisterError, PollSet, Pollable};
 use ksync::Mutex;
+use ktask::{Expiration, Timer, TimerControl, TimerHandler, future::block_on};
+use ktime_types::TimeSpan;
 use kvfs::{
     DeviceFileOps, DirMapping, NodeFlags, SimpleDir, SimpleFs, VfsFile, VfsFileBuilder, VfsInode,
-    VfsResult,
+    VfsResult, poll_file_io,
 };
 use linux_raw_sys::{
     general::{
@@ -85,6 +89,40 @@ struct ClientState {
 struct EventClient {
     state: Mutex<ClientState>,
     poll_set: PollSet,
+    repoll_timer: Option<Timer<InputRepoll>>,
+}
+
+struct InputRepoll {
+    poll_set: PollSet,
+    device: ClassDevice<InputDeviceImpl>,
+    is_armed: AtomicBool,
+}
+
+impl TimerHandler for InputRepoll {
+    fn on_expiration(&self, timer: TimerControl<'_>, _: Expiration) {
+        // Publish idle before inspecting waiters. A racing registration can
+        // start a successor; the CAS below prevents this callback replacing it.
+        self.is_armed.store(false, Ordering::Release);
+        if !self.poll_set.has_waiters() {
+            return;
+        }
+        if self.device.is_available() && self.device.poll_event_ready() == Some(false) {
+            if self
+                .is_armed
+                .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+                .is_ok()
+            {
+                let deadline = monotonic_time() + TimeSpan::from_millis(10);
+                if timer.rearm(deadline).is_err() {
+                    self.is_armed.store(false, Ordering::Release);
+                    self.poll_set.wake();
+                }
+            }
+            return;
+        }
+        // Ready, detached, or a legacy driver: let the task do its normal poll.
+        self.poll_set.wake();
+    }
 }
 
 impl EventClient {
@@ -97,7 +135,19 @@ impl EventClient {
                 is_detached: false,
             }),
             poll_set: PollSet::new(),
+            repoll_timer: None,
         }
+    }
+
+    fn new_with_device(device: ClassDevice<InputDeviceImpl>) -> Self {
+        let mut client = Self::new();
+        let repoll_timer = Timer::new(InputRepoll {
+            poll_set: client.poll_set.clone(),
+            device,
+            is_armed: AtomicBool::new(false),
+        });
+        client.repoll_timer = Some(repoll_timer);
+        client
     }
 
     fn set_clock_id(&self, clock_id: i32) -> KResult<()> {
@@ -215,6 +265,23 @@ impl Pollable for EventClient {
         if !events.is_empty() {
             context.register(&self.poll_set)?;
         }
+        if let Some(timer) = &self.repoll_timer {
+            let handler = timer.handler();
+            if handler
+                .is_armed
+                .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+                .is_ok()
+            {
+                let deadline = monotonic_time() + TimeSpan::from_millis(10);
+                // SAFETY: VFS poll registration runs after scheduler/timer
+                // initialization. The owned timer drains delivery on drop; its
+                // handler only uses the IRQ-safe readiness hint and poll set.
+                if unsafe { timer.start(deadline) }.is_err() {
+                    handler.is_armed.store(false, Ordering::Release);
+                    return Err(PollRegisterError::InvalidState);
+                }
+            }
+        }
         Ok(())
     }
 }
@@ -251,6 +318,61 @@ impl EventDev {
         self.endpoint.detach();
     }
 
+    /// Handles `EVIOCGPROP`, the `INPUT_PROP_*` capability bitmap.
+    ///
+    /// The reply is zero-padded to the full `usize`-rounded bitmap length, but
+    /// the returned length is clipped to the caller's buffer like Linux
+    /// `bits_to_user`.
+    fn get_prop_bits(&self, arg: usize, size: usize) -> KResult<usize> {
+        if size == 0 {
+            return Ok(0);
+        }
+        let mut bits = [0u8; PROP_BITMAP_LEN];
+        if let Err(err) = self.device.get_prop_bits(&mut bits) {
+            warn!("Failed to get prop bits: {err:?}");
+            return Err(KError::Io);
+        }
+        let len = bits.len().min(size);
+        UserPtr::<u8>::from(arg).write_vm_slice(&bits[..len])?;
+        Ok(len)
+    }
+
+    /// Handles `EVIOCGABS(code)` for `code` in `0..ABS_CNT`.
+    ///
+    /// Mirrors Linux `evdev_do_ioctl`: a device without `EV_ABS` capability
+    /// returns `EINVAL`, while an axis the device does not report succeeds with
+    /// the zero-filled `input_absinfo` that the input core would contain. The
+    /// live scalar value comes from inputdev, which observes `EV_ABS` events
+    /// even when no evdev file is open; MT payload axes stay outside the
+    /// scalar snapshot.
+    fn get_abs_info(&self, arg: usize, size: usize, code: u8) -> KResult<usize> {
+        // Check support before honoring a zero-length request: Linux rejects
+        // `EVIOCGABS` on devices without `EV_ABS` even if size is zero.
+        if !self.ev_bits.get(EventType::Absolute as usize) {
+            return Err(KError::InvalidInput);
+        }
+        if size == 0 {
+            return Ok(0);
+        }
+        let info = match self.device.abs_info(u16::from(code)) {
+            Ok(info) => info,
+            Err(err) => {
+                warn!("Failed to query abs info for axis {code}: {err:?}");
+                return Err(KError::Io);
+            }
+        };
+        let value = self
+            .endpoint
+            .abs_value(u16::from(code))
+            .ok_or(KError::InvalidInput)?;
+        let abs = abs_info_reply(info, value);
+        let bytes = abs.as_bytes();
+        let len = bytes.len().min(size);
+        UserPtr::<u8>::from(arg).write_vm_slice(&bytes[..len])?;
+        // Linux returns 0 for EVIOCGABS; the command encodes the copied size.
+        Ok(0)
+    }
+
     fn get_event_bits(&self, arg: usize, size: usize, ty: u8) -> KResult<usize> {
         let user_bits = UserPtr::<u8>::from(arg);
         if ty == 0 {
@@ -259,7 +381,11 @@ impl EventDev {
             Ok(len)
         } else {
             let ty = EventType::from_repr(ty).ok_or(KError::InvalidInput)?;
-            let mut bits = vec![0u8; size];
+            // Linux clips the bitmap to the event type's declared width before
+            // copying. Doing the same here bounds the kernel allocation by the
+            // ABI size instead of by a user-controlled ioctl length.
+            let len = size.min(ty.bits_count().div_ceil(8));
+            let mut bits = vec![0u8; len];
             match self.device.get_event_bits(ty, &mut bits) {
                 Ok(true) => {}
                 Ok(false) => {
@@ -269,8 +395,7 @@ impl EventDev {
                     warn!("Failed to get event bits: {err:?}");
                 }
             }
-            let len = bits.len().min(ty.bits_count().div_ceil(8));
-            user_bits.write_vm_slice(&bits[..len])?;
+            user_bits.write_vm_slice(&bits)?;
             Ok(len)
         }
     }
@@ -317,6 +442,54 @@ struct InputEvent {
     value: i32,
 }
 
+/// Decodes the axis code from an `EVIOCGABS(code)` request number.
+///
+/// Linux encodes the axis directly in the low command byte starting at
+/// `ABS_CNT`; the generic `EVIOCGBIT` range ends immediately below it.
+fn decode_abs_request(nr: u8) -> Option<u8> {
+    let code = nr.checked_sub(ABS_CNT as u8)?;
+    (usize::from(code) < ABS_CNT).then_some(code)
+}
+
+/// Builds the exact reply Linux would send for one `EVIOCGABS` axis.
+///
+/// An axis the driver does not report is a success with a completely
+/// zero-filled descriptor. Linux copies that zeroed slot only for an
+/// unadvertised axis, so any core-tracked value is deliberately ignored.
+fn abs_info_reply(info: Option<AbsInfo>, value: i32) -> InputAbsInfo {
+    info.map_or_else(InputAbsInfo::default, |info| InputAbsInfo::new(info, value))
+}
+
+/// Linux `struct input_absinfo`, returned by `EVIOCGABS(code)`.
+///
+/// `value` is the most recent `EV_ABS` value observed by the input layer.
+#[repr(C)]
+#[derive(Default, FromBytes, IntoBytes, Immutable)]
+struct InputAbsInfo {
+    value: i32,
+    minimum: i32,
+    maximum: i32,
+    fuzz: i32,
+    flat: i32,
+    resolution: i32,
+}
+
+impl InputAbsInfo {
+    const fn new(info: AbsInfo, value: i32) -> Self {
+        Self {
+            value,
+            minimum: info.min,
+            maximum: info.max,
+            fuzz: info.fuzz,
+            flat: info.flat,
+            resolution: info.res,
+        }
+    }
+}
+
+// SAFETY: `ongkey` has one definition in kernel sources. No caller exists in
+// this repository, so the QEMU link discards it; if retained, its C ABI must
+// remain `fn()` with no return value.
 #[unsafe(no_mangle)]
 #[inline(never)]
 pub(crate) extern "C" fn ongkey() {
@@ -325,7 +498,7 @@ pub(crate) extern "C" fn ongkey() {
 
 impl DeviceFileOps for EventDev {
     fn open(&self, _inode: &VfsInode, file: &mut VfsFileBuilder) -> VfsResult<()> {
-        let client = Arc::new(EventClient::new());
+        let client = Arc::new(EventClient::new_with_device(self.device.clone()));
         self.endpoint
             .subscribe(client.clone())
             .map_err(|_| KError::NoSuchDevice)?;
@@ -353,14 +526,19 @@ impl DeviceFileOps for EventDev {
         let client = file
             .private_data_get::<EventClient>()
             .ok_or(KError::BadFileDescriptor)?;
-        client.read(buf)
+        block_on(poll_file_io(
+            client.as_ref(),
+            IoEvents::IN,
+            file.is_nonblocking(),
+            || client.read(buf),
+        ))
     }
 
     fn flags(&self) -> NodeFlags {
         NodeFlags::NON_CACHEABLE
     }
 
-    fn ioctl(&self, file: &VfsFile, cmd: u32, arg: usize) -> VfsResult<usize> {
+    fn ioctl(&self, file: &VfsFile, _cred: &kcred::Cred, cmd: u32, arg: usize) -> VfsResult<usize> {
         if !self.device.is_available() {
             return Err(KError::NoSuchDevice);
         }
@@ -425,11 +603,7 @@ impl DeviceFileOps for EventDev {
                                 return return_str(arg, size, &value);
                             }
                             // EVIOCGPROP
-                            0x09 => {
-                                // For some reasons virtio does not provide prop
-                                // bits for now
-                                return Ok(0);
-                            }
+                            0x09 => return self.get_prop_bits(arg, size),
                             // EVIOCGKEY
                             0x18 => {
                                 let key_bits = self.endpoint.key_state();
@@ -454,10 +628,8 @@ impl DeviceFileOps for EventDev {
                         if nr & !EventType::MAX == EventType::COUNT {
                             return self.get_event_bits(arg, size, nr & EventType::MAX);
                         }
-                        const ABS_CNT: u8 = 0x40;
-                        if nr & !(ABS_CNT - 1) == ABS_CNT {
-                            // TODO: abs info
-                            return Ok(0);
+                        if let Some(code) = decode_abs_request(nr) {
+                            return self.get_abs_info(arg, size, code);
                         }
                         return Err(KError::InvalidInput);
                     }
@@ -469,12 +641,14 @@ impl DeviceFileOps for EventDev {
         }
     }
 
-    fn poll(&self, file: &VfsFile) -> IoEvents {
+    fn poll(&self, file: &VfsFile) -> Option<IoEvents> {
         if !self.device.is_available() {
-            return IoEvents::ERR | IoEvents::HUP;
+            return Some(IoEvents::ERR | IoEvents::HUP);
         }
-        file.private_data_get::<EventClient>()
-            .map_or(IoEvents::ERR | IoEvents::HUP, |client| client.poll())
+        Some(
+            file.private_data_get::<EventClient>()
+                .map_or(IoEvents::ERR | IoEvents::HUP, |client| client.poll()),
+        )
     }
 
     fn register_poll(
@@ -493,248 +667,8 @@ impl DeviceFileOps for EventDev {
 pub(crate) fn add_root_entries(root: &mut DirMapping, fs: Arc<SimpleFs>) {
     root.add(
         "input",
-        SimpleDir::new_maker(fs, Arc::new(DynamicDeviceDir::input())),
+        SimpleDir::new_maker(fs.clone(), Arc::new(DynamicDeviceDir::input(fs))),
     );
 }
 
-#[unittest::mod_test]
-mod tests {
-    use ktime_types::{MonotonicInstant, SystemTime, TimeSpan};
-    use unittest::{assert, assert_eq, def_test};
-
-    use super::*;
-
-    #[def_test]
-    fn evdev_strings_follow_linux_truncation_and_nul_rules() {
-        assert_eq!(evdev_string_bytes("key", 0), b"");
-        assert_eq!(evdev_string_bytes("key", 2), b"ke");
-        assert_eq!(evdev_string_bytes("key", 3), b"key");
-        assert_eq!(evdev_string_bytes("key", 4), b"key\0");
-        assert_eq!(evdev_string_bytes("key", 8), b"key\0");
-    }
-
-    fn frame() -> [TimedInputEvent; 2] {
-        let time = SystemTime::from_unix_seconds(1_700_000_000)
-            .checked_add(TimeSpan::from_nanos(123_456_789))
-            .unwrap();
-        let monotonic =
-            MonotonicInstant::from_span_since_origin(TimeSpan::from_nanos(45_987_654_321));
-        [
-            TimedInputEvent {
-                time,
-                monotonic,
-                event: Event::new(EventType::Key as u16, 30, 1),
-            },
-            TimedInputEvent {
-                time,
-                monotonic,
-                event: Event::new(EventType::Synchronization as u16, SYN_REPORT, 0),
-            },
-        ]
-    }
-
-    #[def_test]
-    fn independent_event_clients_receive_the_same_frame() {
-        let first = EventClient::new();
-        let second = EventClient::new();
-        first.receive_frame(&frame());
-        second.receive_frame(&frame());
-
-        let mut first_buf = [0u8; size_of::<InputEvent>() * 2];
-        let mut second_buf = [0u8; size_of::<InputEvent>() * 2];
-        assert_eq!(first.read(&mut first_buf), Ok(first_buf.len()));
-        assert_eq!(second.read(&mut second_buf), Ok(second_buf.len()));
-        assert_eq!(first_buf, second_buf);
-        assert_eq!(first.read(&mut first_buf), Err(KError::WouldBlock));
-    }
-
-    #[def_test]
-    fn slow_event_client_reports_overflow_without_affecting_peer() {
-        let slow = EventClient::new();
-        let fast = EventClient::new();
-        let input_frame = frame();
-
-        for _ in 0..MAX_CLIENT_EVENTS / input_frame.len() {
-            slow.receive_frame(&input_frame);
-        }
-        fast.receive_frame(&input_frame);
-        slow.receive_frame(&input_frame);
-
-        let slow_state = slow.state.lock();
-        assert_eq!(slow_state.events.len(), 2);
-        assert_eq!(slow_state.events[0].code, SYN_DROPPED);
-        assert_eq!(slow_state.events[1].code, SYN_REPORT);
-        drop(slow_state);
-        assert_eq!(fast.state.lock().events.len(), input_frame.len());
-        assert!(fast.poll().contains(IoEvents::IN));
-    }
-
-    #[def_test]
-    fn event_clock_selection_is_per_client_and_cached() {
-        let realtime = EventClient::new();
-        let monotonic = Arc::new(EventClient::new());
-        // Duplicated VfsFiles share this same client; actual dup is a guest test.
-        let shared = monotonic.clone();
-        let boottime = EventClient::new();
-        assert_eq!(shared.set_clock_id(CLOCK_MONOTONIC as i32), Ok(()));
-        assert_eq!(boottime.set_clock_id(CLOCK_BOOTTIME as i32), Ok(()));
-        let captured = frame();
-        realtime.receive_frame(&captured);
-        monotonic.receive_frame(&captured);
-        boottime.receive_frame(&captured);
-
-        // These fixed capture times differ from the time at which read runs.
-        // Re-stamping during read, or converting from the current wall clock,
-        // would therefore violate the recorded event time.
-        for (client, seconds, micros) in [
-            (&realtime, 1_700_000_000, 123_456),
-            (shared.as_ref(), 45, 987_654),
-            (&boottime, 45, 987_654),
-        ] {
-            let mut buf = [0u8; size_of::<InputEvent>()];
-            assert_eq!(client.read(&mut buf), Ok(buf.len()));
-            let event = InputEvent::read_from_bytes(&buf).unwrap();
-            assert_eq!(event.time.tv_sec, seconds);
-            assert_eq!(event.time.tv_usec, micros);
-            assert_eq!(event.code, 30);
-        }
-        // Reading through the shared handle consumed the same queue.
-        assert_eq!(monotonic.state.lock().events.len(), 1);
-    }
-
-    #[def_test]
-    fn invalid_event_clock_ids_preserve_state_and_queue() {
-        let client = EventClient::new();
-        client.receive_frame(&frame());
-        for clock_id in [-1, 2, 3, 4, 5, 6, 8, 9, i32::MAX] {
-            assert_eq!(client.set_clock_id(clock_id), Err(KError::InvalidInput));
-        }
-        let state = client.state.lock();
-        assert_eq!(state.clock, EventClock::Realtime);
-        assert_eq!(state.events.len(), 2);
-        assert!(!state.is_waiting_for_report);
-        assert_eq!(state.events[0].code, 30);
-        assert_eq!(state.events[0].time.tv_sec, 1_700_000_000);
-    }
-
-    #[def_test]
-    fn setting_same_event_clock_preserves_partially_read_frame() {
-        let client = EventClient::new();
-        client.receive_frame(&frame());
-        let mut buf = [0u8; size_of::<InputEvent>()];
-        assert_eq!(client.read(&mut buf), Ok(buf.len()));
-        assert_eq!(InputEvent::read_from_bytes(&buf).unwrap().code, 30);
-        assert!(client.poll().contains(IoEvents::IN));
-        assert_eq!(client.set_clock_id(CLOCK_REALTIME as i32), Ok(()));
-        assert_eq!(client.read(&mut buf), Ok(buf.len()));
-        let report = InputEvent::read_from_bytes(&buf).unwrap();
-        assert_eq!(report.code, SYN_REPORT);
-        assert_eq!(report.time.tv_sec, 1_700_000_000);
-        assert!(client.poll().is_empty());
-    }
-
-    #[def_test]
-    fn changing_event_clock_waits_for_report_after_discarding_queue() {
-        let changed = EventClient::new();
-        let peer = EventClient::new();
-        let captured = frame();
-        changed.receive_frame(&captured);
-        peer.receive_frame(&captured);
-        let mut one = [0u8; size_of::<InputEvent>()];
-        assert_eq!(changed.read(&mut one), Ok(one.len()));
-        assert_eq!(changed.set_clock_id(CLOCK_MONOTONIC as i32), Ok(()));
-        assert!(changed.poll().is_empty());
-        assert_eq!(changed.read(&mut one), Err(KError::WouldBlock));
-        changed.receive_frame(&[]);
-        assert!(changed.poll().is_empty());
-        assert_eq!(peer.state.lock().events.len(), 2);
-        assert!(peer.poll().contains(IoEvents::IN));
-
-        // A real synchronization report completes the pending drop packet.
-        changed.receive_frame(&captured[1..]);
-        let mut two = [0u8; size_of::<InputEvent>() * 2];
-        assert_eq!(changed.read(&mut two), Ok(two.len()));
-        let dropped = InputEvent::read_from_bytes(&two[..one.len()]).unwrap();
-        let report = InputEvent::read_from_bytes(&two[one.len()..]).unwrap();
-        assert_eq!(dropped.event_type, EventType::Synchronization as u16);
-        assert_eq!(dropped.code, SYN_DROPPED);
-        assert_eq!(report.code, SYN_REPORT);
-        assert_eq!(report.time.tv_sec, 45);
-        assert_eq!(report.time.tv_usec, 987_654);
-        assert!(changed.poll().is_empty());
-    }
-
-    #[def_test]
-    fn repeated_event_clock_changes_keep_one_pending_drop() {
-        let client = EventClient::new();
-        client.receive_frame(&frame());
-        assert_eq!(client.set_clock_id(CLOCK_MONOTONIC as i32), Ok(()));
-        assert_eq!(client.set_clock_id(CLOCK_BOOTTIME as i32), Ok(()));
-        let before = client.state.lock().events[0].as_bytes().to_vec();
-        assert_eq!(client.set_clock_id(CLOCK_BOOTTIME as i32), Ok(()));
-        let state = client.state.lock();
-        assert_eq!(state.clock, EventClock::Boottime);
-        assert_eq!(state.events.len(), 1);
-        assert_eq!(state.events[0].code, SYN_DROPPED);
-        assert_eq!(state.events[0].as_bytes(), before.as_slice());
-        assert!(state.is_waiting_for_report);
-    }
-
-    #[def_test]
-    fn changing_clock_on_empty_event_queue_does_not_report_loss() {
-        let client = EventClient::new();
-        for clock in [CLOCK_MONOTONIC, CLOCK_BOOTTIME, CLOCK_REALTIME] {
-            assert_eq!(client.set_clock_id(clock as i32), Ok(()));
-            assert!(client.state.lock().events.is_empty());
-            assert!(!client.state.lock().is_waiting_for_report);
-            assert!(client.poll().is_empty());
-        }
-        let mut buf = [0u8; size_of::<InputEvent>()];
-        assert_eq!(client.read(&mut buf), Err(KError::WouldBlock));
-    }
-
-    #[def_test]
-    fn overflow_completes_pending_clock_drop_in_selected_domain() {
-        let client = EventClient::new();
-        client.receive_frame(&frame());
-        assert_eq!(client.set_clock_id(CLOCK_MONOTONIC as i32), Ok(()));
-        let captured = frame();
-        let mut full = [captured[0]; MAX_CLIENT_EVENTS];
-        full[MAX_CLIENT_EVENTS - 1] = captured[1];
-        client.receive_frame(&full);
-        assert!(client.poll().contains(IoEvents::IN));
-        let mut buf = [0u8; size_of::<InputEvent>() * 2];
-        assert_eq!(client.read(&mut buf), Ok(buf.len()));
-        for (record, code) in buf
-            .chunks_exact(size_of::<InputEvent>())
-            .zip([SYN_DROPPED, SYN_REPORT])
-        {
-            let event = InputEvent::read_from_bytes(record).unwrap();
-            assert_eq!(event.code, code);
-            assert_eq!(event.time.tv_sec, 45);
-            assert_eq!(event.time.tv_usec, 987_654);
-        }
-        assert!(client.poll().is_empty());
-    }
-
-    #[def_test]
-    fn clock_pending_state_preserves_read_size_and_detach_contracts() {
-        let client = EventClient::new();
-        let mut short = [0u8; size_of::<InputEvent>() - 1];
-        assert_eq!(client.read(&mut []), Ok(0));
-        assert_eq!(client.read(&mut short), Err(KError::InvalidInput));
-        client.receive_frame(&frame());
-        assert_eq!(client.set_clock_id(CLOCK_MONOTONIC as i32), Ok(()));
-        assert_eq!(client.read(&mut []), Ok(0));
-        assert_eq!(client.read(&mut short), Err(KError::InvalidInput));
-        client.detach();
-        assert_eq!(
-            client.set_clock_id(CLOCK_REALTIME as i32),
-            Err(KError::NoSuchDevice)
-        );
-        assert_eq!(client.read(&mut []), Err(KError::NoSuchDevice));
-        assert!(client.poll().contains(IoEvents::ERR | IoEvents::HUP));
-        client.receive_frame(&frame());
-        assert!(client.state.lock().events.is_empty());
-    }
-}
+unittest::path_mod_test!(tests, "../../ut-tests/event.rs");

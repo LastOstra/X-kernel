@@ -4,34 +4,80 @@
 
 //! Page table manipulation.
 
-use kalloc::{UsageKind, global_allocator};
-use memaddr::{PAGE_SIZE_4K, PhysAddr, VirtAddr};
+use core::mem::ManuallyDrop;
+
+use kalloc::{PageRef, UsageKind};
+use memaddr::{MemoryAddr, PhysAddr, VirtAddr};
 use page_table::PagingHandler;
 #[doc(no_inline)]
 pub use page_table::{
     PageSize, PagingFlags as MappingFlags, PtError as PagingError, PtResult as PagingResult,
 };
 
-use crate::mem::{p2v, v2p};
+use crate::mem::p2v;
 
 /// Implementation of [`PagingHandler`], to provide physical memory manipulation
 /// to the [page_table] crate.
 pub struct PagingHandlerImpl;
 
 impl PagingHandler for PagingHandlerImpl {
-    fn alloc_frame() -> Option<PhysAddr> {
+    type MappingReference = PageRef;
+
+    fn mapping_reference_paddr(reference: &PageRef) -> PhysAddr {
+        reference.phys_addr()
+    }
+
+    fn mapping_reference_bytes(reference: &PageRef) -> usize {
+        reference.page_count() * memaddr::PAGE_SIZE_4K
+    }
+
+    fn mapping_reference_into_raw(reference: PageRef) -> (PhysAddr, usize) {
+        let (paddr, pages) = reference.into_raw();
+        (paddr, pages * memaddr::PAGE_SIZE_4K)
+    }
+
+    unsafe fn mapping_reference_from_raw(paddr: PhysAddr, bytes: usize) -> PageRef {
+        // SAFETY: The handler contract supplies the exact outstanding transfer;
+        // its byte length was validated against one aligned leaf before admission.
+        unsafe { PageRef::from_raw(paddr, bytes / memaddr::PAGE_SIZE_4K) }
+    }
+
+    unsafe fn mapping_reference_try_clone_from_raw(
+        paddr: PhysAddr,
+        bytes: usize,
+    ) -> page_table::PtResult<PageRef> {
+        debug_assert_ne!(bytes, 0);
+        debug_assert_eq!(bytes % memaddr::PAGE_SIZE_4K, 0);
+        debug_assert!(paddr.is_aligned(memaddr::PAGE_SIZE_4K));
+        // SAFETY: Exclusive table access retains the live leaf's exact transfer
+        // for this allocation incarnation. This borrowed view is never dropped
+        // or transferred; only try_clone_ref acquires a new independent hold.
+        let borrowed =
+            ManuallyDrop::new(unsafe { PageRef::from_raw(paddr, bytes / memaddr::PAGE_SIZE_4K) });
+        borrowed
+            .try_clone_ref()
+            .map_err(|_| page_table::PtError::NoMemory)
+    }
+
+    fn alloc_frame_raw() -> Option<PhysAddr> {
         assert!(
             kalloc::is_page_allocator_ready(),
             "page-table allocation requested before page allocator initialization"
         );
-        global_allocator()
-            .alloc_pages(1, PAGE_SIZE_4K, UsageKind::PageTable)
-            .map(|vaddr| v2p(vaddr.into()))
+        kalloc::alloc_page_ref(UsageKind::PageTable)
+            .map(|page| {
+                let (paddr, num_pages) = page.into_raw();
+                debug_assert_eq!(num_pages, 1);
+                paddr
+            })
             .ok()
     }
 
-    fn dealloc_frame(paddr: PhysAddr) {
-        global_allocator().dealloc_pages(p2v(paddr).as_usize(), 1, UsageKind::PageTable);
+    fn dealloc_frame_raw(paddr: PhysAddr) {
+        // SAFETY: page_table consumes exactly one frame allocated by this
+        // handler with range length one, after its owner ended hardware use and translation
+        // retirement. Borrowed root entries do not release their source frames.
+        drop(unsafe { PageRef::from_raw(paddr, 1) });
     }
 
     #[inline]
@@ -60,22 +106,8 @@ cfg_if::cfg_if! {
     }
 }
 
-#[unittest::mod_test]
-pub mod tests_paging {
-    use unittest::def_test;
+#[cfg(unittest)]
+unittest::path_mod_test!(pub mod tests_paging, "../ut-tests/paging.rs");
 
-    use super::MappingFlags;
-
-    #[def_test]
-    fn test_mapping_flags_combine() {
-        let flags = MappingFlags::READ | MappingFlags::WRITE;
-        assert!(flags.contains(MappingFlags::READ));
-        assert!(flags.contains(MappingFlags::WRITE));
-    }
-
-    #[def_test]
-    fn test_mapping_flags_empty() {
-        let flags = MappingFlags::empty();
-        assert!(flags.is_empty());
-    }
-}
+#[cfg(unittest)]
+unittest::path_mod_test!(tests_page_refs, "../ut-tests/paging_page_refs.rs");

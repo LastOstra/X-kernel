@@ -12,25 +12,15 @@
 use alloc::{boxed::Box, sync::Arc, vec::Vec};
 use core::sync::atomic::{AtomicU32, Ordering};
 
+use kalloc_types::KBox;
+
 #[cfg(target_arch = "aarch64")]
 pub mod aarch64;
 pub mod dma;
 #[cfg(target_arch = "riscv64")]
 pub mod riscv64;
 
-#[unittest::mod_test]
-mod unittest_tests {
-    use unittest::{assert, def_test};
-    use vdev_virtio_blk::selftest::vmm_selftest_virtio_blk;
-
-    /// Full virtio-blk driver sequence against the vdev-virtio-blk device: negotiation,
-    /// queue programming, OUT/IN/FLUSH data path, used-ring accounting and
-    /// interrupt injection.
-    #[def_test(serial)]
-    fn test_virtio_blk_device_driver_sequence() {
-        assert!(vmm_selftest_virtio_blk());
-    }
-}
+unittest::path_mod_test!(unittest_tests, "../../ut-tests/vdev.rs");
 
 pub use vdev_core::{
     GuestDma, IrqController, IrqSender, MmioBus, MmioDevice, RxChannel, TxChannel, VcpuWaker,
@@ -40,10 +30,28 @@ use crate::{arch::VmmArch, vcpu::Vcpu};
 
 /// Per-vCPU world-switch hook.
 pub trait VcpuHook<A: VmmArch>: Send {
+    /// Retires saved device associations after architecture producer stop.
+    /// Called once at run-loop termination with IRQs masked. Must not wait or
+    /// restore IRQs. Unlike entry rollback, this discards saved guest state.
+    fn on_stop(&mut self, _vcpu_id: u32) {}
+
+    /// Reports an already queued wake event for the owning vCPU task.
+    /// Called with local IRQs masked before parking, after wake eligibility
+    /// has been published. Concurrent producers must also notify the task.
+    fn has_pending_interrupt(&self, _vcpu_id: u32) -> bool {
+        false
+    }
     /// Called just before entering the guest (IRQs masked).
     fn on_entry(&mut self, vcpu: &mut Vcpu<A>);
     /// Called just after the guest exit is saved (IRQs still masked).
     fn on_exit(&mut self, vcpu_id: u32);
+    /// Undo device preparation when architecture entry fails, with IRQs masked.
+    ///
+    /// Clear installed CPU-local state without consuming guest progress or
+    /// reading back registers whose validity requires a successful entry.
+    /// The run loop calls this in reverse preparation order, instead of
+    /// `on_exit`. Implementations must not sleep or restore IRQs.
+    fn on_entry_failure(&mut self, vcpu_id: u32);
 }
 
 /// Factory for per-vCPU world-switch hooks provided by a VM device.
@@ -78,7 +86,9 @@ impl<A: VmmArch> VmDevices<A> {
         self.common.mmio_bus()
     }
 
-    pub fn register_mmio(&self, dev: Box<dyn MmioDevice>) {
+    /// Transfer an already prepared owner before taking the MMIO bus lock.
+    /// Bus Vec growth remains infallible; device execution has its own context.
+    pub fn register_mmio(&self, dev: KBox<dyn MmioDevice>) {
         self.common.register_mmio(dev);
     }
 

@@ -12,6 +12,7 @@ mod doc;
 mod dwarf_embed;
 mod dylint;
 mod error;
+mod facts;
 mod hygiene;
 mod image_metadata;
 mod linker;
@@ -30,6 +31,10 @@ use crate::{
 };
 
 fn main() {
+    // Cargo runs xkmake as its rustc wrapper in a dependency facts scan.
+    if let Some(code) = facts::rustc_wrapper() {
+        std::process::exit(code);
+    }
     // Initialize the logger before any work begins.
     //
     // The format is `warning:` / `error:` (lowercase, like `cargo`) with only
@@ -100,6 +105,9 @@ fn run() -> Result<()> {
             HygieneCommand::InstallTools => hygiene::install_tools(),
             HygieneCommand::Deps(args) => hygiene::check_dependencies(&args),
             HygieneCommand::Header(args) => hygiene::check_headers(&args),
+            HygieneCommand::Lints => hygiene::check_lint_inheritance(),
+            HygieneCommand::TestLayout => hygiene::check_test_layout(),
+            HygieneCommand::HostTests => hygiene::check_host_tests(),
         },
     }
 }

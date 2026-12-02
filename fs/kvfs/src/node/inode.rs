@@ -13,13 +13,14 @@ use core::{
     any::Any,
     fmt,
     hash::{Hash, Hasher},
-    sync::atomic::{AtomicU16, AtomicU64, AtomicUsize, Ordering},
+    sync::atomic::{AtomicBool, AtomicU16, AtomicU32, AtomicU64, AtomicUsize, Ordering},
 };
 
 use bitflags::bitflags;
 use hashbrown::HashMap;
+use kalloc_types::KBox;
 use kcred::Cred;
-use kerrno::LinuxError;
+use kerrno::{KResult, LinuxError};
 use klazy::{Lazy, Once};
 use ktask::WaitQueue;
 use ktime_types::SystemTime;
@@ -32,7 +33,7 @@ use crate::{
     AddressSpace, AddressSpaceOperations, DelayedCall, Dentry, DeviceId, FiemapExtentInfo,
     FileOperations, InodeTimes, LockedDentry, Metadata, MetadataUpdate, MountIdmap, Mutex,
     NodePermission, NodeType, Path, Permission, RwLock, RwLockReadGuard, RwLockWriteGuard,
-    SuperBlock, Umode, VfsError, VfsFileBuilder, VfsResult, XattrName, XattrNameSink,
+    SetattrTime, SuperBlock, Umode, VfsError, VfsFileBuilder, VfsResult, XattrName, XattrNameSink,
     XattrSetFlags,
     address_space::{default_address_space_operations, empty_address_space_operations},
     generic_permission,
@@ -102,6 +103,12 @@ bitflags! {
 
         /// Inode contents may only be extended by append operations.
         const APPEND_ONLY = 0x0080;
+
+        /// Inode is a quota backing file and must not be charged recursively.
+        const NO_QUOTA = 0x0100;
+
+        /// Automatic access-time updates are disabled for this inode.
+        const NO_ATIME = 0x0200;
     }
 }
 
@@ -304,7 +311,7 @@ impl FiemapCapability<'_> {
                 self.operations.fiemap(self.inode, info, start, length)
             }
             NodeType::Directory => {
-                let _namespace_guard = self.inode.lock_namespace_shared();
+                let _inode_guard = self.inode.lock_inode_shared();
                 self.operations.fiemap(self.inode, info, start, length)
             }
             _ => Err(VfsError::OperationNotSupported),
@@ -312,8 +319,76 @@ impl FiemapCapability<'_> {
     }
 }
 
+/// Applies the default automatic timestamp policy through `setattr`.
+/// Publishes only timestamps returned by the filesystem; unchanged values skip
+/// the backend call. Requires the same sleepable context as `update_time`.
+///
+/// # Errors
+/// Returns the filesystem error without publishing a partial timestamp update.
+pub fn generic_update_time(
+    ops: &(impl InodeOperations + ?Sized),
+    idmap: &MountIdmap,
+    dentry: &Dentry,
+    inode: &VfsInode,
+    timestamp: SystemTime,
+    update: InodeUpdateTime,
+) -> VfsResult<()> {
+    let times = inode.times();
+    let is_unchanged = match update {
+        InodeUpdateTime::Access => times.accessed_at == timestamp,
+        InodeUpdateTime::ChangeAndModification => {
+            times.modified_at == timestamp && times.changed_at == timestamp
+        }
+    };
+    if is_unchanged {
+        return Ok(());
+    }
+    let (atime, mtime, ctime) = match update {
+        InodeUpdateTime::Access => (Some(timestamp), None, None),
+        InodeUpdateTime::ChangeAndModification => (None, Some(timestamp), Some(timestamp)),
+    };
+    let applied = ops.setattr(
+        idmap,
+        dentry,
+        MetadataUpdate {
+            atime,
+            mtime,
+            ctime,
+            ..Default::default()
+        },
+    )?;
+    if let Some(atime) = applied.atime {
+        inode.set_accessed_at(atime);
+    }
+    if let Some(mtime) = applied.mtime {
+        inode.set_modified_at(mtime);
+    }
+    if let Some(ctime) = applied.ctime {
+        inode.set_changed_at(ctime);
+    }
+    Ok(())
+}
+
+/// Miscellaneous inode attributes used by filesystem attribute operations.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct FileAttr {
+    /// Filesystem flags in the `FS_*_FL` representation.
+    pub flags: u32,
+    /// Filesystem project identifier.
+    pub project_id: u32,
+    /// Whether the caller supplied the flags-only representation.
+    pub flags_valid: bool,
+}
+
 /// Inode operation table installed on VFS inodes.
 pub trait InodeOperations: Send + Sync + 'static {
+    /// Supplies filesystem-owned cache admission and removal accounting.
+    /// Called once while constructing the inode, before publication.
+    /// The provider must obey [`pagecache::CacheResidency`]'s lock contract.
+    fn cache_residency(&self) -> Option<Arc<dyn pagecache::CacheResidency>> {
+        None
+    }
+
     /// Changes a regular file's length while its inode data and address-space
     /// invalidate locks are held exclusively.
     ///
@@ -349,6 +424,16 @@ pub trait InodeOperations: Send + Sync + 'static {
     /// Returns FIEMAP operations when this inode exposes extent mappings.
     fn fiemap_operations(&self) -> Option<&dyn InodeFiemapOperations> {
         None
+    }
+
+    /// Reads filesystem-specific flags and project identity.
+    fn fileattr_get(&self, _inode: &VfsInode) -> VfsResult<FileAttr> {
+        Err(VfsError::from(kerrno::LinuxError::ENOTTY))
+    }
+
+    /// Applies filesystem-specific flags and project identity.
+    fn fileattr_set(&self, _inode: &VfsInode, _attributes: FileAttr) -> VfsResult<()> {
+        Err(VfsError::from(kerrno::LinuxError::ENOTTY))
     }
 
     /// Updates inode metadata and returns the values actually applied.
@@ -397,34 +482,28 @@ pub trait InodeOperations: Send + Sync + 'static {
         Ok(update)
     }
 
-    /// Applies an automatic VFS timestamp update and returns the values
-    /// actually applied.
+    /// Applies an automatic VFS timestamp update to the resident `inode`.
+    ///
+    /// `timestamp` already satisfies the superblock's timestamp limits. The
+    /// default compares resident values, calls `setattr`, and publishes only
+    /// the returned timestamps. Filesystems owning resident attributes may
+    /// compare, update, and mark them dirty in one critical section instead.
+    /// Backing persistence may be deferred according to filesystem sync rules.
+    /// KVFS does not publish timestamps again after this callback returns.
     ///
     /// # Errors
     ///
-    /// Returns any error reported while applying the timestamp update. KVFS
-    /// does not update the resident inode when this method fails.
+    /// Returns any error reported while applying the timestamp update.
+    /// Implementations must complete fallible checks before publishing values.
     fn update_time(
         &self,
         idmap: &MountIdmap,
         dentry: &Dentry,
+        inode: &VfsInode,
         timestamp: SystemTime,
         update: InodeUpdateTime,
-    ) -> VfsResult<MetadataUpdate> {
-        let (atime, mtime, ctime) = match update {
-            InodeUpdateTime::Access => (Some(timestamp), None, None),
-            InodeUpdateTime::ChangeAndModification => (None, Some(timestamp), Some(timestamp)),
-        };
-        self.setattr(
-            idmap,
-            dentry,
-            MetadataUpdate {
-                atime,
-                mtime,
-                ctime,
-                ..Default::default()
-            },
-        )
+    ) -> VfsResult<()> {
+        generic_update_time(self, idmap, dentry, inode, timestamp, update)
     }
 
     /// Returns metadata for this inode.
@@ -488,6 +567,38 @@ impl InodeOperations for EmptyInodeOperations {}
 
 static EMPTY_INODE_OPERATIONS: Lazy<Arc<EmptyInodeOperations>> =
     Lazy::new(|| Arc::new(EmptyInodeOperations));
+
+/// Inode operations for in-memory objects (anonymous pipes, ...) whose
+/// metadata lives entirely in the KVFS-resident inode.
+///
+/// `setattr` accepts the update unchanged so owner/mode/timestamp changes on
+/// such objects succeed exactly like their Linux counterparts (e.g.
+/// `fchown` on a pipe). KVFS publishes the returned values to the resident
+/// inode. A requested size change is refused: only regular files can change
+/// length, and the common truncate boundary already rejects special files.
+struct MetadataOnlyInodeOperations;
+
+impl InodeOperations for MetadataOnlyInodeOperations {
+    fn setattr(
+        &self,
+        _idmap: &MountIdmap,
+        _dentry: &Dentry,
+        update: MetadataUpdate,
+    ) -> VfsResult<MetadataUpdate> {
+        if update.size.is_some() {
+            return Err(VfsError::InvalidInput);
+        }
+        Ok(update)
+    }
+}
+
+static METADATA_ONLY_INODE_OPERATIONS: Lazy<Arc<MetadataOnlyInodeOperations>> =
+    Lazy::new(|| Arc::new(MetadataOnlyInodeOperations));
+
+/// Returns inode operations for in-memory objects with resident metadata.
+pub fn metadata_only_inode_operations() -> Arc<dyn InodeOperations> {
+    METADATA_ONLY_INODE_OPERATIONS.clone()
+}
 
 #[derive(Clone, Copy, Debug)]
 struct InodeTimestamp {
@@ -637,6 +748,33 @@ impl InodeIdentity {
         true
     }
 
+    /// Adds `dentry` as an alias, or returns the live directory alias that
+    /// blocks the add, under a single lock.
+    ///
+    /// Splitting this into `add_alias` followed by `directory_alias` leaves a
+    /// window where a concurrent drop of the alias's last strong reference can
+    /// retire it between the two calls, so the follow-up lookup finds nothing.
+    /// Performing the retain, the conflict check, and the upgrade atomically
+    /// closes that window; the loop only retries if an alias is retired while
+    /// the lock is held.
+    fn add_alias_or_existing(&self, dentry: &Dentry, is_directory: bool) -> Result<(), Dentry> {
+        let mut aliases = self.aliases.lock();
+        loop {
+            aliases.retain(DentryAlias::is_live);
+            if aliases.iter().any(|alias| alias.points_to(dentry)) {
+                return Ok(());
+            }
+            if is_directory && !aliases.is_empty() {
+                match aliases.first().and_then(DentryAlias::upgrade) {
+                    Some(existing) => return Err(existing),
+                    None => continue,
+                }
+            }
+            aliases.push(DentryAlias::new(dentry));
+            return Ok(());
+        }
+    }
+
     fn directory_alias(&self) -> Option<Dentry> {
         let mut aliases = self.aliases.lock();
         aliases.retain(DentryAlias::is_live);
@@ -651,6 +789,17 @@ impl InodeIdentity {
 /// one attribute state. This is the object-oriented equivalent of embedding
 /// Linux `struct inode` in a filesystem-private inode structure.
 pub trait InodeAttributeOperations: Send + Sync {
+    /// Returns the behavior flags owned by the resident attribute storage.
+    fn flags(&self) -> NodeFlags;
+
+    /// Returns whether the immutable bit rejects content and metadata changes.
+    ///
+    /// Backends whose flags live in an atomic override this to test one bit
+    /// instead of projecting every behavior flag.
+    fn is_immutable(&self) -> bool {
+        self.flags().contains(NodeFlags::IMMUTABLE)
+    }
+
     /// Builds a snapshot using the inode number owned by the VFS identity.
     fn fill_metadata(&self, inode_number: u64, block_size: u64) -> Metadata;
 
@@ -725,6 +874,7 @@ pub trait InodeAttributeOperations: Send + Sync {
 }
 
 struct OwnedInodeAttributes {
+    flags: NodeFlags,
     mode: InodeMode,
     owner: Mutex<InodeOwner>,
     link_count: Mutex<u64>,
@@ -736,8 +886,9 @@ struct OwnedInodeAttributes {
 }
 
 impl OwnedInodeAttributes {
-    fn new(init: VfsInodeInit) -> Self {
+    fn new(init: VfsInodeInit, flags: NodeFlags) -> Self {
         Self {
+            flags,
             mode: InodeMode::new(init.mode),
             owner: Mutex::new(InodeOwner::new(init.uid, init.gid)),
             link_count: Mutex::new(init.link_count),
@@ -879,6 +1030,14 @@ impl OwnedInodeAttributes {
 }
 
 impl InodeAttributeOperations for OwnedInodeAttributes {
+    fn flags(&self) -> NodeFlags {
+        self.flags
+    }
+
+    fn is_immutable(&self) -> bool {
+        self.flags.contains(NodeFlags::IMMUTABLE)
+    }
+
     fn fill_metadata(&self, inode_number: u64, block_size: u64) -> Metadata {
         OwnedInodeAttributes::fill_metadata(self, inode_number, block_size)
     }
@@ -967,28 +1126,21 @@ impl InodeAttributeOperations for OwnedInodeAttributes {
 struct InodeAttributes {
     operations: Arc<dyn InodeAttributeOperations>,
     operation_flags: AtomicU16,
-    flags: NodeFlags,
     block_bits: u8,
 }
 
 impl InodeAttributes {
     fn new(init: VfsInodeInit, flags: NodeFlags) -> Self {
         Self::from_operations(
-            Arc::new(OwnedInodeAttributes::new(init)),
-            flags,
+            Arc::new(OwnedInodeAttributes::new(init, flags)),
             init.block_bits,
         )
     }
 
-    fn from_operations(
-        operations: Arc<dyn InodeAttributeOperations>,
-        flags: NodeFlags,
-        block_bits: u8,
-    ) -> Self {
+    fn from_operations(operations: Arc<dyn InodeAttributeOperations>, block_bits: u8) -> Self {
         Self {
             operations,
             operation_flags: AtomicU16::new(0),
-            flags,
             block_bits,
         }
     }
@@ -1011,7 +1163,11 @@ impl InodeAttributes {
     }
 
     fn flags(&self) -> NodeFlags {
-        self.flags
+        self.operations.flags()
+    }
+
+    fn is_immutable(&self) -> bool {
+        self.operations.is_immutable()
     }
 
     fn operation_flags(&self) -> u16 {
@@ -1111,7 +1267,7 @@ impl InodeAttributes {
 
 struct InodeSpecialState {
     character_device: Mutex<Weak<ChrdevEntry>>,
-    fifo_pipe: Mutex<Option<Arc<PipeObject>>>,
+    pipe: Mutex<Option<Arc<PipeObject>>>,
     cached_link: Once<String>,
 }
 
@@ -1119,7 +1275,7 @@ impl InodeSpecialState {
     fn new() -> Self {
         Self {
             character_device: Mutex::new(Weak::new()),
-            fifo_pipe: Mutex::new(None),
+            pipe: Mutex::new(None),
             cached_link: Once::new(),
         }
     }
@@ -1152,13 +1308,67 @@ pub struct VfsInode {
     identity: InodeIdentity,
     attributes: InodeAttributes,
     write_count: AtomicUsize,
+    read_count: AtomicUsize,
+    notification_mask: AtomicU32,
     data_lock: RwLock<()>,
-    namespace_lock: RwLock<()>,
+    /// Serializes metadata, privilege revocation and namespace changes
+    /// (Linux's `i_rwsem`). Acquire after the writable-mount lock and before
+    /// [`Self::lock_data`]; the writeback path never takes it.
+    i_rwsem: RwLock<()>,
     inode_operations: Arc<dyn InodeOperations>,
     file_operations: Arc<dyn FileOperations>,
     private_data: Arc<dyn Any + Send + Sync>,
     mapping: Arc<AddressSpace>,
     special_state: InodeSpecialState,
+    file_locks: klazy::Once<KBox<crate::locks::FileLockContext>>,
+    /// Counts content substitutions (write, truncate, fallocate, native copy).
+    ///
+    /// Consumers that cache file bytes, such as the exec ELF header cache,
+    /// key on this generation so an in-place rewrite cannot reuse headers
+    /// from an earlier version of the same file.
+    content_generation: AtomicU64,
+    /// Cached `security.capability` presence packed with a generation counter.
+    ///
+    /// Low eight bits hold [`FileCapabilityState`]; the upper bits count every
+    /// installed or removed attribute, so a revocation that observed a value
+    /// can detect that a concurrent capability operation overtook it.
+    capability_state: AtomicU64,
+    /// Whether this inode may carry extended attributes.
+    ///
+    /// Backends that can answer from on-disk metadata set it at load and the
+    /// VFS keeps it set when an attribute is installed, so an ordinary content
+    /// write can skip the attribute store entirely (Linux `S_NOSEC`).
+    has_extended_attributes: AtomicBool,
+}
+
+/// Cached presence of the `security.capability` attribute on an inode.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum FileCapabilityState {
+    /// Not consulted yet; the first write performs one store lookup.
+    Unknown = 0,
+    /// The attribute exists.
+    Present = 1,
+    /// The attribute is known to be absent (or the store has no xattrs).
+    Absent  = 2,
+}
+
+impl FileCapabilityState {
+    const fn from_raw(raw: u64) -> Self {
+        match raw & 0xff {
+            1 => Self::Present,
+            2 => Self::Absent,
+            _ => Self::Unknown,
+        }
+    }
+}
+
+fn decode_file_capability_state(packed: u64) -> FileCapabilityState {
+    FileCapabilityState::from_raw(packed)
+}
+
+/// Packs a new state and generation into an inode's capability cache word.
+fn pack_file_capability(observed: u64, state: FileCapabilityState) -> u64 {
+    ((observed >> 8).wrapping_add(1) << 8) | state as u64
 }
 
 /// Weak reference to a VFS inode identity.
@@ -1216,6 +1426,7 @@ pub struct VfsInodeInit {
     block_bytes: u16,
     block_bits: u8,
     blocks: u64,
+    has_extended_attributes: bool,
 }
 
 impl VfsInodeInit {
@@ -1236,7 +1447,22 @@ impl VfsInodeInit {
             block_bytes: 0,
             block_bits: 0,
             blocks: 0,
+            has_extended_attributes: false,
         }
+    }
+
+    /// Marks whether the inode may carry extended attributes.
+    ///
+    /// A backend that cannot tell from its on-disk metadata leaves this clear;
+    /// the VFS then learns about attributes when they are installed.
+    pub const fn with_extended_attributes(mut self, has: bool) -> Self {
+        self.has_extended_attributes = has;
+        self
+    }
+
+    /// Returns whether the inode may carry extended attributes.
+    pub(crate) const fn has_extended_attributes(self) -> bool {
+        self.has_extended_attributes
     }
 
     /// Build inode fields from a metadata snapshot.
@@ -1317,6 +1543,44 @@ struct InodeParts {
 }
 
 impl VfsInode {
+    /// Publishes the event mask aggregated by the notification registry.
+    ///
+    /// The registry must serialize every update, including removal, under its
+    /// routing lock. Publish additions before making a subscription available,
+    /// and remove interest only after detaching it. Release/acquire orders the
+    /// hint; the registry and instance locks still validate each delivery.
+    pub fn set_notification_mask(&self, mask: u32) {
+        self.notification_mask.store(mask, Ordering::Release);
+    }
+
+    /// Whether any registered watch can receive one of these event bits.
+    pub fn watches_notifications(&self, mask: u32) -> bool {
+        self.notification_mask.load(Ordering::Acquire) & mask != 0
+    }
+
+    /// Returns or initializes the advisory-lock context for task-context callers.
+    ///
+    /// Initialization uses NOWAIT because competing Once callers spin. The
+    /// initializer constructs only empty lock lists and a mutex; it must not
+    /// acquire the context's mutex, sleep, or change to the default KBox policy.
+    /// Returns `NoMemory` without publishing a context, allowing a later retry.
+    pub(crate) fn file_locks(&self) -> VfsResult<&crate::locks::FileLockContext> {
+        self.init_file_locks(|| KBox::new_nowait(crate::locks::FileLockContext::new()))
+    }
+
+    fn init_file_locks(
+        &self,
+        allocate: impl FnOnce() -> VfsResult<KBox<crate::locks::FileLockContext>>,
+    ) -> VfsResult<&crate::locks::FileLockContext> {
+        self.file_locks
+            .try_call_once(allocate)
+            .map(|context| &**context)
+    }
+
+    pub(crate) fn existing_file_locks(&self) -> Option<&crate::locks::FileLockContext> {
+        self.file_locks.get().map(|context| &**context)
+    }
+
     /// Constructs an inode whose filesystem operation object also stores its
     /// generic attributes.
     ///
@@ -1324,7 +1588,6 @@ impl VfsInode {
     /// object instead of maintaining a second VFS attribute copy.
     pub fn new_with_inode_attribute_operations<T>(
         node: Arc<T>,
-        flags: NodeFlags,
         address_space_operations: &'static dyn AddressSpaceOperations,
         mut init: VfsInodeInit,
     ) -> Arc<Self>
@@ -1334,6 +1597,7 @@ impl VfsInode {
         let node_type = init.node_type();
         let private_data: Arc<dyn Any + Send + Sync> = node.clone();
         let inode_operations: Arc<dyn InodeOperations> = node.clone();
+        let flags = node.flags();
         let attribute_operations: Arc<dyn InodeAttributeOperations> = node.clone();
         let (file_operations, address_space_operations) = match node_type {
             NodeType::Directory => {
@@ -1613,8 +1877,7 @@ impl VfsInode {
             parts.init.node_type(),
             "inode attribute operations must preserve the constructed inode type"
         );
-        let attributes =
-            InodeAttributes::from_operations(operations, parts.flags, parts.init.block_bits);
+        let attributes = InodeAttributes::from_operations(operations, parts.init.block_bits);
         Self::from_parts_with_attributes(parts, attributes)
     }
 
@@ -1627,17 +1890,28 @@ impl VfsInode {
             address_space_operations,
             init,
         } = parts;
+        let residency = inode_operations.cache_residency();
         Arc::new_cyclic(move |this| Self {
             identity: InodeIdentity::new(init.number),
             attributes,
             write_count: AtomicUsize::new(0),
+            read_count: AtomicUsize::new(0),
+            notification_mask: AtomicU32::new(0),
             data_lock: RwLock::new(()),
-            namespace_lock: RwLock::new(()),
+            i_rwsem: RwLock::new(()),
             inode_operations,
             file_operations: file_operations.unwrap_or_else(no_open_file_operations),
             private_data,
-            mapping: AddressSpace::new(this.clone(), address_space_operations),
+            mapping: AddressSpace::with_residency(
+                this.clone(),
+                address_space_operations,
+                residency,
+            ),
             special_state: InodeSpecialState::new(),
+            file_locks: klazy::Once::new(),
+            has_extended_attributes: AtomicBool::new(init.has_extended_attributes()),
+            content_generation: AtomicU64::new(0),
+            capability_state: AtomicU64::new(FileCapabilityState::Unknown as u64),
         })
     }
 
@@ -1651,29 +1925,75 @@ impl VfsInode {
         debug_assert_ne!(previous, 0);
     }
 
-    pub(crate) fn acquire_fifo_pipe(&self) -> VfsResult<Arc<PipeObject>> {
-        let mut fifo_pipe = self.special_state.fifo_pipe.lock();
-        let pipe = fifo_pipe.get_or_insert_with(PipeObject::new_fifo);
+    pub(crate) fn acquire_read_access(&self) {
+        let previous = self.read_count.fetch_add(1, Ordering::AcqRel);
+        debug_assert_ne!(previous, usize::MAX);
+    }
+
+    pub(crate) fn release_read_access(&self) {
+        let previous = self.read_count.fetch_sub(1, Ordering::AcqRel);
+        debug_assert_ne!(previous, 0);
+    }
+
+    /// Revokes leases conflicting with an open or truncate; Linux
+    /// `break_lease`. A filesystem object without an allocated lock context
+    /// has no leases, matching the inline empty check in Linux.
+    ///
+    /// # Errors
+    ///
+    /// Forwards [`crate::locks::FileLockContext::break_leases`] errors:
+    /// `WouldBlock` when `nonblock` and a conflict was marked, or
+    /// `LinuxError::ERESTARTSYS` when an interruptible wait was signalled.
+    pub(crate) fn break_leases(&self, want_write: bool, nonblock: bool) -> KResult<()> {
+        match self.existing_file_locks() {
+            None => Ok(()),
+            Some(locks) => locks.break_leases(want_write, nonblock),
+        }
+    }
+
+    /// Installs the initial session for a newly created anonymous pipe inode.
+    ///
+    /// Call before publishing the inode or either file, using the session
+    /// whose initial reader and writer correspond to those files.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the inode already has a pipe session.
+    pub fn init_anonymous_pipe(&self, pipe: Arc<PipeObject>) {
+        let mut slot = self.special_state.pipe.lock();
+        assert!(slot.is_none(), "pipe inode already initialized");
+        *slot = Some(pipe);
+    }
+
+    pub(crate) fn acquire_pipe(&self) -> VfsResult<Arc<PipeObject>> {
+        let mut slot = self.special_state.pipe.lock();
+        let pipe = slot.get_or_insert_with(PipeObject::new_empty);
         pipe.acquire_file()?;
         Ok(pipe.clone())
     }
 
-    pub(crate) fn release_fifo_pipe(&self, pipe: &Arc<PipeObject>) {
-        let mut fifo_pipe = self.special_state.fifo_pipe.lock();
+    pub(crate) fn release_pipe(&self, pipe: &Arc<PipeObject>) {
+        let mut slot = self.special_state.pipe.lock();
         assert!(
-            fifo_pipe
-                .as_ref()
+            slot.as_ref()
                 .is_some_and(|active| Arc::ptr_eq(active, pipe)),
-            "released FIFO pipe is not attached to its inode"
+            "released pipe is not attached to its inode"
         );
         if pipe.release_file() {
-            *fifo_pipe = None;
+            *slot = None;
         }
     }
 
     /// Returns the number of open files holding write access to this inode.
     pub fn write_count(&self) -> usize {
         self.write_count.load(Ordering::Acquire)
+    }
+
+    /// Returns the number of read-only open files on this inode, Linux
+    /// `i_readcount`; lease setting compares both counts with the requestor's
+    /// own contribution.
+    pub(crate) fn read_count(&self) -> usize {
+        self.read_count.load(Ordering::Acquire)
     }
 
     /// Construct a directory inode without directory file operations.
@@ -1773,7 +2093,124 @@ impl VfsInode {
     }
 
     /// Updates the metadata of the node.
-    pub fn update_metadata(&self, dentry: &Dentry, mut update: MetadataUpdate) -> VfsResult<()> {
+    ///
+    /// An applied size is published through
+    /// [`Self::update_size_after_backing_change`], so cached folios and
+    /// mappings are resized or invalidated before this returns.
+    /// Acquires the inode lock, exclusive; callers must not already hold the
+    /// inode or data locks. Timestamp requests use the dedicated typed entry.
+    pub fn update_metadata(&self, dentry: &Dentry, update: MetadataUpdate) -> VfsResult<()> {
+        let _inode_guard = self.lock_inode_exclusive();
+        self.update_metadata_locked(dentry, update)
+    }
+
+    /// Updates metadata while the caller already holds the inode lock.
+    ///
+    /// - `dentry`: the dentry whose backing inode is updated.
+    /// - `update`: requested field changes; timestamps are truncated to inode granularity.
+    ///
+    /// Returns: `()` after size/time/mode/owner are published.
+    ///
+    /// Errors: immutability and backend `setattr` errors propagate unchanged.
+    ///
+    /// Locking: caller must hold the inode lock; this does not reacquire it.
+    pub(crate) fn update_metadata_locked(
+        &self,
+        dentry: &Dentry,
+        update: MetadataUpdate,
+    ) -> VfsResult<()> {
+        if self
+            .flags()
+            .intersects(NodeFlags::IMMUTABLE | NodeFlags::APPEND_ONLY)
+        {
+            return Err(VfsError::OperationNotPermitted);
+        }
+        self.apply_metadata_update(dentry, update)
+    }
+
+    /// Removes set-ID privileges before an authorized content change.
+    ///
+    /// A legal append must revoke inherited privileges even though explicit
+    /// chmod requests are forbidden. Only set-ID bits can be cleared here.
+    ///
+    /// Locking: caller must hold the inode lock (exclusive) and the superblock
+    /// write admission; this does not reacquire the inode lock.
+    pub(crate) fn remove_setid_bits_locked(
+        &self,
+        dentry: &Dentry,
+        bits: NodePermission,
+    ) -> VfsResult<()> {
+        self.check_mutable()?;
+        let mut mode = self.metadata().mode.permission();
+        mode.remove(bits & (NodePermission::SET_UID | NodePermission::SET_GID));
+        self.apply_metadata_update(
+            dentry,
+            MetadataUpdate {
+                mode: Some(mode),
+                ..Default::default()
+            },
+        )
+    }
+
+    /// Applies an authorized timestamp request without losing touch semantics.
+    /// The inode lock precedes the data lock, as in fileattr publication.
+    /// Only a request setting both times to now may touch an append-only inode.
+    ///
+    /// # Errors
+    /// Rejects protected or unauthorized requests and propagates permission and
+    /// backend errors. Callers must not already hold the inode or data locks.
+    pub(crate) fn set_times(
+        &self,
+        dentry: &Dentry,
+        atime: Option<SetattrTime>,
+        mtime: Option<SetattrTime>,
+        cred: &Cred,
+    ) -> VfsResult<()> {
+        if atime.is_none() && mtime.is_none() {
+            return Ok(());
+        }
+        let _inode_guard = self.lock_inode_exclusive();
+        let _data_guard = self.lock_data();
+        let is_touch = matches!(
+            (atime, mtime),
+            (Some(SetattrTime::Current), Some(SetattrTime::Current))
+        );
+        let flags = self.flags();
+        if flags.contains(NodeFlags::IMMUTABLE)
+            || flags.contains(NodeFlags::APPEND_ONLY) && !is_touch
+        {
+            return Err(VfsError::OperationNotPermitted);
+        }
+        let metadata = self.metadata();
+        let is_owner = cred.fsuid() == metadata.uid;
+        if !is_owner
+            && !crate::permission::capable_wrt_inode_uidgid(
+                cred,
+                &dentry.user_namespace(),
+                &metadata,
+                kcred::CAP_FOWNER,
+            )
+        {
+            if !is_touch {
+                return Err(VfsError::OperationNotPermitted);
+            }
+            self.permission(Permission::MAY_WRITE, cred)?;
+        }
+        let now = self.current_time();
+        self.apply_metadata_update(
+            dentry,
+            MetadataUpdate {
+                atime: atime.map(|time| time.resolve(now)),
+                mtime: mtime.map(|time| time.resolve(now)),
+                ctime: Some(now),
+                ..Default::default()
+            },
+        )
+    }
+
+    /// Publishes a validated update while the caller retains the inode lock.
+    /// Timestamp requests also retain the data lock; do not reacquire either lock.
+    fn apply_metadata_update(&self, dentry: &Dentry, mut update: MetadataUpdate) -> VfsResult<()> {
         let changed = update.size.is_some()
             || update.mode.is_some()
             || update.owner.is_some()
@@ -1790,7 +2227,7 @@ impl VfsInode {
             .as_ref()
             .setattr(&MountIdmap, dentry, update)?;
         if let Some(size) = applied.size {
-            self.set_size(size);
+            self.update_size_after_backing_change(size)?;
         }
         if let Some(atime) = applied.atime {
             self.set_accessed_at(atime);
@@ -1816,19 +2253,8 @@ impl VfsInode {
         timestamp: SystemTime,
         update: InodeUpdateTime,
     ) -> VfsResult<()> {
-        let applied = self
-            .inode_operations
-            .update_time(&MountIdmap, dentry, timestamp, update)?;
-        if let Some(atime) = applied.atime {
-            self.set_accessed_at(atime);
-        }
-        if let Some(mtime) = applied.mtime {
-            self.set_modified_at(mtime);
-        }
-        if let Some(ctime) = applied.ctime {
-            self.set_changed_at(ctime);
-        }
-        Ok(())
+        self.inode_operations
+            .update_time(&MountIdmap, dentry, self, timestamp, update)
     }
 
     /// Gets the size of the node.
@@ -1846,12 +2272,23 @@ impl VfsInode {
         self.attributes.size()
     }
 
-    pub(crate) fn set_size(&self, size: u64) {
+    /// Sets the cached size a `stat` reports.
+    ///
+    /// This is the kernel-side equivalent of `inode->i_size`: pseudo
+    /// filesystems use it to describe a node whose size is known when the node
+    /// is created (a live block device's capacity, an exported dma-buf).
+    pub fn set_size(&self, size: u64) {
         self.attributes.set_size(size);
     }
 
     pub(crate) fn set_len(&self, len: u64) -> VfsResult<()> {
         let _data_guard = self.data_lock.write();
+        if self
+            .flags()
+            .intersects(NodeFlags::IMMUTABLE | NodeFlags::APPEND_ONLY)
+        {
+            return Err(VfsError::OperationNotPermitted);
+        }
         let _invalidate_guard = self.mapping.lock_invalidate_exclusive();
         self.inode_operations.set_len(self, len)?;
         if self.size() == len {
@@ -1861,11 +2298,19 @@ impl VfsInode {
         }
     }
 
-    /// Publishes the size prepared by an inode `set_len` implementation.
+    /// Publishes the size prepared by an inode `set_len` or `fallocate`
+    /// implementation.
     ///
-    /// The caller must hold the inode data and address-space invalidate locks
-    /// exclusively; [`Self::set_len`] provides both locks. Call this before
-    /// releasing backing blocks that may still be reachable from cached folios.
+    /// - `len`: new visible size in bytes.
+    ///
+    /// Returns: `()` after the size, mapped view and cached folios are updated.
+    ///
+    /// Errors: address-space truncation errors propagate unchanged.
+    ///
+    /// Locking: caller must hold the inode data lock and the address-space
+    /// invalidate lock exclusively; [`Self::set_len`] and
+    /// [`crate::VfsFile::fallocate`] hold both. Call this before releasing
+    /// blocks still reachable from cached folios.
     pub fn truncate_setsize(&self, len: u64) -> VfsResult<()> {
         self.mapping.truncate_setsize(len)
     }
@@ -1873,6 +2318,12 @@ impl VfsInode {
     /// Records a file length already changed by the backing filesystem.
     pub fn update_size_after_backing_change(&self, len: u64) -> VfsResult<()> {
         let _data_guard = self.data_lock.write();
+        self.update_size_after_backing_change_locked(len)
+    }
+
+    /// Records a backing-store size change; caller must hold the inode data
+    /// lock exclusively.
+    pub fn update_size_after_backing_change_locked(&self, len: u64) -> VfsResult<()> {
         self.mapping.truncate_setsize_after_backing_change(len)
     }
 
@@ -1883,14 +2334,79 @@ impl VfsInode {
             return Ok(());
         }
         let _data_guard = self.data_lock.write();
+        self.grow_size_after_backing_write_locked(end)
+    }
+
+    /// Publishes growth after a backing write; caller must hold the inode data
+    /// lock exclusively. Other inode types do not acquire a data size from
+    /// scalar writes.
+    pub fn grow_size_after_backing_write_locked(&self, end: u64) -> VfsResult<()> {
+        if self.node_type() != NodeType::RegularFile {
+            return Ok(());
+        }
         if end > self.size() {
             self.mapping.truncate_setsize_after_backing_change(end)?;
         }
         Ok(())
     }
 
-    pub(crate) fn lock_data(&self) -> RwLockWriteGuard<'_, ()> {
+    /// Excludes buffered content mutation while changing backing-file policy.
+    /// Acquire before filesystem-private mutation and mapping invalidation locks.
+    pub fn lock_data(&self) -> RwLockWriteGuard<'_, ()> {
         self.data_lock.write()
+    }
+
+    /// Exclusively holds the inode lock (Linux `inode_lock`).
+    ///
+    /// Covers metadata, privilege revocation and namespace changes: `setxattr`,
+    /// `chown`, `truncate`, native copies, ordinary buffered writes and
+    /// namespace operations agree on one order. Acquire after the writable-mount
+    /// lock and before [`Self::lock_data`]. Non-reentrant; writeback never takes
+    /// it.
+    pub(crate) fn lock_inode_exclusive(&self) -> RwLockWriteGuard<'_, ()> {
+        self.i_rwsem.write()
+    }
+
+    /// Shares the inode lock (Linux `inode_lock_shared`).
+    ///
+    /// Covers lookup, exec security sampling, directory fiemap and restricted
+    /// single-folio overwrites. Acquire after the writable-mount lock.
+    pub fn lock_inode_shared(&self) -> RwLockReadGuard<'_, ()> {
+        self.i_rwsem.read()
+    }
+
+    /// Tries to take the inode lock exclusively without waiting.
+    ///
+    /// Returns: `Some` guard when uncontended; `None` lets a writer fall back to
+    /// shared admission.
+    pub(crate) fn try_lock_inode_exclusive(&self) -> Option<RwLockWriteGuard<'_, ()>> {
+        self.i_rwsem.try_write()
+    }
+
+    /// Pins the absence of revocable privileges until the content write completes.
+    /// Shares the inode lock so a concurrent revoke or `setxattr` (exclusive) is
+    /// excluded; a writer falling back to exclusive admission must recheck live.
+    pub(crate) fn lock_unprivileged_write(&self) -> Option<RwLockReadGuard<'_, ()>> {
+        let guard = self.i_rwsem.read();
+        (self.node_type() == NodeType::RegularFile && self.write_privileges_to_check().is_none())
+            .then_some(guard)
+    }
+
+    /// Samples the privilege metadata that an ordinary write may need to revoke.
+    /// Shared admission and exclusive revocation use the same eligibility check.
+    pub(crate) fn write_privileges_to_check(&self) -> Option<(NodePermission, bool)> {
+        let permission = self.mode().permission();
+        let has_attributes = self.has_extended_attributes();
+        (permission.intersects(NodePermission::SET_UID | NodePermission::SET_GID) || has_attributes)
+            .then_some((permission, has_attributes))
+    }
+
+    pub(crate) fn lock_data_shared(&self) -> crate::RwLockReadGuard<'_, ()> {
+        self.data_lock.read()
+    }
+
+    pub(crate) fn try_lock_data_shared(&self) -> VfsResult<crate::RwLockReadGuard<'_, ()>> {
+        self.data_lock.try_read().ok_or(VfsError::WouldBlock)
     }
 
     /// Refreshes mutable cached attributes from a validated backing inode.
@@ -1932,8 +2448,18 @@ impl VfsInode {
         self.attributes.fill_metadata(self.inode())
     }
 
+    pub(crate) fn check_mutable(&self) -> VfsResult<()> {
+        if self.attributes.is_immutable() {
+            return Err(VfsError::OperationNotPermitted);
+        }
+        Ok(())
+    }
+
     /// Checks access through this inode's permission operation.
     pub fn permission(&self, permission: Permission, cred: &Cred) -> VfsResult<()> {
+        if permission.contains(Permission::MAY_WRITE) {
+            self.check_mutable()?;
+        }
         self.inode_operations
             .permission(&MountIdmap, self, permission, cred)
     }
@@ -1948,6 +2474,14 @@ impl VfsInode {
         self.inode_operations
             .as_ref()
             .getattr(&MountIdmap, Some(path), request_mask, query_flags)
+    }
+
+    pub(crate) fn fileattr_get(&self) -> VfsResult<FileAttr> {
+        self.inode_operations.fileattr_get(self)
+    }
+
+    pub(crate) fn fileattr_set(&self, attributes: FileAttr) -> VfsResult<()> {
+        self.inode_operations.fileattr_set(self, attributes)
     }
 
     /// Returns this inode's optional FIEMAP capability.
@@ -1987,14 +2521,77 @@ impl VfsInode {
         self.inode_operations.remove_xattr(dentry, self, name)
     }
 
-    /// Synchronizes the file to disk.
-    pub fn sync(&self, data_only: bool) -> VfsResult<()> {
-        self.mapping.writepages(data_only)
+    /// Writes and waits for inode data without journal or device persistence.
+    pub fn sync(&self) -> VfsResult<()> {
+        self.mapping.write_and_wait_range(0..u64::MAX)
     }
 
     /// Returns the flags of the node.
     pub fn flags(&self) -> NodeFlags {
         self.attributes.flags()
+    }
+
+    /// Returns the cached `security.capability` presence.
+    /// Returns the generation of this inode's content.
+    ///
+    /// Bumped whenever a write, truncate, fallocate or native copy may have
+    /// substituted bytes; consumers cache parsed content against it.
+    pub fn content_generation(&self) -> u64 {
+        self.content_generation.load(Ordering::Acquire)
+    }
+
+    /// Records a possible content substitution.
+    pub fn bump_content_generation(&self) {
+        self.content_generation.fetch_add(1, Ordering::AcqRel);
+    }
+
+    pub fn file_capability_state(&self) -> FileCapabilityState {
+        decode_file_capability_state(self.capability_state.load(Ordering::Acquire))
+    }
+
+    /// Returns the packed state and generation for a compare-and-swap update.
+    pub(crate) fn file_capability_snapshot(&self) -> u64 {
+        self.capability_state.load(Ordering::Acquire)
+    }
+
+    /// Decodes the presence recorded in a snapshot from [`Self::file_capability_snapshot`].
+    pub(crate) fn file_capability_state_of(&self, snapshot: u64) -> FileCapabilityState {
+        decode_file_capability_state(snapshot)
+    }
+
+    /// Records a capability operation, bumping the generation.
+    pub(crate) fn mark_file_capability(&self, state: FileCapabilityState) {
+        let _ =
+            self.capability_state
+                .fetch_update(Ordering::AcqRel, Ordering::Acquire, |current| {
+                    Some(pack_file_capability(current, state))
+                });
+    }
+
+    /// Records the state only while no other capability operation intervened.
+    pub(crate) fn try_mark_file_capability(
+        &self,
+        observed: u64,
+        state: FileCapabilityState,
+    ) -> bool {
+        self.capability_state
+            .compare_exchange(
+                observed,
+                pack_file_capability(observed, state),
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            )
+            .is_ok()
+    }
+
+    /// Returns whether this inode may carry extended attributes.
+    pub fn has_extended_attributes(&self) -> bool {
+        self.has_extended_attributes.load(Ordering::Relaxed)
+    }
+
+    /// Records that an extended attribute was installed on this inode.
+    pub(crate) fn mark_extended_attributes(&self) {
+        self.has_extended_attributes.store(true, Ordering::Relaxed);
     }
 
     /// Returns operation flags cached on this inode.
@@ -2010,6 +2607,12 @@ impl VfsInode {
     /// Returns the inode generation number.
     pub fn generation(&self) -> u32 {
         self.attributes.generation()
+    }
+
+    /// Returns a typed handle to the filesystem-owned private data this
+    /// inode was constructed with, if its type matches.
+    pub fn private_data_get<T: core::any::Any + Send + Sync>(&self) -> Option<Arc<T>> {
+        self.private_data.clone().downcast::<T>().ok()
     }
 
     /// Returns the special-device id.
@@ -2033,6 +2636,16 @@ impl VfsInode {
 
     pub(crate) fn cached_link(&self) -> Option<String> {
         self.special_state.cached_link()
+    }
+
+    /// Returns the cached mode without building a metadata snapshot.
+    pub(crate) fn mode(&self) -> Umode {
+        self.attributes.mode()
+    }
+
+    /// Returns the cached owner uid and gid without building a snapshot.
+    pub(crate) fn owner(&self) -> (u32, u32) {
+        self.attributes.operations.owner()
     }
 
     /// Returns the VFS node type for this inode.
@@ -2070,14 +2683,6 @@ impl VfsInode {
             .as_ref()
             .symlink_operations()
             .ok_or(VfsError::InvalidData)
-    }
-
-    pub(crate) fn lock_namespace_shared(&self) -> RwLockReadGuard<'_, ()> {
-        self.namespace_lock.read()
-    }
-
-    pub(crate) fn lock_namespace_exclusive(&self) -> RwLockWriteGuard<'_, ()> {
-        self.namespace_lock.write()
     }
 
     pub(crate) fn supports_directory_operations(&self) -> bool {
@@ -2125,11 +2730,21 @@ impl VfsInode {
         let mut permission = mode.permission();
         // Linux `mode_strip_sgid()` reaches the credential check only for a
         // non-directory SGID+group-executable mode below an SGID directory.
+        let parent_ns = self
+            .super_block()
+            .map(|super_block| super_block.user_ns())
+            .unwrap_or_else(|_| kcred::initial_user_namespace());
+        let parent_metadata = self.metadata();
         let should_strip_set_gid = mode.node_type() != NodeType::Directory
             && permission.contains(NodePermission::SET_GID | NodePermission::GROUP_EXEC)
             && parent_permission.contains(NodePermission::SET_GID)
             && !cred.in_group(parent_gid)
-            && !cred.is_privileged();
+            && !crate::permission::capable_wrt_inode_uidgid(
+                cred,
+                &parent_ns,
+                &parent_metadata,
+                kcred::CAP_FSETID,
+            );
         if should_strip_set_gid {
             permission.remove(NodePermission::SET_GID);
         }
@@ -2248,8 +2863,36 @@ impl VfsInode {
             .ok_or_else(|| VfsError::from(LinuxError::ESTALE))
     }
 
+    /// Resolves the backing-device budget without duplicating it in the inode.
+    pub(crate) fn readahead_pages(&self) -> usize {
+        if self.node_type() == NodeType::BlockDevice {
+            return block::lookup_block_device(self.rdev())
+                .map_or(block::BackingDevInfo::DEFAULT_RA_PAGES, |device| {
+                    device.disk().backing_dev_info().readahead_pages()
+                });
+        }
+        self.super_block()
+            .ok()
+            .and_then(|sb| {
+                sb.block_device()
+                    .map(|device| device.disk().backing_dev_info().readahead_pages())
+            })
+            .unwrap_or(block::BackingDevInfo::DEFAULT_RA_PAGES)
+    }
+
+    /// Revokes mapped access, flushes and discards cached contents of a live inode.
+    /// The caller excludes competing writers and holds no MM/completion lock.
+    pub fn invalidate_cached_pages(&self) -> VfsResult<()> {
+        self.mapping.invalidate_cached_pages()
+    }
+
     pub(crate) fn address_space(&self) -> Arc<AddressSpace> {
         self.mapping.clone()
+    }
+
+    /// Borrows the mapping error channel while this inode keeps its owner alive.
+    pub fn writeback_errors(&self) -> &crate::WritebackErrors {
+        self.mapping.writeback_errors()
     }
 
     /// Read a dentry's symlink target as a string.
@@ -2272,13 +2915,25 @@ impl VfsInode {
         }
     }
 
+    /// Binds an initializing inode to its owner before cache publication.
+    ///
+    /// # Panics
+    /// Panics if this identity already belongs to another superblock.
     pub(crate) fn bind_super_block(self: &Arc<Self>, super_block: &Arc<SuperBlock>) {
+        if self.identity.super_block.get().is_some() {
+            self.identity.bind_super_block(super_block);
+            return;
+        }
         self.identity.bind_super_block(super_block);
         super_block.register_inode(self);
     }
 
     pub(crate) fn add_dentry_alias(&self, dentry: &Dentry) -> bool {
         self.identity.add_alias(dentry, self.is_dir())
+    }
+
+    pub(crate) fn add_dentry_alias_or_existing(&self, dentry: &Dentry) -> Result<(), Dentry> {
+        self.identity.add_alias_or_existing(dentry, self.is_dir())
     }
 
     pub(crate) fn directory_alias(&self) -> Option<Dentry> {
@@ -2309,9 +2964,14 @@ impl VfsInode {
         self.set_changed_at(self.current_time())
     }
 
-    /// Returns the current wall-clock time truncated to this inode's filesystem capability.
+    /// Returns the current wall-clock time, sampled once per kernel tick and
+    /// truncated to this inode's filesystem capability.
+    ///
+    /// Repeated calls inside one tick return the same value, so callers can
+    /// recognize an unchanged timestamp. The value is monotonic while the
+    /// clock identity is unchanged; a backward clock update can step it down.
     pub fn current_time(&self) -> SystemTime {
-        self.truncate_timestamp(ktime::realtime())
+        self.truncate_timestamp(ktime::realtime_coarse())
     }
 
     /// Truncates a timestamp to this inode's filesystem capability.
@@ -2325,7 +2985,7 @@ impl VfsInode {
 
     /// Returns the resident access, modification, and status-change
     /// timestamps read under a single storage lock.
-    pub(crate) fn times(&self) -> InodeTimes {
+    pub fn times(&self) -> InodeTimes {
         self.attributes.times()
     }
 
@@ -2543,6 +3203,29 @@ impl InodeCache {
         });
     }
 
+    fn wait_for_evictions(&self, super_block: &SuperBlock) {
+        loop {
+            let pending = {
+                let inodes = self.inodes.lock();
+                inodes.iter().find_map(|(key, entry)| {
+                    if !core::ptr::eq(key.super_block.as_ptr(), super_block) {
+                        return None;
+                    }
+                    let is_freeing = match &entry.state {
+                        CachedInodeState::Freeing(_) => true,
+                        CachedInodeState::Live(inode) => inode.strong_count() == 0,
+                        CachedInodeState::New => false,
+                    };
+                    is_freeing.then(|| (key.clone(), entry.waiters.clone()))
+                })
+            };
+            let Some((key, waiters)) = pending else {
+                return;
+            };
+            self.wait_for_transition(&key, &waiters);
+        }
+    }
+
     fn begin_eviction(&self, inode: &VfsInode) -> Option<InodeCacheKey> {
         let key = inode.identity.cache_key()?;
         let mut inodes = self.inodes.lock();
@@ -2669,6 +3352,10 @@ fn inode_cache() -> &'static InodeCache {
     Lazy::force(&INODE_CACHE)
 }
 
+pub(crate) fn wait_for_inode_evictions(super_block: &SuperBlock) {
+    inode_cache().wait_for_evictions(super_block);
+}
+
 pub(crate) fn lookup_inode(
     super_block: &Arc<SuperBlock>,
     inode_number: u64,
@@ -2688,494 +3375,4 @@ pub(crate) fn get_or_try_init_inode<E>(
     })
 }
 
-#[unittest::mod_test]
-mod tests {
-    use alloc::{string::String, sync::Arc};
-
-    use ktime_types::{NANOS_PER_SEC, SystemTime};
-    use unittest::{assert_eq, def_test};
-
-    use super::*;
-    use crate::{
-        GetattrQueryFlags, GetattrRequestMask, NodePermission, StatFs, SuperBlockFlags,
-        SuperBlockOperations, TimestampLimits,
-    };
-
-    struct TestChrdevInode {
-        metadata: Mutex<Metadata>,
-        last_update: Mutex<Option<MetadataUpdate>>,
-        next_applied_update: Mutex<Option<MetadataUpdate>>,
-    }
-
-    impl TestChrdevInode {
-        fn new(rdev: DeviceId) -> Self {
-            Self {
-                metadata: Mutex::new(Metadata {
-                    device: 0,
-                    inode: 42,
-                    nlink: 1,
-                    mode: Umode::new(
-                        NodeType::CharacterDevice,
-                        NodePermission::from_bits_truncate(0o666),
-                    ),
-                    uid: 0,
-                    gid: 0,
-                    size: 0,
-                    block_size: 0,
-                    blocks: 0,
-                    rdev,
-                    atime: Default::default(),
-                    mtime: Default::default(),
-                    ctime: Default::default(),
-                }),
-                last_update: Mutex::new(None),
-                next_applied_update: Mutex::new(None),
-            }
-        }
-    }
-
-    impl InodeOperations for TestChrdevInode {
-        fn getattr(
-            &self,
-            _idmap: &MountIdmap,
-            _path: Option<&crate::Path>,
-            _request_mask: GetattrRequestMask,
-            _query_flags: GetattrQueryFlags,
-        ) -> VfsResult<Metadata> {
-            Ok(self.metadata.lock().clone())
-        }
-
-        fn setattr(
-            &self,
-            _idmap: &MountIdmap,
-            _dentry: &Dentry,
-            update: MetadataUpdate,
-        ) -> VfsResult<MetadataUpdate> {
-            *self.last_update.lock() = Some(update.clone());
-            Ok(self.next_applied_update.lock().take().unwrap_or(update))
-        }
-    }
-
-    impl FileOperations for TestChrdevInode {}
-
-    impl AddressSpaceOperations for TestChrdevInode {}
-
-    impl InodeAttributeOperations for TestChrdevInode {
-        fn fill_metadata(&self, inode_number: u64, block_size: u64) -> Metadata {
-            let mut metadata = self.metadata.lock().clone();
-            metadata.inode = inode_number;
-            metadata.block_size = block_size;
-            metadata
-        }
-
-        fn times(&self) -> InodeTimes {
-            let metadata = self.metadata.lock();
-            InodeTimes {
-                accessed_at: metadata.atime,
-                modified_at: metadata.mtime,
-                changed_at: metadata.ctime,
-            }
-        }
-
-        fn mode(&self) -> Umode {
-            self.metadata.lock().mode
-        }
-
-        fn owner(&self) -> (u32, u32) {
-            let metadata = self.metadata.lock();
-            (metadata.uid, metadata.gid)
-        }
-
-        fn link_count(&self) -> u64 {
-            self.metadata.lock().nlink
-        }
-
-        fn generation(&self) -> u32 {
-            17
-        }
-
-        fn rdev(&self) -> DeviceId {
-            self.metadata.lock().rdev
-        }
-
-        fn size(&self) -> u64 {
-            self.metadata.lock().size
-        }
-
-        fn blocks(&self) -> u64 {
-            self.metadata.lock().blocks
-        }
-
-        fn set_permission(&self, permission: NodePermission) {
-            let mut metadata = self.metadata.lock();
-            metadata.mode = Umode::new(metadata.mode.node_type(), permission);
-        }
-
-        fn set_owner(&self, uid: u32, gid: u32) {
-            let mut metadata = self.metadata.lock();
-            metadata.uid = uid;
-            metadata.gid = gid;
-        }
-
-        fn set_link_count(&self, link_count: u64) {
-            self.metadata.lock().nlink = link_count;
-        }
-
-        fn increment_link_count(&self) {
-            let mut metadata = self.metadata.lock();
-            metadata.nlink = metadata.nlink.saturating_add(1);
-        }
-
-        fn decrement_link_count(&self) {
-            let mut metadata = self.metadata.lock();
-            metadata.nlink = metadata.nlink.saturating_sub(1);
-        }
-
-        fn set_size(&self, size: u64) {
-            self.metadata.lock().size = size;
-        }
-
-        fn set_accessed_at(&self, value: SystemTime) {
-            self.metadata.lock().atime = value;
-        }
-
-        fn set_modified_at(&self, value: SystemTime) {
-            self.metadata.lock().mtime = value;
-        }
-
-        fn set_changed_at(&self, value: SystemTime) {
-            self.metadata.lock().ctime = value;
-        }
-
-        fn set_allocated_bytes(&self, bytes: u64) {
-            self.metadata.lock().blocks = bytes / INODE_BYTES_PER_BLOCK;
-        }
-
-        fn add_allocated_bytes(&self, bytes: u64) {
-            let mut metadata = self.metadata.lock();
-            metadata.blocks = metadata
-                .blocks
-                .saturating_add(bytes / INODE_BYTES_PER_BLOCK);
-        }
-
-        fn subtract_allocated_bytes(&self, bytes: u64) {
-            let mut metadata = self.metadata.lock();
-            metadata.blocks = metadata
-                .blocks
-                .saturating_sub(bytes / INODE_BYTES_PER_BLOCK);
-        }
-    }
-
-    struct SecondResolutionSuperBlockOperations;
-
-    static SECOND_RESOLUTION_SUPER_BLOCK_OPERATIONS: SecondResolutionSuperBlockOperations =
-        SecondResolutionSuperBlockOperations;
-    static SECOND_RESOLUTION_FILE_SYSTEM_TYPE: crate::FileSystemType =
-        crate::FileSystemType::internal("timestamp-limits-test");
-
-    impl SuperBlockOperations for SecondResolutionSuperBlockOperations {
-        fn statfs(&self, _super_block: &SuperBlock) -> VfsResult<StatFs> {
-            Ok(StatFs {
-                fs_type: 0,
-                block_size: 512,
-                blocks: 1,
-                blocks_free: 1,
-                blocks_available: 1,
-                file_count: 1,
-                free_file_count: 0,
-                name_length: 255,
-                fragment_size: 512,
-            })
-        }
-
-        fn timestamp_limits(&self, _super_block: &SuperBlock) -> TimestampLimits {
-            TimestampLimits::new(NANOS_PER_SEC as u32, i32::MIN as i64, i32::MAX as i64)
-        }
-    }
-
-    fn second_resolution_super_block() -> Arc<SuperBlock> {
-        SuperBlock::new_with_flags_and_private(
-            &SECOND_RESOLUTION_FILE_SYSTEM_TYPE,
-            &SECOND_RESOLUTION_SUPER_BLOCK_OPERATIONS,
-            (),
-            SuperBlockFlags::empty(),
-            1,
-            crate::MAX_LFS_FILESIZE,
-            |_| {
-                Dentry::new_dir_from_inode(
-                    VfsInode::new_dir_with_defaults(
-                        NodeFlags::empty(),
-                        VfsInodeInit::new(
-                            1,
-                            0,
-                            Umode::new(NodeType::Directory, NodePermission::default()),
-                        ),
-                    ),
-                    None,
-                    String::new(),
-                )
-            },
-        )
-    }
-
-    #[def_test]
-    fn special_inodes_preserve_rdev() {
-        let node = Arc::new(TestChrdevInode::new(DeviceId::default()));
-        let init = VfsInodeInit::new(
-            7,
-            0,
-            Umode::new(
-                NodeType::CharacterDevice,
-                NodePermission::from_bits_truncate(0o666),
-            ),
-        )
-        .with_owner_links_and_rdev(0, 0, 1, DeviceId::new(1, 3));
-        let inode = VfsInode::new_special(node, NodeFlags::NON_CACHEABLE, init);
-        assert_eq!(inode.metadata().inode, 7);
-        assert_eq!(inode.metadata().rdev, DeviceId::new(1, 3));
-        assert_eq!(inode.grow_size_after_backing_write(16), Ok(()));
-        assert_eq!(inode.size(), 0);
-    }
-
-    #[def_test]
-    fn filesystem_attribute_operations_are_the_vfs_inode_state() {
-        let node = Arc::new(TestChrdevInode::new(DeviceId::new(1, 3)));
-        let init = VfsInodeInit::new(
-            42,
-            0,
-            Umode::new(
-                NodeType::CharacterDevice,
-                NodePermission::from_bits_truncate(0o666),
-            ),
-        )
-        .with_owner_links_and_rdev(0, 0, 1, DeviceId::new(1, 3));
-        let inode = VfsInode::new_with_inode_attribute_operations(
-            node.clone(),
-            NodeFlags::NON_CACHEABLE,
-            empty_address_space_operations(),
-            init,
-        );
-
-        inode.set_link_count(5);
-        inode.set_size(23);
-        assert_eq!(node.metadata.lock().nlink, 5);
-        assert_eq!(node.metadata.lock().size, 23);
-
-        node.metadata.lock().uid = 1000;
-        node.metadata.lock().size = 41;
-        assert_eq!(inode.metadata().uid, 1000);
-        assert_eq!(inode.size(), 41);
-        assert_eq!(inode.generation(), 17);
-    }
-
-    #[def_test]
-    fn inode_time_updates_use_superblock_timestamp_limits() {
-        let super_block = second_resolution_super_block();
-        let node = Arc::new(TestChrdevInode::new(DeviceId::new(1, 3)));
-        let inode = super_block.get_or_init_inode(42, || {
-            VfsInode::new_with_inode_attribute_operations(
-                node.clone(),
-                NodeFlags::NON_CACHEABLE,
-                empty_address_space_operations(),
-                VfsInodeInit::new(
-                    42,
-                    0,
-                    Umode::new(
-                        NodeType::CharacterDevice,
-                        NodePermission::from_bits_truncate(0o666),
-                    ),
-                )
-                .with_owner_links_and_rdev(0, 0, 1, DeviceId::new(1, 3)),
-            )
-        });
-        let dentry = Dentry::new_file_from_inode(inode.clone(), None, String::from("timestamp"));
-
-        dentry
-            .update_metadata(MetadataUpdate {
-                atime: Some(SystemTime::from_unix_parts(11, 111).unwrap()),
-                mtime: Some(SystemTime::from_unix_parts(12, 222).unwrap()),
-                ctime: Some(SystemTime::from_unix_parts(13, 333).unwrap()),
-                ..Default::default()
-            })
-            .unwrap();
-
-        let callback_update = node.last_update.lock().clone().unwrap();
-        assert_eq!(
-            callback_update.atime,
-            Some(SystemTime::from_unix_seconds(11))
-        );
-        assert_eq!(
-            callback_update.mtime,
-            Some(SystemTime::from_unix_seconds(12))
-        );
-        assert_eq!(
-            callback_update.ctime,
-            Some(SystemTime::from_unix_seconds(13))
-        );
-        assert_eq!(inode.metadata().atime, SystemTime::from_unix_seconds(11));
-        assert_eq!(inode.metadata().mtime, SystemTime::from_unix_seconds(12));
-        assert_eq!(inode.metadata().ctime, SystemTime::from_unix_seconds(13));
-
-        inode
-            .update_time(
-                &dentry,
-                inode.truncate_timestamp(SystemTime::from_unix_parts(14, 444).unwrap()),
-                InodeUpdateTime::ChangeAndModification,
-            )
-            .unwrap();
-        let callback_update = node.last_update.lock().clone().unwrap();
-        assert_eq!(
-            callback_update.mtime,
-            Some(SystemTime::from_unix_seconds(14))
-        );
-        assert_eq!(
-            callback_update.ctime,
-            Some(SystemTime::from_unix_seconds(14))
-        );
-        assert_eq!(inode.metadata().mtime, SystemTime::from_unix_seconds(14));
-        assert_eq!(inode.metadata().ctime, SystemTime::from_unix_seconds(14));
-
-        assert_eq!(
-            inode.truncate_timestamp(SystemTime::from_unix_parts(15, 555).unwrap()),
-            SystemTime::from_unix_seconds(15)
-        );
-        assert_eq!(inode.current_time().subsec_nanos(), 0);
-        assert_eq!(
-            inode.set_accessed_at(SystemTime::from_unix_parts(15, 555).unwrap()),
-            SystemTime::from_unix_parts(15, 555).unwrap()
-        );
-        assert_eq!(
-            inode.metadata().atime,
-            SystemTime::from_unix_parts(15, 555).unwrap()
-        );
-    }
-
-    #[def_test]
-    fn resident_timestamps_follow_values_returned_by_filesystem() {
-        let super_block = second_resolution_super_block();
-        let node = Arc::new(TestChrdevInode::new(DeviceId::new(1, 3)));
-        let inode = super_block.get_or_init_inode(43, || {
-            VfsInode::new_with_inode_attribute_operations(
-                node.clone(),
-                NodeFlags::NON_CACHEABLE,
-                empty_address_space_operations(),
-                VfsInodeInit::new(
-                    43,
-                    0,
-                    Umode::new(
-                        NodeType::CharacterDevice,
-                        NodePermission::from_bits_truncate(0o666),
-                    ),
-                ),
-            )
-        });
-        let dentry = Dentry::new_file_from_inode(inode.clone(), None, String::from("applied"));
-        let applied_atime = SystemTime::from_unix_seconds(20);
-        *node.next_applied_update.lock() = Some(MetadataUpdate {
-            atime: Some(applied_atime),
-            ..Default::default()
-        });
-
-        dentry
-            .update_metadata(MetadataUpdate {
-                atime: Some(SystemTime::from_unix_seconds(21)),
-                mtime: Some(SystemTime::from_unix_seconds(22)),
-                ..Default::default()
-            })
-            .unwrap();
-
-        assert_eq!(inode.metadata().atime, applied_atime);
-        assert_eq!(inode.metadata().mtime, SystemTime::UNIX_EPOCH);
-
-        let applied_cmtime = SystemTime::from_unix_seconds(24);
-        *node.next_applied_update.lock() = Some(MetadataUpdate {
-            mtime: Some(applied_cmtime),
-            ctime: Some(applied_cmtime),
-            ..Default::default()
-        });
-        inode
-            .update_time(
-                &dentry,
-                SystemTime::from_unix_seconds(25),
-                InodeUpdateTime::ChangeAndModification,
-            )
-            .unwrap();
-
-        assert_eq!(inode.metadata().mtime, applied_cmtime);
-        assert_eq!(inode.metadata().ctime, applied_cmtime);
-    }
-
-    #[def_test]
-    fn inode_link_count_helpers_update_link_count() {
-        let node = Arc::new(TestChrdevInode::new(DeviceId::default()));
-        let init = VfsInodeInit::new(
-            7,
-            0,
-            Umode::new(
-                NodeType::CharacterDevice,
-                NodePermission::from_bits_truncate(0o666),
-            ),
-        )
-        .with_owner_links_and_rdev(0, 0, 1, DeviceId::new(1, 3));
-        let inode = VfsInode::new_special(node, NodeFlags::NON_CACHEABLE, init);
-
-        assert_eq!(inode.link_count(), 1);
-        inode.increment_link_count();
-        assert_eq!(inode.link_count(), 2);
-        inode.decrement_link_count();
-        assert_eq!(inode.link_count(), 1);
-        inode.increment_link_count();
-        assert_eq!(inode.link_count(), 2);
-        inode.decrement_link_count();
-        assert_eq!(inode.link_count(), 1);
-        inode.set_link_count(7);
-        assert_eq!(inode.link_count(), 7);
-        inode.clear_link_count();
-        assert_eq!(inode.link_count(), 0);
-    }
-
-    #[def_test]
-    fn backing_metadata_refresh_updates_mutable_cached_attributes() {
-        let node = Arc::new(TestChrdevInode::new(DeviceId::default()));
-        let init = VfsInodeInit::new(
-            7,
-            0,
-            Umode::new(
-                NodeType::CharacterDevice,
-                NodePermission::from_bits_truncate(0o666),
-            ),
-        )
-        .with_owner_links_and_rdev(0, 0, 1, DeviceId::new(1, 3));
-        let inode = VfsInode::new_special(node, NodeFlags::NON_CACHEABLE, init);
-        let mut updated = inode.metadata();
-        updated.nlink = 0;
-        updated.mode = updated
-            .mode
-            .with_permission(NodePermission::from_bits_truncate(0o640));
-        updated.uid = 1000;
-        updated.gid = 1001;
-        updated.blocks = 7;
-        updated.atime = SystemTime::from_unix_parts(11, 1).unwrap();
-        updated.mtime = SystemTime::from_unix_parts(12, 2).unwrap();
-        updated.ctime = SystemTime::from_unix_parts(13, 3).unwrap();
-
-        inode
-            .update_attributes_after_backing_change(&updated)
-            .unwrap();
-
-        let cached = inode.metadata();
-        assert_eq!(cached.nlink, 0);
-        assert_eq!(cached.mode.permission().bits(), 0o640);
-        assert_eq!((cached.uid, cached.gid), (1000, 1001));
-        assert_eq!(cached.blocks, 7);
-        assert_eq!(cached.atime, SystemTime::from_unix_parts(11, 1).unwrap());
-        assert_eq!(cached.mtime, SystemTime::from_unix_parts(12, 2).unwrap());
-        assert_eq!(cached.ctime, SystemTime::from_unix_parts(13, 3).unwrap());
-
-        updated.inode = 8;
-        assert_eq!(
-            inode.update_attributes_after_backing_change(&updated),
-            Err(VfsError::InvalidInput)
-        );
-    }
-}
+unittest::path_mod_test!(tests, "../../ut-tests/node_inode.rs");

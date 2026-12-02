@@ -48,6 +48,12 @@ pub(crate) enum HygieneCommand {
     Deps(HygieneFixArgs),
     /// Check Rust source license headers.
     Header(HygieneFixArgs),
+    /// Check that root workspace members inherit `[workspace.lints]`.
+    Lints,
+    /// Check kernel crate test source layout.
+    TestLayout,
+    /// Check that Cargo integration tests compile in a bare host Cargo build.
+    HostTests,
 }
 
 #[derive(Debug, Args)]
@@ -82,6 +88,7 @@ pub(crate) enum ConfigField {
     CrossCompile,
     BundleDir,
     BundleElf,
+    BundleDebugElf,
     BundleBin,
     BundleLinuxboot,
     BundleUefi,
@@ -146,6 +153,28 @@ pub(crate) struct DylintArgs {
     /// Run the lint crate's UI tests instead of scanning the kernel.
     #[arg(long)]
     pub(crate) self_test: bool,
+
+    /// Also export code facts and pack them into this directory (manifest,
+    /// status and one compressed file per crate; see `tools/lints/README.md`).
+    #[arg(long, value_name = "DIR", conflicts_with_all = ["self_test", "fix"])]
+    pub(crate) facts_out: Option<PathBuf>,
+
+    /// Commit recorded in the facts manifest (default: `git rev-parse HEAD`).
+    #[arg(long, value_name = "SHA", requires = "facts_out")]
+    pub(crate) facts_commit: Option<String>,
+
+    /// Merge base recorded in the facts manifest of a pull-request build.
+    #[arg(long, value_name = "SHA", requires = "facts_out")]
+    pub(crate) facts_base: Option<String>,
+
+    /// Export the dependency crates built for the kernel target too (also
+    /// enabled by `XKERNEL_FACTS_DEPS=1`).
+    #[arg(long, requires = "facts_out")]
+    pub(crate) facts_deps: bool,
+
+    /// Apply machine-applicable lint suggestions in configured local packages.
+    #[arg(long, conflicts_with = "self_test")]
+    pub(crate) fix: bool,
 
     /// Additional Cargo arguments passed after `cargo dylint --`.
     #[arg(last = true)]
@@ -244,6 +273,14 @@ pub(crate) struct RunArgs {
     /// Enable graphical output.
     #[arg(long)]
     pub(crate) graphic: bool,
+
+    /// Horizontal resolution advertised by the virtio-gpu device.
+    #[arg(long, value_name = "PIXELS")]
+    pub(crate) gpu_xres: Option<u32>,
+
+    /// Vertical resolution advertised by the virtio-gpu device.
+    #[arg(long, value_name = "PIXELS")]
+    pub(crate) gpu_yres: Option<u32>,
 
     /// Preferred host port forwarded to guest TCP and UDP port 5555. When
     /// the port is busy, candidates 10 ports apart are probed up to 1000

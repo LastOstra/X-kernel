@@ -17,10 +17,11 @@ alloc-engine = { workspace = true, features = ["buddy-page"] }
 backtrace = { workspace = true, optional = true }
 cfg-if.workspace = true
 kaddr_layout.workspace = true
-kerrno.workspace = true
 kspin.workspace = true
 log.workspace = true
 memaddr.workspace = true
+memacct.workspace = true
+page-meta.workspace = true
 kcpu_slot.workspace = true
 kbuild_config.workspace = true
 strum = { workspace = true }

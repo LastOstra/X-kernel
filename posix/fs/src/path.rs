@@ -10,7 +10,6 @@ use fs_context::FsStruct;
 use kcred::Cred;
 use kerrno::{KError, KResult};
 use kfd::Kstat;
-use kprocess::current_user_process;
 use kvfs::{Filename, LookupFlags, LookupIntent, Path};
 use linux_raw_sys::general::{AT_EMPTY_PATH, AT_FDCWD, AT_SYMLINK_NOFOLLOW};
 
@@ -24,7 +23,7 @@ pub(crate) fn with_fs<R>(dirfd: c_int, f: impl FnOnce(&FsStruct) -> KResult<R>) 
     let snapshot = if dirfd == AT_FDCWD {
         fs
     } else {
-        let file = kprocess::current_resources().get_file(dirfd)?;
+        let file = kprocess::current_files().get_file(dirfd)?;
         if !file.is_dir() {
             return Err(KError::NotADirectory);
         }
@@ -78,7 +77,7 @@ fn resolve_empty_path(dirfd: c_int, flags: u32) -> KResult<ResolveAtResult> {
     if flags & AT_EMPTY_PATH == 0 {
         return Err(KError::NotFound);
     }
-    let resources = current_user_process().resources()?;
+    let resources = kprocess::current_files();
     let file = resources.get_file(dirfd)?;
     Ok(ResolveAtResult::Path(file.path().clone()))
 }
@@ -95,6 +94,8 @@ fn resolve_filesystem_path(dirfd: c_int, path: &str, flags: u32, cred: &Cred) ->
     })
 }
 
+/// Resolves an `*at` target, including the current directory for an empty path
+/// with `AT_EMPTY_PATH` and `AT_FDCWD`. `None` retains descriptor-only resolution.
 pub(crate) fn resolve_at(dirfd: c_int, path: Option<&str>, flags: u32) -> KResult<ResolveAtResult> {
     let cred = kprocess::current_cred();
     resolve_at_with_cred(dirfd, path, flags, &cred)
@@ -107,6 +108,11 @@ pub(crate) fn resolve_at_with_cred(
     cred: &Cred,
 ) -> KResult<ResolveAtResult> {
     match path {
+        Some("") if dirfd == AT_FDCWD && flags & AT_EMPTY_PATH != 0 => {
+            // None remains descriptor-only for fstat/fchmod/fchown/f*xattr.
+            // Clone cwd directly: resolving "." would add a search-permission check.
+            with_fs(dirfd, |fs| Ok(ResolveAtResult::Path(fs.pwd().clone())))
+        }
         Some(path) if !path.is_empty() => {
             resolve_filesystem_path(dirfd, path, flags, cred).map(ResolveAtResult::Path)
         }
@@ -114,15 +120,6 @@ pub(crate) fn resolve_at_with_cred(
     }
 }
 
-#[unittest::mod_test]
-mod tests {
-    use unittest::{assert_eq, def_test};
+unittest::path_mod_test!(empty_path_tests, "../ut-tests/empty_path.rs");
 
-    use super::*;
-
-    #[def_test]
-    fn absolute_at_path_does_not_select_dirfd() {
-        assert_eq!(at_path_dirfd(1234, &Filename::new("/absolute")), AT_FDCWD);
-        assert_eq!(at_path_dirfd(1234, &Filename::new("relative")), 1234);
-    }
-}
+unittest::path_mod_test!(tests, "../ut-tests/path.rs");

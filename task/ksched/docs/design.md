@@ -1,40 +1,155 @@
-# ksched — 设计文档
+# ksched — Design
 
-## 定位
+## Role
 
-`ksched` 的生产调度器是类仲裁器。`ktask` 在持有运行队列锁时调用
-`Scheduler`。仲裁器按 Linux 秩遍历 Stop、Deadline、RT、Fair、Idle：这一层
-实现 RT（FIFO/RR）、Fair（EEVDF）和 Idle。Stop 与 Deadline 仍只占秩，
-`pick_next` 返回空、`enqueue` 视为编程错误。用户任务仍由
-`SchedTask::new` 建成 Fair：`sched_setscheduler` 只写线程快照，还不调用
-`Scheduler::set_attr`，所以生产路径上 `sched_class() == Rt` 目前不成立。
-`ktask` 选核、实体锁和 idle 定时器都不在这次改动里。
+`ksched`'s production scheduler is a class arbiter. `ktask` calls
+`Scheduler` while holding the run-queue lock.
+The arbiter walks Stop, Deadline, RT, Fair, and Idle in Linux rank order. This
+layer implements Stop (at most one waiter per RQ), Deadline (CBS + EDF), RT
+(FIFO/RR), Fair (EEVDF), and Idle. New tasks are still created Fair by
+`SchedTask::new`.
+`sched_setscheduler` / `sched_setattr` call `Scheduler::set_attr` through
+`ktask::sched_update_attr`, moving FIFO/RR onto RT and `SCHED_DEADLINE` onto
+Deadline. `SCHED_RESET_ON_FORK` is stored on `SchedAttr::reset_on_fork`. Clone
+builds the child attribute with `SchedAttr::for_fork`. When the flag is set, an
+RT or Deadline child returns to `SCHED_NORMAL` at nice 0, and a Fair child
+zeros only a negative nice. A Deadline parent without the flag is refused
+(`DeadlineFork`). When the task is already RT, `ktask` picks a CPU with
+`find_lowest_rq` and keeps the throttle timer armed while idle.
 
-## 背景
+## Background
 
-运行任务离开当前 RQ 的原因不止 yield：还包括 preempt、block、migrate、exit。
-若这些路径各自清理调度状态，公平调度器的 lag / `curr` 记账会漂移，并可能把
-运行任务的强引用困在算法内部。本 crate 用统一状态转换收口该契约。
+### Fair PELT
 
-## 范围
+`pelt.rs` implements the flat Fair subset of Linux v6.12 PELT. The reference
+is [pelt.c](https://github.com/torvalds/linux/blob/v6.12/kernel/sched/pelt.c)
+and the Fair attach/reweight/new-task rules in
+[fair.c](https://github.com/torvalds/linux/blob/v6.12/kernel/sched/fair.c).
+Time uses 1024 ns units and 1024 units per period, with the same 32-period
+half-life table, segment accumulation, divider and integer rounding. Long
+gaps are processed in constant time. Accumulators use u64 and saturating
+arithmetic; in particular util_sum is wider than Linux's u32 to avoid wrap
+when many incoming histories temporarily exceed one CPU's capacity.
+
+Each FairEntity contains an RQ-protected EntityLoad; FairClass owns the queue
+aggregate. Before any class mutation, Scheduler advances queue history with
+the previous runnable weight/count, including the off-tree Fair runner, and
+whether Fair was executing. The current entity is updated at the same point;
+waiting entities are updated lazily on selection, removal, reweight or query.
+New entities start with full nice-weighted load and a utilization estimate
+limited to half the destination's remaining capacity, with runnable history
+initialized to that estimate. Initialization occurs on first Fair activation.
+
+The entity states are New, Runnable, Blocked and Detached. Yield/preempt keep
+history attached. Block leaves its decaying contribution in the queue, without
+retaining a task owner or scanning sleeping tasks. Same-queue wake refreshes
+the entity without adding the contribution again. Migration, exit and leaving
+Fair remove history; destination activation aligns sums to its decay phase
+before attaching. Nice updates synchronize with the old weight, then replace
+only the weighted contribution. A blocked task waking on another CPU requires
+`detach_blocked_pelt` under its old owner lock before destination enqueue.
+
+`fair_pelt` reports queue history independently of higher-class eligibility;
+`task_pelt` refreshes an entity to the last queue clock sample. Callers needing
+fresh queue data first use `update(Account)` under the same RQ lock. ksched
+adds no atomic snapshots, timer events, allocations or task lists. ktask uses
+this history for periodic Fair balancing; spawn/wake placement and local
+preemption keep their existing policies. CPU/frequency
+scaling is neutral and wall time is not corrected for IRQ/steal time. Task
+groups, RT/DL/IRQ aggregates, hardware pressure and UTIL_EST are outside this
+implementation. The regression cases are in `ut-tests/pelt.rs`.
+
+`fair_balance_stats` exposes queue history, Fair runnable/queued counts
+(including parked waiters), and whether the entire CPU is idle. An empty Fair
+queue on an RT/Deadline-running CPU is not idle. `steal_fair` refreshes this
+source snapshot under its RQ lock and visits only Fair waiters, unlike the
+RT-first idle-pull `steal`. Higher classes never veto Fair migration: even a
+sole Fair waiter behind an RT runner can migrate, and an RT-running queue may
+accept Fair migrate-in without changing its runner.
+Each call examines at most the supplied number of tree entries, skips parked
+entities, refreshes candidate PELT and calls the host predicate with both
+histories. The host validates task state, `!on_cpu`, affinity and migration
+benefit; it must not reenter the scheduler or acquire another RQ lock.
+
+FairClass remembers the last examined deadline key. The next balance scan
+starts after that key using the tree's O(log N) range lookup; an exhausted
+suffix resets the cursor for the following pass. Pinned prefixes therefore
+cannot permanently hide later candidates. No additional task owner or tree
+index is retained. Successful removal uses the existing lag-saving dequeue
+and PELT detach. The host releases the source lock before destination
+`MigrateIn` publication, which restores lag and attaches the history at the
+destination decay phase. Deterministic cases live in `ut-tests/fair_balance.rs`.
+
+### Reference ownership and destruction
+
+`Scheduler<T, Owner = Arc<SchedTask<T>>>` keeps the original standard `Arc` by
+default. A task migration may explicitly choose `DeferredArc<SchedTask<T>>`.
+Production `ktask` has not switched yet. `SharedOwner` is the unsafe contract
+for a stable address, `Clone`, and raw ownership transfer. It does not cover
+construction, work queues, or scheduling policy. `owner.rs` implements the
+contract for `Arc` and `DeferredArc`. `ksched` depends on `kfinalize` ownership
+types, not on `kworkng` or `ktask`.
+
+The owning Fair ready tree and its cache, both Deadline trees, the RT list,
+Idle, and `current` all store the same owner type. There is no extra `Arc`
+wrapper mixed in, and no runtime enum or virtual dispatch. `OwnerPointerOps`
+delegates the library's raw transfer to `SharedOwner`. Entity field projection
+still uses the existing `offset_of` and must not build an owning pointer from
+`&SchedTask`. The first-deadline cache is refreshed through the owning tree's
+`clone_first`. Fair wraps one intrusive-collections RBTree with one owner
+per linked task; both `Arc` and `DeferredArc` use the existing
+Adapter/PointerOps round trip. No auxiliary borrowed index remains.
+
+Each scheduler uses one owner type. The type checker blocks a direct enqueue
+across different owners. The outer caller decides when to construct a
+`DeferredArc` and whether the release context is valid. Construction, provider
+installation, and worker execution do not happen inside the scheduling
+algorithm.
+
+`dequeue` takes `&Owner`, not only `&SchedTask<T>`. RT's O(1) removal gets the
+full allocation provenance from `Owner::as_ptr`. A narrow pointer derived from
+`&SchedTask` cannot recover a `DeferredArc` header. A real RT queue reproduced
+that under Miri. The fix keeps O(1) removal and adds neither a pointer field
+nor an extra reference. Fair and Deadline find their owning node by key. Fair recovers only the count originally transferred through its adapter,
+never an owner reconstructed from a borrowed task reference.
+
+Fair now embeds one `FairLink` in place of the two original RB links.
+It stores parent/children, subtree minimum vruntime, dirty-list metadata and
+an atomic membership/color byte; it does not duplicate task keys or vruntime. The first-deadline
+cache and buddy may retain extra owners, but there is no secondary tree or
+`first_vruntime` owner cache. Layout is target-specific and not an ABI promise.
+One private Arc context is allocated at queue construction and shared only
+by the wrapper and its bound library adapter. Queue edits allocate nothing.
+The library-backed revision has not been executed or performance-measured;
+results for the earlier AVL or hand-balanced versions do not validate it.
+
+A running task leaves its current RQ for more reasons than yield: preempt,
+block, migrate, and exit. If each path cleaned scheduler state on its own, the
+fair scheduler's lag and `curr` accounting would drift, and a running task's
+strong reference could be trapped inside the algorithm. This crate closes that
+contract with one state transition.
+
+## Scope
 
 ```
 task/ksched/
 ├── src/
 │   ├── lib.rs          # Scheduler / SchedTask
-│   ├── config.rs       # Fair request、RR 时间片、RT 带宽
-│   ├── policy.rs       # SchedClass 秩与用户策略
-│   ├── entity.rs       # SchedTask、FairEntity、RtEntity、RQ 令牌
-│   ├── ready_list.rs   # RT 用的 intrusive FIFO 与 O(1) 摘除
+│   ├── config.rs       # Fair request, RR slice, RT bandwidth, DL budget and admission margin
+│   ├── policy.rs       # SchedClass rank, user policy, RtPrio, DlParams
+│   ├── entity.rs       # SchedTask, FairEntity, RtEntity, DeadlineEntity, RQ token
+│   ├── fair_tree.rs    # RBTreeOps augmentation over intrusive-collections
+│   ├── owner.rs        # SharedOwner and intrusive PointerOps adapter
+│   ├── ready_list.rs   # Intrusive FIFO for RT and O(1) removal
 │   ├── class.rs        # ClassOps
-│   ├── classes/        # rt.rs、fair.rs（EEVDF）、idle.rs
-│   ├── scheduler.rs    # 五档仲裁；Stop/Deadline 未接线
-│   ├── clock.rs
-│   └── tests.rs        # Fair / RT / Idle 仲裁器单测
+│   ├── classes/        # stop.rs, deadline.rs (CBS+EDF), rt.rs, fair.rs (EEVDF), idle.rs
+│   ├── scheduler.rs    # Five-class arbitration
+│   └── clock.rs
+├── ut-tests/           # Stop / Deadline / RT / Fair / Idle arbiter tests
 └── docs/
 ```
 
-## 架构
+## Architecture
 
 ```
 Ready --pick_next_task--> Running
@@ -46,183 +161,400 @@ Running --leave_current(Exit)--> Exited (off RQ)
 Blocked|Migrating --enqueue_task--> Ready
 ```
 
-| 组件 | 职责 |
+| Component | Responsibility |
 |------|------|
-| `LeaveReason` | 当前任务离开原因的封闭枚举 |
-| `Scheduler::leave` / yield / preempt / block / migrate / exit | 运行任务离开执行槽的唯一转换 |
-| `Scheduler::enqueue` | 非当前 Ready 任务入队（唤醒 / 迁入） |
-| `Scheduler::steal` | 摘一颗匹配谓词的 ready waiter（idle-pull）；不 `pick_next`、不安装 `curr` |
-| `Scheduler::curr` | 运行任务的 `Arc`，`leave` 时交还 |
+| `LeaveReason` | Closed enum of why the current task leaves |
+| `Scheduler::leave` / yield / preempt / block / migrate / exit | The only transition that takes a running task off the execution slot |
+| `Scheduler::enqueue` | Enqueue a non-current Ready task (wake / migrate-in) |
+| `Scheduler::steal` | Remove one ready waiter matching a predicate (idle-pull); does not `pick_next` or install `curr` |
+| `Scheduler::curr` | The running task's `Arc`, returned on `leave` |
 
-## 类仲裁器
+## Class arbiter
 
-`ktask` 在持有运行队列锁时调用 `Scheduler`。
+`ktask` calls `Scheduler` while holding the run-queue lock.
 
 ```
 pick_next: Stop -> Deadline -> RT -> Fair -> Idle
-           未接线返回 None         FIFO/RR   EEVDF    永远返回钉住的 idle
+           one slot  CBS+EDF  FIFO/RR  EEVDF  always returns the pinned idle
 ```
 
-| 组件 | 职责 |
+| Component | Responsibility |
 |------|------|
-| `SchedTask` | 调用方内部数据、class、seat、attr，以及每任务一份 `FairEntity` 和 `RtEntity` |
-| `RtClass` | 优先级 `1..=99` 的侵入式 FIFO；RR 时间片；RT 带宽节流 |
-| `FairClass` | 双侵入式 RB 树、lag、NEXT_BUDDY、request |
-| `IdleClass` | 每 RQ 一个钉住的 idle；不入队 |
-| `Scheduler::curr` | 运行任务的 `Arc`，`leave` 时交还 |
+| `SchedTask` | Caller payload, class, seat, user attr, `pi_prio`, and one `FairEntity`, `RtEntity`, and `DeadlineEntity` per task |
+| `StopClass` | At most one waiter per RQ; no time slice; not stealable |
+| `DeadlineClass` | Two intrusive RB trees (ready / throttled); CBS budget; EDF selection; per-RQ bandwidth admission |
+| `RtClass` | Intrusive FIFO at priorities `1..=99`; RR slice; RT bandwidth throttle |
+| `FairClass` | One owning augmented RB tree, lag, NEXT_BUDDY, request |
+| `IdleClass` | One pinned idle task per RQ; not queued |
+| `Scheduler::curr` | The running task's `Arc`, returned on `leave` |
 
-公开方法是安全的。调用方必须已持有该 RQ 锁；本 crate 不检查锁本身，
-也不采样时钟、不加锁、不切栈。`now_ns` 由调用方传入。
+Public methods are safe. The caller must already hold that RQ lock. This crate
+does not check the lock, sample the clock, take a lock, or switch stacks.
+`now_ns` is passed in by the caller.
 
-Fair 的放置与插件 EEVDF 对齐：`vruntime = V - lag`，离树的 runner 计入
-`min_vruntime` 和平均 **V**，Block/Migrate 记 lag，Exit 不记，yield/preempt
-再入队。`migrate_current` 是迁出入口；目的 RQ 用 `EnqueueKind::MigrateIn`
-入队。Idle 的 `has_runnable` 恒为真，所以 `pick_next` 在 Fair 为空时落到
-idle，不会返回空。
+Fair placement matches the plugin EEVDF: `vruntime = V - lag`. An off-tree
+runner counts toward `min_vruntime` and the average **V**. Block and Migrate
+record lag. Exit does not. Yield and preempt enqueue again. `migrate_current`
+is the migrate-out entry. The destination RQ enqueues with
+`EnqueueKind::MigrateIn`. Idle's `has_runnable` is always true, so
+`pick_next` falls through to idle when Fair is empty and never returns empty.
 
-排队 Fair 任务修改 nice 时，`Scheduler::set_attr` 已写入新权重。
-`attr_changed` 必须按旧 nice 对应的入队权重扣除 `total_weight` / `sum_wv`，
-再按新权重重新入队；整个过程在同一 RQ 锁内完成。运行任务离树，不走这条扣账路径。
+When a queued Fair task changes nice, `Scheduler::set_attr` has already written
+the new weight. `attr_changed` must subtract the enqueued weight of the old
+nice from `total_weight` / `sum_wv`, then re-enqueue at the new weight. The
+whole update stays under one RQ lock. A running task is off the tree and does
+not take this charge path.
 
-Stop / Deadline 只占秩。`SchedAttr::validate` 拒绝 Deadline。FIFO/RR
-要求优先级 `1..=99`，Fair 策略必须带 `RtPrio::NONE`。Idle 任务拒绝
-`set_attr`（`KernelClassImmutable`）。
+`SchedAttr::validate` checks that the per-class fields agree with `policy`.
+Deadline must carry a valid `DlParams`. FIFO/RR require a priority in
+`1..=99`. A Fair policy must carry `RtPrio::NONE`. Any non-Deadline policy
+must not carry `dl_params`. Stop and Idle are kernel classes. `set_attr`
+returns `KernelClassImmutable` for them. The user policy word has no Stop.
 
-RT 与 Fair 同级切换时，排队任务先从旧类摘下再进新类；正在运行的任务只改
-class，不入队。更高优先级的 RT waiter 通过 `higher_class_runnable` 抢占
-Fair。同一 RT 优先级里，更高优先级 waiter 走 `wakeup_preempts`。自愿
-`yield`（POSIX `sched_yield`，Linux `yield_task_rt`）把 FIFO 和 RR 都放到
-同优先级队尾。被抢占的任务插回队头；只有 `SCHED_RR` 时间片耗尽
-（`rr_rotate`）时，被抢占者才改插队尾。
-一个 RT 周期内 `used_ns` 达到 `SCHED_RT_RUNTIME_US` 后整类节流，`pick_next`
-跳过 RT，让 Fair 运行，直到周期边界 `advance` 清零。
+`SchedAttr` stays the user policy. `pi_prio` is the inheritance boost, and
+`RtPrio::NONE` means there is none. Dispatch uses both. A Fair policy with a
+boost runs as RT at `pi_prio` and is not an RR task, so it has no RR slice.
+An RT policy runs at the greater of its own priority and `pi_prio`. Deadline
+keeps its class; a stored boost is applied only after `set_attr` leaves
+Deadline. `publish_dispatch` stores `rt_priority_snapshot` and then
+`class`, both with Release, so a remote reader that observes the new class
+also observes the new priority. `pi_donor_priority_snapshot` publishes one
+complete donation byte for PI readers: Deadline 99, effective RT priority, or
+zero for other classes, without taking an RQ lock.
+`Scheduler::attr` and `SchedAttr::for_fork` read the user attribute, so
+`sched_getattr` and fork do not observe the boost. `init_attr_unpublished`
+clears it.
 
-`rt_priority_snapshot` 是 Release/Acquire 的锁外优先级。这次没有选核，
-也没有把 runner 优先级写成每 CPU 原子。
+`set_attr` validates, rejects Stop and Idle, charges the runner, and runs
+`can_admit` on the user class. Failure returns before either stored value
+changes. It then keeps the current boost and calls `reseat`. `set_pi_boost`
+writes only `pi_prio` and calls `reseat`; it does not admit bandwidth. Stop
+and Idle ignore it. A same-class update calls `attr_changed` with the
+previous effective RT priority as the queue key and the user policy for the
+RR slice. A class change dequeues, switches, and enqueues.
 
-## 调用约束 / 执行上下文
+### Stop class
 
-- 所有 `BaseScheduler` 方法由 `ktask` 在持有**目标** run queue 的 scheduler 锁、
-  IRQ/preempt 已按路径禁用的上下文中调用。idle-pull 的 `steal_ready_task` 持的是
-  **源** RQ 锁，且不得同时持有 dest 调度锁。
-- `leave_current` 必须在 `pick_next_task` 之前完成；EEVDF 对残留 `curr` 直接断言失败。
-- 插件 EEVDF 不得成为任务生命周期 owner：`EevdfScheduler::curr` 只缓存调度数值。
-  `Scheduler::curr` 持有运行 `Arc`，在 leave 时释放，见「类仲裁器」。
-- 修改运行实体的 `vruntime` / `deadline` / `weight` 后，必须同步刷新 `curr` 快照
-  （生产路径由 `update_current` / `set_priority` 负责）。
-- 未经 `pick_next_task` 上 CPU 的运行任务在 `switch_to_local` 入场时
-  `sync_running_curr`，否则空 `curr` 会把任意非空 ready 队列当成可抢占。
-  idle 从不 sync，空 `curr` 对它反而是正确语义。
+Each RQ has at most one Stop task. `ktask` creates and wakes one
+`migration/%u` per run queue and runs the stop-machine on it. It may be a
+waiter or the runner in `Scheduler::curr`, but those cannot be two
+different tasks. This layer only implements the queue. Creation and wake
+already satisfy the one-Stop-task rule.
 
-## 算法流程
+- The caller guarantees one Stop task per RQ. `enqueue` (a waiter is already
+  present, or the current runner is already Stop) and `install_current` (via
+  `set_curr`, while a waiter is present) `assert` on a violation. That is a
+  programming error, not a `SchedError`. `ClassOps::enqueue` has no error
+  channel, and a second Stop task is not a user-recoverable failure. The
+  runner is recorded in `Scheduler::curr` and does not occupy the `waiter`
+  slot.
+- `pick_next` looks at this class first. Yield and Preempt put the runner
+  back in the only slot, so a wake from a lower class reports `resched` false
+  and the tick does not preempt it.
+- Block, Migrate, and Exit clear the slot and do not enqueue. `steal` is
+  always `None`: Stop stays on the RQ it entered.
+- There is no time slice. `curr_timer_ns` and `class_timer_ns` are `None`.
 
-1. `add_task`：新任务按算法初始放置进入 ready 队列。
-2. `pick_next_task`：选出下一个运行任务；EEVDF 同时写入 `curr` 快照。
-3. `steal_ready_task`：按谓词摘一颗 ready waiter，走与 `remove_task` 相同的
-   lag 快照，不安装 `curr`。FIFO/RR 在首个匹配处停止，剩余侵入式链表原地保留
-   （O(匹配下标)）；CFS/EEVDF 为 find 后 `remove_task`。ktask idle-pull 用它
-   拒绝仍 `on_cpu` 的任务。
-4. `update_current(elapsed_ns)`：推进运行任务记账；EEVDF 同步刷新快照。
-5. `next_preemption_ns`：返回距下次必须重评估抢占的相对纳秒，lone task 为 `None`。
-6. 抢占探测分两步，对齐 Linux `check_preempt_tick` 与 `__schedule`：
-   仅 schedule tick（`account_sched_tick`）调用不消费标记的 `check_preempt_tick`；
-   IRQ 尾 `peer_preempts_curr` 才消费 WF_SYNC 并决定是否 `leave_current(Preempt)`
-   + pick。`update_current` 只在本 request 用完时要求 resched，不因同伴更早
-   deadline 打标（否则 WF_SYNC 换上 later-deadline wakee 会被立刻抢回）。
-   off-tree 助手在 `switch_to_local` 入场时 `sync_running_curr`；idle 保持
-   `curr` 为空。
-7. `leave_current`：
-   - Yield：重置 request/slice 并再入队；
-   - Preempt：保留剩余 request 并再入队；
-   - Block/Migrate：公平调度器保存 lag 并标记 PLACE_LAG，不入队；
-   - Exit：清除 current 记账，不设置 PLACE_LAG。
-8. `enqueue_task`：消费 PLACE_LAG（若有）后入队；EEVDF 提名 NEXT_BUDDY
-   （Linux `set_next_buddy`）。`curr` 为空时也要提名：远端 WF_SYNC 常落在
-   leave→pick 窗口，否则随后 pick 会留下更早 deadline 的 runner。
-9. EEVDF `min_vruntime` 按 Linux `update_min_vruntime` 更新：离树但仍
-   runnable 的 `curr` 参与水位（与 ready 最小 vruntime 取 min 后再单调抬升）。
-   `leave_current` 必须在清 `curr` **之前**更新（Linux `put_prev` /
-   `update_curr`）；清掉后再入队时不要按 ready-only 树更新水位。
-   `place_entity` 是 `vruntime = V - lag`，不把 wakee 额外钳到 V 或 `min_vruntime`。
-10. `update_current` 对齐 Linux `update_deadline`：request 完成后赋新
-   `vd = ve + r/w`，仅在 ready 队列非空时要求 resched。
+### Deadline class (CBS + EDF)
 
-## 设计决策
+Each task reserves bandwidth with
+`DlParams { runtime_ns, deadline_ns, period_ns }`. The ready state is ordered
+by **absolute deadline** (`deadline_ns`), so the earliest deadline runs first.
+`account` subtracts from `budget_left_ns`. At zero the task becomes throttled
+and moves to the throttled tree by `period_start_ns`. The next period's
+`advance` refills the budget and returns it to the ready tree.
 
-- 生产路径走 `Scheduler`。Fair 默认 request 来自 Kconfig
-  `SCHED_FAIR_REQUEST_US`。RR 时间片是 `SCHED_RR_SLICE_US`（默认 100 ms）。
-  RT 带宽是 `SCHED_RT_RUNTIME_US` / `SCHED_RT_PERIOD_US`（默认 0.95 s / 1 s）。
-  Stop / Deadline 仍只占秩。
-- `Scheduler::curr` 持有运行任务的 `Arc`，和插件 EEVDF 的数值快照不是同一套
-  所有权。`leave` 释放仲裁器这份引用；Block 路径仍要求调用方另持一份。
-- 用 `LeaveReason` 替代布尔 `preempt` + 散落的 `account_sleep`，避免调用方
-  记住隐藏不变量。
-- 不再维护未接线的 metadata 分离调度器；生产与单测统一走 entity 内嵌实现。
-- EEVDF ready 索引使用 intrusive-collections 0.10.2 的两棵 RBTree，分别按
-  `(deadline,id)` 和 `(vruntime,id)` 排序，直接索引同一实体，不再维护 id 反查表。
-  每实体预置两个 RBTreeAtomicLink；入队、摘除和查询不申请索引内存。RT
-  的 `1..=99` 队列复用 `ready_list`：`intrusive-collections` 的
-  `LinkedListAtomicLink`，按位图找最高优先级，按队列身份 O(1) 摘除。
-  Fair 不使用这条链表。
-  依赖启用 nightly 特性以保留 scheduler 的 const 构造，
-  由仓库现有 RUSTC_BOOTSTRAP 构建环境支持。
-- 每棵树缓存最早实体，常见最小值查询 O(1)；插入比较更新缓存，摘除最小值时
-  用游标后继更新，增删仍为 O(log N)。库的 front 本身不是 O(1)。
-- eligible pick 在 deadline 首节点有资格时直接返回，否则遍历 vruntime 的
-  有资格前缀，O(log N + E)，不收集临时 Vec。保留 id 次序、lag、权重记账、
-  curr、buddy/WF_SYNC、抢占和时间片算法。steal 保留 deadline 顺序和既有谓词签名。
-- EEVDF 虚拟时间（`vruntime` / `deadline` / `vlag`）用固定宽度 `i64`，墙钟
-  （`slice_ns` / `request_ns` / `elapsed_ns`）用 `u64`。两边只经
-  `vruntime_delta` / `vruntime_to_wall_ns` 转换；`Σ w·v` 乘除用 `i128`。
-  不用 `isize`（32 位上 vruntime 会溢出）。nice 仍走 `BaseScheduler::set_priority`
-  的 `isize`。
+- Both trees key on `(instant_ns, tree_id)`. The class assigns `tree_id` on
+  each enqueue. It exists only to break ties at the same instant, so FIFO
+  order does not need an id lookup table.
+- `enqueue` depends on `EnqueueKind`. `New` opens a new request.
+  `ClassChange` is handled by `switched_to` and does not refill the budget
+  again. `MigrateIn` and `Wake` stay on the throttled tree when
+  `budget_left_ns == 0`; otherwise they continue the current request. A
+  same-class `attr_changed` clears `is_throttled` / `is_active` without
+  refilling, so migrate-in does not consult those flags.
+- **Admission is per RQ.** `can_admit` sums `runtime/period` over the ready
+  tree, the throttled tree, and the runner. `pick_next` removes the runner
+  from both trees, so the class remembers it in the private `running` field
+  (`tree_id` and reserved ppm). It is set in `pick_next`, `set_curr`, and
+  `switched_to(is_curr)`, cleared in `put_prev` and `switched_from(is_curr)`,
+  and refreshed by `attr_changed(is_curr)` when parameters change inside the
+  class. The new request replaces that task's old reservation in the sum.
+  The result must not exceed `1 - SCHED_DL_BW_MARGIN_PCT`. A task that is
+  neither on a tree nor the runner after Block or Migrate is not counted.
+  Over the cap returns `SchedError::AdmissionFull`, mapped to `EBUSY` above.
+  An illegal parameter still uses `InvalidPolicy` (`EINVAL`).
+- `set_attr` already calls `validate()`, so validation happens before any
+  state change. Admission runs in `set_attr`'s `can_admit` phase. Failure
+  does not change the task attribute.
+- Deadline does not participate in steal. Bandwidth is charged to the home
+  RQ. Moving the task would leave the reservation that admitted it.
+- `curr_timer_ns` reports the earlier of "budget exhausted" and "request
+  deadline", and the period start while throttled. `class_timer_ns` is the
+  earliest key of the two trees. Events are reported as relative nanoseconds
+  and handed to `ktask` through `Decision::next_event_ns` to program the
+  existing scheduling slot. **No dedicated timer is added.** The floor shares
+  `MIN_SCHED_TIMER_NS` with Fair and is below any legal `runtime_ns`.
 
-## Drop / 资源释放
+Known tradeoff: `can_admit` walks both resident trees, and `nr_queued` walks
+the ready tree (O(n)). This step prefers correctness. If the deadline
+population grows, an incremental sum or a cached earliest entity can replace
+the walk.
 
-`FairClass` 的两棵树和最早缓存、`next_buddy` 持有排队任务的 `Arc`。
-`Scheduler::curr` 持有运行任务的 `Arc`，leave 后不再持有。Idle 槽钉住每 RQ
-的 idle 任务，随 `Scheduler` 一起释放。树 Drop 走库的 `clear()`，不调用
-`get_key`，因此不在无锁路径上读 `RqCell`。
+When RT and Fair switch at the same rank, a queued task is dequeued from the
+old class before entering the new one. A running task only changes class and
+is not enqueued. A higher-priority RT waiter preempts Fair through
+`higher_class_runnable`. Inside one RT priority, a higher-priority waiter
+uses `wakeup_preempts`. A voluntary `yield` (POSIX `sched_yield`, Linux
+`yield_task_rt`) puts both FIFO and RR at the tail of that priority. A
+preempted task is inserted at the head. Only when a `SCHED_RR` slice is
+exhausted (`rr_rotate`) does the preempted task go to the tail instead.
+Once `used_ns` reaches `SCHED_RT_RUNTIME_US` inside an RT period, the whole
+class throttles. `pick_next` skips RT and lets Fair run until the period
+boundary `advance` clears the counter.
 
-插件调度器 ready 队列持有 Ready 任务的 `Arc`。运行任务的 owner 在 `ktask` 侧
-（current-task 指针、wait/waker、migration helper、exited list）。算法内部的
-`curr` 快照在 `leave_current` 时清除，不延长任务存活。
+`rt_priority_snapshot` is the lock-free priority published with
+Release/Acquire, for `ktask` CPU selection. `Scheduler::rt_preempt_rank`
+reads this CPU under the RQ lock. It is 0 when the runner is Fair or Idle and
+the RT class can still be picked, the runner's effective RT priority
+(the user priority raised by `pi_prio` when that is greater) when RT is
+current,
+and 255 for Stop or Deadline. Bandwidth throttle also records 255
+(`is_throttled_at`) while this RQ's clock has not passed
+`period_start_ns + rt_period_ns`, because `pick_next` will not select RT
+during that interval. CPU selection skips this CPU and falls back to the hint
+only when no other preemptible CPU exists. After the queue is emptied the
+period-boundary timer stays armed. When it fires it clears the flag and
+rewrites the snapshot. This byte describes only the runner. A higher-priority
+waiter already queued on RT but not yet on CPU does not raise it, so a
+medium-priority RT task may be placed on this CPU behind that waiter. This
+step does not store a separate "highest queued RT priority". `ktask` writes
+the byte to a per-CPU atomic before dropping the RQ lock on operations that
+change it (`charge`, replacing `curr`, `set_attr`). CPU selection does not
+take the remote lock. A read-only `next_event_ns` does not republish the
+snapshot.
 
-EEVDF 两棵树各持一个已有 Arc，两个最早缓存按需各持一份；摘除两索引和更新
-缓存期间保留返还引用，释放附加引用不会触发最终实体析构。非空 scheduler Drop
-由树正常清理链接和持有，不能使用 fast_clear。迁移前两链接都必须摘除；排队期间
-deadline、vruntime、id 不变，set_priority 先摘树再改键。
+## Calling constraints / execution context
 
-索引受既有 scheduler 锁串行保护，AtomicLink 不意味着无锁树。按实体删除先查键
-再核对地址；同键的另一实体不被删除。错误 scheduler 的 set_priority 对仍挂树的
-外来实体返回 false，避免修改别的树的排序字段。
+- Every `Scheduler` method is called by `ktask` while holding the
+  **target** run queue's scheduler lock, with IRQ and preemption disabled as
+  that path requires. Idle-pull's `steal_ready_task` holds the **source** RQ
+  lock and must not also hold the destination scheduler lock.
+- `leave_current` must finish before `pick_next_task`. EEVDF asserts if
+  `curr` is still present.
+- The plugin EEVDF must not own a task's lifetime. `EevdfScheduler::curr`
+  caches only scheduling numbers. `Scheduler::curr` holds the running `Arc`
+  and releases it on leave. See "Class arbiter".
+- After changing a running entity's `vruntime`, `deadline`, or `weight`, the
+  `curr` snapshot must be refreshed. The production path does this in
+  `update_current` and `set_priority`.
+- A running task that reached the CPU without `pick_next_task` calls
+  `sync_running_curr` on entry to `switch_to_local`. Otherwise an empty
+  `curr` treats any non-empty ready queue as preemptible. Idle never syncs.
+  An empty `curr` is the correct meaning for it.
 
-库的 intrusive_adapter! 宏不能表达 EevdfEntity 的 const 泛型，因此私有
-EntityAdapter 用同一模板的两种编译期字段投影实现 Adapter；不新增运行期模式。
-字段偏移使用 core::mem::offset_of!，Arc 转换由 DefaultPointerOps 完成，缓存引用
-由安全 cursor.clone_pointer 取得，不手写引用计数恢复。
+## Algorithm
 
-EEVDF steal 逐节点检查时，以游标 get_ptr 构造 ManuallyDrop<Arc<_>>
-临时借用视图，避免未命中节点的原子引用计数操作。谓词只接收 &Arc，
-命中后才 clone 一份真实强引用，结束游标借用，再走既有 remove_task。
-扫描期间树始终持有原有强引用；正常返回和 panic 都不释放借来的引用。
+1. `add_task`: a new task enters the ready queue at the algorithm's initial
+   placement.
+2. `pick_next_task`: select the next running task. EEVDF also writes the
+   `curr` snapshot.
+3. `steal_ready_task`: remove one ready waiter matching a predicate, using
+   the same lag snapshot as `remove_task`, without installing `curr`.
+   FIFO/RR stop at the first match and leave the rest of the intrusive list
+   in place (O(match index)). CFS/EEVDF find and then `remove_task`. `ktask`
+   idle-pull uses this to reject a task that is still `on_cpu`.
+4. `update_current(elapsed_ns)`: advance the running task's accounting. EEVDF
+   refreshes the snapshot.
+5. `next_preemption_ns`: relative nanoseconds until preemption must be
+   reevaluated. `None` for a lone task.
+6. Preemption is probed in two steps, matching Linux `check_preempt_tick`
+   and `__schedule`. Only the schedule tick (`account_sched_tick`) calls
+   `check_preempt_tick` without consuming the mark. The IRQ tail
+   `peer_preempts_curr` consumes WF_SYNC and decides whether to
+   `leave_current(Preempt)` and pick. `update_current` requests resched only
+   when this request is exhausted. It does not mark because a peer has an
+   earlier deadline (otherwise a WF_SYNC switch onto a later-deadline wakee
+   would be preempted back immediately). An off-tree helper calls
+   `sync_running_curr` on entry to `switch_to_local`. Idle keeps `curr`
+   empty.
+7. `leave_current`:
+   - Yield: reset request/slice and enqueue again;
+   - Preempt: keep the remaining request and enqueue again;
+   - Block/Migrate: the fair scheduler saves lag and marks PLACE_LAG, and
+     does not enqueue;
+   - Exit: clear current accounting and do not set PLACE_LAG.
+8. `enqueue_task`: consume PLACE_LAG if present, then enqueue. EEVDF
+   nominates NEXT_BUDDY (Linux `set_next_buddy`). Nominate even when `curr`
+   is empty: a remote WF_SYNC often lands in the leave-to-pick window,
+   otherwise the following pick would leave a runner with an earlier
+   deadline.
+9. EEVDF `min_vruntime` follows Linux `update_min_vruntime`. A `curr` that is
+   off the tree but still runnable participates in the watermark (the min of
+   that value and the ready minimum vruntime, then a monotonic raise).
+   `leave_current` must update **before** clearing `curr` (Linux `put_prev`
+   / `update_curr`). After `curr` is cleared, do not update the watermark
+   from the ready-only tree on the following enqueue. `place_entity` is
+   `vruntime = V - lag`. It does not clamp the wakee further to V or
+   `min_vruntime`.
+10. `update_current` follows Linux `update_deadline`. After a request
+    completes, assign a new `vd = ve + r/w`, and request resched only when
+    the ready queue is non-empty.
 
-## RT 队列
+## Design decisions
 
-`RtClass` 为优先级 `1..=99` 各放一条 `ready_list::ReadyList`。`occupied`
-位图标出非空级，最高级是 `leading_zeros`。同优先级的入队顺序就是 FIFO。
-自愿 yield 把当前任务放到该优先级队尾，FIFO 与 RR 相同。被抢占的任务插回
-队头；`SCHED_RR` 时间片耗尽后的抢占才插回队尾。
+- The production path uses `Scheduler`. The Fair default request comes from
+  Kconfig `SCHED_FAIR_REQUEST_US`. The RR slice is `SCHED_RR_SLICE_US`
+  (default 100 ms). RT bandwidth is `SCHED_RT_RUNTIME_US` /
+  `SCHED_RT_PERIOD_US` (default 0.95 s / 1 s). Deadline's minimum budget and
+  admission margin are `SCHED_DL_MIN_RUNTIME_US` (default 100 µs) and
+  `SCHED_DL_BW_MARGIN_PCT` (default 5). Stop is one slot per RQ and has no
+  slice.
+- **Deadline uses two independent trees, not one tree or one link shared by
+  ready and throttled.** A single tree with one link (saving one
+  `RBTreeAtomicLink`) was considered and rejected for two reasons:
+  1. **It would pollute `nr_queued`.** `ktask`'s `load_count` computes
+     `nr_running` as `Scheduler::nr_queued() + non-idle runner`. CPU
+     selection (`find_idlest_cpu` / SIS / idle-pull) reads that directly. If
+     both states shared one tree, a throttled task would still be in the
+     tree, `nr_queued` would count a task that cannot run this period as
+     runnable, and placement would put a new task on a CPU that has no
+     runnable work. Split, `nr_queued == ready.len()`, matching Fair.
+  2. **The two states sort on different keys.** Ready state sorts by the
+     request's absolute deadline (`deadline_ns`). Throttled state sorts by
+     the next period's start (`period_start_ns`), which is the wake instant.
+     One tree would mix both keys and make `pick_next` skip throttled nodes
+     one by one. Selection would fall from "take the minimum key" to O(number
+     of throttled nodes), and the earliest event of `class_timer_ns` would no
+     longer be the tree's `front()`.
+  The cost is one extra link per entity (`ready_link` / `throttled_link`),
+  initialized statically at construction, with no runtime allocation. Dequeue
+  does not pick a tree from `is_throttled`. A same-class `attr_changed` only
+  clears the flag and does not unlink, so the flag and the link can diverge.
+  While the seat is `QueueSeat::Deadline`, each tree is searched once by its
+  own key.
+- `SchedAttr` stays a flat `Copy` struct. Per-class fields coexist, and
+  `policy` decides which ones mean something. `validate()` is the only gate.
+  Adding a class means adding a field and a branch, without changing the
+  existing field layout. Parameters that do not belong to the class use a
+  sentinel (`RtPrio::NONE` / `Option::None`).
+- `Scheduler::curr` holds the running task's `Arc`. That is not the same
+  ownership as the plugin EEVDF numeric snapshot. `leave` releases the
+  arbiter's reference. The Block path still requires the caller to hold
+  another one.
+- `LeaveReason` replaces a boolean `preempt` plus a scattered
+  `account_sleep`, so callers do not have to remember a hidden invariant.
+- The unwired metadata-split scheduler is gone. Production and unit tests
+  both use the entity embedded in the task.
+- Fair wraps intrusive-collections 0.10.2's owning `RBTree`. `BoundAdapter`
+  delegates projection, key access and PointerOps to the original Fair adapter;
+  its custom `RBTreeOps` supplies typed links and records structural changes.
+  The library performs all balancing, rotations, recoloring and raw-owner
+  recovery. There is no local copy of those algorithms or dependency fork.
+- Child setters append a node once to an embedded dirty list in O(1). They do
+  not follow parent paths, since rotations/transplants temporarily expose
+  incomplete topology. After one complete insert/remove, repair each dirty
+  node's final ancestor path. In the pinned library, insertion/deletion use a
+  constant number of rotations and child-pointer edits, so these repairs cost
+  O(log N). Ancestor updates do not stop early: a different pending child may
+  still have a stale summary. Changes to library mutation behavior require
+  re-auditing this complexity argument.
+- The private context mirrors the root through `set_parent(node, None)` and
+  root release. It is a borrowed pointer into the same owning RBTree, not a
+  second index. The root summary supplies minimum ready vruntime in O(1).
+  The existing earliest-deadline cache preserves the O(1) eligible-head path;
+  fallback prunes by subtree minima along one O(log N) root-to-leaf path.
+- Keys and vruntime remain immutable while linked. Nice/placement changes
+  remove and reinsert the node. No full-tree summary rebuild, temporary vector
+  or per-edit heap allocation is used. Dirty-list storage is embedded in each
+  link; the one per-queue context is allocated before scheduling operations.
+- Deadline/enqueue-id order, lag, weight sums, current-task accounting,
+  buddy/WF_SYNC and request semantics remain. Steal walks the same tree in
+  deadline order and transfers the selected owner's library-held count;
+  rejecting a candidate does not clone an owner.
+- EEVDF virtual time (`vruntime` / `deadline` / `vlag`) uses a fixed-width
+  `i64`. Wall time (`slice_ns` / `request_ns` / `elapsed_ns`) uses `u64`.
+  The two sides convert only through `vruntime_delta` /
+  `vruntime_to_wall_ns`. `Σ w·v` multiplies and divides in `i128`. `isize`
+  is not used (vruntime would overflow on 32-bit). Nice still goes through
+  `SchedAttr::nice` (`Nice`, applied by `Scheduler::set_attr`).
 
-任务还没挂在别的链表上时，才把归属字设成这条 `ReadyList` 的地址，然后入链；
-已经挂着的不改归属、不入队。摘除前清零。另一颗 CPU
-或另一个优先级的链表地址不同，核对失败就返回 `None`，不会按指针去摘。不能
-只凭 `is_linked` 判断属于本队列。队列对象在运行队列公布之后不再移动，否则
-地址对不上。`Drop` 逐个 `pop_front`，清归属并释放链表持有的 `Arc`。
+## Drop / resource release
 
-节流是每 RQ 的：`account` 累加 runner 的墙钟，达到 runtime 后 `has_runnable`
-为假，`pick_next` 跳过本队列的 RT。`class_timer_ns` 只在仍节流且队列非空时
-指向本周期结束。队列被摘空后不再武装周期定时器；新的 waiter 由入队返回的
-`next_event_ns` 重新编程。
-`steal` 不看节流：idle-pull 可以把这些 waiter 摘到另一颗仍有 runtime 的
-CPU，占用记在目标 RQ 上。周期推进在 `advance` 里用绝对 `RqClock`，不另采样时钟。
+The library RBTree owns one PointerOps count per Fair node. Insert, cursor
+removal, minimum-cache cloning and ordered iteration use the library APIs;
+`fair_tree.rs` implements no raw-owner recovery or reference-count cloning.
+The bound adapter delegates the original full-provenance field projection,
+so ownership does not pass through a narrowed `&SchedTask` pointer.
+
+Normal library unlink marks the node `RETIRED`, which still reports linked.
+The wrapper holds the returned owner while draining dirty references; retired
+nodes are skipped during ancestor repair. Only after repair finishes does
+membership become UNLINKED with Release, allowing another tree's Acquire to
+reuse storage. This closes the unlink-to-repair early-reuse window even when
+another holder observes the atomic membership flag. The removed owner's
+backing allocation remains live throughout.
+
+Nonempty wrapper Drop switches link operations to clearing mode before
+calling library `clear()`. Clear saves children, releases each link directly
+and drops its count; it never queries task keys/vruntime. The wrapper discards
+pending-list pointers without following them after clear, then the empty
+library tree and private context drop normally. No retired/dirty node pointer
+may be followed after its backing owner is released.
+
+## Augmentation validation
+
+The [native/Miri fixture](../tests/fair-tree/README.md) compiles the wrapper
+against the pinned library with an Arc adapter. Prepared checks cover library
+red-black invariants, parent/root consistency, dirty-list draining, summaries,
+successor transplants, reuse, owner release and a linear selection oracle.
+Guest regressions cover actual Scheduler picks, Arc/DeferredArc, nice,
+preemption, wake and migration.
+
+Only type and formatting checks have run for this library-backed revision.
+The prepared tests, guest execution and Miri have not run. Earlier AVL or
+hand-balanced-tree results are not validation of this implementation, and no
+RQ hold-time, throughput or wake-latency improvement has been measured.
+
+## RT queues
+
+`RtClass` places one `ready_list::ReadyList` at each priority `1..=99`.
+`occupied` is the bitmap of non-empty levels. The highest level is
+`leading_zeros`. Enqueue order within one priority is FIFO. A voluntary yield
+puts the current task at the tail of that priority, for both FIFO and RR. A
+preempted task is inserted at the head. Preemption after a `SCHED_RR` slice
+is exhausted inserts at the tail.
+
+The owner word is set to this `ReadyList`'s address, and the task is linked,
+only when the task is not already on another list. A task that is already
+linked does not change owner and is not enqueued. The word is cleared before
+removal. Another CPU or another priority has a different list address. A
+mismatch returns `None` and does not unlink by pointer. `is_linked` alone
+does not mean the task belongs to this queue. Queue objects do not move after
+the run queue is published, or the address would no longer match. `Drop` pops
+front one by one, clears ownership, and releases the `Arc` held by the list.
+
+RT steal's filter only borrows the task inside the cursor. It does not create
+a temporary `Arc` or clone a reference. A hit transfers the existing owner
+through the list `remove`. A miss leaves the reference count unchanged.
+
+Throttle is per RQ. `account` adds the runner's wall time. After runtime is
+reached, `has_runnable` is false and `pick_next` skips this queue's RT. The
+flag is cleared only in `advance`. `class_timer_ns` points at the end of this
+period while the flag is still set, including after block, migrate, exit, or
+steal has emptied the queue. An idle CPU has no tick. Dropping this event
+would leave the throttle flag and the published 255 past the period boundary.
+When the timer fires, `advance` clears the flag and republishes the rank, and
+does not arm again. The 255 that CPU selection reads is decided by
+`is_throttled_at(now)`. Once `now` has reached
+`period_start_ns + rt_period_ns`, it is no longer treated as throttled.
+`steal` ignores throttle: idle-pull may move these waiters onto another CPU
+that still has runtime, and the usage is charged to the destination RQ.
+Period advance uses the absolute `RqClock` inside `advance` and does not
+sample the clock again.
+
+Actual execution time is stored in `SchedTask::sum_exec_runtime_ns`. The
+shared `Scheduler::charge` consumes the delta from `RqClock::advance`. A
+non-Idle task is accumulated once before the class algorithm runs, independent
+of nice weight. Gaps spent blocked or migrating are not accumulated. A read
+returns only the committed value.

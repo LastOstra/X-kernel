@@ -5,3 +5,6 @@
 //! VFS and path-based syscall adapters.
 
 pub(crate) use posix_fs::*;
+
+#[cfg(unittest)]
+unittest::path_mod_test!(tests, "../../ut-tests/vfs/tests.rs");

@@ -16,10 +16,10 @@ extern crate alloc;
 #[macro_use]
 extern crate log;
 
-#[cfg(feature = "fs9p")]
-use alloc::boxed::Box;
 use alloc::{format, sync::Arc, vec::Vec};
 
+#[cfg(feature = "fs9p")]
+use kalloc_types::KBox;
 #[cfg(feature = "fs9p")]
 use kclass::{
     ClassDevice, Virtio9pDevice as _, Virtio9pDeviceImpl, prelude::DriverError, virtio_9p_devices,
@@ -80,6 +80,7 @@ fn map_9p_driver_error(error: DriverError) -> KError {
         DriverError::ReadOnly => KError::ReadOnlyFilesystem,
         DriverError::ResourceBusy => KError::ResourceBusy,
         DriverError::Unsupported => KError::OperationNotSupported,
+        DriverError::Deferred => KError::WouldBlock,
     }
 }
 
@@ -101,7 +102,7 @@ fn host_9p_get_tree(
     info!("  use virtio-9p device: {:?}", handle.name());
     info!("  mount tag: {:?}", handle.mount_tag());
 
-    let transport = Box::new(Virtio9pTransport(handle));
+    let transport = KBox::new(Virtio9pTransport(handle))?;
     kvfs::get_tree_nodev(context, move |file_system_type, superblock_flags| {
         v9fs::mount(file_system_type, superblock_flags, transport)
     })
@@ -138,7 +139,13 @@ fn init_host_9p_fs() {
 /// types, or if bootstrap mounts, root device selection, root filesystem
 /// construction, or init `fs_struct` setup fails.
 pub fn prepare_namespace() {
-    let bootstrap = memfs::ramfs::new_rootfs(SuperBlockFlags::empty());
+    #[expect(
+        clippy::expect_used,
+        reason = "CG-021-no-panic-on-reachable-failure: Fatal boot: no bootstrap filesystem \
+                  exists and namespace preparation has no recovery or error return"
+    )]
+    let bootstrap = memfs::ramfs::new_rootfs(SuperBlockFlags::empty())
+        .expect("Failed to allocate bootstrap filesystem state");
     BootVfs::install_initial_root(bootstrap);
 
     let boot = BootVfs::initial();
@@ -180,7 +187,6 @@ pub fn prepare_namespace() {
 /// Mounts boot-time virtual filesystems into the initial namespace.
 pub fn mount_virtual_filesystems() {
     info!("Initialize VFS...");
-    devfs::capture_firmware_dtb_snapshot();
     BootVfs::initial().mount_virtual_filesystems();
 }
 
@@ -346,7 +352,14 @@ impl BootVfs {
             let mountpoint = self
                 .lookup("/sys/fs/cgroup")
                 .expect("Failed to resolve /sys/fs/cgroup mountpoint");
-            let super_block = cgroup2fs::new_initial_cgroup2fs(SuperBlockFlags::empty());
+            #[expect(
+                clippy::expect_used,
+                reason = "CG-021-no-panic-on-reachable-failure: Fatal boot: required initial \
+                          cgroup filesystem cannot be created and boot has no recovery or error \
+                          return"
+            )]
+            let super_block = cgroup2fs::new_initial_cgroup2fs(SuperBlockFlags::empty())
+                .expect("Failed to allocate initial cgroup filesystem state");
             #[expect(
                 clippy::expect_used,
                 reason = "CG-021-no-panic-on-reachable-failure: Fatal boot: failed to mount \

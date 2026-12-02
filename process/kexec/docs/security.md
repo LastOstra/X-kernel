@@ -3,12 +3,13 @@
 ## Scope, assets, and trust model
 
 This analysis covers all production code in `src/lib.rs`, `src/elf_image.rs`,
-`src/loader.rs`, and `src/lru_cache.rs`. Test-only modules, including
-`src/elf_image/tests.rs`, are excluded because they are not linked into a normal
-kernel image. Assets are the target address space, executable identity,
-file-derived mapping permissions/offsets, and owned argument/environment data.
-The loader trusts MM and VFS ownership contracts but not executable bytes,
-interpreter paths, or ELF metadata. Callers own syscall buffer copying and the
+`src/loader.rs`, `src/elf_mem_loader.rs`, and `src/lru_cache.rs`. Test-only
+modules, including `ut-tests/elf_image.rs`, are excluded because they are not
+linked into a normal kernel image. Assets are the target address space,
+executable identity, file-derived or upload-supplied mapping
+permissions/offsets, and owned argument/environment data. The loaders trust MM
+and VFS ownership contracts but not executable bytes, interpreter paths, or ELF
+metadata. Callers own syscall buffer copying, TA signature policy, and the
 process-wide exec protocol.
 
 VFS is responsible for path-walk integrity, execute-permission decisions, and
@@ -23,7 +24,9 @@ exclusive access to the target `MmSpace`, and stopping or replacing peer threads
 `ExecRequest::prepare` consumes owned path/argument/environment values and a
 credential snapshot. String sources use current root/pwd and Exec lookup;
 resolved sources retain their `Path`. Both check `Permission::MAY_EXEC` and open
-the file. An absent display path is reconstructed via VFS. File reads supply ELF
+the file. An `ExecSource::File` source from `ExecRequest::from_file` executes the
+caller-supplied open `VfsFile` directly; an `O_PATH` file is instead reopened
+through its recorded path. An absent display path is reconstructed via VFS. File reads supply ELF
 headers, PT_LOAD addresses/sizes/flags, PT_INTERP bytes, and script text.
 `SCRIPT_RECURSION_MAX` limits redirect count. PT_INTERP is limited to one entry
 and 4096 bytes and must be a complete NUL-terminated UTF-8 string. ELF identity,
@@ -34,6 +37,9 @@ bytes from the kernel entropy pool, while `AT_EXECFN` points to a dedicated copy
 of the originally requested executable display path, survives script redirects,
 and does not depend on `argv[0]`. A script interpreter line must be UTF-8 and
 select a non-empty interpreter before another path lookup begins.
+`load_user_elf_image` treats its byte slice as untrusted executable data supplied
+by a trusted upload boundary. It rejects external interpreters, dynamic-relocation
+tables, and write-execute page combinations, but does not verify signatures.
 
 There is no direct user-pointer, MMIO, DMA, firmware, FFI call, or assembly here.
 The signing feature delegates TA verification to `tee_task_iface`; MM methods
@@ -72,6 +78,12 @@ They must not reacquire its mutex or wait for a peer that needs that mutex.
 Blocking and migration require IRQs/preemption enabled; scheduler callbacks
 must use cached binding metadata rather than enter the borrowed MM.
 These request-local probes are absent from production builds.
+Their KBox owner is prepared with KERNEL permissions before `de_thread()` in
+sleepable, reclaim-safe task context without reclaim-required locks. Preparation
+failure drops captures without calling them. Invocation under the target MM
+lock does not allocate an owner; capture execution and destruction must still
+respect the caller's context. The cancellation test checks capture release, not
+global allocator failure or nested allocation recovery.
 
 ## Threat analysis
 
@@ -84,6 +96,7 @@ These request-local probes are absent from production builds.
 | T-05 | Prepared entry is evicted before commit | Low | Concurrent loads or explicit cache flush during the prepare/commit gap | A dangling parsed-header view could otherwise cause invalid reads or wrong mappings. | `PreparedElfImage` retains an `Arc<ElfCacheEntry>`; `LruCache::flush` removes reuse visibility but cannot invalidate the request. |
 | T-06 | Wrong executable authority | High | Consumer substitutes display text for a resolved object or supplies stale credentials | The kernel could execute a different file or bypass the intended authorization decision. | `ExecRequest::prepare` retains the resolved `Path` and checks `Permission::MAY_EXEC` with the supplied snapshot. Caller ownership of snapshot freshness and the broader exec authorization remains explicit. |
 | T-07 | TA signature rejection | High | Verification under `tee_ta_sign` fails or is bypassed | An untrusted TA image could execute. | `ElfLoader::ensure_cached` requests `tee_task_iface` verification and maps rejection to `PermissionDenied` before cache insertion. Cache coherence remains a separate assumption. |
+| T-08 | Unauthenticated in-memory TA execution | High | A caller passes bytes to `load_user_elf_image` without a signature-policy check | An unauthenticated dynamic TA could execute with kernel-granted process state. | The loader validates ELF layout and mapping safety and rejects `PT_INTERP` and write-execute pages. The caller must authenticate the image before invoking it. |
 
 ## Failure modes and effects (FMEA)
 
@@ -125,3 +138,14 @@ not explicitly erase them. The crate does not intentionally log their contents.
   or stable inode change sequence.
 - Keep all file-derived arithmetic and reads on checked, recoverable paths.
 - Keep generated self-reference ownership and dependency assumptions visible.
+
+Pure BSS PT_LOAD segments declare no file data, so their offsets may exceed EOF.
+An aligned page prefix beyond EOF uses anonymous zero-filled memory. An in-file
+prefix retains its private file mapping to preserve preceding-segment bytes on
+a shared page; such bytes can also contain the program-header table. Only the
+BSS portion is zero-filled. Alignment, memory-range overflow, overlap and entry
+validation still apply, and nonempty declared file ranges must remain within EOF.
+
+File-private BSS page prefixes are capped at the actual executable size,
+including when the BSS offset lies beyond EOF within the same page. The
+remaining bytes are zero-filled rather than copied from the file cache.

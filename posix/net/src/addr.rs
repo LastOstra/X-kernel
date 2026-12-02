@@ -34,6 +34,18 @@ pub(crate) trait SocketAddrExt: Sized {
     fn write_to_user(&self, addr: UserPtr<sockaddr>, addrlen: &mut socklen_t) -> KResult<()>;
 }
 
+/// Maximum user-provided socket address length accepted by Linux
+/// `move_addr_to_kernel()`, which rejects anything larger than
+/// `sizeof(struct sockaddr_storage)` before a family-specific parser runs.
+pub(crate) const MAX_SOCKADDR_LEN: usize = size_of::<__kernel_sockaddr_storage>();
+
+fn validate_sockaddr_len(addrlen: socklen_t) -> KResult<()> {
+    if addrlen as usize > MAX_SOCKADDR_LEN {
+        return Err(KError::InvalidInput);
+    }
+    Ok(())
+}
+
 /// Read the address family from a user-space sockaddr
 fn read_family(addr: UserConstPtr<sockaddr>, addrlen: socklen_t) -> KResult<u16> {
     if size_of::<__kernel_sa_family_t>() > addrlen as usize {
@@ -66,6 +78,7 @@ fn fill_addr(addr: UserPtr<sockaddr>, addrlen: &mut socklen_t, data: &[u8]) -> K
 impl SocketAddrExt for SocketAddr {
     /// Read IPv4 or IPv6 socket address from user space
     fn read_from_user(addr: UserConstPtr<sockaddr>, addrlen: socklen_t) -> KResult<Self> {
+        validate_sockaddr_len(addrlen)?;
         match read_family(addr, addrlen)? as u32 {
             AF_INET => SocketAddrV4::read_from_user(addr, addrlen).map(Self::V4),
             AF_INET6 => SocketAddrV6::read_from_user(addr, addrlen).map(Self::V6),
@@ -155,14 +168,67 @@ impl SocketAddrExt for SocketAddrV6 {
     }
 }
 
+/// Serializes a unix address in the Linux `sockaddr_un` layout.
+///
+/// Linux leads with `__kernel_sa_family_t` (an `unsigned short`, two bytes)
+/// and then `sun_path`; a leading NUL marks an abstract name. Emitting the
+/// `u32` `AF_UNIX` constant would shift `sun_path` by two bytes, so user space
+/// reads an empty address — Go's `net.ListenUnix` then reports `"@"` from
+/// `Addr()` and dials that empty name instead of the bound path.
+fn unix_addr_bytes(addr: &UnixAddr) -> Vec<u8> {
+    let data_len = match addr {
+        UnixAddr::Unbound => 0,
+        UnixAddr::Abstract(name) => name.len() + 1,
+        UnixAddr::Path(path) => 1 + path.len(),
+    };
+    let mut buf = Vec::with_capacity(size_of::<__kernel_sa_family_t>() + data_len);
+    buf.extend_from_slice(&(AF_UNIX as __kernel_sa_family_t).to_ne_bytes());
+    match addr {
+        UnixAddr::Unbound => {}
+        UnixAddr::Abstract(name) => {
+            buf.push(0);
+            buf.extend_from_slice(name);
+        }
+        UnixAddr::Path(path) => {
+            buf.extend_from_slice(path.as_bytes());
+            buf.push(0);
+        }
+    }
+    buf
+}
+
+/// Reads a local Unix address, including a family-only autobind request.
+pub(crate) fn read_unix_bind_addr(
+    addr: UserConstPtr<sockaddr>,
+    addrlen: socklen_t,
+) -> KResult<SocketAddrEx> {
+    // A family-only address requests automatic binding only at the bind entry.
+    // Destination parsing must still require at least one sun_path byte.
+    if addrlen as usize == size_of::<__kernel_sa_family_t>()
+        && read_family(addr, addrlen)? as u32 == AF_UNIX
+    {
+        return Ok(SocketAddrEx::Unix(UnixAddr::Unbound));
+    }
+    SocketAddrEx::read_from_user(addr, addrlen)
+}
+
 /// SocketAddrExt implementation for Unix domain socket addresses
 impl SocketAddrExt for UnixAddr {
     /// Read Unix domain socket address from user space
+    ///
+    /// Linux `unix_validate_addr()` rejects a length that does not cover
+    /// `sun_path` or that exceeds `sizeof(struct sockaddr_un)` before it
+    /// inspects the family.  `sendmsg()` clamps an oversized `msg_namelen` to
+    /// `sizeof(struct sockaddr_storage)` in `__copy_msghdr()`, so the parser
+    /// itself must enforce the family-specific upper bound.
     fn read_from_user(addr: UserConstPtr<sockaddr>, addrlen: socklen_t) -> KResult<Self> {
+        let offset = size_of::<__kernel_sa_family_t>();
+        if addrlen as usize <= offset || addrlen as usize > size_of::<sockaddr_un>() {
+            return Err(KError::from(LinuxError::EINVAL));
+        }
         if read_family(addr, addrlen)? as u32 != AF_UNIX {
             return Err(KError::from(LinuxError::EAFNOSUPPORT));
         }
-        let offset = size_of::<__kernel_sa_family_t>();
         let ptr = UserConstPtr::<u8>::from(addr.as_ptr() as usize + offset);
         let data = ptr.load_vm_vec(addrlen as usize - offset)?;
         Ok(if data.is_empty() {
@@ -181,37 +247,42 @@ impl SocketAddrExt for UnixAddr {
 
     /// Write Unix domain socket address to user space
     fn write_to_user(&self, addr: UserPtr<sockaddr>, addrlen: &mut socklen_t) -> KResult<()> {
-        let data_len = match self {
-            UnixAddr::Unbound => 0,
-            UnixAddr::Abstract(name) => name.len() + 1,
-            UnixAddr::Path(path) => 1 + path.len(),
-        };
-        let mut buf = Vec::with_capacity(size_of::<__kernel_sa_family_t>() + data_len);
-        buf.extend_from_slice(&AF_UNIX.to_ne_bytes());
-        match self {
-            UnixAddr::Unbound => {}
-            UnixAddr::Abstract(name) => {
-                buf.push(0);
-                buf.extend_from_slice(name);
-            }
-            UnixAddr::Path(path) => {
-                buf.extend_from_slice(path.as_bytes());
-                buf.push(0);
-            }
-        }
+        fill_addr(addr, addrlen, &unix_addr_bytes(self))
+    }
+}
 
-        fill_addr(addr, addrlen, &buf)
+/// Parses the address argument of `connect(2)` on a netlink socket.
+///
+/// Linux `netlink_connect` validates the family itself: `AF_UNSPEC` disconnects
+/// after only `sa_family_t` is present, every family other than `AF_NETLINK`
+/// is `EINVAL`, and `AF_NETLINK` requires the complete `sockaddr_nl`. The
+/// generic [`SocketAddrExt`] dispatcher cannot express that policy because it
+/// maps unknown families to `EAFNOSUPPORT`.
+pub(crate) fn read_netlink_connect_addr(
+    addr: UserConstPtr<sockaddr>,
+    addrlen: socklen_t,
+) -> KResult<SocketAddrEx> {
+    validate_sockaddr_len(addrlen)?;
+    match read_family(addr, addrlen)? as u32 {
+        AF_UNSPEC => Ok(SocketAddrEx::Unspecified),
+        AF_NETLINK => NetlinkAddr::read_from_user(addr, addrlen).map(SocketAddrEx::Netlink),
+        _ => Err(KError::from(LinuxError::EINVAL)),
     }
 }
 
 impl SocketAddrExt for NetlinkAddr {
     fn read_from_user(addr: UserConstPtr<sockaddr>, addrlen: socklen_t) -> KResult<Self> {
-        if addrlen != size_of::<sockaddr_nl>() as socklen_t {
+        // `netlink_bind` only rejects addresses shorter than `sockaddr_nl`;
+        // a larger user buffer is valid and the trailing bytes are ignored.
+        validate_sockaddr_len(addrlen)?;
+        if (addrlen as usize) < size_of::<sockaddr_nl>() {
             return Err(KError::InvalidInput);
         }
         let addr_nl = addr.cast::<sockaddr_nl>().read_vm()?;
         if addr_nl.nl_family as u32 != AF_NETLINK {
-            return Err(KError::from(LinuxError::EAFNOSUPPORT));
+            // `netlink_bind` reports a family mismatch as EINVAL, unlike the
+            // generic socket-address parser's EAFNOSUPPORT.
+            return Err(KError::from(LinuxError::EINVAL));
         }
         Ok(NetlinkAddr {
             pid: addr_nl.nl_pid,
@@ -232,7 +303,7 @@ impl SocketAddrExt for NetlinkAddr {
 }
 
 #[repr(C)]
-#[derive(Copy, Clone)]
+#[derive(Clone, Copy)]
 pub(crate) struct sockaddr_ll {
     pub sll_family: __kernel_sa_family_t,
     pub sll_protocol: u16,
@@ -317,6 +388,7 @@ impl SocketAddrExt for VsockAddr {
 impl SocketAddrExt for SocketAddrEx {
     /// Read any type of socket address from user space
     fn read_from_user(addr: UserConstPtr<sockaddr>, addrlen: socklen_t) -> KResult<Self> {
+        validate_sockaddr_len(addrlen)?;
         match read_family(addr, addrlen)? as u32 {
             AF_UNSPEC => Ok(Self::Unspecified),
             AF_INET | AF_INET6 => SocketAddr::read_from_user(addr, addrlen).map(Self::Ip),
@@ -342,3 +414,5 @@ impl SocketAddrExt for SocketAddrEx {
         }
     }
 }
+
+unittest::path_mod_test!(tests, "../ut-tests/unix_sockaddr.rs");

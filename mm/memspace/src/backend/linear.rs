@@ -24,11 +24,30 @@ use crate::{
 #[derive(Clone)]
 pub struct LinearBackend {
     offset: isize,
+    /// Backing owner that must outlive the mapping.
+    ///
+    /// A raw linear mapping normally names device memory or a kernel mapping
+    /// that outlives the VMA. A file whose backing pages are released with the
+    /// file object (for example an io_uring ring) supplies the owner here so
+    /// closing the file cannot free pages that the user mapping still uses.
+    _owner: Option<Arc<dyn core::any::Any + Send + Sync>>,
 }
 
 impl LinearBackend {
     pub fn new(offset: isize) -> Self {
-        Self { offset }
+        Self {
+            offset,
+            _owner: None,
+        }
+    }
+
+    /// Creates a linear mapping that keeps `owner` alive until the mapping is
+    /// torn down.
+    pub fn new_owned(offset: isize, owner: Arc<dyn core::any::Any + Send + Sync>) -> Self {
+        Self {
+            offset,
+            _owner: Some(owner),
+        }
     }
 
     pub fn clone_for_fork_runtime(
@@ -65,7 +84,7 @@ impl BackendOps for LinearBackend {
         let pa_range = PhysAddrRange::from_start_size(self.pa(range.start), range.size());
         debug!("Linear::map: {range:?} -> {pa_range:?} {flags:?}");
         pgtbl
-            .map_region(range.start, |va| self.pa(va), range.size(), flags, false)
+            .map_region_raw(range.start, |va| self.pa(va), range.size(), flags, false)
             .map_err(map_paging_err)?;
         Ok(())
     }
@@ -101,7 +120,7 @@ impl BackendOps for LinearBackend {
             }
             Err(PagingError::NotMapped) => {
                 pgtbl
-                    .map(addr, expected, self.page_size(), flags)
+                    .map_raw(addr, expected, self.page_size(), flags)
                     .map_err(map_paging_err)?;
             }
             Err(_) => return Err(KError::BadAddress),
@@ -143,7 +162,9 @@ impl VmRuntimeOps for LinearBackend {
 
     fn relocate_for_mremap(
         &self,
+        _source_range: VirtAddrRange,
         _new_start: VirtAddr,
+        _new_len: usize,
         _new_mm_id: u64,
         _aspace: &Arc<Mutex<MmSpace>>,
         _invalidate: Option<InvalidateHandle>,

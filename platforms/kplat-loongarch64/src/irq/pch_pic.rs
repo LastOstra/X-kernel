@@ -14,6 +14,7 @@
 //! taken modulo the line count, or remapped onto another legal IRQ.
 
 use khal::mem::{PhysAddr, VirtAddr};
+use kspin::{SpinNoIrq, static_lock};
 use lazyinit::LazyInit;
 
 const PIC_COUNT_PER_REG: usize = 32;
@@ -22,12 +23,19 @@ const PIC_REG_COUNT: usize = 2;
 pub(crate) const PCH_PIC_IRQ_COUNT: usize = PIC_REG_COUNT * PIC_COUNT_PER_REG;
 const PCH_PIC_MASK: usize = 0x20;
 const PCH_PIC_EDGE: usize = 0x60;
+const PCH_PIC_CLR: usize = 0x80;
 const PCH_PIC_POL: usize = 0x3e0;
 const PCH_INT_HTVEC: usize = 0x200;
 const PCH_PIC_SIZE: usize = 0x1000;
 const PCH_PIC_PADDR: usize = 0x1000_0000;
 
 static PCH_PIC_BASE: LazyInit<VirtAddr> = LazyInit::new();
+
+static_lock! {
+    // Different IRQ lines share MASK words. Control is valid in task/IRQ
+    // context; a per-line lock cannot serialize these register transactions.
+    static REGISTER_LOCK: SpinNoIrq<()> = SpinNoIrq::new(());
+}
 
 fn mmio_base() -> usize {
     #[expect(
@@ -62,8 +70,11 @@ impl PchPicRegs for MmioPchPic {
     fn reg_read(&mut self, addr: usize) -> u32 {
         // SAFETY: `mmio_base()` is the kernel virtual address of the 4 KiB
         // PCH PIC aperture established by `init()` via `memspace::iomap_device`.
-        // Callers only pass offsets inside that aperture: `init()` uses the
-        // fixed EDGE/POL offsets, and enable/disable reach here only after
+        // Callers only pass offsets inside that aperture: `init_impl()` writes
+        // both banks at MASK 0x20/0x24, EDGE 0x60/0x64 and POL 0x3e0/0x3e4.
+        // Checked level configuration uses those same banks; cause clearing
+        // uses CLR 0x80/0x84 after the same hwirq bounds check.
+        // Enable/disable reach here only after
         // `check_hwirq` proved `irq < PCH_PIC_IRQ_COUNT`, so the MASK offset
         // is in [0x20, 0x24] and the HTVEC offset in [0x200, 0x240). The
         // volatile read models device-memory semantics, not synchronization.
@@ -100,10 +111,19 @@ pub(super) fn init() {
     let base = memspace::iomap_device(PhysAddr::from_usize(PCH_PIC_PADDR), PCH_PIC_SIZE, "pch-pic")
         .unwrap_or_else(|err| panic!("failed to iomap pch-pic: {err:?}"));
     PCH_PIC_BASE.init_once(base);
-    let mut regs = MmioPchPic;
-    for _ in 0..PIC_REG_COUNT {
-        regs.reg_write(PCH_PIC_EDGE, 0);
-        regs.reg_write(PCH_PIC_POL, 0);
+    init_impl(&mut MmioPchPic);
+}
+
+fn init_impl<R: PchPicRegs>(regs: &mut R) {
+    let _guard = REGISTER_LOCK.lock();
+    // Mask both banks before programming trigger/polarity, as in Linux's
+    // pch_pic_reset. Activation must not inherit firmware's unmasked lines.
+    for i in 0..PIC_REG_COUNT {
+        regs.reg_write(PCH_PIC_MASK + i * 4, u32::MAX);
+    }
+    for i in 0..PIC_REG_COUNT {
+        regs.reg_write(PCH_PIC_EDGE + i * 4, 0);
+        regs.reg_write(PCH_PIC_POL + i * 4, 0);
     }
 }
 
@@ -125,12 +145,13 @@ fn enable_irq_impl<R: PchPicRegs>(regs: &mut R, irq: usize) {
         warn!("pch-pic: reject out-of-range hwirq {irq} (valid 0..{PCH_PIC_IRQ_COUNT})");
         return;
     }
+    let _guard = REGISTER_LOCK.lock();
     let (offset, bit) = split_bit(irq);
+    // Publish the vector before opening the source gate.
+    regs.htvec_write(PCH_INT_HTVEC + irq, irq as u8);
     let addr = PCH_PIC_MASK + offset;
     let val = regs.reg_read(addr);
     regs.reg_write(addr, val & !bit);
-    let addr = PCH_INT_HTVEC + irq;
-    regs.htvec_write(addr, irq as u8);
 }
 
 fn disable_irq_impl<R: PchPicRegs>(regs: &mut R, irq: usize) {
@@ -138,6 +159,7 @@ fn disable_irq_impl<R: PchPicRegs>(regs: &mut R, irq: usize) {
         warn!("pch-pic: reject out-of-range hwirq {irq} (valid 0..{PCH_PIC_IRQ_COUNT})");
         return;
     }
+    let _guard = REGISTER_LOCK.lock();
     let (offset, bit) = split_bit(irq);
     let addr = PCH_PIC_MASK + offset;
     let val = regs.reg_read(addr);
@@ -152,173 +174,52 @@ pub(super) fn disable_irq(irq: usize) {
     disable_irq_impl(&mut MmioPchPic, irq);
 }
 
-#[unittest::mod_test]
-mod tests {
-    use unittest::{assert_eq, def_test};
-
-    use super::*;
-
-    /// A recorded register access against the recording backend.
-    #[derive(Clone, Copy, PartialEq, Debug)]
-    enum Access {
-        /// Sentinel for an unused log slot.
-        None,
-        Read {
-            addr: usize,
-            val: u32,
-        },
-        Write {
-            addr: usize,
-            val: u32,
-        },
-        Htvec {
-            addr: usize,
-            val: u8,
-        },
-    }
-
-    /// In-memory recording backend: models the two MASK registers (so a
-    /// read-modify-write observes its own writes) and records every access for
-    /// later assertion. It never touches real MMIO.
-    struct RecorderPchPic {
-        mask: [u32; PIC_REG_COUNT],
-        htvec: [u8; PCH_PIC_IRQ_COUNT],
-        accesses: [Access; 8],
-        count: usize,
-    }
-
-    impl RecorderPchPic {
-        const fn new() -> Self {
-            Self {
-                mask: [0; PIC_REG_COUNT],
-                htvec: [0; PCH_PIC_IRQ_COUNT],
-                accesses: [Access::None; 8],
-                count: 0,
-            }
-        }
-
-        fn record(&mut self, access: Access) {
-            if self.count < self.accesses.len() {
-                self.accesses[self.count] = access;
-            }
-            self.count += 1;
-        }
-
-        fn access_count(&self) -> usize {
-            self.count
-        }
-
-        fn access(&self, i: usize) -> Access {
-            self.accesses[i]
-        }
-    }
-
-    impl PchPicRegs for RecorderPchPic {
-        fn reg_read(&mut self, addr: usize) -> u32 {
-            let idx = (addr - PCH_PIC_MASK) / core::mem::size_of::<u32>();
-            let val = self.mask[idx.min(PIC_REG_COUNT - 1)];
-            self.record(Access::Read { addr, val });
-            val
-        }
-
-        fn reg_write(&mut self, addr: usize, val: u32) {
-            let idx = (addr - PCH_PIC_MASK) / core::mem::size_of::<u32>();
-            if idx < PIC_REG_COUNT {
-                self.mask[idx] = val;
-            }
-            self.record(Access::Write { addr, val });
-        }
-
-        fn htvec_write(&mut self, addr: usize, val: u8) {
-            let idx = addr - PCH_INT_HTVEC;
-            if idx < PCH_PIC_IRQ_COUNT {
-                self.htvec[idx] = val;
-            }
-            self.record(Access::Htvec { addr, val });
-        }
-    }
-
-    #[def_test]
-    fn test_enable_legal_boundaries() {
-        for irq in [0usize, 31, 32, 63] {
-            let mut rec = RecorderPchPic::new();
-            enable_irq_impl(&mut rec, irq);
-
-            // read-modify-write of the MASK register, then one HTVEC byte.
-            assert_eq!(rec.access_count(), 3);
-
-            let expected_mask = PCH_PIC_MASK + (irq / PIC_COUNT_PER_REG) * 4;
-            assert_eq!(
-                rec.access(0),
-                Access::Read {
-                    addr: expected_mask,
-                    val: 0
-                }
-            );
-            assert_eq!(
-                rec.access(1),
-                Access::Write {
-                    addr: expected_mask,
-                    val: 0
-                }
-            );
-
-            let expected_htvec = PCH_INT_HTVEC + irq;
-            assert_eq!(
-                rec.access(2),
-                Access::Htvec {
-                    addr: expected_htvec,
-                    val: irq as u8
-                }
-            );
-            assert_eq!(rec.htvec[irq], irq as u8);
-        }
-    }
-
-    #[def_test]
-    fn test_enable_rejects_out_of_range() {
-        for irq in [64usize, 3584, usize::MAX] {
-            let mut rec = RecorderPchPic::new();
-            enable_irq_impl(&mut rec, irq);
-            // No register access before rejection: the log stays empty.
-            assert_eq!(rec.access_count(), 0);
-        }
-    }
-
-    #[def_test]
-    fn test_disable_legal_boundaries() {
-        for irq in [0usize, 31, 32, 63] {
-            let mut rec = RecorderPchPic::new();
-            disable_irq_impl(&mut rec, irq);
-
-            // disable does a MASK read-modify-write only; no HTVEC write.
-            assert_eq!(rec.access_count(), 2);
-
-            let expected_mask = PCH_PIC_MASK + (irq / PIC_COUNT_PER_REG) * 4;
-            let bit = 1u32 << (irq % PIC_COUNT_PER_REG);
-            assert_eq!(
-                rec.access(0),
-                Access::Read {
-                    addr: expected_mask,
-                    val: 0
-                }
-            );
-            assert_eq!(
-                rec.access(1),
-                Access::Write {
-                    addr: expected_mask,
-                    val: bit
-                }
-            );
-        }
-    }
-
-    #[def_test]
-    fn test_disable_rejects_out_of_range() {
-        for irq in [64usize, 3584, usize::MAX] {
-            let mut rec = RecorderPchPic::new();
-            disable_irq_impl(&mut rec, irq);
-            assert_eq!(rec.access_count(), 0);
-        }
-    }
+/// Clear the leaf latch before reopening its parent and then the leaf mask,
+/// matching Linux pch_pic_unmask_irq. This is not EIOINTC ISR completion.
+pub(super) fn clear_cause(irq: usize) {
+    clear_cause_impl(&mut MmioPchPic, irq);
 }
+
+fn clear_cause_impl(regs: &mut impl PchPicRegs, irq: usize) {
+    if !check_hwirq(irq) {
+        return;
+    }
+    let _guard = REGISTER_LOCK.lock();
+    let (offset, bit) = split_bit(irq);
+    regs.reg_write(PCH_PIC_CLR + offset, bit);
+}
+
+/// Only level sources are admitted by the platform. Keep the source masked
+/// throughout trigger/polarity programming; failed readback never unmasks it.
+pub(super) fn configure_level(irq: usize, is_low: bool) -> bool {
+    configure_level_impl(&mut MmioPchPic, irq, is_low)
+}
+
+fn configure_level_impl(regs: &mut impl PchPicRegs, irq: usize, is_low: bool) -> bool {
+    if !check_hwirq(irq) {
+        return false;
+    }
+    let _guard = REGISTER_LOCK.lock();
+    let (offset, bit) = split_bit(irq);
+    let old_mask = regs.reg_read(PCH_PIC_MASK + offset);
+    regs.reg_write(PCH_PIC_MASK + offset, old_mask | bit);
+    if regs.reg_read(PCH_PIC_MASK + offset) & bit == 0 {
+        return false;
+    }
+    let edge = regs.reg_read(PCH_PIC_EDGE + offset);
+    regs.reg_write(PCH_PIC_EDGE + offset, edge & !bit);
+    let pol = regs.reg_read(PCH_PIC_POL + offset);
+    regs.reg_write(
+        PCH_PIC_POL + offset,
+        if is_low { pol | bit } else { pol & !bit },
+    );
+    if regs.reg_read(PCH_PIC_EDGE + offset) & bit != 0
+        || (regs.reg_read(PCH_PIC_POL + offset) & bit != 0) != is_low
+    {
+        return false;
+    }
+    regs.reg_write(PCH_PIC_MASK + offset, old_mask);
+    regs.reg_read(PCH_PIC_MASK + offset) == old_mask
+}
+
+unittest::path_mod_test!(tests, "../../ut-tests/irq_pch_pic.rs");

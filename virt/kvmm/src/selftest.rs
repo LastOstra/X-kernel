@@ -5,14 +5,15 @@
 //! VMM self-test: creates a minimal VM and runs a finite guest to verify
 //! the context-switch path end-to-end.
 
-use alloc::{boxed::Box, vec::Vec};
+#[cfg(all(unittest, target_arch = "aarch64"))]
+unittest::path_mod_test!(tests, "../ut-tests/selftest.rs");
+
+use alloc::vec::Vec;
 
 use ksync::{Mutex, static_lock};
-use vdev_test_mmio::{TEST_MMIO_GPA, TEST_MMIO_SIZE, TestMmioDevice};
 
 use crate::{
     arch::VmmArch,
-    mm::GuestMem,
     vcpu::{Vcpu, spawn_vcpu_thread, vmm_run_vcpu},
     vm::{Vm, VmConfig},
 };
@@ -28,8 +29,8 @@ static_lock! {
 
 /// Pages owned by the guest loader, freed when dropped.
 struct GuestPages {
-    code_page: kalloc::GlobalPage,
-    stack_page: kalloc::GlobalPage,
+    code_page: kalloc::PageRef,
+    stack_page: kalloc::PageRef,
 }
 
 impl GuestPages {
@@ -53,17 +54,16 @@ fn load_guest<A: VmmArch>() -> (u64, u64, GuestPages) {
     let (code_src, code_size) = A::guest_test_code();
     let copy_len = if code_size > 0 { code_size } else { 4096 };
 
-    let code_page = kalloc::GlobalPage::alloc_zero().unwrap();
-    let code_dst = code_page.as_ptr() as *mut u8;
+    let code_page = kalloc::alloc_zeroed_page_ref(kalloc::UsageKind::Global).unwrap();
+    let code_dst = kaddr_layout::p2v(code_page.phys_addr().as_usize()) as *mut u8;
     // SAFETY: code_src points to readable .text; code_dst is a fresh page.
     unsafe { core::ptr::copy_nonoverlapping(code_src, code_dst, copy_len) };
     let entry_va = code_dst as u64;
 
     log::info!("[vmm] loader: copied {} bytes to {:#x}", copy_len, entry_va);
 
-    let stack_page = kalloc::GlobalPage::alloc_zero().unwrap();
-    // SAFETY: adding PAGE_SIZE reaches the top of a valid 4 KiB page.
-    let stack_top = unsafe { stack_page.as_ptr().add(4096) } as u64;
+    let stack_page = kalloc::alloc_zeroed_page_ref(kalloc::UsageKind::Global).unwrap();
+    let stack_top = (kaddr_layout::p2v(stack_page.phys_addr().as_usize()) + 4096) as u64;
 
     log::info!("[vmm] loader: entry={:#x} sp={:#x}", entry_va, stack_top);
     (
@@ -166,8 +166,8 @@ fn selftest_smp_impl<A: VmmArch + 'static>() -> bool {
     // Load guest code once — shared read-only by all vCPUs.
     let (code_src, code_size) = A::guest_test_code();
     let copy_len = if code_size > 0 { code_size } else { 4096 };
-    let code_page = kalloc::GlobalPage::alloc_zero().unwrap();
-    let code_dst = code_page.as_ptr() as *mut u8;
+    let code_page = kalloc::alloc_zeroed_page_ref(kalloc::UsageKind::Global).unwrap();
+    let code_dst = kaddr_layout::p2v(code_page.phys_addr().as_usize()) as *mut u8;
     // SAFETY: code_src points to readable .text; code_dst is a fresh page.
     unsafe { core::ptr::copy_nonoverlapping(code_src, code_dst, copy_len) };
     let entry_va = code_dst as u64;
@@ -180,34 +180,47 @@ fn selftest_smp_impl<A: VmmArch + 'static>() -> bool {
         for v in 0..VCPUS_PER_CPU {
             let vcpu_id = (cpu * VCPUS_PER_CPU + v) as u32;
             let vm_ref = alloc::sync::Arc::clone(&vm_ref);
-            tasks.push(ktask::spawn_with_name(
+            let mut vcpu = Vcpu::<A>::new(vcpu_id, vm_ref);
+            let observer = A::schedule_observer(&mut vcpu);
+            let mut task = ktask::TaskInner::new_pidless_kthread(
                 move || {
                     let mask = ktask::KCpuMask::one_shot(cpu);
                     ktask::set_current_affinity(mask);
 
                     if !A::percpu_hw_init() {
                         log::error!("[vmm] smp: per-CPU init failed on CPU {}", cpu);
+                        drop(vcpu);
                         ktask::exit(1);
                     }
 
-                    let stack_page = kalloc::GlobalPage::alloc_zero().unwrap();
-                    // SAFETY: adding PAGE_SIZE reaches the top of a valid 4 KiB page.
-                    let stack_top = unsafe { stack_page.as_ptr().add(4096) } as u64;
+                    let stack_page =
+                        kalloc::alloc_zeroed_page_ref(kalloc::UsageKind::Global).unwrap();
+                    let stack_top =
+                        (kaddr_layout::p2v(stack_page.phys_addr().as_usize()) + 4096) as u64;
 
-                    let mut vcpu = Vcpu::<A>::new(vcpu_id, vm_ref);
                     if !A::init_vcpu(&mut vcpu, entry_va, stack_top) {
                         log::error!("[vmm] smp: init_vcpu failed vcpu{}", vcpu_id);
+                        drop(stack_page);
+                        drop(vcpu);
                         ktask::exit(1);
                     }
                     vcpu.hw_pages.push(stack_page);
 
-                    match vmm_run_vcpu::<A>(&mut vcpu) {
-                        Ok(()) => ktask::exit(0),
-                        Err(()) => ktask::exit(1),
-                    }
+                    let code = if vmm_run_vcpu::<A>(&mut vcpu).is_ok() {
+                        0
+                    } else {
+                        1
+                    };
+                    drop(vcpu);
+                    ktask::exit(code);
                 },
                 alloc::format!("vcpu-{}", vcpu_id),
-            ));
+                kbuild_config::TASK_STACK_SIZE,
+            );
+            if let Some(observer) = observer {
+                task = task.with_schedule_observer(observer);
+            }
+            tasks.push(ktask::spawn_task(task));
         }
     }
 
@@ -254,22 +267,13 @@ fn selftest_guest_mem_impl<A: VmmArch + 'static>() -> bool {
 
     let cfg: VmConfig = VmConfig::new(0, 0x1_0000_0000, 1);
 
-    let mut vm: Vm<A> = match Vm::new(cfg) {
+    let vm: Vm<A> = match Vm::new(cfg) {
         Some(vm) => vm,
         None => {
             log::error!("[vmm] guest-mem selftest: vm_create failed");
             return false;
         }
     };
-
-    // Register test MMIO device and unmap the GPA range so guest access traps.
-    vm.shared()
-        .mmio_bus()
-        .lock()
-        .register(Box::new(TestMmioDevice));
-    if let Some(gm) = vm.guest_mem_mut() {
-        gm.unmap_range(TEST_MMIO_GPA, TEST_MMIO_SIZE);
-    }
 
     let mut vcpu = vm.create_vcpu(0);
 
@@ -315,21 +319,13 @@ fn selftest_multi_vm_impl() -> bool {
     }
 
     for vm_idx in 0..NUM_VMS {
-        let mut vm: Vm<CurrentArch> = match Vm::new(VmConfig::new(0, 0x1_0000_0000, 1)) {
+        let vm: Vm<CurrentArch> = match Vm::new(VmConfig::new(0, 0x1_0000_0000, 1)) {
             Some(vm) => vm,
             None => {
                 log::error!("[vmm] multi-vm selftest: vm_create failed for VM{}", vm_idx);
                 return false;
             }
         };
-
-        vm.shared()
-            .mmio_bus()
-            .lock()
-            .register(Box::new(TestMmioDevice));
-        if let Some(gm) = vm.guest_mem_mut() {
-            gm.unmap_range(TEST_MMIO_GPA, TEST_MMIO_SIZE);
-        }
 
         let mut vcpu = vm.create_vcpu(0);
 
@@ -423,7 +419,7 @@ mod unsupported {
         }
 
         fn map_region(
-            &mut self,
+            &self,
             _gpa: u64,
             _hpa: u64,
             _size: u64,

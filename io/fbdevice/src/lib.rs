@@ -15,7 +15,8 @@
 //!
 //! Unlike Linux's fbcon-backed fbdev, this emulation deliberately does **not**
 //! run a background refresh task. A continuous `present_scanout_resource`
-//! (which calls `SET_SCANOUT` on virtio-gpu) would race an active DRM
+//! (which can call `SET_SCANOUT` on virtio-gpu when the resource or scanout
+//! rectangle changes) would race an active DRM
 //! compositor for the single physical scanout and cause flicker; fbdev
 //! emulation therefore defers to a DRM master and only presents the shadow when
 //! explicitly asked.
@@ -31,12 +32,18 @@ extern crate log;
 
 extern crate alloc;
 
+mod fb;
+
 use alloc::sync::Arc;
 
-use display::{DisplayDevice, DisplayInfo, ScanoutFormat, ScanoutRect, ScanoutResource};
-use kalloc::GlobalPage;
+use display::{
+    DisplayDevice, DisplayInfo, ScanoutBacking, ScanoutFormat, ScanoutRect, ScanoutResource,
+    ScanoutWindow,
+};
+pub use fb::{FB_PAN_STEPS, FrameBuffer};
+use kalloc::{PageRef, UsageKind, alloc_zeroed_pages_exact_ref};
 use kclass::{ClassDevice, DisplayDeviceImpl, display_devices as class_display_devices};
-use khal::mem::v2p;
+use khal::mem::p2v;
 use kspin::SpinNoIrq;
 use lazyinit::LazyInit;
 use memaddr::{PAGE_SIZE_4K, PhysAddr, VirtAddr};
@@ -47,6 +54,19 @@ const BYTES_PER_PIXEL: usize = 4;
 
 /// Driver-local resource id for the framebuffer's scanout resource.
 const FB_RESOURCE_ID: u32 = 1;
+
+struct ShadowBacking<'a> {
+    _pages: &'a PageRef,
+    range: memaddr::PhysAddrRange,
+}
+
+// SAFETY: the shadow allocation is owned by the framebuffer emulation and is
+// retained until the display resource is destroyed.
+unsafe impl ScanoutBacking for ShadowBacking<'_> {
+    fn range(&self) -> memaddr::PhysAddrRange {
+        self.range
+    }
+}
 
 /// Runtime state for the emulated framebuffer, established once during
 /// [`fb_init`] against the primary display device.
@@ -60,7 +80,9 @@ struct FbEmulation {
     /// Guest-mapped shadow buffer; userspace reads/writes land here. Kept alive
     /// for the framebuffer lifetime, so the host scanout resource's backing
     /// memory stays valid.
-    shadow: GlobalPage,
+    shadow: PageRef,
+    /// Requested page-aligned buffer length, excluding allocation rounding slack.
+    shadow_len_bytes: usize,
 }
 
 static FB: LazyInit<SpinNoIrq<Option<Arc<FbEmulation>>>> = LazyInit::new();
@@ -77,20 +99,50 @@ pub fn fb_init() {
 
     FB.init_once(SpinNoIrq::new(None));
 
+    // Display registration races this call in both directions: a PCI display
+    // that probed earlier is in the class registry now, a later one arrives
+    // through the availability callback, exactly like the input devices.
+    kclass::subscribe_display_available(Arc::new(on_display_available));
+    if class_display_devices().is_empty() {
+        info!("fbdev: no display registered yet; waiting for one");
+    }
     if let Err(e) = try_setup() {
+        debug!("fbdev: initial setup did not run: {:?}", e);
+    }
+}
+
+fn on_display_available(device: ClassDevice<DisplayDeviceImpl>) {
+    if FB.lock().is_some() {
+        return;
+    }
+    if let Err(e) = try_setup_with(device) {
         warn!("fbdev emulation unavailable: {:?}", e);
     }
 }
 
-fn try_setup() -> Result<(), ()> {
-    // Pick the primary display device. Display device registration races with
-    // fb_init in general, but the kclass registry is seeded before fb_init
-    // runs in the boot sequence; a missing device here means no display at all.
-    let device = class_display_devices().into_iter().next().ok_or(())?;
+#[derive(Debug)]
+enum SetupError {
+    NoDisplay,
+    InvalidResolution,
+    SizeOverflow,
+    AllocationFailed,
+    ResourceSetupFailed,
+}
+
+fn try_setup() -> Result<(), SetupError> {
+    // Pick the primary display device, when one already probed.
+    let device = class_display_devices()
+        .into_iter()
+        .next()
+        .ok_or(SetupError::NoDisplay)?;
+    try_setup_with(device)
+}
+
+fn try_setup_with(device: ClassDevice<DisplayDeviceImpl>) -> Result<(), SetupError> {
     let info = device.info();
     if info.width == 0 || info.height == 0 {
         warn!("primary display reported zero resolution; skipping fbdev");
-        return Err(());
+        return Err(SetupError::InvalidResolution);
     }
 
     // Size the shadow for the full visible surface at BGRA8888, page-aligned so
@@ -99,19 +151,24 @@ fn try_setup() -> Result<(), ()> {
     let size = (info.width as usize)
         .checked_mul(info.height as usize)
         .and_then(|pixels| pixels.checked_mul(BYTES_PER_PIXEL))
-        .ok_or(())?;
+        .ok_or(SetupError::SizeOverflow)?;
     let pages = size.div_ceil(PAGE_SIZE_4K);
 
-    let mut shadow = GlobalPage::alloc_contiguous(pages, PAGE_SIZE_4K).map_err(|_| {
-        warn!("failed to allocate {}-page fbdev shadow buffer", pages);
-    })?;
-    shadow.zero();
+    let shadow =
+        alloc_zeroed_pages_exact_ref(pages, PAGE_SIZE_4K, UsageKind::Global).map_err(|_| {
+            warn!("failed to allocate {}-page fbdev shadow buffer", pages);
+            SetupError::AllocationFailed
+        })?;
+    let shadow_len_bytes = pages * PAGE_SIZE_4K;
 
-    // Bind the shadow to the host as a scanout resource before moving it into
-    // the FbEmulation; the host then has a stable guest backing for the
-    // lifetime of fbdev. `shadow.start_va` stays valid because it is owned by
-    // the FbEmulation we install below.
-    let paddr = v2p(shadow.start_va()).as_usize() as u64;
+    // FbEmulation retains the page hold for the lifetime of the host resource.
+    // Publish only the requested byte range, excluding allocator rounding slack.
+    let range = memaddr::PhysAddrRange::try_from_start_size(shadow.phys_addr(), shadow_len_bytes)
+        .ok_or(SetupError::SizeOverflow)?;
+    let backing = ShadowBacking {
+        _pages: &shadow,
+        range,
+    };
     let resource = ScanoutResource {
         id: FB_RESOURCE_ID,
         width: info.width,
@@ -120,15 +177,17 @@ fn try_setup() -> Result<(), ()> {
         pitch: (info.width as usize * BYTES_PER_PIXEL) as u32,
         format: ScanoutFormat::Bgra8888,
     };
-    if let Err(e) = device.create_scanout_resource(resource, paddr, (pages * PAGE_SIZE_4K) as u32) {
+    let created = device.create_scanout_resource(resource, &ScanoutWindow::new(&backing));
+    if let Err(e) = created {
         warn!("create_scanout_resource failed on primary display: {:?}", e);
-        return Err(());
+        return Err(SetupError::ResourceSetupFailed);
     }
 
     *FB.lock() = Some(Arc::new(FbEmulation {
         info,
         device,
         shadow,
+        shadow_len_bytes,
     }));
     info!(
         "fbdev emulation ready: {}x{} ({} bytes shadow)",
@@ -167,18 +226,17 @@ pub fn fb_info() -> DisplayInfo {
 /// valid for as long as fbdev emulation stays available (i.e. for kernel
 /// lifetime, since teardown is not supported).
 pub fn fb_shadow_vaddr() -> Option<VirtAddr> {
-    FB.lock().as_ref().map(|fb| fb.shadow.start_va())
+    FB.lock().as_ref().map(|fb| p2v(fb.shadow.phys_addr()))
 }
 
 /// Physical address of the emulated framebuffer's shadow buffer, for `mmap`.
 pub fn fb_shadow_paddr() -> Option<PhysAddr> {
-    let vaddr = fb_shadow_vaddr()?;
-    Some(v2p(vaddr))
+    FB.lock().as_ref().map(|fb| fb.shadow.phys_addr())
 }
 
 /// Size in bytes of the emulated framebuffer's shadow buffer.
 pub fn fb_shadow_size() -> Option<usize> {
-    FB.lock().as_ref().map(|fb| fb.shadow.size())
+    FB.lock().as_ref().map(|fb| fb.shadow_len_bytes)
 }
 
 /// Push the shadow buffer to the visible scanout.
@@ -199,6 +257,6 @@ pub fn fb_present() -> bool {
         height: fb.info.height,
     };
     fb.device
-        .present_scanout_resource(FB_RESOURCE_ID, rect)
+        .present_scanout_resource(FB_RESOURCE_ID, rect, false)
         .is_ok()
 }

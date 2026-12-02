@@ -7,7 +7,6 @@
 use core::ffi::c_char;
 
 use kerrno::{KError, KResult};
-use kprocess::current_user_process;
 use linux_raw_sys::general::{MFD_ALLOW_SEALING, MFD_CLOEXEC};
 use memfs::shmem::create_memfd_file;
 use posix_types::UserConstPtr;
@@ -52,8 +51,7 @@ pub fn sys_memfd_create(name: UserConstPtr<c_char>, flags: u32) -> KResult<isize
         cred.clone(),
     )?
     .into_file(cred)?;
-    current_user_process()
-        .resources()?
+    kprocess::current_files()
         .add_file(file, flags.is_cloexec())
         .map(|fd| fd as _)
 }
@@ -69,29 +67,4 @@ fn format_memfd_name(name: &str) -> alloc::string::String {
     formatted
 }
 
-#[unittest::mod_test]
-mod tests {
-    use linux_raw_sys::general::MFD_ALLOW_SEALING;
-    use unittest::{assert_eq, def_test};
-
-    use super::*;
-
-    #[def_test]
-    fn memfd_flags_accept_allow_sealing() {
-        let flags = MemfdFlags::from_raw(MFD_CLOEXEC | MFD_ALLOW_SEALING).unwrap();
-
-        assert!(flags.is_cloexec());
-        assert!(flags.allows_sealing());
-    }
-
-    #[def_test]
-    fn memfd_flags_reject_unknown_bits() {
-        assert_eq!(MemfdFlags::from_raw(0x8000_0000), Err(KError::InvalidInput));
-    }
-
-    #[def_test]
-    fn memfd_debug_name_formats_a_single_backing_component() {
-        assert_eq!(format_memfd_name("/../buffer"), "memfd::..:buffer");
-        assert_eq!(format_memfd_name("good:name"), "memfd:good:name");
-    }
-}
+unittest::path_mod_test!(tests, "../ut-tests/memfd.rs");

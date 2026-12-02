@@ -32,8 +32,24 @@ dependencies = [
 name = "acpi"
 version = "0.3.0-dev"
 dependencies = [
+ "acpi 6.1.1",
  "kaddr_layout",
  "lazyinit",
+ "log",
+ "pci-base",
+ "unittest",
+]
+
+[[package]]
+name = "acpi"
+version = "6.1.1"
+dependencies = [
+ "bit_field",
+ "bitflags 2.13.2",
+ "byteorder",
+ "log",
+ "pci_types",
+ "spinning_top",
 ]
 
 [[package]]
@@ -144,10 +160,13 @@ checksum = "4b46cbb362ab8752921c97e041f5e366ee6297bd428a31275b9fcf1e380f7299"
 name = "anon"
 version = "0.3.0-dev"
 dependencies = [
+ "kalloc",
  "kerrno",
  "khal",
  "kspin",
  "ksync",
+ "memaddr",
+ "page-meta",
  "unittest",
  "vmobj",
 ]
@@ -171,10 +190,23 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "940b3a0ca603d1eade50a4846a2afffd5ef57a9feac2c0e2ec2e14f9ead76000"
 
 [[package]]
+name = "apploader_service"
+version = "0.3.0-dev"
+dependencies = [
+ "kerrno",
+ "kpoll",
+ "ktask",
+ "ktime_types",
+ "log",
+ "posix-ipc",
+ "sha2 0.11.1",
+ "tipc",
+ "zerocopy",
+]
+
+[[package]]
 name = "arm-gic-driver"
 version = "0.17.13"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "52210fc25fa222377dfabf2ffd2f07a751debe75d35c173ac14def04525541a5"
 dependencies = [
  "aarch64-cpu 11.2.0",
  "bitflags 2.13.2",
@@ -188,8 +220,6 @@ dependencies = [
 [[package]]
 name = "arm_pl011"
 version = "0.1.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e32b9dcf7e8b53378fa5eff69bc4a9430d69ffea312170c1ce2b1eaec5ee18b9"
 dependencies = [
  "tock-registers 0.8.1",
 ]
@@ -219,17 +249,6 @@ dependencies = [
  "event-listener-strategy",
  "futures-core",
  "pin-project-lite",
-]
-
-[[package]]
-name = "async-trait"
-version = "0.1.92"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "82f6aeea286b8eb4dd3431a1be1b59d290ace00f5bfd8e2a159bc2a05e2c1667"
-dependencies = [
- "proc-macro2",
- "quote",
- "syn 3.0.6",
 ]
 
 [[package]]
@@ -341,27 +360,20 @@ dependencies = [
 ]
 
 [[package]]
-name = "bitvec-nom2"
-version = "0.2.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "d988fcc40055ceaa85edc55875a08f8abd29018582647fd82ad6128dba14a5f0"
-dependencies = [
- "bitvec",
- "nom",
-]
-
-[[package]]
 name = "block"
 version = "0.3.0-dev"
 dependencies = [
  "bitflags 2.13.2",
+ "driver-os-api",
  "driver_base",
  "kdevice",
  "kerrno",
  "klazy",
  "kspin",
  "ksync",
+ "linux-raw-sys",
  "log",
+ "memaddr",
  "unittest",
 ]
 
@@ -406,11 +418,16 @@ version = "0.3.0-dev"
 dependencies = [
  "anon_inodefs",
  "hashbrown 0.16.1",
+ "kbpf",
+ "kcgroup",
  "kcred",
  "kerrno",
+ "kpoll",
+ "kprocess",
  "ksync",
  "kvfs",
  "macros",
+ "unittest",
 ]
 
 [[package]]
@@ -442,7 +459,7 @@ checksum = "6a1f896587b6f2c069c73d2f0913e2d590c3990285cd2f0b6aa02b786b4c679c"
 dependencies = [
  "proc-macro2",
  "quote",
- "syn 3.0.6",
+ "syn 3.0.9",
 ]
 
 [[package]]
@@ -474,9 +491,9 @@ dependencies = [
 
 [[package]]
 name = "cc"
-version = "1.4.7"
+version = "1.9.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "54413ede23c2daf518f35156dfde027feb2374004d63bd497f983c8db9c0e313"
+checksum = "877bf67ac8e52449eb2f9e98a344ea163beb70dd1f9eebe3cc5357dcfeaee4df"
 dependencies = [
  "find-msvc-tools",
  "shlex 2.0.1",
@@ -513,13 +530,16 @@ checksum = "4e7648175b45a9a48536d676f68d918270699102aa8dab5496df06904c914600"
 name = "cgroup2fs"
 version = "0.3.0-dev"
 dependencies = [
+ "kalloc-types",
  "kcgroup",
  "kcred",
  "klazy",
  "kprocess",
  "ksync",
+ "ktask",
  "kvfs",
  "macros",
+ "memacct",
  "unittest",
 ]
 
@@ -668,16 +688,17 @@ version = "0.3.0-dev"
 dependencies = [
  "arm_pl011",
  "driver_base",
+ "fwnode",
  "kclass",
  "kdevice",
  "khal",
  "kiface",
+ "kiface-console-api",
  "kirq",
  "kspin",
  "lazyinit",
  "log",
  "memspace",
- "of",
  "ringbuf",
  "uart_16550",
  "unittest",
@@ -774,6 +795,21 @@ dependencies = [
  "quote",
  "syn 2.0.119",
 ]
+
+[[package]]
+name = "crc"
+version = "3.4.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "5eb8a2a1cd12ab0d987a5d5e825195d372001a4094a0376319d5a0ad71c1ba0d"
+dependencies = [
+ "crc-catalog",
+]
+
+[[package]]
+name = "crc-catalog"
+version = "2.5.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "217698eaf96b4a3f0bc4f3662aaa55bdf913cd54d7204591faa790070c6d0853"
 
 [[package]]
 name = "criterion"
@@ -940,9 +976,9 @@ dependencies = [
 
 [[package]]
 name = "ctutils"
-version = "0.4.2"
+version = "0.4.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "7d5515a3834141de9eafb9717ad39eea8247b5674e6066c404e8c4b365d2a29e"
+checksum = "03bb0e1cc970d482d121d9a1744999169b69a07470b3d644a7894e53fcaf4574"
 dependencies = [
  "cmov",
  "subtle",
@@ -1034,18 +1070,18 @@ dependencies = [
 
 [[package]]
 name = "defmt"
-version = "0.3.100"
+version = "0.3.101"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "f0963443817029b2024136fc4dd07a5107eb8f977eaf18fcd1fdeb11306b64ad"
+checksum = "4deef977660e373c458df605a913d4ab121db0ccd18d1ad6976dff7d37cddb53"
 dependencies = [
- "defmt 1.1.1",
+ "defmt 1.2.0",
 ]
 
 [[package]]
 name = "defmt"
-version = "1.1.1"
+version = "1.2.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e2953bfe4f93bbd20cc71198842756f77d161884c99ebbabc41d80231ded88d1"
+checksum = "e4a0795ac740cb54d7b3775c9c17345f6aaecf884c01733b39d6017738e0e3e1"
 dependencies = [
  "bitflags 1.3.2",
  "defmt-macros",
@@ -1053,21 +1089,21 @@ dependencies = [
 
 [[package]]
 name = "defmt-macros"
-version = "1.1.1"
+version = "1.2.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "bad9c72e7ca2137e0dc3813245a0d282fd6daad32fd800af018306a9169b5fe8"
+checksum = "840bb056bd99c495c9188198a258ab787c79f306d864db3e6e8451442d6d8366"
 dependencies = [
  "defmt-parser",
  "proc-macro2",
  "quote",
- "syn 2.0.119",
+ "syn 3.0.9",
 ]
 
 [[package]]
 name = "defmt-parser"
-version = "1.0.0"
+version = "1.1.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "10d60334b3b2e7c9d91ef8150abfb6fa4c1c39ebbcf4a81c2e346aad939fee3e"
+checksum = "71958f69fb2de856c5dd51ac9377e986ca1aa5919f931bf5395a807277f889a0"
 dependencies = [
  "thiserror",
 ]
@@ -1138,6 +1174,7 @@ dependencies = [
  "chrono",
  "console-driver",
  "dice-driver",
+ "dmabuf",
  "driver_base",
  "drmdevice",
  "entropy",
@@ -1145,10 +1182,13 @@ dependencies = [
  "gimli 0.34.0",
  "inherit-methods-macro",
  "inputdev",
+ "iov_iter",
  "kalloc",
+ "kalloc-types",
  "kclass",
  "kcred",
  "kdevice",
+ "kdevice-uevent",
  "kerrno",
  "kexec",
  "khal",
@@ -1169,34 +1209,27 @@ dependencies = [
  "macros",
  "memaddr",
  "osvm",
+ "pagecache",
  "posix-types",
- "tee_crypto 0.1.4 (registry+https://github.com/rust-lang/crates.io-index)",
+ "rknpu-drm",
+ "tee_crypto 0.1.5 (registry+https://github.com/rust-lang/crates.io-index)",
  "unittest",
  "zerocopy",
 ]
 
 [[package]]
-name = "device-res"
+name = "devpts"
 version = "0.3.0-dev"
 dependencies = [
- "kspin",
- "ktime_types",
- "smallvec",
- "unittest",
-]
-
-[[package]]
-name = "device-res-xkernel"
-version = "0.3.0-dev"
-dependencies = [
- "device-res",
- "kdma",
- "khal",
- "kirq",
- "ktime_types",
- "log",
- "memaddr",
- "memspace",
+ "inherit-methods-macro",
+ "kalloc-types",
+ "kcred",
+ "kerrno",
+ "kprocess",
+ "ksync",
+ "ktty",
+ "kvfs",
+ "macros",
  "unittest",
 ]
 
@@ -1204,10 +1237,11 @@ dependencies = [
 name = "dice-driver"
 version = "0.3.0-dev"
 dependencies = [
+ "fwnode",
  "kerrno",
  "khal",
  "memaddr",
- "of",
+ "unittest",
  "xdice",
 ]
 
@@ -1238,7 +1272,63 @@ name = "display"
 version = "0.3.0-dev"
 dependencies = [
  "driver_base",
+ "ktime_types",
+ "memaddr",
  "unittest",
+]
+
+[[package]]
+name = "dmabuf"
+version = "0.3.0-dev"
+dependencies = [
+ "anon_inodefs",
+ "bytemuck",
+ "karch",
+ "kcred",
+ "kdma",
+ "kerrno",
+ "kpoll",
+ "kvfs",
+ "memaddr",
+ "posix-types",
+ "unittest",
+]
+
+[[package]]
+name = "driver-os-api"
+version = "0.3.0-dev"
+dependencies = [
+ "fwnode",
+ "irq-types",
+ "kcompletion",
+ "ktime_types",
+ "unittest",
+]
+
+[[package]]
+name = "driver-os-api-xkernel"
+version = "0.3.0-dev"
+dependencies = [
+ "acpi 6.1.1",
+ "driver-os-api",
+ "fwnode",
+ "irq-driver",
+ "kalloc",
+ "karch",
+ "kcompletion",
+ "kdma",
+ "khal",
+ "kirq",
+ "kspin",
+ "ksync",
+ "ktask",
+ "ktime_types",
+ "log",
+ "memaddr",
+ "memspace",
+ "pci",
+ "unittest",
+ "x86_64",
 ]
 
 [[package]]
@@ -1249,12 +1339,19 @@ version = "0.3.0-dev"
 name = "drmdevice"
 version = "0.3.0-dev"
 dependencies = [
+ "anon_inodefs",
  "bytemuck",
  "display",
+ "dmabuf",
  "kalloc",
  "kclass",
+ "kcred",
+ "kerrno",
+ "kfd_objects",
  "khal",
  "kpoll",
+ "kprocess",
+ "kspin",
  "ksync",
  "ktask",
  "ktime_types",
@@ -1263,13 +1360,14 @@ dependencies = [
  "macros",
  "memaddr",
  "posix-types",
+ "unittest",
 ]
 
 [[package]]
 name = "ecdsa"
-version = "0.17.0-rc.21"
+version = "0.17.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "f8c49632b5dd114acd72982823888124a7f25c97801e6e38df893548f3c45b3b"
+checksum = "c0681a4fc24c767085329728d8dfba959af91228aa4610cca4f8ce317ba46ae0"
 dependencies = [
  "der",
  "digest 0.11.3",
@@ -1304,16 +1402,29 @@ dependencies = [
 ]
 
 [[package]]
-name = "either"
-version = "1.18.0"
+name = "ed448-goldilocks"
+version = "0.14.0-pre.15"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "252afb9ae5eaa683babdc6a068b3f5726eb19e05070c731f9b2a23a7c3e8ed34"
+checksum = "b805154de2e68f59874ec217ca36790dcffe500cd872c60fe509d28d0814a74d"
+dependencies = [
+ "elliptic-curve",
+ "hash2curve",
+ "rand_core 0.10.1",
+ "shake",
+ "subtle",
+]
+
+[[package]]
+name = "either"
+version = "1.19.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "0e9c71c2167ca323c882b99918929403426e2373ea17242ff5653e0d5e1058be"
 
 [[package]]
 name = "elliptic-curve"
-version = "0.14.0-rc.36"
+version = "0.14.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "abda41bf4d801bd9bfe2ef26ab37ae40d8c703374985b5c642e141d23de3f556"
+checksum = "9d65aa39b3a5c1c9c1b745c9a019234bb7a21b77abcb4f4d266d706e2d577d65"
 dependencies = [
  "base16ct",
  "crypto-bigint",
@@ -1353,12 +1464,15 @@ name = "entropy"
 version = "0.3.0-dev"
 dependencies = [
  "hwrng",
+ "kalloc-types",
  "karch",
  "kclass",
  "kdevice",
+ "kerrno",
  "khal",
  "klazy",
  "kplat-aarch64",
+ "kpoll",
  "kspin",
  "ksync",
  "ktask",
@@ -1373,19 +1487,23 @@ dependencies = [
 name = "entry"
 version = "0.3.0-dev"
 dependencies = [
+ "apploader_service",
  "fs_context",
  "kbuild_config",
  "kcpu_id_map",
  "kcred",
  "kernel-image-metadata",
+ "kerrno",
  "kfeat",
  "khal",
  "kiface",
  "klogger",
+ "kpm",
  "kprocess",
  "kruntime",
  "ksyscall",
  "ktask",
+ "ktime_types",
  "kuaccess",
  "kvfs",
  "kworkerpool_ng",
@@ -1424,9 +1542,9 @@ dependencies = [
 
 [[package]]
 name = "equivalent"
-version = "1.0.2"
+version = "1.0.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "877a4ace8713b0bcf2a4e7eec82529c029f1d0619886d18145fea96c3ffe5c0f"
+checksum = "00d174d5400e5e8fd687ad1049e2f578285fa914201b1af7e8b112a4546bd826"
 
 [[package]]
 name = "etherparse"
@@ -1476,6 +1594,7 @@ dependencies = [
  "block",
  "chrono",
  "fs_block",
+ "kalloc-types",
  "kcred",
  "ksync",
  "ktime_types",
@@ -1492,11 +1611,16 @@ dependencies = [
  "display",
  "kalloc",
  "kclass",
+ "kcred",
+ "kerrno",
  "khal",
  "kspin",
+ "kvfs",
  "lazyinit",
  "log",
  "memaddr",
+ "posix-types",
+ "unittest",
 ]
 
 [[package]]
@@ -1526,25 +1650,28 @@ name = "filemap"
 version = "0.3.0-dev"
 dependencies = [
  "anon",
+ "kalloc",
  "karch",
  "kcred",
  "kerrno",
  "khal",
  "ksync",
  "kvfs",
+ "linux-raw-sys",
  "log",
  "memaddr",
  "memfs",
  "memspace",
+ "page_table",
  "unittest",
  "vmobj",
 ]
 
 [[package]]
 name = "find-msvc-tools"
-version = "0.1.13"
+version = "0.1.15"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "ef25905e51abafe4dcea6c15fec58c57b601cdbd0ee53d22ea1d3016c587d39b"
+checksum = "1c66915cc5391097de7a2b0b972e8505aa33c0df401fd3a6811dbdb32881ba48"
 
 [[package]]
 name = "firmware-handoff"
@@ -1555,15 +1682,6 @@ name = "flagset"
 version = "0.4.7"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "b7ac824320a75a52197e8f2d787f6a38b6718bb6897a35142d749af3c0e8f4fe"
-
-[[package]]
-name = "flatten_objects"
-version = "0.2.4"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "2f7719d63de27ac93e7cd2c8e0c03083f8b0ff7f842fdb6280b8cdcac21b4baf"
-dependencies = [
- "bitmaps",
-]
 
 [[package]]
 name = "fnv"
@@ -1588,6 +1706,8 @@ name = "fs_block"
 version = "0.3.0-dev"
 dependencies = [
  "block",
+ "kalloc-types",
+ "kerrno",
 ]
 
 [[package]]
@@ -1600,6 +1720,7 @@ dependencies = [
  "cgroup2fs",
  "devfs",
  "fs_context",
+ "kalloc-types",
  "kbuild_config",
  "kclass",
  "kcred",
@@ -1645,7 +1766,7 @@ checksum = "9fb9654ba8355388abeb8dcb4fc62f511300867002afc858860463bdd9fe0c44"
 dependencies = [
  "proc-macro2",
  "quote",
- "syn 3.0.6",
+ "syn 3.0.9",
 ]
 
 [[package]]
@@ -1666,6 +1787,10 @@ dependencies = [
  "pin-project-lite",
  "slab",
 ]
+
+[[package]]
+name = "fwnode"
+version = "0.3.0-dev"
 
 [[package]]
 name = "generic-array"
@@ -1760,6 +1885,16 @@ dependencies = [
  "cfg-if",
  "crunchy",
  "zerocopy",
+]
+
+[[package]]
+name = "hash2curve"
+version = "0.14.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "1eaf40612d7d854743e7189228a6d528f0f6e8502cf6a0cb831d28a218b7f3f6"
+dependencies = [
+ "digest 0.11.3",
+ "elliptic-curve",
 ]
 
 [[package]]
@@ -1933,9 +2068,9 @@ dependencies = [
 
 [[package]]
 name = "inout"
-version = "0.2.2"
+version = "0.2.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "4250ce6452e92010fdf7268ccc5d14faa80bb12fc741938534c58f16804e03c7"
+checksum = "3b5cf4372d022092674a83b8febf5865f7a573cc0c5baec5e49c879b6a20978f"
 dependencies = [
  "block-padding",
  "hybrid-array",
@@ -1954,6 +2089,7 @@ name = "inputdev"
 version = "0.3.0-dev"
 dependencies = [
  "bitmaps",
+ "kalloc-types",
  "kclass",
  "kdevice",
  "ksync",
@@ -1985,6 +2121,7 @@ name = "iov_iter"
 version = "0.3.0-dev"
 dependencies = [
  "kerrno",
+ "unittest",
 ]
 
 [[package]]
@@ -1992,11 +2129,18 @@ name = "irq-driver"
 version = "0.3.0-dev"
 dependencies = [
  "aarch64-cpu 10.0.0",
+ "acpi 0.3.0-dev",
  "arm-gic-driver",
+ "fwnode",
+ "kalloc-types",
  "karch",
  "kbuild_config",
  "kcpu_id_map",
+ "kcpu_slot",
+ "kerrno",
+ "khal",
  "kiface",
+ "kiface-cpu-api",
  "kirq",
  "kplat",
  "kspin",
@@ -2004,12 +2148,16 @@ dependencies = [
  "log",
  "memaddr",
  "memspace",
- "of",
  "riscv",
- "riscv_plic",
+ "rs_fdtree",
  "sbi-rt",
+ "unittest",
  "x86-apic",
 ]
+
+[[package]]
+name = "irq-types"
+version = "0.3.0-dev"
 
 [[package]]
 name = "is-terminal"
@@ -2048,9 +2196,9 @@ checksum = "8f42a60cbdf9a97f5d2305f08a87dc4e09308d1276d28c869c684d7777685682"
 
 [[package]]
 name = "js-sys"
-version = "0.3.105"
+version = "0.3.106"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "ce57d20d1ea864ce2ac172ab472d409214f4fd359f0b2a2775abdf522e2af99e"
+checksum = "7883d941dae510fb2d978fc3fe018c71c9e2892fd38854de3e8b92c2e5ad9cc5"
 dependencies = [
  "cfg-if",
  "futures-util",
@@ -2071,11 +2219,23 @@ dependencies = [
  "kaddr_layout",
  "kbuild_config",
  "kcpu_slot",
- "kerrno",
  "kspin",
  "log",
+ "memacct",
  "memaddr",
+ "page-meta",
  "strum",
+ "unittest",
+]
+
+[[package]]
+name = "kalloc-types"
+version = "0.3.0-dev"
+dependencies = [
+ "bitflags 2.13.2",
+ "intrusive-collections",
+ "kalloc",
+ "kerrno",
  "unittest",
 ]
 
@@ -2089,11 +2249,45 @@ dependencies = [
  "kcpu_id_map",
  "kcpu_slot",
  "kiface",
+ "kiface-cpu-api",
  "loongArch64",
  "memaddr",
  "riscv",
  "x86",
  "x86_64",
+]
+
+[[package]]
+name = "kasyncio"
+version = "0.3.0-dev"
+dependencies = [
+ "anon_inodefs",
+ "kalloc",
+ "kcred",
+ "kerrno",
+ "khal",
+ "klogger",
+ "kns",
+ "kpoll",
+ "kprocess",
+ "ksignal",
+ "ksync",
+ "ktask",
+ "ktime_types",
+ "kvfs",
+ "memacct",
+ "memaddr",
+ "posix-process",
+ "posix-types",
+ "unittest",
+]
+
+[[package]]
+name = "kbandwidth"
+version = "0.3.0-dev"
+dependencies = [
+ "kspin",
+ "unittest",
 ]
 
 [[package]]
@@ -2111,10 +2305,15 @@ version = "0.3.0-dev"
 name = "kcgroup"
 version = "0.3.0-dev"
 dependencies = [
+ "kbandwidth",
+ "kcpu_id_map",
+ "kcred",
  "kerrno",
  "kidentity",
  "klazy",
+ "kspin",
  "ksync",
+ "memacct",
  "unittest",
 ]
 
@@ -2133,8 +2332,18 @@ dependencies = [
  "lazyinit",
  "log",
  "net",
+ "unittest",
  "virtio",
  "vsock",
+]
+
+[[package]]
+name = "kcompletion"
+version = "0.3.0-dev"
+dependencies = [
+ "intrusive-collections",
+ "kspin",
+ "unittest",
 ]
 
 [[package]]
@@ -2150,15 +2359,18 @@ dependencies = [
  "kcpu_id_map",
  "kcpu_slot",
  "kerrno",
+ "kiface",
+ "kiface-cpu-api",
  "klazy",
  "lazyinit",
  "linkme",
  "log",
  "loongArch64",
  "memaddr",
- "of",
  "page_table",
+ "raw-cpuid 11.6.0",
  "riscv",
+ "rs_fdtree",
  "static_assertions",
  "tock-registers 0.9.0",
  "unittest",
@@ -2170,13 +2382,14 @@ dependencies = [
 name = "kcpu_id_map"
 version = "0.3.0-dev"
 dependencies = [
- "acpi",
+ "acpi 0.3.0-dev",
  "cpumask",
  "kaddr_layout",
  "kbuild_config",
  "klazy",
  "log",
- "of",
+ "rs_fdtree",
+ "unittest",
 ]
 
 [[package]]
@@ -2186,7 +2399,7 @@ dependencies = [
  "kaddr_layout",
  "kbuild_config",
  "kcpu_id_map",
- "kiface",
+ "kiface-cpu-api",
  "x86_64",
 ]
 
@@ -2197,6 +2410,7 @@ dependencies = [
  "bitflags 2.13.2",
  "kerrno",
  "klazy",
+ "kspin",
  "unittest",
 ]
 
@@ -2204,11 +2418,17 @@ dependencies = [
 name = "kdevice"
 version = "0.3.0-dev"
 dependencies = [
- "device-res",
+ "driver-os-api",
  "driver_base",
+ "fwnode",
+ "intrusive-collections",
+ "kalloc-types",
+ "kerrno",
+ "kmutex",
  "kspin",
  "lazyinit",
  "log",
+ "smallvec",
  "unittest",
 ]
 
@@ -2228,56 +2448,79 @@ version = "0.3.0-dev"
 dependencies = [
  "alloc-engine",
  "kalloc",
+ "karch",
  "kbuild_config",
- "kerrno",
  "khal",
- "kiface",
+ "kiface-irq-context-api",
+ "kiface-mm-api",
+ "kiface-task-api",
  "kplat",
  "kspin",
  "log",
  "memaddr",
+ "unittest",
 ]
 
 [[package]]
 name = "kdriver"
 version = "0.3.0-dev"
 dependencies = [
+ "acpi 0.3.0-dev",
  "block",
  "cfg-if",
  "char_driver",
  "console-driver",
  "crate_interface",
- "device-res",
- "device-res-xkernel",
  "display",
+ "driver-os-api",
+ "driver-os-api-xkernel",
  "driver_base",
  "hwrng",
  "input",
+ "intrusive-collections",
+ "irq-driver",
  "kalloc",
+ "kalloc-types",
  "karch",
  "kbuild_config",
  "kclass",
+ "kcompletion",
  "kcpu_id_map",
  "kdevice",
+ "kdevice-uevent",
  "kdma",
  "khal",
  "kirq",
- "kpoll",
  "kspin",
  "ksync",
  "ktask",
  "ktime_types",
+ "kworkng",
  "lazyinit",
- "linked_list_r4l",
  "log",
  "memaddr",
  "memspace",
  "net",
  "pci",
+ "pci-base",
+ "rknpu-drm",
+ "rs_fdtree",
  "smallvec",
+ "tock-registers 0.10.1",
  "unittest",
  "virtio",
  "vsock",
+ "zerocopy",
+]
+
+[[package]]
+name = "keccak"
+version = "0.2.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "d8f198d1db720e4940b5a493201d199d9f24f568f8f746bd13706243a2f71598"
+dependencies = [
+ "cfg-if",
+ "cpufeatures 0.3.1",
 ]
 
 [[package]]
@@ -2294,10 +2537,10 @@ dependencies = [
  "kiface",
  "loongArch64",
  "memaddr",
- "of",
  "page_table",
  "raw-cpuid 11.6.0",
  "riscv",
+ "rs_fdtree",
  "x86",
  "x86_64",
 ]
@@ -2311,7 +2554,6 @@ name = "kernel-elf-parser"
 version = "0.3.0-dev"
 dependencies = [
  "xmas-elf",
- "zero",
  "zerocopy",
 ]
 
@@ -2336,6 +2578,7 @@ dependencies = [
  "entropy",
  "filemap",
  "kaddr_layout",
+ "kalloc-types",
  "kcred",
  "kernel-elf-parser",
  "kerrno",
@@ -2348,6 +2591,7 @@ dependencies = [
  "memaddr",
  "memspace",
  "ouroboros",
+ "posix-types",
  "tee_task_iface",
  "unittest",
  "xmas-elf",
@@ -2359,14 +2603,21 @@ version = "0.3.0-dev"
 dependencies = [
  "bitflags 2.13.2",
  "block",
+ "crc",
  "iov_iter",
+ "kalloc-types",
  "kcred",
  "kerrno",
  "klogger",
+ "kprocess",
+ "kquota",
+ "kspin",
  "ksync",
  "ktask",
+ "ktime",
  "ktime_types",
  "kvfs",
+ "kworkng",
  "macros",
  "pagecache",
  "unittest",
@@ -2377,7 +2628,6 @@ name = "kfd"
 version = "0.3.0-dev"
 dependencies = [
  "anon_inodefs",
- "flatten_objects",
  "kcred",
  "kerrno",
  "kpoll",
@@ -2396,10 +2646,13 @@ dependencies = [
  "anon_inodefs",
  "bitflags 2.13.2",
  "hashbrown 0.16.1",
+ "iov_iter",
+ "kalloc-types",
  "kcred",
  "kerrno",
  "khal",
  "kio",
+ "klazy",
  "klogger",
  "kpoll",
  "kprocess",
@@ -2410,6 +2663,7 @@ dependencies = [
  "ktime",
  "ktime_types",
  "kvfs",
+ "kworkng",
  "linux-raw-sys",
  "posix-types",
  "unittest",
@@ -2421,13 +2675,17 @@ name = "kfeat"
 version = "0.3.0-dev"
 dependencies = [
  "alloc-engine",
+ "apploader_service",
  "backtrace",
  "devfs",
+ "devpts",
  "entropy",
  "fat",
  "fbdevice",
+ "fs_boot",
  "inputdev",
  "kalloc",
+ "karch",
  "kbpf",
  "kdriver",
  "kexec",
@@ -2436,23 +2694,44 @@ dependencies = [
  "kipi",
  "kirq",
  "knet",
+ "kplat",
  "kplat-aarch64",
  "kplat-loongarch64",
  "kplat-riscv64",
  "kplat-x86_64",
  "kprocess",
+ "krcu",
+ "krcu-list",
+ "krcu-list-kernel-tests",
  "kruntime",
  "kspin",
  "ksync",
  "ksyscall",
  "ktask",
+ "ktimer-core",
  "ktracing",
+ "kvmm",
+ "kvmm-api",
  "kworkng",
+ "kxarray",
+ "kxarray-kernel-tests",
  "linux_sysno",
  "memspace",
+ "page_table",
+ "pagecache",
  "procfs",
  "tee_kernel",
  "tee_task_iface",
+ "timer-driver",
+]
+
+[[package]]
+name = "kfinalize"
+version = "0.3.0-dev"
+dependencies = [
+ "kalloc-types",
+ "klazy",
+ "unittest",
 ]
 
 [[package]]
@@ -2462,6 +2741,7 @@ dependencies = [
  "kerrno",
  "khal",
  "klazy",
+ "krtmutex",
  "kspin",
  "ktask",
  "ktime_types",
@@ -2475,19 +2755,23 @@ dependencies = [
 name = "khal"
 version = "0.3.0-dev"
 dependencies = [
- "acpi",
+ "acpi 0.3.0-dev",
  "bitflags 2.13.2",
  "boot-info",
  "cfg-if",
  "firmware-handoff",
+ "fwnode",
  "heapless",
  "kaddr_layout",
  "kalloc",
+ "kalloc-types",
  "kcpu",
- "kcpu_slot",
  "kernel-boot",
  "kerrno",
  "kiface",
+ "kiface-console-api",
+ "kiface-task-api",
+ "kiface-time-api",
  "kirq",
  "kplat",
  "kspin",
@@ -2497,8 +2781,9 @@ dependencies = [
  "log",
  "memaddr",
  "multiboot2",
- "of",
  "page_table",
+ "pci-base",
+ "rs_fdtree",
  "unittest",
 ]
 
@@ -2506,6 +2791,7 @@ dependencies = [
 name = "kidentity"
 version = "0.3.0-dev"
 dependencies = [
+ "kcred",
  "kerrno",
  "lazyinit",
  "unittest",
@@ -2523,11 +2809,88 @@ dependencies = [
 ]
 
 [[package]]
+name = "kiface-console-api"
+version = "0.3.0-dev"
+dependencies = [
+ "kiface",
+]
+
+[[package]]
+name = "kiface-cpu-api"
+version = "0.3.0-dev"
+dependencies = [
+ "kcpu_id_map",
+ "kerrno",
+ "kiface",
+]
+
+[[package]]
+name = "kiface-irq-context-api"
+version = "0.3.0-dev"
+dependencies = [
+ "kiface",
+]
+
+[[package]]
+name = "kiface-logging-api"
+version = "0.3.0-dev"
+dependencies = [
+ "kiface",
+ "ktime_types",
+]
+
+[[package]]
+name = "kiface-mm-api"
+version = "0.3.0-dev"
+dependencies = [
+ "kerrno",
+ "kiface",
+ "memaddr",
+]
+
+[[package]]
+name = "kiface-power-api"
+version = "0.3.0-dev"
+dependencies = [
+ "kerrno",
+ "kiface",
+ "ktime_types",
+]
+
+[[package]]
+name = "kiface-task-api"
+version = "0.3.0-dev"
+dependencies = [
+ "kcpu_id_map",
+ "kiface",
+ "ktask-types",
+]
+
+[[package]]
+name = "kiface-task-wait-api"
+version = "0.3.0-dev"
+dependencies = [
+ "kcompletion",
+ "kerrno",
+ "kiface",
+]
+
+[[package]]
+name = "kiface-time-api"
+version = "0.3.0-dev"
+dependencies = [
+ "kerrno",
+ "kiface",
+ "ktime_types",
+]
+
+[[package]]
 name = "kio"
 version = "0.3.0-dev"
 dependencies = [
  "autocfg",
  "heapless",
+ "kalloc-types",
  "kerrno",
  "memchr",
  "unittest",
@@ -2538,12 +2901,19 @@ name = "kipi"
 version = "0.3.0-dev"
 dependencies = [
  "bitflags 2.13.2",
+ "kalloc-types",
  "karch",
  "kbuild_config",
+ "kcompletion",
  "kcpu_id_map",
  "kcpu_slot",
+ "kerrno",
  "khal",
  "kiface",
+ "kiface-cpu-api",
+ "kiface-task-api",
+ "kiface-task-wait-api",
+ "kiface-time-api",
  "kirq",
  "kspin",
  "ktime_types",
@@ -2559,12 +2929,26 @@ name = "kirq"
 version = "0.3.0-dev"
 dependencies = [
  "bitflags 2.13.2",
+ "fwnode",
+ "intrusive-collections",
+ "irq-types",
+ "kalloc-types",
  "karch",
  "kbuild_config",
+ "kcompletion",
+ "kcpu_id_map",
  "kcpu_slot",
  "kiface",
- "kpoll",
+ "kiface-cpu-api",
+ "kiface-irq-context-api",
+ "kiface-task-api",
+ "kiface-task-wait-api",
+ "klazy",
+ "kmutex",
+ "krcu",
+ "krcu-core",
  "kspin",
+ "kxarray",
  "log",
  "unittest",
 ]
@@ -2581,6 +2965,8 @@ dependencies = [
 name = "klockstat"
 version = "0.3.0-dev"
 dependencies = [
+ "karch",
+ "klazy",
  "klockstat-macros",
  "linkme",
 ]
@@ -2601,11 +2987,22 @@ version = "0.3.0-dev"
 dependencies = [
  "cfg-if",
  "chrono",
- "kiface",
+ "kiface-logging-api",
  "kspin",
- "ktime_types",
  "log",
  "unittest",
+]
+
+[[package]]
+name = "kmutex"
+version = "0.3.0-dev"
+dependencies = [
+ "intrusive-collections",
+ "kiface-task-api",
+ "klockstat",
+ "kspin",
+ "ktask-types",
+ "lock_api",
 ]
 
 [[package]]
@@ -2613,23 +3010,27 @@ name = "knet"
 version = "0.3.0-dev"
 dependencies = [
  "anon_inodefs",
+ "arrayvec",
  "async-channel",
- "async-trait",
  "bitflags 2.13.2",
  "entropy",
  "enum_dispatch",
  "etherparse",
  "event-listener",
  "hashbrown 0.16.1",
+ "iov_iter",
+ "kalloc-types",
  "kclass",
  "kcpu_id_map",
  "kcred",
  "kdevice",
  "kerrno",
  "khal",
+ "kidentity",
  "kio",
  "kirq",
  "klazy",
+ "kns",
  "kpoll",
  "kprocess",
  "kspin",
@@ -2641,6 +3042,8 @@ dependencies = [
  "lazyinit",
  "linux-raw-sys",
  "log",
+ "net",
+ "osvm",
  "ringbuf",
  "smoltcp",
  "tipc",
@@ -2652,13 +3055,17 @@ dependencies = [
 name = "kns"
 version = "0.3.0-dev"
 dependencies = [
+ "anon_inodefs",
  "bitflags 2.13.2",
  "fs_context",
  "kcgroup",
  "kcred",
+ "kerrno",
  "kidentity",
  "klazy",
+ "kspin",
  "ksync",
+ "ktime_types",
  "kvfs",
  "linux-raw-sys",
  "unittest",
@@ -2674,8 +3081,9 @@ dependencies = [
  "kcpu_slot",
  "kerrno",
  "kiface",
+ "kiface-cpu-api",
+ "kiface-power-api",
  "kplat-macros",
- "kspin",
 ]
 
 [[package]]
@@ -2684,6 +3092,7 @@ version = "0.3.0-dev"
 dependencies = [
  "aarch64-pmuv3",
  "console-driver",
+ "fwnode",
  "heapless",
  "irq-driver",
  "karch",
@@ -2695,15 +3104,19 @@ dependencies = [
  "kerrno",
  "khal",
  "kiface",
+ "kiface-cpu-api",
+ "kiface-task-api",
+ "kipi",
  "kirq",
  "klazy",
+ "kmutex",
  "kplat",
  "kspin",
  "ktime",
  "lazyinit",
  "log",
  "memaddr",
- "of",
+ "rs_fdtree",
  "rtc-driver",
  "timer-driver",
  "unittest",
@@ -2714,6 +3127,7 @@ name = "kplat-loongarch64"
 version = "0.3.0-dev"
 dependencies = [
  "console-driver",
+ "fwnode",
  "kaddr_layout",
  "karch",
  "kbuild_config",
@@ -2723,6 +3137,7 @@ dependencies = [
  "kerrno",
  "khal",
  "kiface",
+ "kiface-time-api",
  "kirq",
  "kplat",
  "kspin",
@@ -2732,8 +3147,8 @@ dependencies = [
  "log",
  "loongArch64",
  "memspace",
- "of",
  "rtc-driver",
+ "timer-driver",
  "unittest",
 ]
 
@@ -2763,7 +3178,7 @@ dependencies = [
  "ktime",
  "ktime_types",
  "log",
- "of",
+ "rs_fdtree",
  "rtc-driver",
  "sbi-rt",
  "timer-driver",
@@ -2773,7 +3188,7 @@ dependencies = [
 name = "kplat-x86_64"
 version = "0.3.0-dev"
 dependencies = [
- "acpi",
+ "acpi 0.3.0-dev",
  "boot-info",
  "console-driver",
  "irq-driver",
@@ -2785,18 +3200,40 @@ dependencies = [
  "kerrno",
  "khal",
  "kiface",
- "kirq",
  "klazy",
  "kplat",
+ "kpm",
  "kspin",
+ "ktask",
  "ktime",
  "ktime_types",
  "log",
  "multiboot2",
  "rtc-driver",
  "timer-driver",
+ "unittest",
  "x86-apic",
  "x86_64",
+]
+
+[[package]]
+name = "kpm"
+version = "0.3.0-dev"
+dependencies = [
+ "driver_base",
+ "kcpu_id_map",
+ "kdriver",
+ "kerrno",
+ "khal",
+ "kiface",
+ "kiface-time-api",
+ "kspin",
+ "ktask",
+ "ktime",
+ "ktime_types",
+ "kworkng",
+ "log",
+ "unittest",
 ]
 
 [[package]]
@@ -2816,13 +3253,15 @@ version = "0.3.0-dev"
 dependencies = [
  "anon_inodefs",
  "fs_context",
+ "intrusive-collections",
  "kaddr_layout",
+ "kalloc-types",
  "karch",
+ "kbandwidth",
  "kcgroup",
  "kcpu_id_map",
  "kcred",
  "kerrno",
- "kfd",
  "khal",
  "kidentity",
  "kiface",
@@ -2831,6 +3270,7 @@ dependencies = [
  "kns",
  "kpoll",
  "kresources",
+ "kseccomp",
  "ksignal",
  "kspin",
  "ksync",
@@ -2839,7 +3279,8 @@ dependencies = [
  "ktimer",
  "kvfs",
  "lazyinit",
- "linked_list_r4l",
+ "linux_sysno",
+ "memacct",
  "memaddr",
  "memspace",
  "posix-types",
@@ -2847,6 +3288,80 @@ dependencies = [
  "tipc_handle",
  "unittest",
  "weak-map",
+]
+
+[[package]]
+name = "kquota"
+version = "0.3.0-dev"
+dependencies = [
+ "bitflags 2.13.2",
+ "kerrno",
+ "ksync",
+ "log",
+ "unittest",
+]
+
+[[package]]
+name = "krcu"
+version = "0.3.0-dev"
+dependencies = [
+ "kalloc-types",
+ "karch",
+ "kbuild_config",
+ "kcompletion",
+ "kcpu_id_map",
+ "kcpu_slot",
+ "kerrno",
+ "kiface",
+ "kiface-cpu-api",
+ "kiface-irq-context-api",
+ "kiface-task-api",
+ "kiface-task-wait-api",
+ "kiface-time-api",
+ "klazy",
+ "kmutex",
+ "krcu-core",
+ "kspin",
+ "unittest",
+]
+
+[[package]]
+name = "krcu-core"
+version = "0.3.0-dev"
+dependencies = [
+ "intrusive-collections",
+ "kalloc-types",
+ "kiface",
+ "kspin",
+ "unittest",
+]
+
+[[package]]
+name = "krcu-list"
+version = "0.3.0-dev"
+dependencies = [
+ "kalloc-types",
+ "kerrno",
+ "krcu",
+ "kspin",
+ "unittest",
+]
+
+[[package]]
+name = "krcu-list-kernel-tests"
+version = "0.3.0-dev"
+dependencies = [
+ "karch",
+ "kbuild_config",
+ "kcpu_id_map",
+ "khal",
+ "kirq",
+ "krcu",
+ "krcu-list",
+ "kspin",
+ "ktask",
+ "ktime_types",
+ "unittest",
 ]
 
 [[package]]
@@ -2871,6 +3386,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "krtmutex"
+version = "0.3.0-dev"
+dependencies = [
+ "intrusive-collections",
+ "kerrno",
+ "kiface-task-api",
+ "klazy",
+ "kspin",
+]
+
+[[package]]
 name = "kruntime"
 version = "0.3.0-dev"
 dependencies = [
@@ -2882,22 +3408,37 @@ dependencies = [
  "fs_boot",
  "heapless",
  "inputdev",
+ "irq-driver",
  "kaddr_layout",
  "kalloc",
+ "kalloc-types",
  "karch",
  "kbuild_config",
+ "kcompletion",
  "kcpu",
  "kcpu_id_map",
  "kdma",
  "kdriver",
  "kernel-boot",
  "kerrno",
+ "kfinalize",
  "khal",
  "kiface",
+ "kiface-cpu-api",
+ "kiface-irq-context-api",
+ "kiface-logging-api",
+ "kiface-task-api",
+ "kiface-task-wait-api",
+ "kiface-time-api",
  "kipi",
  "kirq",
+ "klazy",
  "klogger",
+ "kmutex",
  "knet",
+ "kpm",
+ "krcu",
+ "krcu-core",
  "kspin",
  "ktask",
  "ktime",
@@ -2906,6 +3447,7 @@ dependencies = [
  "kworkng",
  "memaddr",
  "memspace",
+ "page-meta",
  "timer-driver",
  "unittest",
  "watchdog",
@@ -2917,6 +3459,15 @@ version = "0.3.0-dev"
 dependencies = [
  "intrusive-collections",
  "kbuild_config",
+ "kfinalize",
+ "unittest",
+]
+
+[[package]]
+name = "kseccomp"
+version = "0.3.0-dev"
+dependencies = [
+ "linux-raw-sys",
  "unittest",
 ]
 
@@ -2927,7 +3478,9 @@ dependencies = [
  "bitflags 2.13.2",
  "cfg-if",
  "derive_more",
+ "intrusive-collections",
  "kaddr_layout",
+ "kalloc-types",
  "kcpu",
  "kerrno",
  "khal",
@@ -2939,7 +3492,6 @@ dependencies = [
  "log",
  "memaddr",
  "memspace",
- "osvm",
  "posix-types",
  "strum",
  "unittest",
@@ -2952,6 +3504,8 @@ dependencies = [
  "karch",
  "kcpu_slot",
  "kiface",
+ "kiface-cpu-api",
+ "kiface-task-api",
  "klockstat",
  "linkme",
  "unittest",
@@ -2962,8 +3516,9 @@ name = "ksync"
 version = "0.3.0-dev"
 dependencies = [
  "event-listener",
- "khal",
  "klockstat",
+ "kmutex",
+ "krtmutex",
  "kspin",
  "ktask",
  "linkme",
@@ -2976,11 +3531,14 @@ name = "ksyscall"
 version = "0.3.0-dev"
 dependencies = [
  "bitflags 2.13.2",
+ "cgroup2fs",
  "entropy",
  "kaddr_layout",
  "kalloc",
  "karch",
+ "kasyncio",
  "kbuild_config",
+ "kcgroup",
  "kcpu",
  "kcpu_id_map",
  "kcred",
@@ -2989,10 +3547,15 @@ dependencies = [
  "kfd_objects",
  "kfutex",
  "khal",
+ "kio",
  "klogger",
+ "knet",
  "kns",
+ "kpm",
  "kpoll",
  "kprocess",
+ "krlimit",
+ "kseccomp",
  "ksignal",
  "kspin",
  "ktask",
@@ -3004,6 +3567,7 @@ dependencies = [
  "kvfs",
  "linux-raw-sys",
  "linux_sysno",
+ "memaddr",
  "memspace",
  "num_enum",
  "osvm",
@@ -3029,20 +3593,33 @@ dependencies = [
  "backtrace",
  "event-listener",
  "futures-util",
+ "intrusive-collections",
+ "kalloc-types",
  "karch",
+ "kbandwidth",
  "kbuild_config",
+ "kcompletion",
  "kcpu_id_map",
  "kcpu_slot",
  "kerrno",
+ "kfinalize",
  "khal",
  "kidentity",
  "kiface",
+ "kiface-task-api",
+ "kiface-task-wait-api",
+ "kiface-time-api",
  "kipi",
  "kirq",
  "klazy",
+ "kmutex",
  "kpoll",
+ "krcu-core",
+ "krtmutex",
  "ksched",
  "kspin",
+ "ktask-types",
+ "ktime",
  "ktime_types",
  "ktimer-core",
  "lazyinit",
@@ -3052,10 +3629,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "ktask-types"
+version = "0.3.0-dev"
+dependencies = [
+ "unittest",
+]
+
+[[package]]
 name = "ktime"
 version = "0.3.0-dev"
 dependencies = [
+ "kbuild_config",
  "khal",
+ "kiface-time-api",
+ "klazy",
+ "kpoll",
  "kspin",
  "ktime_types",
  "unittest",
@@ -3072,7 +3660,7 @@ dependencies = [
 name = "ktimer"
 version = "0.3.0-dev"
 dependencies = [
- "event-listener",
+ "futures-util",
  "kbuild_config",
  "kerrno",
  "khal",
@@ -3083,6 +3671,7 @@ dependencies = [
  "ktime",
  "ktime_types",
  "linux-raw-sys",
+ "log",
  "posix-types",
  "unittest",
 ]
@@ -3118,12 +3707,15 @@ name = "ktracing"
 version = "0.3.0-dev"
 dependencies = [
  "karch",
+ "kcompletion",
  "khal",
  "klazy",
  "kspin",
  "ktask",
+ "ktime_types",
  "ktracepoint",
  "lock_api",
+ "log",
  "memaddr",
  "memspace",
  "static-keys",
@@ -3138,8 +3730,10 @@ dependencies = [
  "char_driver",
  "console-driver",
  "intrusive-collections",
+ "kalloc-types",
  "kclass",
  "kcpu_id_map",
+ "kcred",
  "kdevice",
  "kerrno",
  "khal",
@@ -3151,10 +3745,11 @@ dependencies = [
  "kspin",
  "ksync",
  "ktask",
+ "ktime_types",
  "kvfs",
  "kworkng",
  "linux-raw-sys",
- "osvm",
+ "posix-types",
  "ringbuf",
  "unittest",
 ]
@@ -3177,6 +3772,7 @@ dependencies = [
  "osvm",
  "unittest",
  "unittest_support",
+ "vmobj",
 ]
 
 [[package]]
@@ -3187,12 +3783,15 @@ dependencies = [
  "block",
  "hashbrown 0.15.5",
  "inherit-methods-macro",
+ "intrusive-collections",
  "iov_iter",
+ "kalloc-types",
  "kcred",
  "kdevice",
  "kerrno",
  "klazy",
  "kpoll",
+ "kquota",
  "ksignal",
  "ksync",
  "ktask",
@@ -3201,8 +3800,8 @@ dependencies = [
  "linux-raw-sys",
  "log",
  "memaddr",
- "osvm",
  "pagecache",
+ "posix-types",
  "slab",
  "smallvec",
  "unittest",
@@ -3211,9 +3810,7 @@ dependencies = [
 
 [[package]]
 name = "kvirtiodrivers"
-version = "0.13.4"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "595ef5ddca8cc67ca73adf936e6374d2826a59d602559e948b5b5fb9e751eee1"
+version = "0.13.5"
 dependencies = [
  "bitflags 2.13.2",
  "enumn",
@@ -3228,22 +3825,26 @@ name = "kvmm"
 version = "0.3.0-dev"
 dependencies = [
  "aarch64-cpu 10.0.0",
+ "irq-driver",
  "kaddr_layout",
  "kalloc",
+ "kalloc-types",
+ "karch",
  "kbuild_config",
  "kcpu_id_map",
  "kcpu_slot",
  "khal",
+ "kiface-task-api",
  "kirq",
  "klogger",
  "kspin",
  "ksync",
  "ktask",
  "ktime_types",
+ "lazyinit",
  "log",
  "unittest",
  "vdev-core",
- "vdev-test-mmio",
  "vdev-virtio-blk",
 ]
 
@@ -3251,17 +3852,31 @@ dependencies = [
 name = "kvmm-api"
 version = "0.3.0-dev"
 dependencies = [
+ "anon_inodefs",
  "fs_context",
+ "irq-driver",
  "kaddr_layout",
+ "kalloc",
+ "kalloc-types",
+ "karch",
+ "kcpu_id_map",
  "kcred",
+ "khal",
+ "kirq",
  "kpoll",
+ "kprocess",
  "ksync",
+ "ktask",
+ "ktime_types",
  "kvfs",
  "kvmm",
  "linux-raw-sys",
  "log",
  "memaddr",
  "memspace",
+ "posix-types",
+ "tock-registers 0.10.1",
+ "unittest",
  "vdev-uart16550",
  "vdev-virtio-blk",
  "vdev-virtio-net",
@@ -3273,12 +3888,14 @@ name = "kworkerpool_ng"
 version = "0.3.0-dev"
 dependencies = [
  "intrusive-collections",
+ "kalloc-types",
  "kbuild_config",
+ "kcompletion",
  "kcpu_id_map",
+ "kerrno",
  "khal",
  "kipi",
  "kirq",
- "kpoll",
  "kspin",
  "ktask",
  "ktime_types",
@@ -3289,8 +3906,12 @@ dependencies = [
 name = "kworkng"
 version = "0.3.0-dev"
 dependencies = [
+ "intrusive-collections",
+ "kalloc-types",
  "kbuild_config",
  "kcpu_id_map",
+ "kerrno",
+ "kfinalize",
  "khal",
  "kiface",
  "kirq",
@@ -3310,17 +3931,51 @@ dependencies = [
 name = "kworkqueue_ng"
 version = "0.3.0-dev"
 dependencies = [
+ "arrayvec",
  "intrusive-collections",
+ "kalloc-types",
+ "kcompletion",
  "kcpu_id_map",
  "kerrno",
  "khal",
  "kirq",
- "kpoll",
  "kspin",
  "ksync",
  "ktask",
  "ktime_types",
  "kworkerpool_ng",
+ "unittest",
+]
+
+[[package]]
+name = "kxarray"
+version = "0.3.0-dev"
+dependencies = [
+ "kalloc-types",
+ "kerrno",
+ "krcu",
+ "kspin",
+ "unittest",
+]
+
+[[package]]
+name = "kxarray-kernel-tests"
+version = "0.3.0-dev"
+dependencies = [
+ "kalloc",
+ "kalloc-types",
+ "karch",
+ "kbuild_config",
+ "kcpu_id_map",
+ "kerrno",
+ "khal",
+ "kirq",
+ "krcu",
+ "krcu-core",
+ "kspin",
+ "ktask",
+ "ktime_types",
+ "kxarray",
  "unittest",
 ]
 
@@ -3332,9 +3987,9 @@ checksum = "17f03abfebdaaf0fad16790237a0348baf84886d3ade460db13bae59e614a180"
 
 [[package]]
 name = "libc"
-version = "0.2.189"
+version = "0.2.191"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "3eaf3ede3fee6db1a4c2ee091bf8a8b4dccdc6d17f656fb07896ee72867612f2"
+checksum = "65cd87c9a6d60536580b316ad985726104730a5151c99845f2490428ef91240a"
 
 [[package]]
 name = "libloading"
@@ -3345,12 +4000,6 @@ dependencies = [
  "cfg-if",
  "windows-link",
 ]
-
-[[package]]
-name = "linked_list_r4l"
-version = "0.3.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "1730c4ce817dc3edb092739ca5c109fe551018e5ea5a8361a8ddaa13d79ac8ed"
 
 [[package]]
 name = "linkme"
@@ -3369,7 +4018,7 @@ checksum = "77060ebe535362c3da75682cd17b0431017b6e7c5661e714fc69a7ad017d1301"
 dependencies = [
  "proc-macro2",
  "quote",
- "syn 3.0.6",
+ "syn 3.0.9",
 ]
 
 [[package]]
@@ -3448,6 +4097,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "memacct"
+version = "0.3.0-dev"
+dependencies = [
+ "kerrno",
+ "klazy",
+ "kspin",
+ "memaddr",
+ "page-meta",
+ "unittest",
+]
+
+[[package]]
 name = "memaddr"
 version = "0.3.0-dev"
 dependencies = [
@@ -3467,7 +4128,12 @@ dependencies = [
  "bitflags 2.13.2",
  "hashbrown 0.16.1",
  "iov_iter",
+ "kalloc",
+ "kalloc-types",
  "kcred",
+ "kerrno",
+ "kns",
+ "kprocess",
  "ksync",
  "ktime_types",
  "kvfs",
@@ -3495,11 +4161,16 @@ dependencies = [
  "anon",
  "kaddr_layout",
  "kalloc",
+ "kalloc-types",
  "karch",
  "kbuild_config",
  "kcpu_id_map",
  "kerrno",
  "khal",
+ "kiface",
+ "kiface-irq-context-api",
+ "kiface-mm-api",
+ "kiface-task-api",
  "kplat",
  "kspin",
  "ksync",
@@ -3612,17 +4283,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "of"
-version = "0.3.0-dev"
-dependencies = [
- "lazyinit",
- "log",
- "memaddr",
- "rs_fdtree",
- "unittest",
-]
-
-[[package]]
 name = "once_cell"
 version = "1.21.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3640,6 +4300,7 @@ version = "0.3.0-dev"
 dependencies = [
  "bytemuck",
  "extern-trait",
+ "iov_iter",
  "kerrno",
  "kio",
 ]
@@ -3670,9 +4331,9 @@ dependencies = [
 
 [[package]]
 name = "p192"
-version = "0.14.0-rc.13"
+version = "0.14.0-rc.15"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "43f0fa9a6cf39596420c9e7eb84d3cc73c2a9789a214a4f9a5656185244e4520"
+checksum = "5a11179a6732903ba21ca35e91fc0bc9ef22ef7acfe6156a1ff2507eff10817a"
 dependencies = [
  "ecdsa",
  "elliptic-curve",
@@ -3682,56 +4343,56 @@ dependencies = [
 
 [[package]]
 name = "p224"
-version = "0.14.0-rc.13"
+version = "0.14.0-rc.15"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "5643f34359ef5c2517d95b770f88c97162d0c9fd2671155fa7f9cfd5e441c5c8"
+checksum = "85577801576d9ddd06276d905db79d25cb5faae34d89d896aa140d75a2ec324f"
 dependencies = [
  "ecdsa",
  "elliptic-curve",
  "primefield",
  "primeorder",
- "sha2 0.11.0",
+ "sha2 0.11.1",
 ]
 
 [[package]]
 name = "p256"
-version = "0.14.0-rc.13"
+version = "0.14.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a42cda5f3b49f9619c30ffe0941dd1d3be34ad38bca891e90d86813c6bbbda36"
+checksum = "d2c9239b2dbc807adbbe147e8cf72ea7450c3a0aabe62cb8e75ff4ec22e1f72a"
 dependencies = [
  "ecdsa",
  "elliptic-curve",
  "primefield",
  "primeorder",
- "sha2 0.11.0",
+ "sha2 0.11.1",
 ]
 
 [[package]]
 name = "p384"
-version = "0.14.0-rc.13"
+version = "0.14.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "1feee49a69028c6b717a73374f3f5216fa4a5c18e19ee95b0faa2ca11b092e97"
+checksum = "d17b851e6b3e378ab4ecb07fa2ed23f4d15f075735f8fec9fa1e7bdce5f8301f"
 dependencies = [
  "ecdsa",
  "elliptic-curve",
  "fiat-crypto 0.3.0",
  "primefield",
  "primeorder",
- "sha2 0.11.0",
+ "sha2 0.11.1",
 ]
 
 [[package]]
 name = "p521"
-version = "0.14.0-rc.13"
+version = "0.14.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "fd124f7c1f1764785ca054a58f57c3b5ebe9359f09a16598f4f302678a1f9841"
+checksum = "4ad64cc32c2dc466317c12ee5853e61f159f9eab1fe7efade0395dc2e7b43449"
 dependencies = [
  "base16ct",
  "ecdsa",
  "elliptic-curve",
  "primefield",
  "primeorder",
- "sha2 0.11.0",
+ "sha2 0.11.1",
 ]
 
 [[package]]
@@ -3739,9 +4400,20 @@ name = "p9"
 version = "0.3.0-dev"
 dependencies = [
  "bitflags 2.13.2",
+ "kalloc-types",
  "kerrno",
  "ksync",
  "log",
+ "unittest",
+]
+
+[[package]]
+name = "page-meta"
+version = "0.3.0-dev"
+dependencies = [
+ "klazy",
+ "memaddr",
+ "strum",
  "unittest",
 ]
 
@@ -3776,11 +4448,18 @@ dependencies = [
 name = "pagecache"
 version = "0.3.0-dev"
 dependencies = [
+ "block",
+ "intrusive-collections",
  "kalloc",
+ "kalloc-types",
+ "kcompletion",
  "kerrno",
  "khal",
+ "kidentity",
+ "kirq",
  "ksync",
  "ktask",
+ "linkme",
  "log",
  "memaddr",
  "unittest",
@@ -3811,7 +4490,27 @@ dependencies = [
  "kvirtiodrivers",
  "log",
  "memspace",
+ "pci-base",
  "tock-registers 0.10.1",
+ "unittest",
+]
+
+[[package]]
+name = "pci-base"
+version = "0.3.0-dev"
+dependencies = [
+ "fwnode",
+ "irq-types",
+]
+
+[[package]]
+name = "pci_types"
+version = "0.10.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "f0c2a105c657261a938ff68ee231c199a3d80eef33976004829de761ef5b1a9b"
+dependencies = [
+ "bit_field",
+ "bitflags 2.13.2",
 ]
 
 [[package]]
@@ -3841,14 +4540,15 @@ dependencies = [
  "ktime_types",
  "kvfs",
  "memaddr",
+ "memfs",
  "unittest",
 ]
 
 [[package]]
 name = "pkcs1"
-version = "0.8.0-rc.4"
+version = "0.8.0-rc.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "986d2e952779af96ea048f160fd9194e1751b4faea78bcf3ceb456efe008088e"
+checksum = "f485dbafe293ea6ccaa7d82bc591651a796eb8a9aec3df040b057b706073dbc3"
 dependencies = [
  "der",
  "spki",
@@ -3867,7 +4567,7 @@ dependencies = [
  "pbkdf2",
  "rand_core 0.10.1",
  "scrypt",
- "sha2 0.11.0",
+ "sha2 0.11.1",
  "spki",
 ]
 
@@ -3948,19 +4648,25 @@ name = "posix-bpf"
 version = "0.3.0-dev"
 dependencies = [
  "bpffs",
+ "cgroup2fs",
  "kbpf",
+ "kcgroup",
+ "kcred",
  "kerrno",
  "klogger",
  "kprocess",
  "kuaccess",
  "kvfs",
  "posix-types",
+ "unittest",
+ "unittest_support",
 ]
 
 [[package]]
 name = "posix-fs"
 version = "0.3.0-dev"
 dependencies = [
+ "anon_inodefs",
  "bitflags 2.13.2",
  "fs_context",
  "iov_iter",
@@ -3968,8 +4674,12 @@ dependencies = [
  "kerrno",
  "kfd",
  "kio",
+ "klazy",
  "klogger",
+ "kns",
  "kprocess",
+ "kquota",
+ "ksync",
  "ktime",
  "ktime_types",
  "kvfs",
@@ -3980,6 +4690,7 @@ dependencies = [
  "osvm",
  "posix-types",
  "unittest",
+ "unittest_support",
 ]
 
 [[package]]
@@ -4002,6 +4713,7 @@ dependencies = [
  "osvm",
  "posix-types",
  "unittest",
+ "unittest_support",
 ]
 
 [[package]]
@@ -4029,7 +4741,9 @@ name = "posix-net"
 version = "0.3.0-dev"
 dependencies = [
  "bytemuck",
+ "kalloc-types",
  "kbuild_config",
+ "kcred",
  "kerrno",
  "khal",
  "kio",
@@ -4043,6 +4757,8 @@ dependencies = [
  "osvm",
  "posix-types",
  "unittest",
+ "unittest_support",
+ "zerocopy",
 ]
 
 [[package]]
@@ -4051,6 +4767,7 @@ version = "0.3.0-dev"
 dependencies = [
  "bytemuck",
  "fs_context",
+ "kalloc-types",
  "kcred",
  "kerrno",
  "kexec",
@@ -4059,17 +4776,21 @@ dependencies = [
  "kidentity",
  "klogger",
  "kprocess",
+ "krcu",
  "ksignal",
  "ksync",
  "ktask",
  "kuaccess",
  "linux-raw-sys",
  "linux_sysno",
+ "memaddr",
  "memspace",
  "osvm",
  "posix-fs",
  "posix-ipc",
+ "posix-types",
  "tee_kernel",
+ "tee_task_iface",
  "unittest",
 ]
 
@@ -4078,6 +4799,8 @@ name = "posix-types"
 version = "0.3.0-dev"
 dependencies = [
  "bytemuck",
+ "iov_iter",
+ "kalloc-types",
  "kerrno",
  "kio",
  "ktime_types",
@@ -4135,13 +4858,14 @@ dependencies = [
 
 [[package]]
 name = "primeorder"
-version = "0.14.0-rc.13"
+version = "0.14.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "d77fbae6669cecbe9b1b334fd4ff8acae6d4f3632e9fc74f5d1630e59fd72813"
+checksum = "5c9f42978c78a00e3d68f69fc03e57a234debae69da4020a4fb588fcdcd07b06"
 dependencies = [
  "elliptic-curve",
  "primefield",
  "serdect",
+ "wnaf",
 ]
 
 [[package]]
@@ -4179,17 +4903,30 @@ dependencies = [
 name = "procfs"
 version = "0.3.0-dev"
 dependencies = [
+ "entropy",
+ "iov_iter",
  "kaddr_layout",
  "kalloc",
+ "kalloc-types",
  "kbuild_config",
+ "kcpu",
  "kcpu_id_map",
  "kcred",
  "kdevice",
+ "kerrno",
+ "kfd_objects",
  "khal",
+ "kidentity",
+ "kirq",
  "klockstat",
  "klogger",
+ "knet",
+ "kns",
  "kprocess",
+ "ksync",
  "ktask",
+ "ktime",
+ "ktime_types",
  "ktracing",
  "ktty",
  "kvfs",
@@ -4220,7 +4957,7 @@ checksum = "1c8d9ca532f185d5d4db7a7c9d51420b452168ea1c2b913953281bd6fe1fcbd0"
 dependencies = [
  "proc-macro2",
  "quote",
- "syn 3.0.6",
+ "syn 3.0.9",
 ]
 
 [[package]]
@@ -4292,12 +5029,11 @@ checksum = "63b8176103e19a2643978565ca18b50549f6101881c443590420e4dc998a3c69"
 
 [[package]]
 name = "rasn"
-version = "0.28.14"
+version = "0.28.15"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "0d1b71dd951343df0fe30b11bca09518f3aba8e5bd0ece4564adbc2dabd875fa"
+checksum = "9ff8f77a3a7082ed9f3e878927f34b1d633293fce9363d8ba14ee1c24bd2e967"
 dependencies = [
  "bitvec",
- "bitvec-nom2",
  "bytes",
  "cfg-if",
  "chrono",
@@ -4315,9 +5051,9 @@ dependencies = [
 
 [[package]]
 name = "rasn-cms"
-version = "0.28.14"
+version = "0.28.15"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "7b4abf4c2fe5537b99e2bf3099a7ad26e40bd9cf51bc003600ed58dbbff69a1c"
+checksum = "2d11eca85a3699d3e52795874704ddd6d2f03bda3585be3e6655a0d9a166e84e"
 dependencies = [
  "rasn",
  "rasn-pkix",
@@ -4325,9 +5061,9 @@ dependencies = [
 
 [[package]]
 name = "rasn-derive"
-version = "0.28.14"
+version = "0.28.15"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "979eafa601d351f7f6490f1d2f4decc168e8e51cb6517c6c6ff80111951129d5"
+checksum = "6fe71aa61cfb0191e50b95ebd72d454e9eeabff8a35b6252b99f2e90b7ef4c6d"
 dependencies = [
  "proc-macro2",
  "rasn-derive-impl",
@@ -4336,23 +5072,23 @@ dependencies = [
 
 [[package]]
 name = "rasn-derive-impl"
-version = "0.28.14"
+version = "0.28.15"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "eee3136c97d6f2553c0d9f84d2c2555bb87ae9b365c5c9274e8bc5c366174431"
+checksum = "ac6b7d207ad810df71b46ef90916dbb71fe366e0ad58a62e737fe6098525684c"
 dependencies = [
  "either",
  "itertools 0.13.0",
  "proc-macro2",
  "quote",
  "syn 2.0.119",
- "uuid 1.26.1",
+ "uuid 1.28.0",
 ]
 
 [[package]]
 name = "rasn-pkix"
-version = "0.28.14"
+version = "0.28.15"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "c029da7ed3b94dd93b75299431984081c1eaf88ce79771c21b056f0ebf6fb964"
+checksum = "773eb443e9c58d9d356c065bbfea2c04322277c44073b4e0716967d8ccd7ef58"
 dependencies = [
  "rasn",
 ]
@@ -4426,11 +5162,11 @@ checksum = "d6f6ff9a378485b298a5286656da665ba74413d36db0979633275d2e708145d4"
 
 [[package]]
 name = "rfc6979"
-version = "0.6.0-pre.0"
+version = "0.6.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "9935425142ac6e252364413291d96c8bc9898d0876a801824c7af4eae397b689"
+checksum = "b4a459cddafb3fe76b31fd8f1108007566c40301feb64dc7b54656eb7388172b"
 dependencies = [
- "ctutils",
+ "crypto-bigint",
  "hmac",
 ]
 
@@ -4481,12 +5217,18 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "07aac72f95e774476db82916d79f2d303191310393830573c1ab5c821b21660a"
 
 [[package]]
-name = "riscv_plic"
-version = "0.2.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e701d1c6ea06c35a19cb80d213fab87d264798f9bac0aed2730c0e86d297394a"
+name = "rknpu-drm"
+version = "0.3.0-dev"
 dependencies = [
- "tock-registers 0.10.1",
+ "dmabuf",
+ "kcred",
+ "kprocess",
+ "kspin",
+ "kvfs",
+ "log",
+ "memaddr",
+ "posix-types",
+ "unittest",
 ]
 
 [[package]]
@@ -4504,12 +5246,16 @@ dependencies = [
 [[package]]
 name = "rs_fdtree"
 version = "0.3.0-dev"
+dependencies = [
+ "fwnode",
+ "lazyinit",
+]
 
 [[package]]
 name = "rsa"
-version = "0.10.0-rc.18"
+version = "0.10.0-rc.19"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "30b2aa4ba0d89f73d1e332df05be0eeab8840351c36ca5654341dfdb57bb3caf"
+checksum = "33405e321e16ef941ca66e254f6904c3aafd3c7ff001fb88bf11c73eb75c2b85"
 dependencies = [
  "const-oid",
  "crypto-bigint",
@@ -4530,10 +5276,10 @@ dependencies = [
  "arm_pl031",
  "chrono",
  "khal",
+ "kiface-time-api",
  "ktime_types",
  "log",
  "memspace",
- "of",
  "riscv_goldfish",
  "unittest",
  "x86_rtc",
@@ -4568,9 +5314,9 @@ checksum = "cf54715a573b99ac80df0bc206da022bcd442c974952c7b9720069370852e21f"
 
 [[package]]
 name = "safe-mmio"
-version = "0.3.1"
+version = "0.3.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "ce5e4ed477d6ebc07e01ce97b87fe319e6b62d0ab2564594db6a8c4cdc29ffd9"
+checksum = "e885ed64c91774b671612cb99dda2ede3738b0aa2d39a85a1471b20bf09eabe0"
 dependencies = [
  "zerocopy",
 ]
@@ -4644,7 +5390,7 @@ dependencies = [
  "cfg-if",
  "pbkdf2",
  "salsa20",
- "sha2 0.11.0",
+ "sha2 0.11.1",
 ]
 
 [[package]]
@@ -4694,14 +5440,14 @@ checksum = "e7a5d71263a5a7d47b41f6b3f06ba276f10cc18b0931f1799f710578e2309348"
 dependencies = [
  "proc-macro2",
  "quote",
- "syn 3.0.6",
+ "syn 3.0.9",
 ]
 
 [[package]]
 name = "serde_json"
-version = "1.0.151"
+version = "1.0.154"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "c841b55ecdae098c80dcae9cf767f6f8a0c2cdb3416bbef72181df4d0fe73f14"
+checksum = "e7e9cc8b1b85264074fbcc02a88680c4096b1e47df8f739dceb03bf482f04bd6"
 dependencies = [
  "itoa",
  "memchr",
@@ -4718,7 +5464,7 @@ checksum = "8d3b1629de253c70a0508c3899572da79ca359fdab27c7920ff00406df418906"
 dependencies = [
  "proc-macro2",
  "quote",
- "syn 3.0.6",
+ "syn 3.0.9",
 ]
 
 [[package]]
@@ -4755,13 +5501,24 @@ dependencies = [
 
 [[package]]
 name = "sha2"
-version = "0.11.0"
+version = "0.11.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "446ba717509524cb3f22f17ecc096f10f4822d76ab5c0b9822c5f9c284e825f4"
+checksum = "47d7069beb7d6ac7b9acd1039986e73443f24234f41074da099d6f994ac9ad19"
 dependencies = [
  "cfg-if",
  "cpufeatures 0.3.1",
  "digest 0.11.3",
+]
+
+[[package]]
+name = "shake"
+version = "0.1.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "09057cb2149ad4cbd2da1e26b351f9a4c354219421229c69c3063e6f61947c4a"
+dependencies = [
+ "digest 0.11.3",
+ "keccak",
+ "sponge-cursor",
 ]
 
 [[package]]
@@ -4803,9 +5560,9 @@ checksum = "0c790de23124f9ab44544d7ac05d60440adc586479ce501c1d6d7da3cd8c9cf5"
 
 [[package]]
 name = "sm2"
-version = "0.14.0-rc.13"
+version = "0.14.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "da7322640403ecab04be7734aebedad37c22e9a72f0dd4c01b1cfaa9af0b2f0f"
+checksum = "5a9d91aad47b30a5a5011032bed8d4b4192d7d5174ab3ed3e4dd22341ba8a5ac"
 dependencies = [
  "der",
  "elliptic-curve",
@@ -4838,9 +5595,9 @@ dependencies = [
 
 [[package]]
 name = "smallvec"
-version = "1.16.1"
+version = "1.16.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "ba467056f1b547ed52077911161fc86985becbc60e8e1857c8a144dab0def891"
+checksum = "5b3dc8af474f516a851ff4bd12db780f948b9250ad37211e4eec0bccea54e01b"
 
 [[package]]
 name = "smccc"
@@ -4860,7 +5617,7 @@ dependencies = [
  "bitflags 1.3.2",
  "byteorder",
  "cfg-if",
- "defmt 0.3.100",
+ "defmt 0.3.101",
  "heapless",
  "log",
  "managed",
@@ -4888,14 +5645,29 @@ dependencies = [
 ]
 
 [[package]]
-name = "spki"
-version = "0.8.0"
+name = "spinning_top"
+version = "0.3.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "1d9efca8738c78ee9484207732f728b1ef517bbb1833d6fc0879ca898a522f6f"
+checksum = "9cf02766a1eb909bc7653557c66b384e44edc3ad979e6257c6173c65ea51bc7d"
+dependencies = [
+ "lock_api",
+]
+
+[[package]]
+name = "spki"
+version = "0.8.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "7ef958a98b9d5da290cfc78946e9f3e61e1e62a18db0d92cac0b83cc161491a9"
 dependencies = [
  "base64ct",
  "der",
 ]
+
+[[package]]
+name = "sponge-cursor"
+version = "0.1.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "3a0219bd7d979d58245a4f41f695e1ac9f8befdffadd7f61f1bae9e39abc6620"
 
 [[package]]
 name = "stable_deref_trait"
@@ -4978,9 +5750,9 @@ dependencies = [
 
 [[package]]
 name = "syn"
-version = "3.0.6"
+version = "3.0.9"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "8593e8e72159ed2257d083c7a454a85cbf854f37a0966d8d483aff8c8a3ebcee"
+checksum = "d78c8dee4c7bf0e14673097256fed6142ce9d3b85a408189d07482442145823b"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -4991,10 +5763,16 @@ dependencies = [
 name = "sysfs"
 version = "0.3.0-dev"
 dependencies = [
+ "block",
+ "kalloc-types",
+ "kcpu_id_map",
  "kdevice",
  "kdevice-uevent",
+ "kerrno",
+ "khal",
  "klazy",
  "ksync",
+ "ktime_types",
  "kvfs",
  "lazyinit",
  "macros",
@@ -5025,14 +5803,14 @@ dependencies = [
  "rasn-cms",
  "rasn-pkix",
  "spki",
- "tee_crypto 0.1.4 (registry+https://github.com/rust-lang/crates.io-index)",
+ "tee_crypto 0.1.5 (registry+https://github.com/rust-lang/crates.io-index)",
  "thiserror",
  "x509-cert",
 ]
 
 [[package]]
 name = "tee_crypto"
-version = "0.1.4"
+version = "0.1.5"
 dependencies = [
  "aead",
  "aes",
@@ -5066,22 +5844,23 @@ dependencies = [
  "rand_core 0.10.1",
  "rsa",
  "sha1",
- "sha2 0.11.0",
+ "sha2 0.11.1",
  "signature 3.0.0",
  "sm2",
  "sm3",
  "sm4",
  "spki",
  "subtle",
+ "x448",
  "x509-cert",
  "zeroize",
 ]
 
 [[package]]
 name = "tee_crypto"
-version = "0.1.4"
+version = "0.1.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "b85064bfc623791d56bdeb4ace62832ce08f99026e52c845a10baa190aecce73"
+checksum = "e15a3f896aa63b4b205492114d62364eb1f7544f43cd67c868e6219062d996c5"
 dependencies = [
  "aead",
  "aes",
@@ -5113,13 +5892,14 @@ dependencies = [
  "rand_core 0.10.1",
  "rsa",
  "sha1",
- "sha2 0.11.0",
+ "sha2 0.11.1",
  "signature 3.0.0",
  "sm2",
  "sm3",
  "sm4",
  "spki",
  "subtle",
+ "x448",
  "x509-cert",
  "zeroize",
 ]
@@ -5135,6 +5915,7 @@ dependencies = [
  "entropy",
  "fs_context",
  "hex",
+ "kalloc-types",
  "kcpu",
  "kerrno",
  "khal",
@@ -5143,6 +5924,7 @@ dependencies = [
  "knet",
  "kprocess",
  "ksync",
+ "ktask",
  "ktime",
  "ktime_types",
  "kvfs",
@@ -5157,7 +5939,7 @@ dependencies = [
  "smccc",
  "static_assertions",
  "subtle",
- "tee_crypto 0.1.4 (registry+https://github.com/rust-lang/crates.io-index)",
+ "tee_crypto 0.1.5 (registry+https://github.com/rust-lang/crates.io-index)",
  "tee_raw_sys",
  "tee_task_iface",
  "unittest",
@@ -5165,6 +5947,7 @@ dependencies = [
  "uuid 0.8.2",
  "xdice",
  "zerocopy",
+ "zeroize",
 ]
 
 [[package]]
@@ -5173,6 +5956,7 @@ version = "0.3.0-dev"
 dependencies = [
  "bytemuck",
  "posix-types",
+ "unittest",
 ]
 
 [[package]]
@@ -5199,22 +5983,22 @@ dependencies = [
 
 [[package]]
 name = "thiserror"
-version = "2.0.20"
+version = "2.0.21"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "ec86235f5fcc2a73650310756d2ac5b138a5780bbbdfae3eeccec992c435ba4f"
+checksum = "09e52cb86a36cede5cb101bf8908837b3e4c6e5e59fe7fd85c23fb56200d189e"
 dependencies = [
  "thiserror-impl",
 ]
 
 [[package]]
 name = "thiserror-impl"
-version = "2.0.20"
+version = "2.0.21"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "bc04cd3e1236dd4a98afca4569f2deb3f120e5422a4023be2cb683f8486292af"
+checksum = "fe5197923287db20a58125f0bc85c062f7f2c892de97b18c356f9efb14b28524"
 dependencies = [
  "proc-macro2",
  "quote",
- "syn 3.0.6",
+ "syn 3.0.9",
 ]
 
 [[package]]
@@ -5222,24 +6006,23 @@ name = "timer-driver"
 version = "0.3.0-dev"
 dependencies = [
  "aarch64-cpu 10.0.0",
+ "fwnode",
  "int_ratio",
  "kbuild_config",
  "kcpu_id_map",
- "kcpu_slot",
  "kernel-boot",
  "khal",
  "kiface",
+ "kiface-time-api",
  "kirq",
  "klazy",
  "kspin",
  "ktime_types",
  "log",
- "of",
  "raw-cpuid 11.6.0",
  "riscv",
  "sbi-rt",
  "unittest",
- "x2apic",
  "x86-apic",
  "x86_64",
 ]
@@ -5307,18 +6090,18 @@ checksum = "8d2d250f87fb3fb6f225c907cf54381509f47b40b74b1d1f12d2dccbc915bdfe"
 
 [[package]]
 name = "toml_datetime"
-version = "1.1.1+spec-1.1.0"
+version = "1.1.2+spec-1.1.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "3165f65f62e28e0115a00b2ebdd37eb6f3b641855f9d636d3cd4103767159ad7"
+checksum = "2b86d767906c6c42421dcba507eb9d203e779497710a47782a224bb871653053"
 dependencies = [
  "serde_core",
 ]
 
 [[package]]
 name = "toml_edit"
-version = "0.25.15+spec-1.1.0"
+version = "0.25.17+spec-1.1.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "1340ea94a5856333492c9064b02c778b191dd2c853778d9609debdcdfea3a614"
+checksum = "e3641d5bbb5349a79e1020a242d251efbc546ad8048d133958323ce9c40a9c9c"
 dependencies = [
  "indexmap",
  "toml_datetime",
@@ -5328,9 +6111,9 @@ dependencies = [
 
 [[package]]
 name = "toml_parser"
-version = "1.1.3+spec-1.1.0"
+version = "1.1.5+spec-1.1.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "1d38ac1cf9b95face32296c0a3ede1fdc270627c9d9c02a7274dd6d960dc4d56"
+checksum = "baa693a8032d7e1cada7d0041e96126df243179ff061456783ac7f12bda4744c"
 dependencies = [
  "winnow",
 ]
@@ -5350,8 +6133,6 @@ checksum = "b6f5e870be6c3b371b77fe0ee0bafb859fa4964b4404c27de1d380043c4dda20"
 [[package]]
 name = "uart_16550"
 version = "0.4.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "94d293f51425981fdb1b766beae254dbb711a17e8c4b549dc69b9b7ee0d478d5"
 dependencies = [
  "bitflags 2.13.2",
  "rustversion",
@@ -5422,9 +6203,9 @@ checksum = "0c8352f8c05e47892e7eaf13b34abd76a7f4aeaf817b716e88789381927f199c"
 
 [[package]]
 name = "unicode-ident"
-version = "1.0.26"
+version = "1.0.27"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "d245f478577f809a851594d02313b640fb437e0bb33866753cff937863096954"
+checksum = "a2c754d6c33795a1c324727428e5a7dedb5b06195f9890bdbcba760d3e246563"
 
 [[package]]
 name = "unicode-segmentation"
@@ -5463,6 +6244,7 @@ dependencies = [
  "memaddr",
  "memspace",
  "osvm",
+ "posix-types",
  "unittest",
 ]
 
@@ -5484,9 +6266,9 @@ checksum = "bc5cf98d8186244414c848017f0e2676b3fcb46807f6668a97dfe67359a3c4b7"
 
 [[package]]
 name = "uuid"
-version = "1.26.1"
+version = "1.28.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "2ef6dac1e96601b4fb3acccccff2139741fcb757cb9a36089bf5be91cfb285ce"
+checksum = "7cc1186384beb7dd8eedea376413fd654937285ea6c9cfbb928dc3043ea4b606"
 dependencies = [
  "getrandom 0.4.3",
 ]
@@ -5495,11 +6277,14 @@ dependencies = [
 name = "v9fs"
 version = "0.3.0-dev"
 dependencies = [
+ "kalloc-types",
  "kcred",
  "kerrno",
  "ktime_types",
  "kvfs",
+ "memaddr",
  "p9",
+ "pagecache",
  "unittest",
 ]
 
@@ -5507,15 +6292,8 @@ dependencies = [
 name = "vdev-core"
 version = "0.3.0-dev"
 dependencies = [
+ "kalloc-types",
  "ksync",
-]
-
-[[package]]
-name = "vdev-test-mmio"
-version = "0.3.0-dev"
-dependencies = [
- "log",
- "vdev-core",
 ]
 
 [[package]]
@@ -5533,6 +6311,7 @@ version = "0.3.0-dev"
 dependencies = [
  "kspin",
  "log",
+ "unittest",
  "vdev-core",
 ]
 
@@ -5543,6 +6322,7 @@ dependencies = [
  "kspin",
  "ksync",
  "log",
+ "unittest",
  "vdev-core",
  "vdev-virtio",
 ]
@@ -5574,16 +6354,17 @@ checksum = "0b928f33d975fc6ad9f86c8f283853ad26bdd5b10b7f1542aa2fa15e2289105a"
 name = "virtio"
 version = "0.3.0-dev"
 dependencies = [
- "bitflags 2.13.2",
  "block",
- "device-res",
  "display",
+ "driver-os-api",
  "driver_base",
  "hwrng",
  "input",
+ "intrusive-collections",
+ "kalloc-types",
  "kspin",
  "kvirtiodrivers",
- "linked_list_r4l",
+ "lock_api",
  "log",
  "net",
  "pci",
@@ -5597,6 +6378,7 @@ dependencies = [
 name = "vmobj"
 version = "0.3.0-dev"
 dependencies = [
+ "kerrno",
  "memaddr",
  "unittest",
 ]
@@ -5612,6 +6394,8 @@ name = "vsock"
 version = "0.3.0-dev"
 dependencies = [
  "driver_base",
+ "kspin",
+ "unittest",
 ]
 
 [[package]]
@@ -5632,9 +6416,9 @@ checksum = "ccf3ec651a847eb01de73ccad15eb7d99f80485de043efb2f370cd654f4ea44b"
 
 [[package]]
 name = "wasm-bindgen"
-version = "0.2.128"
+version = "0.2.129"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "aecb87a33d3b0c5e3b7aa46336eaf486cffafbd281b195e4c8b80d50df2351bf"
+checksum = "9bb54f33acc68fd454578d9820b0bde1a1a3d17aa17bb7b6595806d02886d409"
 dependencies = [
  "cfg-if",
  "once_cell",
@@ -5645,9 +6429,9 @@ dependencies = [
 
 [[package]]
 name = "wasm-bindgen-macro"
-version = "0.2.128"
+version = "0.2.129"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a690d511e3c1a8b3a55e33511e3c2c00c78415cd23650f32b808627f5696b9ed"
+checksum = "2e29d0c35b16e224a7eeb5cd2d25e3e1968fbd65604117b44d3b789d00ee8535"
 dependencies = [
  "quote",
  "wasm-bindgen-macro-support",
@@ -5655,22 +6439,22 @@ dependencies = [
 
 [[package]]
 name = "wasm-bindgen-macro-support"
-version = "0.2.128"
+version = "0.2.129"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "411e4887f0071ef2d2164a9d5fdf2d20efbef78fccd3a78b0c10a1dc5295e48a"
+checksum = "6f501a8bc3719dba86ef8ae4728879c08001bea749eb1333ac5b91e040e2a6b7"
 dependencies = [
  "bumpalo",
  "proc-macro2",
  "quote",
- "syn 3.0.6",
+ "syn 3.0.9",
  "wasm-bindgen-shared",
 ]
 
 [[package]]
 name = "wasm-bindgen-shared"
-version = "0.2.128"
+version = "0.2.129"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "81941cd78d0c92026c33e5e01312845a4cb1e9af3407f9134b100dd03144103e"
+checksum = "23f0c9c52aa7cd7d77769a4cfe2a9adb1b331f489a41d912ce14513d5ab995c6"
 dependencies = [
  "unicode-ident",
 ]
@@ -5700,9 +6484,9 @@ checksum = "dba9c05687e501b2710833fbe2cc7ff8cc24411fb0d81967498ca44598942f88"
 
 [[package]]
 name = "web-sys"
-version = "0.3.105"
+version = "0.3.106"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "9fbddc4a036f00ec4f18c83445bd3115cb306a91da554919a099d9222fe4a7f8"
+checksum = "88261b9deccee56594c11a3460c462c41f58d148598fe70ad77070126a68aba4"
 dependencies = [
  "js-sys",
  "wasm-bindgen",
@@ -5868,6 +6652,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "wnaf"
+version = "0.14.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "795ca18b3fdb5e62bf982199278341ddcf7ebf7d32e25e212ad05d496e95f6fa"
+dependencies = [
+ "ff",
+ "group",
+ "hybrid-array",
+ "primefield",
+]
+
+[[package]]
 name = "wyz"
 version = "0.5.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -5878,15 +6674,23 @@ dependencies = [
 
 [[package]]
 name = "x2apic"
-version = "0.5.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "db5cbcb7faedfa15f90376004ffc0cb42e427623ab56629f0073d275ee8e7043"
+version = "0.5.1"
 dependencies = [
  "bit",
  "bitflags 1.3.2",
  "paste",
  "raw-cpuid 10.7.0",
  "x86_64",
+]
+
+[[package]]
+name = "x448"
+version = "0.14.0-pre.12"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "1c166d06b9fa4328c890d46bda797269fb6aeca96393aeaad0e74b4b11550e06"
+dependencies = [
+ "ed448-goldilocks",
+ "zeroize",
 ]
 
 [[package]]
@@ -5915,8 +6719,10 @@ dependencies = [
 name = "x86-apic"
 version = "0.3.0-dev"
 dependencies = [
+ "kalloc-types",
  "kcpu_id_map",
  "kcpu_slot",
+ "kerrno",
  "kiface",
  "kirq",
  "kspin",
@@ -5925,6 +6731,7 @@ dependencies = [
  "memaddr",
  "memspace",
  "raw-cpuid 11.6.0",
+ "unittest",
  "x2apic",
  "x86_64",
 ]
@@ -5996,7 +6803,7 @@ dependencies = [
 name = "xdice"
 version = "0.1.0"
 dependencies = [
- "tee_crypto 0.1.4 (registry+https://github.com/rust-lang/crates.io-index)",
+ "tee_crypto 0.1.5 (registry+https://github.com/rust-lang/crates.io-index)",
  "zeroize",
 ]
 
@@ -6029,18 +6836,18 @@ checksum = "2fe21bcc34ca7fe6dd56cc2cb1261ea59d6b93620215aefb5ea6032265527784"
 
 [[package]]
 name = "zerocopy"
-version = "0.8.57"
+version = "0.8.63"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "d35102a9f36d089ccae9e4c6802bc118be4487b80aaffc0ab4e0cf5ce92d2873"
+checksum = "e5fe1f8f1b06191a00962174c61aa5005e0bb391a6d80d07e24d115c01a92ed8"
 dependencies = [
  "zerocopy-derive",
 ]
 
 [[package]]
 name = "zerocopy-derive"
-version = "0.8.57"
+version = "0.8.63"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "146c01f5ab44258da43cf276c74a2763db2ff3969c9c652c3f2de07041d0b2bc"
+checksum = "863ad3ac83293fb4d740aedbfdc9240dd8d1a50c1099acd76ce80ce7c7230c7f"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -6049,9 +6856,23 @@ dependencies = [
 
 [[package]]
 name = "zeroize"
-version = "1.9.0"
+version = "1.9.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e13c156562582aa81c60cb29407084cdb54c4164760106ab78e6c5b0858cf64e"
+checksum = "e13084392c5e4bc371903e2935a5eaeed24905a7511356b883835e18a78f6879"
+dependencies = [
+ "zeroize_derive",
+]
+
+[[package]]
+name = "zeroize_derive"
+version = "1.5.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "3c50655cbb0fe3fc43170059e702f1ce5e19b84cec58dc87b037a09935c2f328"
+dependencies = [
+ "proc-macro2",
+ "quote",
+ "syn 2.0.119",
+]
 
 [[package]]
 name = "zmij"

@@ -7,16 +7,17 @@ use alloc::{sync::Arc, vec::Vec};
 use core::ops::Deref;
 
 use anon::{AnonSharedObject, AnonSharedViewGuard};
+use kalloc::PageRef;
 use kerrno::{KError, KResult};
 use khal::paging::{MappingFlags, PageSize, PageTableMut, PagingError};
 use ksync::Mutex;
-use memaddr::{MemoryAddr, PhysAddr, VirtAddr, VirtAddrRange};
+use memaddr::{MemoryAddr, VirtAddr, VirtAddrRange};
 use vmobj::{
     MappingViewId, MappingViewKind, MappingViewNotifier, MappingViewSpec, ObjectInvalidateWork,
     ObjectViewHit,
 };
 
-use super::{alloc_frame, dealloc_frame};
+use super::alloc_frame;
 use crate::{
     FaultContext, ForkCloneTarget, InvalidateHandle, MmSpace, VmArea, VmBackingInfo, VmBackingKind,
     backend::{
@@ -27,7 +28,7 @@ use crate::{
 
 /// Shared physical pages backing a mapping.
 pub struct SharedPages {
-    pub phys_pages: Vec<PhysAddr>,
+    pages: Vec<PageRef>,
     pub size: PageSize,
 }
 impl SharedPages {
@@ -35,39 +36,31 @@ impl SharedPages {
     pub fn new(size: usize, pgsize: PageSize) -> KResult<Self> {
         let num_pages = divide_page(size, pgsize);
         let mut result = Self {
-            phys_pages: Vec::with_capacity(num_pages),
+            pages: Vec::with_capacity(num_pages),
             size: pgsize,
         };
         for _ in 0..num_pages {
-            result.phys_pages.push(alloc_frame(true, pgsize)?);
+            result.pages.push(alloc_frame(true, pgsize)?);
         }
         Ok(result)
     }
 
     /// Return the number of pages.
     pub fn len(&self) -> usize {
-        self.phys_pages.len()
+        self.pages.len()
     }
 
     /// Returns `true` if there are no pages.
     pub fn is_empty(&self) -> bool {
-        self.phys_pages.is_empty()
+        self.pages.is_empty()
     }
 }
 
 impl Deref for SharedPages {
-    type Target = [PhysAddr];
+    type Target = [PageRef];
 
     fn deref(&self) -> &Self::Target {
-        &self.phys_pages
-    }
-}
-
-impl Drop for SharedPages {
-    fn drop(&mut self) {
-        for frame in &self.phys_pages {
-            dealloc_frame(*frame, self.size);
-        }
+        &self.pages
     }
 }
 
@@ -75,6 +68,7 @@ impl Drop for SharedPages {
 #[derive(Clone)]
 pub struct SharedBackend {
     start: VirtAddr,
+    page_start: usize,
     pages: Arc<SharedPages>,
     object: Arc<AnonSharedObject>,
     object_view: Option<AnonSharedViewGuard>,
@@ -83,6 +77,7 @@ impl SharedBackend {
     pub fn new(start: VirtAddr, pages: Arc<SharedPages>, object: Arc<AnonSharedObject>) -> Self {
         Self {
             start,
+            page_start: 0,
             object,
             pages,
             object_view: None,
@@ -93,6 +88,7 @@ impl SharedBackend {
         let pages = Arc::new(SharedPages::new(size, pgsize)?);
         Ok(Self {
             start,
+            page_start: 0,
             object: AnonSharedObject::new(),
             pages,
             object_view: None,
@@ -109,9 +105,10 @@ impl SharedBackend {
     }
 
     /// Create a relocated shared backend at a new start address with the same pages.
-    pub fn relocated(&self, new_start: VirtAddr) -> Self {
+    pub fn relocated(&self, source_range: VirtAddrRange, new_start: VirtAddr) -> Self {
         Self {
             start: new_start,
+            page_start: self.page_index_for(source_range.start),
             pages: self.pages.clone(),
             object: self.object.clone(),
             object_view: None,
@@ -129,6 +126,7 @@ impl SharedBackend {
         let object_start = vma.page_offset() * memaddr::PAGE_SIZE_4K as u64;
         Self {
             start: self.start,
+            page_start: self.page_start,
             pages: self.pages.clone(),
             object: self.object.clone(),
             object_view: Some(self.object.register_view(MappingViewSpec {
@@ -154,20 +152,25 @@ impl SharedBackend {
     ) -> KResult<Self> {
         Ok(Self {
             start: self.start,
+            page_start: self.page_start,
             pages: self.pages.clone(),
             object: self.object.clone(),
             object_view: None,
         })
     }
 
-    fn pages_starting_from(&self, start: VirtAddr) -> &[PhysAddr] {
+    fn page_index_for(&self, start: VirtAddr) -> usize {
         debug_assert!(start.is_aligned(self.pages.size));
-        let start_index = divide_page(start - self.start, self.pages.size);
+        self.page_start + divide_page(start - self.start, self.pages.size)
+    }
+
+    fn pages_starting_from(&self, start: VirtAddr) -> &[PageRef] {
+        let start_index = self.page_index_for(start);
         &self.pages[start_index..]
     }
 
-    fn page_for(&self, addr: VirtAddr) -> Option<PhysAddr> {
-        self.pages_starting_from(addr).first().copied()
+    fn page_for(&self, addr: VirtAddr) -> Option<&PageRef> {
+        self.pages_starting_from(addr).first()
     }
 }
 
@@ -215,11 +218,16 @@ impl BackendOps for SharedBackend {
 
     fn map(&self, range: VirtAddrRange, flags: MappingFlags, pgtbl: &mut PageTableMut) -> KResult {
         debug!("Shared::map: {:?} {:?}", range, flags);
-        for (vaddr, paddr) in
+        for (vaddr, page) in
             pages_in(range, self.pages.size)?.zip(self.pages_starting_from(range.start))
         {
             pgtbl
-                .map(vaddr, *paddr, self.pages.size, flags)
+                .map_sized(
+                    vaddr,
+                    page.try_clone_ref().map_err(|_| KError::NoMemory)?,
+                    self.pages.size,
+                    flags,
+                )
                 .map_err(map_paging_err)?;
         }
         Ok(())
@@ -249,7 +257,7 @@ impl BackendOps for SharedBackend {
         };
         match pgtbl.query(addr) {
             Ok((paddr, page_flags, _)) => {
-                if paddr != frame {
+                if paddr != frame.phys_addr() {
                     return Err(KError::BadAddress);
                 }
                 if !page_flags.contains(ctx.access_flags()) {
@@ -258,7 +266,12 @@ impl BackendOps for SharedBackend {
             }
             Err(PagingError::NotMapped) => {
                 pgtbl
-                    .map(addr, frame, self.page_size(), flags)
+                    .map_sized(
+                        addr,
+                        frame.try_clone_ref().map_err(|_| KError::NoMemory)?,
+                        self.page_size(),
+                        flags,
+                    )
                     .map_err(map_paging_err)?;
             }
             Err(_) => return Err(KError::BadAddress),
@@ -300,12 +313,14 @@ impl VmRuntimeOps for SharedBackend {
 
     fn relocate_for_mremap(
         &self,
+        source_range: VirtAddrRange,
         new_start: VirtAddr,
+        _new_len: usize,
         _new_mm_id: u64,
         _aspace: &Arc<Mutex<MmSpace>>,
         _invalidate: Option<InvalidateHandle>,
     ) -> KResult<Arc<dyn VmRuntimeOps>> {
-        Ok(Arc::new(self.relocated(new_start)))
+        Ok(Arc::new(self.relocated(source_range, new_start)))
     }
 
     fn clone_for_fork(
@@ -320,33 +335,4 @@ impl VmRuntimeOps for SharedBackend {
     }
 }
 
-#[unittest::mod_test]
-mod tests {
-    use alloc::sync::Arc;
-
-    use anon::AnonSharedObject;
-    use khal::paging::PageSize;
-    use memaddr::va;
-    use unittest::def_test;
-
-    use super::{SharedBackend, SharedPages};
-    use crate::{VmBackingKind, backend::BackendOps};
-
-    #[def_test]
-    fn shared_backend_reuses_explicit_shared_owner_identity() {
-        let object = AnonSharedObject::new();
-        let pages =
-            Arc::new(SharedPages::new(PageSize::Size4K as usize, PageSize::Size4K).unwrap());
-        let left = SharedBackend::new(va!(0x1000), pages.clone(), object.clone());
-        let right = SharedBackend::new(va!(0x2000), pages, object.clone());
-        let VmBackingKind::AnonymousShared { object: left_id } = left.backing_info().kind() else {
-            panic!("expected anonymous shared backing");
-        };
-        let VmBackingKind::AnonymousShared { object: right_id } = right.backing_info().kind()
-        else {
-            panic!("expected anonymous shared backing");
-        };
-        assert_eq!(left_id, object.id());
-        assert_eq!(right_id, object.id());
-    }
-}
+unittest::path_mod_test!(tests, "../../ut-tests/backend_shared.rs");

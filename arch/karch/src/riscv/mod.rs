@@ -9,14 +9,13 @@ mod cpu;
 mod irq;
 mod mmu;
 mod tlb;
-mod tls;
 mod trap;
 
 pub use cache::{
-    dma_read_barrier, flush_icache_all, flush_icache_all_local, flush_icache_range,
-    flush_icache_remote,
+    dma_clean_range, dma_invalidate_range, dma_read_barrier, flush_icache_all,
+    flush_icache_all_local, flush_icache_range, flush_icache_remote,
 };
-pub use cpu::{await_interrupts, stop_cpu};
+pub use cpu::{idle_wait, stop_cpu};
 #[expect(
     deprecated,
     reason = "CG-024-lint-exceptions: deprecated: Preserve compatibility aliases while callers \
@@ -31,5 +30,4 @@ pub use mmu::{
     write_user_page_table,
 };
 pub use tlb::flush_tlb;
-pub use tls::{read_thread_pointer, write_thread_pointer};
 pub use trap::write_trap_vector_base;

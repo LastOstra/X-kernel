@@ -12,8 +12,8 @@ use memaddr::PAGE_SIZE_4K;
 use crate::{
     AddressSpace, Dentry, DentryOperations, FileSystemType, GetattrQueryFlags, GetattrRequestMask,
     LockedDentry, MAX_LFS_FILESIZE, Metadata, MountIdmap, NodeFlags, NodePermission, NodeType,
-    Path, RenameFlags, StatFs, SuperBlock, SuperBlockOperations, Umode, VfsError, VfsFile,
-    VfsInode, VfsInodeInit, VfsResult, WriteEndRequest, d_really_is_positive, path::MAX_NAME_LEN,
+    Path, RenameFlags, StatFs, SuperBlock, SuperBlockOperations, Umode, VfsError, VfsInode,
+    VfsInodeInit, VfsResult, WriteEndRequest, d_really_is_positive, path::MAX_NAME_LEN,
 };
 
 const PSEUDO_FS_ROOT_INO: u64 = 1;
@@ -42,7 +42,7 @@ impl SuperBlockOperations for PseudoSuperOperations {
         crate::TimestampLimits::NANOSECOND
     }
 
-    fn statfs(&self, super_block: &SuperBlock) -> VfsResult<StatFs> {
+    fn statfs(&self, super_block: &SuperBlock, _dentry: &crate::Dentry) -> VfsResult<StatFs> {
         Ok(simple_statfs(super_block.magic()))
     }
 }
@@ -70,7 +70,7 @@ pub fn new_pseudo_super_block(
 }
 
 fn pseudo_fs_root_dentry() -> Dentry {
-    let timestamp = ktime::realtime();
+    let timestamp = ktime::realtime_coarse();
     let init = VfsInodeInit::new(
         PSEUDO_FS_ROOT_INO,
         0,
@@ -203,31 +203,22 @@ pub fn simple_getattr(
     Ok(stat)
 }
 
-/// `simple_fsync_noflush`: write dirty file data without forcing a device flush.
-pub fn simple_fsync_noflush(file: &VfsFile, data_only: bool) -> VfsResult<()> {
-    file.writeback_mapping(data_only)
-}
-
 /// `simple_write_end`: finish a buffered write for a libfs-style in-memory file.
 ///
 /// This is the `fs/libfs.c` helper used by ramfs-like address-space
 /// operations. Block-backed filesystems must complete their own write-end
 /// work and publish the accepted size with [`AddressSpace::write_end_set_size`].
+/// The per-folio write path holds the copied folio lock through this helper;
+/// batched runs release their tail through `BatchedWriteOperations` and never
+/// call it.
+/// It updates inode size without reacquiring cache locks or waiting for I/O.
 pub fn simple_write_end(mapping: &AddressSpace, request: WriteEndRequest) -> VfsResult<usize> {
     let copied = request.copied();
-    let inode = mapping.inode().ok_or(VfsError::InvalidInput)?;
-    let old_size = inode.size();
-    let last_pos = request
-        .pos()
-        .checked_add(copied as u64)
-        .ok_or(VfsError::InvalidInput)?;
-
-    let new_size = if copied == 0 {
-        old_size
-    } else {
-        old_size.max(last_pos)
-    };
-    mapping.write_end_set_size(new_size)?;
+    if copied == 0 {
+        return Ok(0);
+    }
+    let last_pos = request.pos() + copied as u64;
+    mapping.write_end_set_size(last_pos)?;
     Ok(copied)
 }
 
@@ -237,245 +228,8 @@ pub(crate) fn generic_read_dir(_buf: &mut [u8], _offset: u64) -> VfsResult<usize
 }
 
 /// `noop_fsync`: generic fsync implementation for in-memory metadata.
-pub(crate) fn noop_fsync(_data_only: bool) -> VfsResult<()> {
+pub(crate) fn noop_fsync() -> VfsResult<()> {
     Ok(())
 }
 
-#[unittest::mod_test]
-mod tests {
-    use alloc::{string::String, sync::Arc};
-    use core::any::Any;
-
-    use ktime_types::SystemTime;
-    use unittest::def_test;
-
-    use super::*;
-    use crate::{
-        DeviceId, FileOperations, InodeOperations, Metadata, NodeFlags, NodePermission, NodeType,
-        Umode, VfsInodeInit,
-    };
-
-    struct TestOps {
-        inode: u64,
-        node_type: NodeType,
-        nlink: u64,
-    }
-
-    impl TestOps {
-        fn new(inode: u64, node_type: NodeType, nlink: u64) -> Self {
-            Self {
-                inode,
-                node_type,
-                nlink,
-            }
-        }
-    }
-
-    impl InodeOperations for TestOps {
-        fn getattr(
-            &self,
-            _idmap: &MountIdmap,
-            _path: Option<&Path>,
-            _request_mask: GetattrRequestMask,
-            _query_flags: GetattrQueryFlags,
-        ) -> VfsResult<Metadata> {
-            Ok(Metadata {
-                device: 0,
-                inode: self.inode,
-                nlink: self.nlink,
-                mode: Umode::new(self.node_type, NodePermission::default()),
-                uid: 0,
-                gid: 0,
-                size: 0,
-                block_size: 4096,
-                blocks: 0,
-                rdev: DeviceId::default(),
-                atime: SystemTime::UNIX_EPOCH,
-                mtime: SystemTime::UNIX_EPOCH,
-                ctime: SystemTime::UNIX_EPOCH,
-            })
-        }
-    }
-
-    impl FileOperations for TestOps {}
-
-    fn init(inode: u64, node_type: NodeType, nlink: u64) -> VfsInodeInit {
-        let mode = match node_type {
-            NodeType::Directory => NodePermission::from_bits_truncate(0o777),
-            _ => NodePermission::default(),
-        };
-        VfsInodeInit::new(inode, 0, Umode::new(node_type, mode))
-            .with_owner_links_and_rdev(0, 0, nlink, DeviceId::default())
-            .with_stat_data(
-                4096,
-                0,
-                SystemTime::UNIX_EPOCH,
-                SystemTime::UNIX_EPOCH,
-                SystemTime::UNIX_EPOCH,
-            )
-    }
-
-    fn dir_inode(inode: u64, nlink: u64) -> Arc<VfsInode> {
-        VfsInode::new_openable_dir_with_flags(
-            Arc::new(TestOps::new(inode, NodeType::Directory, nlink)),
-            NodeFlags::empty(),
-            init(inode, NodeType::Directory, nlink),
-        )
-    }
-
-    fn file_inode(inode: u64, nlink: u64) -> Arc<VfsInode> {
-        let ops = Arc::new(TestOps::new(inode, NodeType::RegularFile, nlink));
-        let i_private: Arc<dyn Any + Send + Sync> = ops.clone();
-        let inode_operations: Arc<dyn InodeOperations> = ops.clone();
-        let file_operations: Arc<dyn FileOperations> = ops;
-        VfsInode::new_file_with_operations(
-            i_private,
-            inode_operations,
-            file_operations,
-            NodeFlags::empty(),
-            init(inode, NodeType::RegularFile, nlink),
-        )
-    }
-
-    #[def_test]
-    fn simple_rename_replaces_positive_target() {
-        let old_dir = dir_inode(1, 2);
-        let new_dir = dir_inode(2, 2);
-        let source = file_inode(3, 1);
-        let target = file_inode(4, 1);
-        let old_parent = Dentry::new_dir_from_inode(old_dir.clone(), None, String::from("old"));
-        let new_parent = Dentry::new_dir_from_inode(new_dir.clone(), None, String::from("new"));
-        let old_dentry =
-            Dentry::new_file_from_inode(source.clone(), Some(old_parent), String::from("source"));
-        let new_dentry =
-            Dentry::new_file_from_inode(target.clone(), Some(new_parent), String::from("target"));
-
-        simple_rename(
-            &MountIdmap,
-            &old_dir,
-            &old_dentry.lock_location(),
-            &new_dir,
-            &new_dentry.lock_location(),
-            RenameFlags::empty(),
-        )
-        .unwrap();
-
-        assert_eq!(source.link_count(), 1);
-        assert_eq!(target.link_count(), 0);
-        assert_eq!(old_dir.link_count(), 2);
-        assert_eq!(new_dir.link_count(), 2);
-    }
-
-    #[def_test]
-    fn simple_rename_noreplace_rejects_positive_target() {
-        let old_dir = dir_inode(1, 2);
-        let new_dir = dir_inode(2, 2);
-        let source = file_inode(3, 1);
-        let target = file_inode(4, 1);
-        let old_parent = Dentry::new_dir_from_inode(old_dir.clone(), None, String::from("old"));
-        let new_parent = Dentry::new_dir_from_inode(new_dir.clone(), None, String::from("new"));
-        let old_dentry =
-            Dentry::new_file_from_inode(source.clone(), Some(old_parent), String::from("source"));
-        let new_dentry =
-            Dentry::new_file_from_inode(target.clone(), Some(new_parent), String::from("target"));
-
-        assert_eq!(
-            simple_rename(
-                &MountIdmap,
-                &old_dir,
-                &old_dentry.lock_location(),
-                &new_dir,
-                &new_dentry.lock_location(),
-                RenameFlags::NOREPLACE,
-            ),
-            Err(VfsError::AlreadyExists)
-        );
-        assert_eq!(source.link_count(), 1);
-        assert_eq!(target.link_count(), 1);
-    }
-
-    #[def_test]
-    fn simple_rename_directory_to_negative_target_updates_parent_links() {
-        let old_dir = dir_inode(10, 2);
-        let new_dir = dir_inode(11, 2);
-        let source = dir_inode(12, 2);
-        let old_parent = Dentry::new_dir_from_inode(old_dir.clone(), None, String::from("old"));
-        let new_parent = Dentry::new_dir_from_inode(new_dir.clone(), None, String::from("new"));
-        let old_dentry =
-            Dentry::new_dir_from_inode(source.clone(), Some(old_parent), String::from("source"));
-        let new_dentry = Dentry::new_negative(Some(new_parent), String::from("target"));
-
-        simple_rename(
-            &MountIdmap,
-            &old_dir,
-            &old_dentry.lock_location(),
-            &new_dir,
-            &new_dentry.lock_location(),
-            RenameFlags::empty(),
-        )
-        .unwrap();
-
-        assert_eq!(source.link_count(), 2);
-        assert_eq!(old_dir.link_count(), 1);
-        assert_eq!(new_dir.link_count(), 3);
-    }
-
-    #[def_test]
-    fn simple_empty_accepts_negative_dentry() {
-        let negative = Dentry::new_negative(None, String::from("target"));
-
-        assert_eq!(simple_empty(&negative), Ok(true));
-    }
-
-    #[def_test]
-    fn simple_rename_rejects_unsupported_flags() {
-        let old_dir = dir_inode(20, 2);
-        let new_dir = dir_inode(21, 2);
-        let source = file_inode(22, 1);
-        let old_parent = Dentry::new_dir_from_inode(old_dir.clone(), None, String::from("old"));
-        let new_parent = Dentry::new_dir_from_inode(new_dir.clone(), None, String::from("new"));
-        let old_dentry =
-            Dentry::new_file_from_inode(source, Some(old_parent), String::from("source"));
-        let new_dentry = Dentry::new_negative(Some(new_parent), String::from("target"));
-
-        assert_eq!(
-            simple_rename(
-                &MountIdmap,
-                &old_dir,
-                &old_dentry.lock_location(),
-                &new_dir,
-                &new_dentry.lock_location(),
-                RenameFlags::WHITEOUT,
-            ),
-            Err(VfsError::InvalidInput)
-        );
-    }
-
-    #[def_test]
-    fn simple_rename_rejects_noreplace_exchange_combination() {
-        let old_dir = dir_inode(30, 2);
-        let new_dir = dir_inode(31, 2);
-        let source = file_inode(32, 1);
-        let target = file_inode(33, 1);
-        let old_parent = Dentry::new_dir_from_inode(old_dir.clone(), None, String::from("old"));
-        let new_parent = Dentry::new_dir_from_inode(new_dir.clone(), None, String::from("new"));
-        let old_dentry =
-            Dentry::new_file_from_inode(source.clone(), Some(old_parent), String::from("source"));
-        let new_dentry =
-            Dentry::new_file_from_inode(target.clone(), Some(new_parent), String::from("target"));
-
-        assert_eq!(
-            simple_rename(
-                &MountIdmap,
-                &old_dir,
-                &old_dentry.lock_location(),
-                &new_dir,
-                &new_dentry.lock_location(),
-                RenameFlags::NOREPLACE | RenameFlags::EXCHANGE,
-            ),
-            Err(VfsError::InvalidInput)
-        );
-        assert_eq!(source.link_count(), 1);
-        assert_eq!(target.link_count(), 1);
-    }
-}
+unittest::path_mod_test!(tests, "../ut-tests/libfs.rs");

@@ -8,9 +8,8 @@ mod runtime_state;
 use alloc::{string::String, sync::Arc, vec::Vec};
 #[cfg(feature = "tee")]
 use core::any::Any;
-use core::sync::atomic::{AtomicBool, Ordering};
 
-use fs_context::FsStruct;
+use fs_context::{FsStruct, ProcessUserGuard};
 use kerrno::{KError, KResult};
 use kns::{NamespaceFsContext, NsProxy};
 use kresources::ProcessResources;
@@ -31,7 +30,7 @@ use self::{
     posix_state::{ExecMetadata, ProcessPosixState},
     runtime_state::ProcessRuntimeState,
 };
-use crate::{LiveAddressSpace, Process, process_domain};
+use crate::{AsThread, LiveAddressSpace, Process, process_domain};
 
 /// Static configuration used to initialize a [`ProcessRuntime`].
 #[derive(Clone, Copy)]
@@ -56,7 +55,7 @@ impl Default for ProcessRuntimeConfig {
 }
 
 /// Fork-time options for constructing a child process.
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 pub struct ProcessForkConfig {
     /// Wait-parent selection for the new process.
     pub parent: ForkParent,
@@ -72,6 +71,13 @@ pub struct ProcessForkConfig {
     pub namespace_flags: kns::NamespaceFlags,
     /// Exit signal configured for the new process.
     pub exit_signal: Option<Signo>,
+    /// Target cgroup for `clone3(CLONE_INTO_CGROUP)`.
+    ///
+    /// `Some` charges the child's membership reservation against this node
+    /// instead of the caller's cgroup; the adapter must already have
+    /// resolved and authorized the target. `None` inherits the caller's
+    /// cgroup like a plain fork.
+    pub cgroup_target: Option<Arc<kcgroup::Cgroup>>,
 }
 
 /// Wait-parent selection for a forked process.
@@ -108,6 +114,9 @@ pub enum ForkSignalActions {
     Private,
     /// Share the caller's signal actions.
     Shared,
+    /// Clone the caller's signal actions, then reset every non-ignored
+    /// handler to its default disposition (`clone3(CLONE_CLEAR_SIGHAND)`).
+    Cleared,
 }
 
 /// File-descriptor table clone mode for a forked process.
@@ -123,24 +132,11 @@ pub enum ForkFdTable {
 pub(crate) struct ProcessRuntime {
     process: Arc<Process>,
     resources: Arc<ProcessResources>,
-    fs_context: RwLock<Option<Arc<Mutex<FsStruct>>>>,
+    fs_context: RwLock<Option<FsBinding>>,
     posix_state: ProcessPosixState,
     runtime_state: ProcessRuntimeState,
     nsproxy: RwLock<Option<Arc<NsProxy>>>,
     signal_manager: Arc<ProcessSignalManager>,
-    /// Fast-path gate for per-trap CPU-timer polling.
-    ///
-    /// True only while at least one CPU-time-driven timer (ITIMER_VIRTUAL,
-    /// ITIMER_PROF, process-CPU POSIX timer) may be armed. Arm paths re-derive
-    /// it eagerly, and the real poll path re-derives it after each poll (the
-    /// Linux `stop_process_timers` pattern), so one-shot expiry and interval
-    /// exhaustion clear it without an explicit disarm call.
-    ///
-    /// Read without the timer-manager lock, like Linux `timers_active`: a
-    /// concurrent arm is only guaranteed visible to other threads after a
-    /// bounded delay (one trap plus cache propagation), which can delay --
-    /// never lose -- a CPU-timer delivery.
-    cpu_timers_armed: AtomicBool,
     #[cfg(feature = "tee")]
     tee_ta_ctx: RwLock<TeeTaCtx>,
     #[cfg(feature = "tee")]
@@ -157,9 +153,36 @@ struct AttachedForkProcess {
     process: Option<Arc<Process>>,
 }
 
+/// A filesystem context and this process's ownership of it.
+///
+/// The guard is kept in the same slot as the context so replacing or exiting
+/// the filesystem updates both atomically. Releasing the guard only touches an
+/// atomic counter; in particular, deferred runtime destruction can release the
+/// owner without taking the sleepable `FsStruct` mutex.
+struct FsBinding {
+    // Release the process owner before dropping the context it refers to.
+    _owner: ProcessUserGuard,
+    context: Arc<Mutex<FsStruct>>,
+}
+
+impl FsBinding {
+    fn new(context: Arc<Mutex<FsStruct>>) -> KResult<Self> {
+        let owner = context
+            .lock()
+            .try_add_process_user()
+            .ok_or(KError::WouldBlock)?;
+        Ok(Self {
+            _owner: owner,
+            context,
+        })
+    }
+}
+
+#[derive(Clone)]
 struct ForkFsNamespaces {
     fs_context: Arc<Mutex<FsStruct>>,
     nsproxy: Arc<NsProxy>,
+    user_ns: Option<Arc<kcred::UserNamespace>>,
 }
 
 struct ForkAddressSpaceState {
@@ -199,6 +222,12 @@ impl Drop for AttachedForkProcess {
 
 impl ProcessRuntime {
     /// Creates a new [`ProcessRuntime`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`KError::NoSuchProcess`] when the address space has no live user
+    /// owner, or [`KError::WouldBlock`] when a shared filesystem context is
+    /// currently in an exclusive exec transition.
     pub(crate) fn new(
         process: Arc<Process>,
         exe_path: String,
@@ -207,7 +236,7 @@ impl ProcessRuntime {
         fs_context: Arc<Mutex<FsStruct>>,
         signal_actions: SignalActions,
         config: ProcessRuntimeConfig,
-    ) -> Arc<Self> {
+    ) -> KResult<Arc<Self>> {
         let nsproxy = NsProxy::new_initial();
         Self::new_with_nsproxy(
             process,
@@ -237,9 +266,9 @@ impl ProcessRuntime {
         signal_actions: SignalActions,
         config: ProcessRuntimeConfig,
         nsproxy: Arc<NsProxy>,
-    ) -> Arc<Self> {
-        let mm_user = memspace::MmSpace::acquire_user(address_space)
-            .expect("new process runtime requires a live user address space");
+    ) -> KResult<Arc<Self>> {
+        let mm_user =
+            memspace::MmSpace::acquire_user(address_space).ok_or(KError::NoSuchProcess)?;
         Self::new_with_nsproxy_and_mm_user(
             process,
             exe_path,
@@ -267,11 +296,12 @@ impl ProcessRuntime {
         signal_manager: ProcessSignalManager,
         config: ProcessRuntimeConfig,
         nsproxy: Arc<NsProxy>,
-    ) -> Arc<Self> {
+    ) -> KResult<Arc<Self>> {
         #[cfg(feature = "tee")]
         let tee_ta_ctx = RwLock::new(TeeTaCtx::new(&exe_path));
         let posix_state = ProcessPosixState::new(exe_path, cmdline);
         let runtime_state = ProcessRuntimeState::new(process.pid(), mm_user, config.user_heap_base);
+        let fs_binding = FsBinding::new(fs_context)?;
         let runtime = Arc::new(Self {
             process,
             #[cfg(feature = "tee")]
@@ -281,15 +311,14 @@ impl ProcessRuntime {
             #[cfg(feature = "tipc")]
             tipc_handles: RwLock::new(TipcHandleTable::new()),
             resources: ProcessResources::new(config.user_stack_size),
-            fs_context: RwLock::new(Some(fs_context)),
+            fs_context: RwLock::new(Some(fs_binding)),
             posix_state,
             runtime_state,
             nsproxy: RwLock::new(Some(nsproxy)),
             signal_manager: Arc::new(signal_manager),
-            cpu_timers_armed: AtomicBool::new(false),
         });
         runtime.process.set_runtime_ref(&runtime);
-        runtime
+        Ok(runtime)
     }
 
     /// Returns the stable process identity that owns this runtime.
@@ -337,9 +366,19 @@ impl ProcessRuntime {
         String::from(self.exec_metadata().exe_path())
     }
 
+    /// Returns the opened backing executable file, if any.
+    pub(crate) fn exe_file(&self) -> Option<Arc<kvfs::VfsFile>> {
+        self.exec_metadata().exe_file()
+    }
+
     /// Returns the command-line arguments.
     pub(crate) fn cmdline(&self) -> Arc<Vec<String>> {
         self.exec_metadata().cmdline().clone()
+    }
+
+    /// Returns the auxiliary vector saved at exec.
+    pub(crate) fn auxv(&self) -> Arc<Vec<u8>> {
+        self.exec_metadata().auxv()
     }
 
     /// Returns the process OOM score adjustment.
@@ -352,9 +391,26 @@ impl ProcessRuntime {
         self.posix_state.set_oom_score_adj(value);
     }
 
+    /// Returns the process dumpable flag.
+    pub(crate) fn dumpable(&self) -> i32 {
+        self.posix_state.dumpable()
+    }
+
+    /// Sets the process dumpable flag.
+    pub(crate) fn set_dumpable(&self, value: i32) {
+        self.posix_state.set_dumpable(value);
+    }
+
     /// Updates the executable metadata snapshot after a successful exec.
-    pub(crate) fn set_exec_metadata(&self, exe_path: String, cmdline: Arc<Vec<String>>) {
-        self.posix_state.set_exec_metadata(exe_path, cmdline);
+    pub(crate) fn set_exec_metadata(
+        &self,
+        exe_path: String,
+        cmdline: Arc<Vec<String>>,
+        exe_file: Option<Arc<kvfs::VfsFile>>,
+        auxv: Vec<u8>,
+    ) {
+        self.posix_state
+            .set_exec_metadata(exe_path, cmdline, exe_file, auxv);
     }
 
     /// Returns a live address-space capability if user mappings are still active.
@@ -381,7 +437,10 @@ impl ProcessRuntime {
 
     /// Returns the process-owned filesystem context while it remains attached.
     pub(crate) fn fs_context(&self) -> Option<Arc<Mutex<FsStruct>>> {
-        self.fs_context.read().clone()
+        self.fs_context
+            .read()
+            .as_ref()
+            .map(|binding| Arc::clone(&binding.context))
     }
 
     /// Returns the namespace proxy while it remains attached.
@@ -389,14 +448,41 @@ impl ProcessRuntime {
         self.nsproxy.read().clone()
     }
 
-    /// Returns the UTS namespace while the namespace proxy remains attached.
-    pub(crate) fn uts_ns(&self) -> Option<Arc<kns::UtsNamespace>> {
-        self.nsproxy().map(|nsproxy| nsproxy.uts_ns().clone())
+    /// Replaces the process namespace bundle installed in this runtime.
+    ///
+    /// The previous bundle is released after the write guard is dropped:
+    /// dropping it releases the strong reference to the old namespaces, and a
+    /// namespace owner (the net namespace's drop hook tears down its protocol
+    /// stack) must not run under the process namespace lock — every other
+    /// thread resolving `nsproxy()` would block behind it. `exit_namespaces`
+    /// releases its bundle the same way.
+    pub(crate) fn set_nsproxy(&self, nsproxy: Arc<NsProxy>) {
+        self.process.set_retained_nsproxy(Some(nsproxy.clone()));
+        let previous = self.nsproxy.write().replace(nsproxy);
+        drop(previous);
+    }
+
+    /// Replaces the process filesystem context installed in this runtime.
+    ///
+    /// The previous binding is released after the write guard is dropped. Its
+    /// owner guard decrements the old context's atomic user count, so no
+    /// sleepable filesystem lock is taken while the runtime lock is held.
+    #[expect(
+        clippy::expect_used,
+        reason = "CG-021-no-panic-on-reachable-failure: callers install a private filesystem \
+                  context produced by clone_for_process, which clears in_exec, so exclusive exec \
+                  admission cannot reject the replacement"
+    )]
+    pub(crate) fn set_fs_context(&self, fs_context: Arc<Mutex<FsStruct>>) {
+        let binding = FsBinding::new(fs_context)
+            .expect("replacing the filesystem context must accept its new owner");
+        let previous = self.fs_context.write().replace(binding);
+        drop(previous);
     }
 
     pub(crate) fn exit_fs(&self) {
-        let fs_context = self.fs_context.write().take();
-        drop(fs_context);
+        let binding = self.fs_context.write().take();
+        drop(binding);
     }
 
     pub(crate) fn exit_namespaces(&self) {
@@ -417,17 +503,6 @@ impl ProcessRuntime {
     /// Returns the process-owned timer manager.
     pub(crate) fn timer_manager(&self) -> &Arc<Mutex<ktimer::ProcessTimerManager>> {
         self.runtime_state.timer_manager()
-    }
-
-    /// Returns whether CPU-time-driven timer polling must run for this
-    /// process. See the field-level doc for the gate invariant.
-    pub(crate) fn cpu_timers_armed(&self) -> bool {
-        self.cpu_timers_armed.load(Ordering::Acquire)
-    }
-
-    /// Re-derives the CPU-timer polling gate from the timer manager state.
-    pub(crate) fn set_cpu_timers_armed(&self, armed: bool) {
-        self.cpu_timers_armed.store(armed, Ordering::Release);
     }
 
     /// Captures structural ownership and matching metadata for an exiting thread.
@@ -464,83 +539,257 @@ impl ProcessRuntime {
 
     /// Clears all process POSIX timers.
     pub(crate) fn clear_posix_timers(&self) {
-        let mut manager = self.timer_manager().lock();
-        manager.clear_posix_timers();
-        self.set_cpu_timers_armed(manager.any_cpu_timer_armed());
+        let retired = {
+            let mut manager = self.timer_manager().lock();
+            let retired = manager.clear_posix_timers();
+            // Clearing only disarms: no rising edge, zero seed sample. Publish
+            // the gate under the lock, atomic with the clear.
+            self.process.publish_cpu_timer_gate(
+                manager.any_cpu_timer_armed(),
+                manager.cpu_timer_nextevt(),
+                ktime_types::TaskCputime::default(),
+            );
+            retired
+        };
+        drop(retired);
+    }
+}
+
+impl ksignal::TimerSignalOrigin for ProcessRuntime {
+    fn record_requeued(&self, timer_id: i32, record: &ksignal::PreparedTimerRecord) {
+        let target = self
+            .timer_manager()
+            .lock()
+            .posix_timer_record_wake_target(timer_id, record);
+        if let Some((target, signo)) = target {
+            crate::timer_delivery::wake_requeued_timer(&target, signo);
+        }
+    }
+
+    fn record_available(&self, timer_id: i32, record: &ksignal::PreparedTimerRecord) {
+        let needs_cpu_times = self
+            .timer_manager()
+            .lock()
+            .posix_timer_record_needs_cpu_times(timer_id, record);
+        // Only the record's own timer can raise the gate, and it does so iff it
+        // is a process-CPU timer (`needs_cpu_times`): `any_cpu_timer_armed` counts
+        // process-CPU timers alone, so a wall-clock record neither arms the gate
+        // nor needs the group clock for its deadline. Sample the group before the
+        // manager lock only in that case (armed reads the accumulator, inactive
+        // walks); the sample doubles as the rising-edge seed. A wall-clock record
+        // takes no sample, as before the accumulator existed.
+        let sample = if needs_cpu_times {
+            self.process.cpu_timer_group_sample()
+        } else {
+            ktime_types::TaskCputime::default()
+        };
+        let process_sched_runtime = ktime_types::TimeSpan::from_nanos(sample.sum_exec_runtime);
+        let delivery = {
+            let mut manager = self.timer_manager().lock();
+            let delivery =
+                manager.progress_posix_timer_record(timer_id, record, process_sched_runtime);
+            self.process.publish_cpu_timer_gate(
+                manager.any_cpu_timer_armed(),
+                manager.cpu_timer_nextevt(),
+                sample,
+            );
+            delivery
+        };
+        if let Some(delivery) = delivery {
+            crate::dispatch_timer_delivery(self.process.pid(), delivery);
+        }
+    }
+
+    fn complete(&self, timer_id: i32, signal_seq: u64) -> ksignal::SignalDequeueAction {
+        let needs_cpu_times = self
+            .timer_manager()
+            .lock()
+            .posix_timer_dequeue_needs_cpu_times(timer_id, signal_seq);
+        // As in record_available: only a process-CPU dequeue (`needs_cpu_times`)
+        // can raise the gate or needs the group clock for its deadline, so only
+        // it samples the group; a wall-clock dequeue takes no sample.
+        let sample = if needs_cpu_times {
+            self.process.cpu_timer_group_sample()
+        } else {
+            ktime_types::TaskCputime::default()
+        };
+        let process_sched_runtime = ktime_types::TimeSpan::from_nanos(sample.sum_exec_runtime);
+        let should_deliver = {
+            let mut manager = self.timer_manager().lock();
+            let should_deliver =
+                manager.on_timer_signal_dequeued(timer_id, signal_seq, process_sched_runtime);
+            self.process.publish_cpu_timer_gate(
+                manager.any_cpu_timer_armed(),
+                manager.cpu_timer_nextevt(),
+                sample,
+            );
+            should_deliver
+        };
+        if should_deliver {
+            ksignal::SignalDequeueAction::Deliver
+        } else {
+            ksignal::SignalDequeueAction::Drop
+        }
     }
 }
 
 impl Drop for ProcessRuntime {
     fn drop(&mut self) {
-        // Unpublished fork rollback must release ownership even when an
-        // observer retains the signal manager. Normal exit already did this.
+        // Deferred finalization can run where sleeping is forbidden, so release
+        // the filesystem owner through its atomic count instead of `exit_fs`,
+        // which takes the runtime and filesystem locks.
+        let binding = self.fs_context.get_mut().take();
+        drop(binding);
         self.signal_manager.release_handlers();
     }
 }
 
 /// Creates a child process runtime for fork/clone process creation paths.
+/// Runs the final thread-preparation stage before committing the attached child
+/// relation, so any error from that stage still rolls back the process tree.
 #[doc(hidden)]
-pub(crate) fn fork_process_runtime(
+pub(crate) fn fork_process_runtime<R>(
     parent: &Arc<ProcessRuntime>,
     config: ProcessForkConfig,
-) -> KResult<(Arc<ProcessRuntime>, Arc<kidentity::PidHandle>)> {
-    let fs_namespaces = prepare_fork_fs_and_namespaces(parent, &config)?;
-    let leader_task_number = kidentity::allocate_root_pid_handle()?;
+    parent_cred: Arc<kcred::Cred>,
+    finish_thread: impl FnOnce(
+        Arc<ProcessRuntime>,
+        Arc<kidentity::PidHandle>,
+        Option<Arc<kcred::UserNamespace>>,
+    ) -> KResult<R>,
+) -> KResult<R> {
+    let fs_namespaces = prepare_fork_fs_and_namespaces(parent, &config, &parent_cred)?;
+    // Children take their numbers in the parent's `pid_ns_for_children` —
+    // the namespace `setns(CLONE_NEWPID)` retargets and a plain fork
+    // inherits, matching the setns(2) contract that only future children
+    // move. With CLONE_NEWPID that slot IS the fresh child namespace
+    // clone_for_child just created, so the leader reads 1 there plus a full
+    // ancestor chain; the root allocator serves forks whose slot is still
+    // the root namespace.
+    let alloc_ns = fs_namespaces.nsproxy.pid_ns_for_children();
+    let leader_task_number = if config.namespace_flags.contains(kns::NamespaceFlags::NEWPID) {
+        kidentity::PidHandle::allocate_in(alloc_ns)?
+    } else if alloc_ns.is_root() {
+        kidentity::allocate_root_pid_handle()?
+    } else {
+        kidentity::PidHandle::allocate_in(alloc_ns)?
+    };
     let process = parent.process().fork_with_tree_parent(
         leader_task_number.clone(),
         config.parent,
         config.exit_signal,
     )?;
+    // CLONE_PARENT changes the tree parent, but the new mm (and therefore the
+    // exec-time auxv) comes from the caller. Overwrite the tree-parent copy
+    // with the actual runtime donor.
+    process.set_saved_aux(parent.process().saved_aux().as_ref().clone());
+    // Linux `copy_process()`: the process that receives number 1 in its
+    // namespace becomes that namespace's child reaper (`is_child_reaper()` in
+    // `kernel/fork.c`) — the fallback adoption target of `find_child_reaper`.
+    // (No line number: it moves between kernel versions.)
+    if leader_task_number.number_in(alloc_ns) == Some(1) {
+        crate::process::exit::register_child_reaper(alloc_ns, &process);
+    }
     let attached_process = AttachedForkProcess::new(process);
 
     let address_space = prepare_fork_address_space(parent, config.address_space)?;
     let signal_manager = match config.signal_actions {
         ForkSignalActions::Shared => parent.signal_manager().fork_shared()?,
         ForkSignalActions::Private => parent.signal_manager().fork_private()?,
+        ForkSignalActions::Cleared => parent.signal_manager().fork_cleared()?,
     };
     let process_runtime = finish_fork_runtime(
         parent,
         attached_process.process().clone(),
-        fs_namespaces,
+        fs_namespaces.clone(),
         address_space,
         signal_manager,
-        config,
     )?;
+    let prepared = finish_thread(process_runtime, leader_task_number, fs_namespaces.user_ns)?;
+    // Linux `timens_on_fork()`: the first task to enter a time namespace makes
+    // its offsets permanent (`timens_commit()` freezes them). Freeze after the
+    // child is fully prepared but before it can run, so every successful fork
+    // leaves the active time namespace closed to further writes.
+    fs_namespaces.nsproxy.time_ns().freeze_offsets();
     attached_process.commit();
-
-    Ok((process_runtime, leader_task_number))
+    Ok(prepared)
 }
 
 fn prepare_fork_fs_and_namespaces(
     parent: &Arc<ProcessRuntime>,
     config: &ProcessForkConfig,
+    parent_cred: &Arc<kcred::Cred>,
 ) -> KResult<ForkFsNamespaces> {
     let parent_fs_context = parent.fs_context().ok_or(KError::NoSuchProcess)?;
     let fs_context = if matches!(config.fs, ForkFs::Shared) {
-        if parent_fs_context.lock().in_exec() {
-            return Err(KError::WouldBlock);
-        }
         parent_fs_context
     } else {
         Arc::new(Mutex::new(parent_fs_context.lock().clone_for_process()))
     };
 
     let parent_nsproxy = parent.nsproxy().ok_or(KError::NoSuchProcess)?;
+    // `CLONE_NEWCGROUP` roots the child's view at the cgroup the parent is
+    // leaving, not at `config.target_cgroup` (the `CLONE_INTO_CGROUP`
+    // destination the child is migrated to during publication).
+    let current_cgroup = if config
+        .namespace_flags
+        .contains(kns::NamespaceFlags::NEWCGROUP)
+    {
+        let task = crate::scheduler::representative_task(&parent.process)?;
+        Some(task.as_thread().cgroup().ok_or(KError::InvalidInput)?)
+    } else {
+        None
+    };
     let nsproxy_result = if matches!(config.fs, ForkFs::Shared) {
-        parent_nsproxy.clone_for_child(config.namespace_flags, NamespaceFsContext::Shared)
+        let fs = fs_context.lock();
+        // Linux `current_chrooted()`: a chrooted creator cannot obtain a new
+        // user namespace (and the capability reset that comes with it). Keep
+        // the fs guard across namespace construction so a concurrent chroot
+        // cannot invalidate the check.
+        if config
+            .namespace_flags
+            .contains(kns::NamespaceFlags::NEWUSER)
+            && !fs
+                .root()
+                .ptr_eq(&parent_nsproxy.mnt_ns().visible_root_path())
+        {
+            return Err(KError::OperationNotPermitted);
+        }
+        parent_nsproxy.clone_for_child(
+            config.namespace_flags,
+            NamespaceFsContext::Shared,
+            parent_cred,
+            current_cgroup.as_ref(),
+        )
     } else {
         let mut fs = fs_context.lock();
-        parent_nsproxy.clone_for_child(config.namespace_flags, NamespaceFsContext::Private(&mut fs))
+        if config
+            .namespace_flags
+            .contains(kns::NamespaceFlags::NEWUSER)
+            && !fs
+                .root()
+                .ptr_eq(&parent_nsproxy.mnt_ns().visible_root_path())
+        {
+            return Err(KError::OperationNotPermitted);
+        }
+        parent_nsproxy.clone_for_child(
+            config.namespace_flags,
+            NamespaceFsContext::Private(&mut fs),
+            parent_cred,
+            current_cgroup.as_ref(),
+        )
     };
-    let nsproxy = nsproxy_result.map_err(|err| match err {
+    let (nsproxy, user_ns) = nsproxy_result.map_err(|err| match err {
         kns::CloneNsError::InvalidFlagCombination => KError::InvalidInput,
-        kns::CloneNsError::Unimplemented => KError::Unsupported,
+        kns::CloneNsError::NotPermitted => KError::OperationNotPermitted,
         kns::CloneNsError::Mount(err) => err,
+        kns::CloneNsError::NoSpace => KError::from(kerrno::LinuxError::ENOSPC),
     })?;
 
     Ok(ForkFsNamespaces {
         fs_context,
         nsproxy,
+        user_ns,
     })
 }
 
@@ -569,7 +818,6 @@ fn finish_fork_runtime(
     fs_namespaces: ForkFsNamespaces,
     address_space: ForkAddressSpaceState,
     signal_manager: ProcessSignalManager,
-    config: ProcessForkConfig,
 ) -> KResult<Arc<ProcessRuntime>> {
     let exec_metadata = parent.exec_metadata();
     let process_runtime = ProcessRuntime::new_with_nsproxy_and_mm_user(
@@ -581,18 +829,19 @@ fn finish_fork_runtime(
         signal_manager,
         ProcessRuntimeConfig::default(),
         fs_namespaces.nsproxy,
-    );
+    )?;
     process_runtime.set_oom_score_adj(parent.oom_score_adj());
+    process_runtime.set_dumpable(parent.dumpable());
     process_runtime.set_heap_top(parent.heap_top());
-
-    if matches!(config.fd_table, ForkFdTable::Shared) {
-        process_runtime
-            .resources()
-            .replace_fd_table(parent.resources().fd_table()?)?;
-    } else {
-        let fd_table = kfd::FdTable::clone_shared_from(&parent.resources().fd_table()?);
-        process_runtime.resources().replace_fd_table(fd_table)?;
-    }
+    // Inherit the opened backing executable so `/proc/<pid>/exe` resolves in
+    // forked children — runc/crun create their init via `fork` +
+    // `execve("/proc/self/exe")`, which follows the magic link to this file.
+    process_runtime.set_exec_metadata(
+        String::from(exec_metadata.exe_path()),
+        exec_metadata.cmdline().clone(),
+        exec_metadata.exe_file(),
+        (*exec_metadata.auxv()).clone(),
+    );
 
     Ok(process_runtime)
 }

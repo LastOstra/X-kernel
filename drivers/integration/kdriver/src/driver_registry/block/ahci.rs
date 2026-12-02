@@ -2,7 +2,7 @@
 // Copyright 2025 KylinSoft Co., Ltd. <https://www.kylinos.cn/>
 // See LICENSES for license details.
 
-use alloc::{boxed::Box, format, sync::Arc};
+use alloc::{format, sync::Arc};
 
 use driver_base::{Device, DeviceKind};
 use kdevice::{BusTypeId, DeviceDriver, DeviceMatcher, DeviceObject};
@@ -11,7 +11,7 @@ use crate::driver_registry::{BoxedDriver, firmware_specs::AHCI};
 
 struct AhciHalImpl;
 
-impl block::ahci::AhciHal for AhciHalImpl {
+impl block::ahci::AhciControllerHal for AhciHalImpl {
     fn virt_to_phys(va: usize) -> usize {
         khal::mem::v2p(va.into()).as_usize()
     }
@@ -21,16 +21,24 @@ impl block::ahci::AhciHal for AhciHalImpl {
     }
 
     fn flush_dcache() {
-        // Orders the command-list/command-table stores before the DMA engine
-        // reads them; executes `dbar 0` on LoongArch64 and is a no-op on
-        // cache-coherent architectures.
+        // This is an ordering barrier, not a clean/invalidate operation on data
+        // or command memory. DMA_COHERENT gates SDK admission separately.
         karch::dma_read_barrier();
     }
+}
+
+// SAFETY: the x86_64 host uses hardware-coherent device DMA for ordinary cached
+// memory. Other architectures make no such claim and are rejected before the
+// SDK can submit command or data DMA. This is not a non-coherent cache protocol.
+unsafe impl block::ahci::AhciHal for AhciHalImpl {
+    const DMA_COHERENT: bool = cfg!(target_arch = "x86_64");
 }
 
 struct AhciDriver;
 
 impl DeviceDriver for AhciDriver {
+    type Data = ();
+
     fn name(&self) -> &'static str {
         "ahci"
     }
@@ -47,8 +55,8 @@ impl DeviceDriver for AhciDriver {
         &AHCI
     }
 
-    fn probe_device(&self, device: Arc<DeviceObject>) -> driver_base::DriverResult<()> {
-        let (vaddr, _) = crate::iomap_first_mmio(device.as_ref(), "ahci")?;
+    fn probe_device(&self, ctx: &kdevice::ProbeContext<'_>) -> driver_base::DriverResult<()> {
+        let (vaddr, _) = crate::iomap_first_mmio(ctx, "ahci")?;
         let vaddr = vaddr.as_ptr() as usize;
 
         // SAFETY: `iomap_first_mmio` returned a kernel virtual address that
@@ -58,17 +66,19 @@ impl DeviceDriver for AhciDriver {
         // HBA registers reachable from `vaddr` satisfy `AhciDriver::new`'s
         // precondition of pointing to a valid, exclusively-accessible MMIO
         // window.
-        let ahci = match unsafe { block::ahci::AhciDriver::<AhciHalImpl>::new(vaddr) } {
-            Ok(d) => d,
-            Err(e) => return Err(e),
+        let ahci = match unsafe {
+            block::ahci::AhciDriver::<AhciHalImpl>::new(vaddr, crate::resource::resource_provider())
+        } {
+            Some(driver) => driver,
+            None => return Err(driver_base::DriverError::Io),
         };
         let (index, first_minor) = super::allocate_scsi_disk()?;
         let name = format!("{}{}", ahci.name(), index);
-        let disk = block::Gendisk::alloc(name, 8, first_minor, 16, Box::new(ahci))?;
-        kclass::publish_block(device, disk).map(drop)
+        let disk = block::Gendisk::alloc_mq(name, 8, first_minor, 16, Arc::new(ahci))?;
+        kclass::publish_block(ctx, disk).map(drop)
     }
 }
 
 pub(super) fn descriptor() -> BoxedDriver {
-    Arc::new(AhciDriver)
+    BoxedDriver::new(AhciDriver)
 }

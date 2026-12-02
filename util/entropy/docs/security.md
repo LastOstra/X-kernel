@@ -1,12 +1,31 @@
 # entropy — Security and reliability
 
+## Fallible work callbacks
+
+Collector construction returns KResult: owner OOM is NoMemory, invalid work context
+is InvalidInput, and unavailable worker services are OperationNotSupported. Failed
+preparation logs the distinct error without replacing the selected source. The
+unpublished collector and captured device reference are released without starting
+work. Arc and WorkHandle storage retain their existing allocation behavior. Existing
+mock-device tests exercise collector callbacks and cleanup; no global OOM injection
+is added. Callback execution and eventual worker-owned destruction retain their
+existing task-context requirements.
+
 ## Trust model and external boundaries
+
+The audit scope includes production code under `src/` and guest fixtures under
+`ut-tests/`. Test modules remain private children of their original parents,
+compiled only with `cfg(unittest)` and the existing source/architecture gates.
+The layout change adds no production entry point or hardware access path.
+Real-device fixtures retain serial execution and borrow boot-owned RNG handles;
+the controlled collector fixture retains its serial device-registration and
+cleanup sequence.
 
 Hardware, firmware and VMM-produced bytes enter through source adapters. This
 crate does not access user pointers, MMIO or DMA directly. VirtIO bytes depend
 on host trust expressed by enabling `entropy_virtio_rng`; the Hwrng class itself
 provides no entropy-quality proof.
-The bootstrap seed is not sufficient to mark the pool ready. Secure consumers
+The tick-only bootstrap seed is not sufficient to mark the pool ready; with `entropy_jitter` enabled, a successful jitter read mixed into the bootstrap seed marks the pool ready. Secure consumers
 must use the readiness contract before treating pool output as securely seeded.
 
 ## Memory and thread safety

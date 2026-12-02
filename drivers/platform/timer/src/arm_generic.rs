@@ -14,12 +14,11 @@ use aarch64_cpu::registers::{
 };
 #[cfg(not(feature = "vmm"))]
 use aarch64_cpu::registers::{CNTP_CTL_EL0, CNTP_TVAL_EL0};
+use fwnode::{FwNode, FwPropertyValue};
 use int_ratio::Ratio;
-#[cfg(feature = "arm-timer-resume-fixup")]
-use kcpu_slot::cpu_slot_cell;
 use klazy::Once;
 #[cfg(feature = "arm-timer-resume-fixup")]
-use kspin::NoPreemptIrqSave;
+use kspin::{NoPreemptIrqSave, SpinNoIrq};
 use ktime_types::Frequency;
 #[cfg(feature = "arm-timer-resume-fixup")]
 use log::info;
@@ -31,13 +30,26 @@ static TIMER_FREQ_HZ: AtomicU64 = AtomicU64::new(0);
 static TIMER_MODE: AtomicUsize = AtomicUsize::new(TimerMode::Physical as usize);
 static TIMER_INIT_TICKS: AtomicU64 = AtomicU64::new(0);
 #[cfg(feature = "arm-timer-resume-fixup")]
-static TICK_RESUME_OFFSET: AtomicU64 = AtomicU64::new(0);
+#[path = "resume_counter.rs"]
+mod resume_counter;
+
+#[cfg(any(feature = "arm-timer-resume-fixup", unittest))]
+#[path = "resume_notifications.rs"]
+mod resume_notifications;
+
+// Counter sampling and epoch updates must be one transaction across CPUs.
+// The clock is also read from timer IRQs, so local IRQs must be masked.
 #[cfg(feature = "arm-timer-resume-fixup")]
-cpu_slot_cell! {
-    static LAST_LOGICAL_TICKS: u64 = 0;
+kspin::static_lock! {
+    static RESUME_COUNTER: SpinNoIrq<resume_counter::ResumeCounter> =
+        SpinNoIrq::new(resume_counter::ResumeCounter::new());
 }
 #[cfg(feature = "arm-timer-resume-fixup")]
-static IPI_FIXUP_PENDING: AtomicUsize = AtomicUsize::new(0);
+static IPI_FIXUP_PENDING: resume_notifications::ResumeNotifications<{ kbuild_config::NR_CPUS }> =
+    resume_notifications::ResumeNotifications::new();
+#[cfg(feature = "arm-timer-resume-fixup")]
+static REMOTE_FIXUP_REQUESTED: core::sync::atomic::AtomicBool =
+    core::sync::atomic::AtomicBool::new(false);
 static CNTPCT_TO_NANOS_RATIO: Once<Ratio> = Once::new();
 static NANOS_TO_CNTPCT_RATIO: Once<Ratio> = Once::new();
 
@@ -45,8 +57,8 @@ static NANOS_TO_CNTPCT_RATIO: Once<Ratio> = Once::new();
 // countdown value. Values above i32::MAX therefore describe an expired timer.
 const MAX_TIMER_INTERVAL_TICKS: u64 = i32::MAX as u64;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[repr(usize)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum TimerMode {
     Physical = 0,
     Virtual  = 1,
@@ -95,7 +107,7 @@ impl TimerMode {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct TimerConfig {
     pub irq: usize,
     pub frequency: Option<Frequency>,
@@ -117,9 +129,28 @@ impl TimerConfig {
 }
 
 #[kiface::provide]
-impl khal::time::ClockSourceIf {
+impl khal::time::CounterSourceIf {
     fn now_ticks() -> khal::time::TimerTicks {
         now_ticks()
+    }
+
+    fn resume_ticks() -> khal::time::TimerTicks {
+        // Observe platform counter restoration before establishing the anchor.
+        aarch64_cpu::asm::barrier::isb(aarch64_cpu::asm::barrier::SY);
+        #[cfg(feature = "arm-timer-resume-fixup")]
+        {
+            let mut counter = RESUME_COUNTER.lock();
+            let ticks = counter.resume(raw_now_ticks());
+            REMOTE_FIXUP_REQUESTED.store(false, Ordering::Release);
+            IPI_FIXUP_PENDING.clear_quiesced();
+            khal::time::TimerTicks::from_raw(ticks)
+        }
+        #[cfg(not(feature = "arm-timer-resume-fixup"))]
+        {
+            // Only a formal resume may move the origin. Ordinary reads retain
+            // their saturating behavior for an unexpected counter regression.
+            rebase_counter_origin(&TIMER_INIT_TICKS, raw_now_ticks())
+        }
     }
 
     fn ticks_to_span(ticks: khal::time::TimerTicks) -> ktime_types::TimeSpan {
@@ -141,14 +172,23 @@ impl khal::time::ClockEventIf {
         interrupt_id()
     }
 
-    fn arm_timer(deadline: ktime_types::MonotonicInstant) {
-        arm_timer(deadline)
+    fn arm_timer_after(interval: ktime_types::TimeSpan) {
+        arm_timer_after(interval)
+    }
+
+    fn restore_local_timer() {
+        // Do not reuse init_percpu: its zero countdown requests an event.
+        disarm_timer();
+        kirq::enable(interrupt_id(), true);
     }
 
     fn disarm_timer() {
         disarm_timer()
     }
+}
 
+#[kiface::provide]
+impl kiface_time_api::ClockResumeIf {
     #[cfg(feature = "arm-timer-resume-fixup")]
     fn handle_idle_return(previous_ticks: khal::time::TimerTicks) -> bool {
         handle_idle_return(previous_ticks.as_raw())
@@ -179,7 +219,9 @@ pub fn init(config: TimerConfig) {
     };
     TIMER_INIT_TICKS.store(init_ticks, Ordering::Relaxed);
     #[cfg(feature = "arm-timer-resume-fixup")]
-    TICK_RESUME_OFFSET.store(0, Ordering::Relaxed);
+    RESUME_COUNTER
+        .lock()
+        .initialize(raw_now_ticks(), TIMER_INIT_TICKS.load(Ordering::Relaxed));
 
     let frequency = config
         .frequency
@@ -201,30 +243,25 @@ pub fn init(config: TimerConfig) {
 /// Enables the timer interrupt and arms the per-CPU countdown on the
 /// current CPU.
 pub fn init_percpu() {
-    #[cfg(feature = "arm-timer-resume-fixup")]
-    {
-        let guard = NoPreemptIrqSave::new();
-        LAST_LOGICAL_TICKS.write(
-            &guard,
-            logical_ticks(raw_now_ticks(), TICK_RESUME_OFFSET.load(Ordering::Relaxed)),
-        );
-    }
     rearm_local_timer_irq();
 }
 
 fn rearm_local_timer_irq() {
-    let irq = interrupt_id();
+    rearm_local_timer_registers();
+    kirq::enable(interrupt_id(), true);
+}
+
+fn rearm_local_timer_registers() {
     match mode() {
         TimerMode::Physical => {
-            write_physical_timer_ctl(1);
             write_physical_timer_tval(0);
+            write_physical_timer_ctl(1);
         }
         TimerMode::Virtual => {
-            CNTV_CTL_EL0.write(CNTV_CTL_EL0::ENABLE::SET);
             CNTV_TVAL_EL0.set(0);
+            CNTV_CTL_EL0.write(CNTV_CTL_EL0::ENABLE::SET);
         }
     }
-    kirq::enable(irq, true);
 }
 
 #[inline]
@@ -236,51 +273,85 @@ fn now_ticks() -> khal::time::TimerTicks {
 fn now_ticks_raw() -> u64 {
     #[cfg(feature = "arm-timer-resume-fixup")]
     {
-        track_logical_ticks(logical_ticks(
-            raw_now_ticks(),
-            TICK_RESUME_OFFSET.load(Ordering::Relaxed),
-        ))
+        sample_resume_counter().ticks
     }
 
     #[cfg(not(feature = "arm-timer-resume-fixup"))]
     {
-        raw_now_ticks().saturating_sub(TIMER_INIT_TICKS.load(Ordering::Relaxed))
+        ticks_since_origin(raw_now_ticks(), TIMER_INIT_TICKS.load(Ordering::Relaxed))
     }
 }
 
-#[cfg(feature = "arm-timer-resume-fixup")]
-fn handle_idle_return(previous_ticks: u64) -> bool {
-    let raw = raw_now_ticks();
-    let cpu_id = khal::percpu::this_cpu_id();
-    let old_offset = TICK_RESUME_OFFSET.load(Ordering::Relaxed);
-    let current_ticks = logical_ticks(raw, old_offset);
-    let repaired = if current_ticks < previous_ticks {
-        install_resume_offset(raw, previous_ticks)
-    } else {
-        false
-    };
+#[cfg(any(not(feature = "arm-timer-resume-fixup"), unittest))]
+fn rebase_counter_origin(origin: &AtomicU64, restored_ticks: u64) -> khal::time::TimerTicks {
+    origin.store(restored_ticks, Ordering::Relaxed);
+    khal::time::TimerTicks::from_raw(0)
+}
 
-    let new_offset = TICK_RESUME_OFFSET.load(Ordering::Relaxed);
-    let fixed_ticks = track_logical_ticks(logical_ticks(raw_now_ticks(), new_offset));
-    if repaired {
-        let repair_ticks = fixed_ticks.saturating_sub(current_ticks);
-        info!(
-            "[PM-DBG] cpu{} repaired timer regression: before={}, current={}, after={}, \
-             repair_ticks={}, repair_ns={}, raw_ticks={}, offset={}=>{}",
-            cpu_id.as_usize(),
-            previous_ticks,
-            current_ticks,
-            fixed_ticks,
-            repair_ticks,
-            ticks_to_nanos(repair_ticks),
-            raw,
-            old_offset,
-            new_offset
-        );
-        rearm_local_timer_irq();
-        request_remote_timer_fixup();
+#[cfg(any(not(feature = "arm-timer-resume-fixup"), unittest))]
+fn ticks_since_origin(raw_ticks: u64, origin_ticks: u64) -> u64 {
+    raw_ticks.saturating_sub(origin_ticks)
+}
+
+#[cfg(feature = "arm-timer-resume-fixup")]
+fn handle_idle_return(_previous_ticks: u64) -> bool {
+    sample_resume_counter().is_repaired
+}
+
+// The outer guard keeps repair side effects on the sampling CPU. Register
+// programming happens after releasing the shared lock. Logging and IPI
+// delivery are deferred to the timer handler.
+#[cfg(feature = "arm-timer-resume-fixup")]
+fn sample_resume_counter() -> resume_counter::CounterSample {
+    let _guard = NoPreemptIrqSave::new();
+    let sample = {
+        let mut counter = RESUME_COUNTER.lock();
+        let sample = counter.sample(raw_now_ticks());
+        if sample.is_repaired {
+            counter.queue_repair(khal::percpu::this_cpu_id().as_usize(), &sample);
+            // Publication and consumption are serialized with the report.
+            REMOTE_FIXUP_REQUESTED.store(true, Ordering::Release);
+        }
+        sample
+    };
+    if sample.is_repaired {
+        // A clock read may hold IRQ-controller or console locks. Only touch
+        // CPU-local registers here; notify peers from the timer handler.
+        rearm_local_timer_registers();
     }
-    repaired
+    sample
+}
+
+/// Sends deferred resume notifications from the timer handler, where no
+/// caller's clock-read locks remain held. Never runs under the counter lock.
+/// Requires initialized interrupt routing and a timer-handler context with no
+/// caller-owned clock-read locks. Does not sleep or reconstruct lost sleep time.
+#[cfg(feature = "arm-timer-resume-fixup")]
+pub fn dispatch_resume_fixup() {
+    if !REMOTE_FIXUP_REQUESTED.load(Ordering::Acquire) {
+        return;
+    }
+    let _guard = NoPreemptIrqSave::new();
+    let report = {
+        let mut counter = RESUME_COUNTER.lock();
+        let report = counter.take_repair();
+        REMOTE_FIXUP_REQUESTED.store(false, Ordering::Release);
+        report
+    };
+    if let Some(report) = report {
+        // Any CPU can dispatch. Rearm it too: AllButSelf excludes this CPU,
+        // which need not be the CPU that originally detected the reset.
+        rearm_local_timer_registers();
+        request_remote_timer_fixup();
+        info!(
+            "[PM-DBG] counter recovery notification: detector_cpu={}, dispatcher_cpu={}, \
+             raw_ticks={}, logical_ticks={}",
+            report.cpu,
+            khal::percpu::this_cpu_id().as_usize(),
+            report.raw_ticks,
+            report.ticks
+        );
+    }
 }
 
 #[cfg(feature = "arm-timer-resume-fixup")]
@@ -288,20 +359,16 @@ fn handle_idle_return(previous_ticks: u64) -> bool {
 /// hotplug/cresume fixup (feature `arm-timer-resume-fixup`).
 pub fn handle_ipi_fixup() {
     let cpu_id = khal::percpu::this_cpu_id();
-    let bit = 1usize << cpu_id.as_usize();
-    let pending = IPI_FIXUP_PENDING.fetch_and(!bit, Ordering::AcqRel);
-    if pending & bit == 0 {
+    if !IPI_FIXUP_PENDING.take(cpu_id.as_usize()) {
         return;
     }
 
-    let offset = TICK_RESUME_OFFSET.load(Ordering::Relaxed);
-    let fixed_ticks = track_logical_ticks(logical_ticks(raw_now_ticks(), offset));
-    rearm_local_timer_irq();
+    let fixed_ticks = now_ticks_raw();
+    rearm_local_timer_registers();
     info!(
-        "[PM-DBG] cpu{} applied remote timer fixup via IPI: logical_ticks={}, offset={}",
+        "[PM-DBG] cpu{} applied remote timer fixup via IPI: logical_ticks={}",
         cpu_id.as_usize(),
-        fixed_ticks,
-        offset
+        fixed_ticks
     );
 }
 
@@ -354,27 +421,20 @@ fn deadline_to_interval_ticks(deadline_ns: u64, now_ns: u64, frequency_hz: u64) 
         .min(MAX_TIMER_INTERVAL_TICKS)
 }
 
-fn arm_timer(deadline: ktime_types::MonotonicInstant) {
-    // Sample the same logical clock used by software deadlines, including
-    // the virtual-counter origin and optional resume offset. Converting an
-    // absolute deadline to ticks can wrap before a later interval clamp.
-    let now_ns = ticks_to_nanos(now_ticks_raw());
-    let interval = deadline_to_interval_ticks(
-        deadline.as_nanos_u64_saturating(),
-        now_ns,
-        frequency().as_hz(),
-    );
+fn arm_timer_after(interval: ktime_types::TimeSpan) {
+    let interval_ticks =
+        deadline_to_interval_ticks(interval.as_nanos_u64_saturating(), 0, frequency().as_hz());
     match mode() {
         TimerMode::Physical => {
             // TVAL then ENABLE: after `disarm_timer` the leftover TVAL may be 0.
             // Enabling first would assert ISTATUS immediately. Linux
             // `arch_timer` `set_next_event` writes TVAL, then CTRL.ENABLE.
             // Physical writes go through the VMM-aware helpers (EL2 CNTHP_*).
-            write_physical_timer_tval(interval);
+            write_physical_timer_tval(interval_ticks);
             write_physical_timer_ctl(1);
         }
         TimerMode::Virtual => {
-            CNTV_TVAL_EL0.set(interval);
+            CNTV_TVAL_EL0.set(interval_ticks);
             CNTV_CTL_EL0.write(CNTV_CTL_EL0::ENABLE::SET);
         }
     }
@@ -423,8 +483,9 @@ fn write_physical_timer_tval(value: u64) {
 /// node's frequency and interrupt); returns `None` when absent.
 pub fn config_from_device_tree() -> Option<TimerConfig> {
     let timer_mode = TimerMode::from_kconfig();
-    let node = of::find_compatible("arm,armv8-timer")
-        .or_else(|| of::find_compatible("arm,armv7-timer"))?;
+    let root = khal::firmware::fwnode_root()?;
+    let node = find_first_firmware_node(root, "arm,armv8-timer")
+        .or_else(|| find_first_firmware_node(root, "arm,armv7-timer"))?;
     Some(TimerConfig {
         irq: timer_irq_from_device_tree(node, timer_mode)?,
         frequency: timer_frequency_from_device_tree(node),
@@ -433,12 +494,9 @@ pub fn config_from_device_tree() -> Option<TimerConfig> {
     })
 }
 
-fn timer_irq_from_device_tree(
-    node: of::FdtNode<'static, 'static>,
-    mode: TimerMode,
-) -> Option<usize> {
-    let interrupts = node.property("interrupts")?.value;
-    let names = node.property("interrupt-names").map(|prop| prop.value);
+fn timer_irq_from_device_tree(node: FwNode<'_>, mode: TimerMode) -> Option<usize> {
+    let interrupts = property_bytes(node, "interrupts")?;
+    let names = property_bytes(node, "interrupt-names");
 
     preferred_timer_interrupt_index(names, mode)
         .and_then(|index| interrupt_spec_at(interrupts, index))
@@ -481,8 +539,8 @@ fn interrupt_spec_at(specs: &[u8], index: usize) -> Option<usize> {
     Some(intid as usize)
 }
 
-fn timer_frequency_from_device_tree(node: of::FdtNode<'static, 'static>) -> Option<Frequency> {
-    let value = node.property("clock-frequency")?.value;
+fn timer_frequency_from_device_tree(node: FwNode<'_>) -> Option<Frequency> {
+    let value = property_bytes(node, "clock-frequency")?;
     match value.len() {
         4 => Some(Frequency::from_hz(u64::from(u32::from_be_bytes(
             value.try_into().ok()?,
@@ -490,6 +548,23 @@ fn timer_frequency_from_device_tree(node: of::FdtNode<'static, 'static>) -> Opti
         8 => Some(Frequency::from_hz(u64::from_be_bytes(
             value.try_into().ok()?,
         ))),
+        _ => None,
+    }
+}
+
+fn find_first_firmware_node<'a>(root: FwNode<'a>, compatible: &str) -> Option<FwNode<'a>> {
+    let mut found = None;
+    root.descendants_with_firmware_id(compatible, &mut |node| {
+        if found.is_none() {
+            found = Some(node);
+        }
+    })?;
+    found
+}
+
+fn property_bytes<'a>(node: FwNode<'a>, name: &str) -> Option<&'a [u8]> {
+    match node.property(name).ok().flatten()?.value {
+        FwPropertyValue::Bytes(bytes) => Some(bytes),
         _ => None,
     }
 }
@@ -506,66 +581,20 @@ fn mode() -> TimerMode {
 }
 
 #[cfg(feature = "arm-timer-resume-fixup")]
-#[inline]
-fn logical_ticks(raw_ticks: u64, resume_offset: u64) -> u64 {
-    raw_ticks
-        .wrapping_add(resume_offset)
-        .saturating_sub(TIMER_INIT_TICKS.load(Ordering::Relaxed))
-}
-
-#[cfg(feature = "arm-timer-resume-fixup")]
-#[inline]
-fn track_logical_ticks(ticks: u64) -> u64 {
-    let guard = NoPreemptIrqSave::new();
-    let last = LAST_LOGICAL_TICKS.read(&guard);
-    if ticks > last {
-        LAST_LOGICAL_TICKS.write(&guard, ticks);
-        ticks
-    } else {
-        last
-    }
-}
-
-#[cfg(feature = "arm-timer-resume-fixup")]
-fn install_resume_offset(raw_ticks: u64, target_ticks: u64) -> bool {
-    loop {
-        let current_offset = TICK_RESUME_OFFSET.load(Ordering::Relaxed);
-        let desired_offset = target_ticks
-            .saturating_add(TIMER_INIT_TICKS.load(Ordering::Relaxed))
-            .saturating_sub(raw_ticks);
-        if desired_offset <= current_offset {
-            return false;
-        }
-        match TICK_RESUME_OFFSET.compare_exchange(
-            current_offset,
-            desired_offset,
-            Ordering::AcqRel,
-            Ordering::Relaxed,
-        ) {
-            Ok(_) => return true,
-            Err(_) => continue,
-        }
-    }
-}
-
-#[cfg(feature = "arm-timer-resume-fixup")]
 fn request_remote_timer_fixup() {
     if kcpu_id_map::nr_cpus() <= 1 {
         return;
     }
 
     let current_cpu = khal::percpu::this_cpu_id();
-    let all_cpus_mask = if kcpu_id_map::nr_cpus() >= usize::BITS as usize {
-        usize::MAX
-    } else {
-        (1usize << kcpu_id_map::nr_cpus()) - 1
-    };
-    let remote_mask = all_cpus_mask & !(1usize << current_cpu.as_usize());
-    if remote_mask == 0 {
+    // AArch64 load_from_fdt filters enabled nodes and valid reg values before
+    // load_from_raw_cpu_ids enumerates them. Present logical IDs are therefore
+    // 0..nr_cpus(), even with disabled nodes or sparse hardware MPIDRs. The
+    // normalized MPIDR cannot equal the map's usize::MAX invalid sentinel.
+    if !IPI_FIXUP_PENDING.mark_peers(kcpu_id_map::nr_cpus(), current_cpu.as_usize()) {
         return;
     }
 
-    IPI_FIXUP_PENDING.fetch_or(remote_mask, Ordering::AcqRel);
     kirq::notify_cpu(
         kbuild_config::IPI_IRQ,
         kirq::TargetCpu::AllButSelf {
@@ -577,78 +606,13 @@ fn request_remote_timer_fixup() {
 
 #[inline]
 fn raw_now_ticks() -> u64 {
+    // Serialize raw sampling only for the optional recovery path.
+    #[cfg(feature = "arm-timer-resume-fixup")]
+    aarch64_cpu::asm::barrier::isb(aarch64_cpu::asm::barrier::SY);
     match mode() {
         TimerMode::Physical => CNTPCT_EL0.get(),
         TimerMode::Virtual => CNTVCT_EL0.get(),
     }
 }
 
-#[unittest::mod_test]
-mod tests {
-    use unittest::{assert_eq, def_test};
-
-    use super::{MAX_TIMER_INTERVAL_TICKS, deadline_to_interval_ticks};
-
-    #[def_test]
-    fn expired_deadline_uses_zero_countdown() {
-        assert_eq!(deadline_to_interval_ticks(0, 0, 1), 0);
-        assert_eq!(deadline_to_interval_ticks(99, 100, 4_000_000_000), 0);
-        assert_eq!(deadline_to_interval_ticks(100, 100, 1_000_000_000), 0);
-    }
-
-    #[def_test]
-    fn countdown_rounds_positive_subtick_up() {
-        assert_eq!(deadline_to_interval_ticks(101, 100, 1), 1);
-        assert_eq!(deadline_to_interval_ticks(101, 100, 62_500_000), 1);
-        assert_eq!(deadline_to_interval_ticks(116, 100, 62_500_000), 1);
-        assert_eq!(deadline_to_interval_ticks(117, 100, 62_500_000), 2);
-        assert_eq!(deadline_to_interval_ticks(101, 100, 4_000_000_000), 4);
-    }
-
-    #[def_test]
-    fn far_deadline_clamps_before_conversion_can_wrap() {
-        // The old absolute conversion at 4 GHz truncated 2^64 ticks to zero.
-        assert_eq!(
-            deadline_to_interval_ticks(1 << 62, 1, 4_000_000_000),
-            MAX_TIMER_INTERVAL_TICKS
-        );
-        assert_eq!(
-            deadline_to_interval_ticks(u64::MAX, 0, u32::MAX as u64),
-            MAX_TIMER_INTERVAL_TICKS
-        );
-        assert_eq!(
-            deadline_to_interval_ticks(u64::MAX, u64::MAX - 1, 4_000_000_000),
-            4
-        );
-        assert_eq!(
-            deadline_to_interval_ticks(MAX_TIMER_INTERVAL_TICKS, 0, 1_000_000_000),
-            MAX_TIMER_INTERVAL_TICKS
-        );
-    }
-
-    #[def_test]
-    fn bounded_countdown_matches_wide_integer_reference() {
-        for frequency in [
-            1,
-            32_768,
-            19_200_000,
-            62_500_000,
-            1_000_000_000,
-            u32::MAX as u64,
-        ] {
-            for now in [0, 1, 1_000_000, 1 << 62, u64::MAX - 1] {
-                for deadline in [0, 1, 17, 1_000_000_001, 1 << 62, u64::MAX - 1, u64::MAX] {
-                    let remaining = u128::from(deadline.saturating_sub(now));
-                    let expected = (remaining * u128::from(frequency))
-                        .div_ceil(u128::from(ktime_types::NANOS_PER_SEC))
-                        .min(u128::from(MAX_TIMER_INTERVAL_TICKS))
-                        as u64;
-                    assert_eq!(
-                        deadline_to_interval_ticks(deadline, now, frequency),
-                        expected
-                    );
-                }
-            }
-        }
-    }
-}
+unittest::path_mod_test!(tests, "../ut-tests/arm_generic.rs");

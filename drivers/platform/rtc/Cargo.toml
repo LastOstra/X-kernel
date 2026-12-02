@@ -17,9 +17,9 @@ cmos = ["dep:x86_rtc"]
 ls7a = ["dep:chrono"]
 
 [dependencies]
+kiface-time-api.workspace = true
 khal = { workspace = true }
 ktime_types = { workspace = true }
-of = { workspace = true }
 memspace = { workspace = true }
 log = { workspace = true }
 riscv_goldfish = { version = "0.1", optional = true }

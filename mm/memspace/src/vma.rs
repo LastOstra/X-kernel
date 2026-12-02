@@ -5,7 +5,7 @@
 //! Linux-aligned VMA/backing descriptors.
 
 use alloc::{collections::BTreeMap, string::String, sync::Arc, vec::Vec};
-use core::fmt;
+use core::{fmt, ops::Range};
 
 use anon::{AnonLineageId, AnonSharedObject};
 use kerrno::KResult;
@@ -36,7 +36,25 @@ use crate::{
 /// anonymous/private objects rather than inside the VMA.
 pub trait VmRuntimeOps: Send + Sync {
     fn backing_info(&self) -> VmBackingInfo;
+    /// Resolves a private file mapping's anonymous byte coordinate.
+    ///
+    /// Split VMAs share the runtime origin; relocation supplies a new runtime
+    /// with its retained anonymous origin instead of duplicating it in the VMA.
+    fn private_anon_offset_for(&self, _addr: VirtAddr) -> Option<u64> {
+        None
+    }
+    /// Admits a newly created mapping and initializes its backing state.
     fn map(&self, range: VirtAddrRange, flags: MappingFlags, pgtbl: &mut PageTableMut) -> KResult;
+    /// Registers an inherited mapping or an extension of an existing VMA.
+    ///
+    /// Permissions have already been admitted. This updates mapping ownership
+    /// without repeating new-mapping policy checks or installing PTEs.
+    ///
+    /// # Errors
+    /// Returns registration or accounting errors.
+    fn open(&self, _range: VirtAddrRange, _flags: MappingFlags) -> KResult {
+        Ok(())
+    }
     fn unmap(&self, range: VirtAddrRange, pgtbl: &mut PageTableMut) -> KResult;
     fn on_protect(
         &self,
@@ -44,6 +62,16 @@ pub trait VmRuntimeOps: Send + Sync {
         flags: MappingFlags,
         pgtbl: &mut PageTableMut,
     ) -> KResult<MappingFlags>;
+    /// Releases runtime references after the range's PTEs and TLB entries are gone.
+    ///
+    /// Called with MM serialization held. Implementations must release only
+    /// references belonging to this range and must not re-enter this MM or
+    /// invalidate more PTEs.
+    fn on_invalidate_complete(&self, _range: VirtAddrRange) {}
+    /// Rolls back or retires mapping-level registrations without touching PTEs
+    /// or anonymous backing slots. This is distinct from unmap and is used by
+    /// transactional mremap when a runtime registered external policy state.
+    fn on_mapping_retired(&self, _range: VirtAddrRange) {}
     fn madvise_dontneed(
         &self,
         _vma: &VmArea,
@@ -52,13 +80,14 @@ pub trait VmRuntimeOps: Send + Sync {
     ) -> KResult<bool> {
         Ok(false)
     }
-    fn msync(
-        &self,
-        _vma: &VmArea,
-        _range: VirtAddrRange,
-        _policy: MsyncPolicy,
-    ) -> KResult<MsyncRuntimeResult> {
-        Ok(MsyncRuntimeResult::NotApplicable)
+    /// Synchronizes a shared file mapping's byte range with datasync semantics.
+    ///
+    /// MM has validated the mapping and translated its range under serialization.
+    /// Called in sleepable task context with the MM mutex released. This reference
+    /// retains the file, not the VMA; implementations must not rely on that mapping
+    /// still existing or re-enter MM to recover its file coordinates.
+    fn msync(&self, _file_range: Range<u64>) -> KResult {
+        Ok(())
     }
     fn handle_fault(
         &self,
@@ -66,9 +95,20 @@ pub trait VmRuntimeOps: Send + Sync {
         flags: MappingFlags,
         pgtbl: &mut PageTableMut,
     ) -> FaultCompletionResult;
+    /// Waits for resources that caused a fault to return `FaultOutcome::Retry`.
+    ///
+    /// Called in sleepable task context with the MM mutex released, retaining
+    /// this runtime only for its resource lifetime. It must not publish PTEs or
+    /// treat the original VMA as valid. The caller repeats VMA lookup and policy
+    /// checks afterwards. A provider returning Retry must implement this hook.
+    fn wait_for_fault(&self) -> KResult<()> {
+        Err(kerrno::KError::OperationNotSupported)
+    }
     fn relocate_for_mremap(
         &self,
+        source_range: VirtAddrRange,
         new_start: VirtAddr,
+        new_len: usize,
         new_mm_id: u64,
         aspace: &Arc<Mutex<MmSpace>>,
         invalidate: Option<InvalidateHandle>,
@@ -93,7 +133,7 @@ pub struct ForkCloneTarget<'a> {
 ///
 /// `MS_SYNC` and `MS_ASYNC` are mutually exclusive, so a single mode replaces
 /// two independent flags and cannot express the invalid combination.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum MsyncWriteback {
     /// Neither `MS_SYNC` nor `MS_ASYNC` was requested.
     Unspecified,
@@ -104,21 +144,19 @@ pub enum MsyncWriteback {
 }
 
 /// Validated `msync()` policy visible to MM internals.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct MsyncPolicy {
     writeback: MsyncWriteback,
     invalidate: bool,
-    data_only: bool,
 }
 
 impl MsyncPolicy {
     /// Creates a policy with the given writeback mode, without
-    /// `MS_INVALIDATE`, and with metadata sync included.
+    /// `MS_INVALIDATE`.
     pub const fn new(writeback: MsyncWriteback) -> Self {
         Self {
             writeback,
             invalidate: false,
-            data_only: false,
         }
     }
 
@@ -126,13 +164,6 @@ impl MsyncPolicy {
     #[must_use]
     pub const fn with_invalidate(mut self, invalidate: bool) -> Self {
         self.invalidate = invalidate;
-        self
-    }
-
-    /// Returns this policy with metadata sync skipped when `data_only` is set.
-    #[must_use]
-    pub const fn with_data_only(mut self, data_only: bool) -> Self {
-        self.data_only = data_only;
         self
     }
 
@@ -150,20 +181,6 @@ impl MsyncPolicy {
     pub const fn has_invalidate(self) -> bool {
         self.invalidate
     }
-
-    /// Returns whether metadata sync can be skipped.
-    pub const fn is_data_only(self) -> bool {
-        self.data_only
-    }
-}
-
-/// Result of a VMA runtime `msync()` hook.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum MsyncRuntimeResult {
-    /// The runtime has no file-backed sync work for this range.
-    NotApplicable,
-    /// The runtime handled the sync request.
-    Synced,
 }
 
 /// Lightweight runtime execution reference attached to a VMA instance.
@@ -181,7 +198,7 @@ pub enum VmRuntimeRef {
 }
 
 /// Semantic class of a VMA-side runtime reference.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum VmRuntimeKind {
     Linear,
     AnonShared,
@@ -193,6 +210,16 @@ pub(crate) enum VmRuntimeKind {
 impl VmRuntimeRef {
     pub fn new_linear(offset: isize) -> Self {
         Self::Linear(LinearBackend::new(offset))
+    }
+
+    /// Creates a linear mapping that owns backing storage until it is torn
+    /// down.
+    ///
+    /// Used when the backing pages are released with a file object: the VMA
+    /// keeps them alive after the descriptor closes, matching Linux's
+    /// `vm_insert_pages` reference for an io_uring ring.
+    pub fn new_linear_owned(offset: isize, owner: Arc<dyn core::any::Any + Send + Sync>) -> Self {
+        Self::Linear(LinearBackend::new_owned(offset, owner))
     }
 
     pub fn new_anon_shared(start: VirtAddr, size: usize, pgsize: PageSize) -> KResult<Self> {
@@ -255,6 +282,17 @@ impl VmRuntimeRef {
         }
     }
 
+    pub(crate) fn on_invalidate_complete(&self, range: VirtAddrRange) {
+        match self {
+            Self::Linear(inner) => VmRuntimeOps::on_invalidate_complete(inner, range),
+            Self::AnonShared(inner) => VmRuntimeOps::on_invalidate_complete(inner, range),
+            Self::AnonPrivate(inner) => VmRuntimeOps::on_invalidate_complete(inner, range),
+            Self::FileShared(inner) | Self::FilePrivate(inner) => {
+                inner.on_invalidate_complete(range)
+            }
+        }
+    }
+
     pub(crate) fn register_object_views(
         &self,
         mm_id: u64,
@@ -287,6 +325,13 @@ impl VmRuntimeRef {
         }
     }
 
+    pub(crate) fn open(&self, range: VirtAddrRange, flags: MappingFlags) -> KResult {
+        match self {
+            Self::FileShared(inner) | Self::FilePrivate(inner) => inner.open(range, flags),
+            _ => Ok(()),
+        }
+    }
+
     pub(crate) fn unmap(&self, range: VirtAddrRange, pgtbl: &mut PageTableMut) -> KResult {
         match self {
             Self::Linear(inner) => VmRuntimeOps::unmap(inner, range, pgtbl),
@@ -294,6 +339,15 @@ impl VmRuntimeRef {
             Self::AnonPrivate(inner) => VmRuntimeOps::unmap(inner, range, pgtbl),
             Self::FileShared(inner) => inner.unmap(range, pgtbl),
             Self::FilePrivate(inner) => inner.unmap(range, pgtbl),
+        }
+    }
+
+    pub(crate) fn on_mapping_retired(&self, range: VirtAddrRange) {
+        match self {
+            Self::Linear(inner) => VmRuntimeOps::on_mapping_retired(inner, range),
+            Self::AnonShared(inner) => VmRuntimeOps::on_mapping_retired(inner, range),
+            Self::AnonPrivate(inner) => VmRuntimeOps::on_mapping_retired(inner, range),
+            Self::FileShared(inner) | Self::FilePrivate(inner) => inner.on_mapping_retired(range),
         }
     }
 
@@ -327,21 +381,6 @@ impl VmRuntimeRef {
         }
     }
 
-    pub(crate) fn msync(
-        &self,
-        vma: &VmArea,
-        range: VirtAddrRange,
-        policy: MsyncPolicy,
-    ) -> KResult<MsyncRuntimeResult> {
-        match self {
-            Self::Linear(inner) => VmRuntimeOps::msync(inner, vma, range, policy),
-            Self::AnonShared(inner) => VmRuntimeOps::msync(inner, vma, range, policy),
-            Self::AnonPrivate(inner) => VmRuntimeOps::msync(inner, vma, range, policy),
-            Self::FileShared(inner) => inner.msync(vma, range, policy),
-            Self::FilePrivate(inner) => inner.msync(vma, range, policy),
-        }
-    }
-
     pub(crate) fn handle_fault(
         &self,
         ctx: FaultContext,
@@ -357,22 +396,52 @@ impl VmRuntimeRef {
         }
     }
 
+    pub(crate) fn wait_for_fault(&self) -> KResult<()> {
+        match self {
+            Self::FileShared(inner) | Self::FilePrivate(inner) => inner.wait_for_fault(),
+            _ => Err(kerrno::KError::OperationNotSupported),
+        }
+    }
+
     pub(crate) fn relocate_for_mremap(
         &self,
+        source_range: VirtAddrRange,
         new_start: VirtAddr,
+        new_len: usize,
         new_mm_id: u64,
         aspace: &Arc<Mutex<MmSpace>>,
         invalidate: Option<InvalidateHandle>,
     ) -> KResult<Self> {
         match self {
             Self::Linear(_) => Err(kerrno::KError::OperationNotSupported),
-            Self::AnonShared(inner) => Ok(Self::AnonShared(inner.relocated(new_start))),
-            Self::AnonPrivate(inner) => Ok(Self::AnonPrivate(inner.relocated(new_start))),
+            Self::AnonShared(inner) => {
+                if new_len > source_range.size() {
+                    return Err(kerrno::KError::InvalidInput);
+                }
+                Ok(Self::AnonShared(inner.relocated(source_range, new_start)))
+            }
+            Self::AnonPrivate(inner) => {
+                Ok(Self::AnonPrivate(inner.relocated(source_range, new_start)))
+            }
             Self::FileShared(inner) => inner
-                .relocate_for_mremap(new_start, new_mm_id, aspace, invalidate)
+                .relocate_for_mremap(
+                    source_range,
+                    new_start,
+                    new_len,
+                    new_mm_id,
+                    aspace,
+                    invalidate,
+                )
                 .map(Self::new_file_shared),
             Self::FilePrivate(inner) => inner
-                .relocate_for_mremap(new_start, new_mm_id, aspace, invalidate)
+                .relocate_for_mremap(
+                    source_range,
+                    new_start,
+                    new_len,
+                    new_mm_id,
+                    aspace,
+                    invalidate,
+                )
                 .map(Self::new_file_private),
         }
     }
@@ -440,7 +509,7 @@ impl fmt::Debug for VmRuntimeRef {
 /// This mirrors the Linux model more closely than the old backend type names:
 /// the VMA references either an anonymous object, a file-backed shared object,
 /// or a private file-backed mapping with COW semantics.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum VmBackingKind {
     /// Direct linear/physical mapping with no higher-level memory object.
     Linear,
@@ -460,7 +529,7 @@ pub enum VmBackingKind {
 }
 
 /// Description of the object referenced by a VMA.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct VmBackingInfo {
     kind: VmBackingKind,
     page_size: PageSize,
@@ -487,7 +556,7 @@ impl VmBackingInfo {
 ///
 /// This is VMA metadata, not page-table state. Existing execution paths still
 /// translate it to `MappingFlags` when touching PTEs.
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub struct VmPerm {
     flags: MappingFlags,
 }
@@ -525,7 +594,7 @@ impl From<VmPerm> for MappingFlags {
 ///
 /// This corresponds to Linux `VM_MAY*`-style metadata. It must survive VMA
 /// split, merge, relocation, and fork independently from current permissions.
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub struct VmMayPerm {
     flags: MappingFlags,
 }
@@ -560,7 +629,7 @@ impl From<VmMayPerm> for MappingFlags {
 }
 
 /// Fork/exec inheritance policy carried by a VMA.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum VmInheritance {
     /// Mapping is copied across `fork()` using normal shared/private rules.
     Copy,
@@ -578,7 +647,7 @@ impl VmInheritance {
 }
 
 /// File-backed metadata attached to a VMA for introspection.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub struct FileMappingInfo {
     /// File-relative byte offset corresponding to the VMA start.
     pub offset: u64,
@@ -589,12 +658,14 @@ pub struct FileMappingInfo {
 }
 
 /// Process-facing VMA metadata with explicit backing semantics.
-#[derive(Debug, Clone)]
+#[derive(Clone, Debug)]
 pub struct VmArea {
     range: VirtAddrRange,
     perm: VmPerm,
     may_perm: VmMayPerm,
     inheritance: VmInheritance,
+    is_accounted: bool,
+    is_noreserve: bool,
     backing: VmBackingInfo,
     page_offset: u64,
     file: Option<FileMappingInfo>,
@@ -625,11 +696,43 @@ impl VmArea {
             perm: VmPerm::from_mapping_flags(flags),
             may_perm: VmMayPerm::from_mapping_flags(max_flags),
             inheritance: VmInheritance::default_for_mapping(),
+            is_accounted: false,
+            is_noreserve: false,
             backing,
             page_offset,
             file,
             runtime: None,
         }
+    }
+
+    /// Preserves Linux `MAP_NORESERVE` across VMA changes and fork.
+    ///
+    /// Under the default overcommit policy this bypasses private commitment
+    /// admission; backing allocation can still fail at page-fault time.
+    pub fn with_noreserve(mut self, is_noreserve: bool) -> Self {
+        self.is_noreserve = is_noreserve;
+        self
+    }
+
+    pub(crate) fn is_noreserve(&self) -> bool {
+        self.is_noreserve
+    }
+
+    pub(crate) fn is_accounted(&self) -> bool {
+        self.is_accounted
+    }
+
+    pub(crate) fn set_accounted(&mut self, is_accounted: bool) {
+        self.is_accounted = is_accounted;
+    }
+
+    pub(crate) fn needs_commitment(&self, flags: MappingFlags) -> bool {
+        !self.is_noreserve
+            && flags.contains(MappingFlags::WRITE)
+            && matches!(
+                self.backing.kind(),
+                VmBackingKind::AnonymousPrivate { .. } | VmBackingKind::FilePrivate { .. }
+            )
     }
 
     /// Returns the VMA start address.
@@ -687,6 +790,22 @@ impl VmArea {
         self.page_offset
     }
 
+    pub(crate) fn private_anon_offset_for(&self, addr: VirtAddr) -> Option<u64> {
+        match self.backing.kind() {
+            VmBackingKind::FilePrivate { .. } => match self.runtime.as_ref()? {
+                VmRuntimeRef::FilePrivate(runtime) => runtime.private_anon_offset_for(addr),
+                _ => None,
+            },
+            VmBackingKind::AnonymousPrivate { .. } => {
+                let relative = addr.as_usize().checked_sub(self.start().as_usize())? as u64;
+                self.page_offset
+                    .checked_mul(PAGE_SIZE_4K as u64)?
+                    .checked_add(relative)
+            }
+            _ => None,
+        }
+    }
+
     /// Returns file-backed metadata for proc-style introspection, if present.
     pub fn file_mapping(&self) -> Option<&FileMappingInfo> {
         self.file.as_ref()
@@ -717,19 +836,23 @@ impl VmArea {
     }
 
     /// Returns the precise file byte offset for the given address, if this is
-    /// a file-backed VMA with known file metadata.
+    /// a file-backed VMA with known file metadata and the offset fits in `u64`.
     pub fn file_offset_for(&self, addr: VirtAddr) -> Option<u64> {
-        let rel = addr.as_usize().saturating_sub(self.start().as_usize()) as u64;
-        self.file.as_ref().map(|file| file.offset + rel)
+        let rel = addr.as_usize().checked_sub(self.start().as_usize())? as u64;
+        self.file
+            .as_ref()
+            .and_then(|file| file.offset.checked_add(rel))
     }
 
     /// Returns the backing-object byte offset for the given address.
     pub fn backing_offset_for(&self, addr: VirtAddr) -> Option<u64> {
-        if let Some(offset) = self.file_offset_for(addr) {
-            return Some(offset);
+        if self.file.is_some() {
+            return self.file_offset_for(addr);
         }
         let rel = addr.as_usize().checked_sub(self.start().as_usize())? as u64;
-        Some(self.page_offset() * PAGE_SIZE_4K as u64 + rel)
+        self.page_offset()
+            .checked_mul(PAGE_SIZE_4K as u64)?
+            .checked_add(rel)
     }
 
     fn next_page_offset(&self) -> Option<u64> {
@@ -762,8 +885,17 @@ impl VmArea {
             && self.perm == next.perm
             && self.may_perm == next.may_perm
             && self.inheritance == next.inheritance
+            && self.is_accounted == next.is_accounted
+            && self.is_noreserve == next.is_noreserve
             && self.backing == next.backing
             && self.next_page_offset() == Some(next.page_offset)
+            && (!matches!(self.backing.kind(), VmBackingKind::FilePrivate { .. })
+                || self
+                    .private_anon_offset_for(self.start())
+                    .and_then(|offset| offset.checked_add(self.size() as u64))
+                    .is_some_and(|offset| {
+                        next.private_anon_offset_for(next.start()) == Some(offset)
+                    }))
             && self.file_mapping_contiguous_with(next)
             && self.has_same_known_runtime_kind(next)
     }
@@ -785,6 +917,8 @@ impl VmArea {
             self.file.clone(),
         )
         .with_inheritance(self.inheritance)
+        .with_noreserve(self.is_noreserve)
+        .with_accounted(self.is_accounted)
         .with_runtime(self.runtime.clone())
     }
 
@@ -847,6 +981,11 @@ impl VmArea {
         self.perm = VmPerm::from_mapping_flags(flags);
     }
 
+    pub(crate) fn with_accounted(mut self, is_accounted: bool) -> Self {
+        self.is_accounted = is_accounted;
+        self
+    }
+
     pub(crate) fn with_runtime(mut self, runtime: Option<VmRuntimeRef>) -> Self {
         self.runtime = runtime;
         self
@@ -864,6 +1003,8 @@ impl VmArea {
                 perm: self.perm,
                 may_perm: self.may_perm,
                 inheritance: self.inheritance,
+                is_accounted: self.is_accounted,
+                is_noreserve: self.is_noreserve,
                 backing: self.backing,
                 page_offset: self.page_offset + delta_pages,
                 file: self.shifted_file_mapping(delta_pages),
@@ -897,8 +1038,39 @@ impl VmAreaSet {
 
     /// Finds the VMA containing `addr`.
     pub fn find(&self, addr: VirtAddr) -> Option<&VmArea> {
-        let candidate = self.areas.range(..=addr).last().map(|(_, area)| area)?;
+        let candidate = self
+            .areas
+            .range(..=addr)
+            .next_back()
+            .map(|(_, area)| area)?;
         candidate.range().contains(addr).then_some(candidate)
+    }
+
+    /// Finds the VMA containing `addr`, or the first VMA after it.
+    pub(crate) fn find_at_or_after(&self, addr: VirtAddr) -> Option<&VmArea> {
+        self.find(addr)
+            .or_else(|| self.areas.range(addr..).next().map(|(_, area)| area))
+    }
+
+    /// Iterates over the VMAs overlapping `range` in ascending address order.
+    ///
+    /// The VMAs are borrowed from the set, so a caller that keeps the set
+    /// stable while it works needs no storage proportional to the number of
+    /// overlapping VMAs. A walk that changes the set re-looks up each VMA by
+    /// cursor (as Linux `mprotect`/`msync` do) instead of snapshotting.
+    pub(crate) fn overlapping(&self, range: VirtAddrRange) -> impl Iterator<Item = &VmArea> {
+        // Only the VMA containing `range.start` can begin before it; every
+        // other overlap starts inside the range. Clamping the window start to
+        // `range.end` covers "no candidate", "candidate beyond the range" and
+        // "empty range" with one degenerate window instead of a second
+        // iterator, and a request that lies inside a hole longer than itself
+        // finds its next candidate past `range.end`: that window has to be
+        // clamped, because `BTreeMap::range` rejects a reversed one.
+        let first = match self.find_at_or_after(range.start) {
+            Some(area) if !range.is_empty() => area.start().min(range.end),
+            _ => range.end,
+        };
+        self.areas.range(first..range.end).map(|(_, area)| area)
     }
 
     /// Returns whether `range` overlaps any existing VMA.
@@ -918,35 +1090,35 @@ impl VmAreaSet {
             .is_some_and(|(_, area)| area.start() < range.end)
     }
 
-    /// Collects cloned VMAs overlapping `range` in ascending address order.
-    pub fn collect_overlapping(&self, range: VirtAddrRange) -> Vec<VmArea> {
-        let mut overlapped = Vec::new();
-        if let Some(area) = self
-            .areas
-            .range(..=range.start)
-            .next_back()
-            .map(|(_, area)| area)
+    /// Reports whether every byte of `range` is backed by a mapping, without
+    /// cloning the covered VMAs.
+    pub fn is_fully_covered(&self, range: VirtAddrRange) -> bool {
+        if range.is_empty() {
+            return true;
+        }
+        // The VMA containing `range.start` may begin before it; start the
+        // cursor from its end. When it begins exactly at `range.start`, the
+        // forward iteration meets it again and the max() below leaves the
+        // cursor unchanged, so no de-duplication is needed.
+        let mut cursor = range.start;
+        if let Some((_, area)) = self.areas.range(..=range.start).next_back()
             && area.end() > range.start
         {
-            overlapped.push(area.clone());
+            cursor = area.end();
         }
-        for area in self
-            .areas
-            .range(range.start..range.end)
-            .map(|(_, area)| area)
-        {
-            if area.start() >= range.end {
+        for (start, area) in self.areas.range(range.start..) {
+            if *start >= range.end {
                 break;
             }
-            if overlapped
-                .last()
-                .is_some_and(|last| last.start() == area.start())
-            {
-                continue;
+            if *start > cursor {
+                return false;
             }
-            overlapped.push(area.clone());
+            cursor = cursor.max(area.end());
+            if cursor >= range.end {
+                return true;
+            }
         }
-        overlapped
+        cursor >= range.end
     }
 
     /// Finds a free range that can accommodate `size` bytes within `limit`.
@@ -1059,8 +1231,17 @@ impl VmAreaSet {
         let range = VirtAddrRange::from_start_size(start, size);
         let end = range.end;
 
-        self.areas
-            .retain(|_, area| !area.range().contained_in(range));
+        // Contained VMAs form a contiguous key run from `start`; peel them off the
+        // front so a single-VMA unmap is O(log n), not a full-tree `retain` scan
+        // (Linux's maple-tree range erase). Boundary VMAs are split below.
+        while let Some((&key, _)) = self
+            .areas
+            .range(start..end)
+            .next()
+            .filter(|(_, area)| area.end() <= end)
+        {
+            self.areas.remove(&key);
+        }
 
         let before_key = self.areas.range(..start).next_back().map(|(&key, _)| key);
         if let Some(before_start) = before_key {
@@ -1119,20 +1300,26 @@ impl VmAreaSet {
     }
 
     /// Updates mapping flags for VMAs overlapping `[start, start + size)`.
+    ///
+    /// Locates the first overlap by tree key and visits only intersecting VMAs.
     pub fn protect(&mut self, start: VirtAddr, size: usize, new_flags: khal::paging::MappingFlags) {
         if size == 0 {
             return;
         }
         let end = start + size;
+        // A request may begin inside its predecessor. Include that VMA only
+        // when it overlaps, so per-VMA commits never rescan unrelated prefixes.
+        let first_start = self
+            .areas
+            .range(..=start)
+            .next_back()
+            .filter(|(_, area)| area.end() > start)
+            .map_or(start, |(&area_start, _)| area_start);
         let mut to_insert = Vec::new();
-        for (&area_start, area) in self.areas.iter_mut() {
+        for (&area_start, area) in self.areas.range_mut(first_start..end) {
             let area_end = area.end();
 
-            if area_start >= end {
-                break;
-            } else if area_end <= start {
-                continue;
-            } else if area_start >= start && area_end <= end {
+            if area_start >= start && area_end <= end {
                 area.set_flags(new_flags);
             } else if area_start < start && area_end > end {
                 #[expect(
@@ -1153,6 +1340,8 @@ impl VmAreaSet {
                     area.shifted_file_mapping(((start - area_start) / PAGE_SIZE_4K) as u64),
                 )
                 .with_inheritance(area.inheritance())
+                .with_noreserve(area.is_noreserve)
+                .with_accounted(area.is_accounted)
                 .with_runtime(area.runtime().cloned());
                 to_insert.push((right.start(), right));
                 to_insert.push((middle.start(), middle));
@@ -1193,6 +1382,12 @@ impl VmAreaSet {
         area.set_end(new_end);
     }
 
+    pub(crate) fn account_range(&mut self, range: VirtAddrRange) {
+        for (_, vma) in self.areas.range_mut(range.start..range.end) {
+            vma.set_accounted(true);
+        }
+    }
+
     /// Clears all metadata.
     pub fn clear(&mut self) {
         self.areas.clear();
@@ -1205,341 +1400,4 @@ impl Default for VmAreaSet {
     }
 }
 
-#[unittest::mod_test]
-mod tests {
-    use kerrno::KError;
-    use khal::paging::{MappingFlags, PageSize};
-    use memaddr::{PAGE_SIZE_4K, VirtAddr};
-    use unittest::def_test;
-    use vmobj::{AnonObjectId, FileObjectId, VmObjectId};
-
-    use super::{
-        FileMappingInfo, VmArea, VmAreaSet, VmBackingInfo, VmBackingKind, VmInheritance,
-        VmRuntimeRef,
-    };
-
-    fn vaddr(addr: usize) -> VirtAddr {
-        VirtAddr::from_usize(addr)
-    }
-
-    fn test_area(start: usize, size: usize, page_offset: u64) -> VmArea {
-        area_with_flags(
-            start,
-            size,
-            page_offset,
-            MappingFlags::READ | MappingFlags::WRITE,
-            MappingFlags::READ | MappingFlags::WRITE,
-        )
-    }
-
-    fn area_with_flags(
-        start: usize,
-        size: usize,
-        page_offset: u64,
-        flags: MappingFlags,
-        max_flags: MappingFlags,
-    ) -> VmArea {
-        VmArea::new(
-            vaddr(start),
-            size,
-            flags,
-            max_flags,
-            VmBackingInfo::new(VmBackingKind::Linear, PageSize::Size4K),
-            page_offset,
-            None,
-        )
-    }
-
-    fn file_area(start: usize, size: usize, page_offset: u64, file_offset: u64) -> VmArea {
-        VmArea::new(
-            vaddr(start),
-            size,
-            MappingFlags::READ | MappingFlags::WRITE,
-            MappingFlags::READ | MappingFlags::WRITE,
-            VmBackingInfo::new(
-                VmBackingKind::FileShared {
-                    object: VmObjectId::File(FileObjectId::from_raw(7)),
-                },
-                PageSize::Size4K,
-            ),
-            page_offset,
-            Some(FileMappingInfo {
-                offset: file_offset,
-                inode: 11,
-                path: None,
-            }),
-        )
-    }
-
-    fn ranges(set: &VmAreaSet) -> alloc::vec::Vec<(usize, usize, u64)> {
-        set.iter()
-            .map(|area| {
-                (
-                    area.start().as_usize(),
-                    area.end().as_usize(),
-                    area.page_offset(),
-                )
-            })
-            .collect()
-    }
-
-    fn file_offsets(set: &VmAreaSet) -> alloc::vec::Vec<u64> {
-        set.iter()
-            .map(|area| area.file_mapping().expect("file metadata").offset)
-            .collect()
-    }
-
-    fn merge_result(left: VmArea, right: VmArea) -> alloc::vec::Vec<(usize, usize, u64)> {
-        let mut set = VmAreaSet::new();
-        let start = left.start();
-        set.insert(left);
-        set.insert(right);
-        set.merge_adjacent(start).expect("target VMA must exist");
-        ranges(&set)
-    }
-
-    #[def_test]
-    fn vma_set_rejects_overlapping_insert() {
-        let mut set = VmAreaSet::new();
-        set.try_insert(test_area(0x1000, PAGE_SIZE_4K * 2, 4))
-            .expect("first insert must succeed");
-
-        assert_eq!(
-            set.try_insert(test_area(0x2000, PAGE_SIZE_4K, 5)),
-            Err(KError::AlreadyExists)
-        );
-        set.try_insert(test_area(0x3000, PAGE_SIZE_4K, 6))
-            .expect("adjacent insert must succeed");
-    }
-
-    #[def_test]
-    fn vma_set_middle_unmap_splits_and_preserves_offsets() {
-        let mut set = VmAreaSet::new();
-        set.insert(test_area(0x1000, PAGE_SIZE_4K * 4, 10));
-
-        set.unmap(vaddr(0x2000), PAGE_SIZE_4K);
-
-        assert_eq!(
-            ranges(&set),
-            alloc::vec![(0x1000, 0x2000, 10), (0x3000, 0x5000, 12)]
-        );
-    }
-
-    #[def_test]
-    fn vma_set_front_and_back_unmap_preserve_remaining_metadata() {
-        let mut set = VmAreaSet::new();
-        set.insert(test_area(0x1000, PAGE_SIZE_4K * 4, 20));
-
-        set.unmap(vaddr(0x1000), PAGE_SIZE_4K);
-        assert_eq!(ranges(&set), alloc::vec![(0x2000, 0x5000, 21)]);
-
-        set.unmap(vaddr(0x4000), PAGE_SIZE_4K);
-        assert_eq!(ranges(&set), alloc::vec![(0x2000, 0x4000, 21)]);
-    }
-
-    #[def_test]
-    fn vma_set_unmap_preserves_file_metadata_offsets() {
-        let mut set = VmAreaSet::new();
-        set.insert(file_area(0x1000, PAGE_SIZE_4K * 4, 50, 0x8000));
-
-        set.unmap(vaddr(0x2000), PAGE_SIZE_4K);
-
-        assert_eq!(
-            ranges(&set),
-            alloc::vec![(0x1000, 0x2000, 50), (0x3000, 0x5000, 52)]
-        );
-        assert_eq!(file_offsets(&set), alloc::vec![0x8000, 0xa000]);
-    }
-
-    #[def_test]
-    fn vma_set_exact_unmap_removes_only_target_area() {
-        let mut set = VmAreaSet::new();
-        set.insert(test_area(0x1000, PAGE_SIZE_4K, 1));
-        set.insert(test_area(0x3000, PAGE_SIZE_4K, 3));
-
-        set.unmap(vaddr(0x1000), PAGE_SIZE_4K);
-
-        assert!(set.find(vaddr(0x1000)).is_none());
-        assert!(set.find(vaddr(0x3000)).is_some());
-        assert_eq!(ranges(&set), alloc::vec![(0x3000, 0x4000, 3)]);
-    }
-
-    #[def_test]
-    fn vma_set_protect_middle_preserves_non_permission_metadata() {
-        let mut set = VmAreaSet::new();
-        set.insert(
-            test_area(0x1000, PAGE_SIZE_4K * 3, 30).with_inheritance(VmInheritance::DontCopy),
-        );
-
-        set.protect(vaddr(0x2000), PAGE_SIZE_4K, MappingFlags::READ);
-
-        let areas = set.iter().collect::<alloc::vec::Vec<_>>();
-        assert_eq!(areas.len(), 3);
-        assert_eq!(areas[0].inheritance(), VmInheritance::DontCopy);
-        assert_eq!(areas[1].inheritance(), VmInheritance::DontCopy);
-        assert_eq!(areas[2].inheritance(), VmInheritance::DontCopy);
-        assert_eq!(areas[1].flags(), MappingFlags::READ);
-        assert_eq!(
-            areas[1].max_flags(),
-            MappingFlags::READ | MappingFlags::WRITE
-        );
-        assert_eq!(areas[1].page_offset(), 31);
-    }
-
-    #[def_test]
-    fn vma_set_protect_preserves_file_metadata_offsets() {
-        let mut set = VmAreaSet::new();
-        set.insert(file_area(0x1000, PAGE_SIZE_4K * 3, 70, 0x10000));
-
-        set.protect(vaddr(0x2000), PAGE_SIZE_4K, MappingFlags::READ);
-
-        let areas = set.iter().collect::<alloc::vec::Vec<_>>();
-        assert_eq!(areas.len(), 3);
-        assert_eq!(file_offsets(&set), alloc::vec![0x10000, 0x11000, 0x12000]);
-        assert_eq!(areas[1].file_offset_for(vaddr(0x2000)), Some(0x11000));
-        assert_eq!(areas[1].page_offset(), 71);
-    }
-
-    #[def_test]
-    fn vma_set_merge_adjacent_uses_caller_predicate() {
-        let mut set = VmAreaSet::new();
-        set.insert(test_area(0x1000, PAGE_SIZE_4K, 40));
-        set.insert(test_area(0x2000, PAGE_SIZE_4K, 41));
-        set.insert(test_area(0x3000, PAGE_SIZE_4K, 99));
-
-        let merged_start = set
-            .merge_adjacent_where(vaddr(0x2000), |left, right| {
-                left.flags() == right.flags()
-                    && left.max_flags() == right.max_flags()
-                    && left.backing() == right.backing()
-                    && left.inheritance() == right.inheritance()
-                    && left.page_offset() + (left.size() / PAGE_SIZE_4K) as u64
-                        == right.page_offset()
-            })
-            .expect("target VMA must exist");
-
-        assert_eq!(merged_start, vaddr(0x1000));
-        assert_eq!(
-            ranges(&set),
-            alloc::vec![(0x1000, 0x3000, 40), (0x3000, 0x4000, 99)]
-        );
-    }
-
-    #[def_test]
-    fn vma_set_semantic_merge_accepts_matching_adjacent_vmas() {
-        let left =
-            test_area(0x1000, PAGE_SIZE_4K, 40).with_runtime(Some(VmRuntimeRef::new_linear(0)));
-        let right =
-            test_area(0x2000, PAGE_SIZE_4K, 41).with_runtime(Some(VmRuntimeRef::new_linear(0)));
-
-        assert_eq!(merge_result(left, right), alloc::vec![(0x1000, 0x3000, 40)]);
-    }
-
-    #[def_test]
-    fn vma_set_semantic_merge_rejects_permission_mismatch() {
-        let left = test_area(0x1000, PAGE_SIZE_4K, 40);
-        let right = area_with_flags(
-            0x2000,
-            PAGE_SIZE_4K,
-            41,
-            MappingFlags::READ,
-            MappingFlags::READ | MappingFlags::WRITE,
-        );
-
-        assert_eq!(
-            merge_result(left, right),
-            alloc::vec![(0x1000, 0x2000, 40), (0x2000, 0x3000, 41)]
-        );
-    }
-
-    #[def_test]
-    fn vma_set_semantic_merge_rejects_max_permission_mismatch() {
-        let left = test_area(0x1000, PAGE_SIZE_4K, 40);
-        let right = area_with_flags(
-            0x2000,
-            PAGE_SIZE_4K,
-            41,
-            MappingFlags::READ | MappingFlags::WRITE,
-            MappingFlags::READ,
-        );
-
-        assert_eq!(
-            merge_result(left, right),
-            alloc::vec![(0x1000, 0x2000, 40), (0x2000, 0x3000, 41)]
-        );
-    }
-
-    #[def_test]
-    fn vma_set_semantic_merge_rejects_backing_mismatch() {
-        let left = test_area(0x1000, PAGE_SIZE_4K, 40);
-        let right = test_area(0x2000, PAGE_SIZE_4K, 41).with_backing(VmBackingInfo::new(
-            VmBackingKind::AnonymousPrivate {
-                object: VmObjectId::Anon(AnonObjectId::from_raw(9)),
-            },
-            PageSize::Size4K,
-        ));
-
-        assert_eq!(
-            merge_result(left, right),
-            alloc::vec![(0x1000, 0x2000, 40), (0x2000, 0x3000, 41)]
-        );
-    }
-
-    #[def_test]
-    fn vma_set_semantic_merge_rejects_object_offset_gap() {
-        let left = test_area(0x1000, PAGE_SIZE_4K, 40);
-        let right = test_area(0x2000, PAGE_SIZE_4K, 99);
-
-        assert_eq!(
-            merge_result(left, right),
-            alloc::vec![(0x1000, 0x2000, 40), (0x2000, 0x3000, 99)]
-        );
-    }
-
-    #[def_test]
-    fn vma_set_semantic_merge_rejects_file_metadata_gap() {
-        let left = file_area(0x1000, PAGE_SIZE_4K, 40, 0x8000);
-        let right = file_area(0x2000, PAGE_SIZE_4K, 41, 0xc000);
-
-        assert_eq!(
-            merge_result(left, right),
-            alloc::vec![(0x1000, 0x2000, 40), (0x2000, 0x3000, 41)]
-        );
-    }
-
-    #[def_test]
-    fn vma_set_semantic_merge_rejects_inheritance_mismatch() {
-        let left = test_area(0x1000, PAGE_SIZE_4K, 40);
-        let right = test_area(0x2000, PAGE_SIZE_4K, 41).with_inheritance(VmInheritance::DontCopy);
-
-        assert_eq!(
-            merge_result(left, right),
-            alloc::vec![(0x1000, 0x2000, 40), (0x2000, 0x3000, 41)]
-        );
-    }
-
-    #[def_test]
-    fn vma_set_semantic_merge_rejects_runtime_kind_mismatch() {
-        let left =
-            test_area(0x1000, PAGE_SIZE_4K, 40).with_runtime(Some(VmRuntimeRef::new_linear(0)));
-        let right = test_area(0x2000, PAGE_SIZE_4K, 41).with_runtime(Some(
-            VmRuntimeRef::new_anon_private(vaddr(0x2000), PageSize::Size4K),
-        ));
-
-        assert_eq!(
-            merge_result(left, right),
-            alloc::vec![(0x1000, 0x2000, 40), (0x2000, 0x3000, 41)]
-        );
-    }
-
-    #[def_test]
-    fn vma_set_semantic_merge_rejects_unknown_runtime_kind() {
-        let left = test_area(0x1000, PAGE_SIZE_4K, 40);
-        let right = test_area(0x2000, PAGE_SIZE_4K, 41);
-
-        assert_eq!(
-            merge_result(left, right),
-            alloc::vec![(0x1000, 0x2000, 40), (0x2000, 0x3000, 41)]
-        );
-    }
-}
+unittest::path_mod_test!(tests, "../ut-tests/vma.rs");

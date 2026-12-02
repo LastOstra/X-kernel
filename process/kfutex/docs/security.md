@@ -2,7 +2,7 @@
 
 ## Scope, assets, and boundaries
 
-All of `src/` is covered. Assets are waiter-list integrity (no
+All of `src/` and `ut-tests/` is covered. Assets are waiter-list integrity (no
 use-after-free of queue entries), the linearization guarantees of
 wait/wake/requeue, and kernel availability (bounded work per operation).
 Users control futex addresses, expected values, wake counts, bitsets,
@@ -14,8 +14,8 @@ only from `memspace`-resolved stable backing metadata.
 
 | Boundary | Direction | Content |
 |---|---|---|
-| User memory (via `kuaccess`) | read/CAS | futex words: read-only compare loads, nofault compare/CAS under bucket locks |
-| Syscall layer | inbound | already range-checked addresses, decoded operations, clamped counts |
+| User memory (via `kuaccess`) | read/CAS | futex words: read-only compare loads, nofault compare/CAS under bucket locks; `WAKE_OP` write fault-in only after those locks are dropped |
+| Syscall layer | inbound | already range-checked addresses, decoded operations, clamped counts; `WAKE_OP` re-resolves both keys after a write fault-in |
 | Scheduler (`ktask`) | outbound | wakers invoked after lock release |
 
 ## Unsafe inventory
@@ -48,8 +48,13 @@ are `kuaccess` calls, not unsafe in this crate.
 6. User accesses inside bucket locks must use nofault APIs; page-fault
    handling must never run while holding a bucket spinlock.
 7. Scheduler wakers are invoked only after the bucket lock is released.
-8. Robust owner-death state lives in the user word only; the kernel keeps
-   no mirrored owner-death cache that could go stale.
+8. PI owner-death metadata records a kernel handoff awaiting user-word repair;
+   each repair rechecks both the state identity and the observed word.
+
+The drain batch owns its first woken waiter's `Arc` inline and any additional
+woken waiters in a temporary vector until their callbacks run outside the
+bucket lock. Zero- and one-wake batches require no temporary heap allocation;
+larger batches retain the existing allocation behavior and wake ordering.
 
 ## Lock ordering
 
@@ -73,6 +78,7 @@ create.
 | T-05 | ABBA deadlock on two-bucket operations | High (if violated) | requeue/wake-op on opposite key orders | global lower-index-first ordering in all double-lock paths |
 | T-06 | Stale route cancellation removing the wrong queue entry | Medium | cancel racing with requeue | generation re-check inside the bucket lock before removal |
 | T-07 | Scheduler invoked under non-preemptible lock | High (if violated) | waker called during drain | `drain_inactive` collects first, wakes after unlock |
+| T-08 | `WAKE_OP` reports `EFAULT` for a writable COW word, or wakes the wrong shared object after remap | Medium | `fork` leaves the PTE read-only; a non-private `uaddr2` is remapped to another shared object during write fault-in | nofault CAS failure drops both bucket locks and marks no waiter; `fault_in_user_writeable` breaks COW without publishing the new word; the syscall resolves both keys again before the retry. A VMA that does not allow writes still returns `EFAULT` with the word unchanged |
 
 ## FMEA
 
@@ -85,9 +91,9 @@ create.
 
 ## Failure handling
 
-Errors surface as `KError` (`EFAULT` for inaccessible words, `EAGAIN`
+Errors surface as `KError` (`EFAULT` for words that stay inaccessible after write fault-in, `EAGAIN`
 (`WouldBlock`) for compare mismatches, `EINTR`/`ETIMEDOUT` via the
-interruptible wait). No panics are reachable from user input: the two
+interruptible wait). No panics are reachable from user input: the three
 `expect`s in requeue/drain loop invariants are backed by the lock-held
 length snapshot and are not user-triggerable. Timed waits interrupted by
 signals return `EINTR`. The syscall layer maps an untimed interrupted wait
@@ -102,11 +108,11 @@ handle is a zero-sized `Copy` value.
 
 ## Privacy analysis
 
-No user data beyond 32-bit futex words is read; nothing is logged.
+No user data beyond 32-bit futex words is read. This crate logs nothing.
 
 ## Known limitations
 
-- Non-PI futex only; PI commands return `ENOSYS` at the syscall layer.
+- PI2 and PI requeue are not implemented.
 - Realtime absolute waits are converted once at syscall entry to a
   monotonic-relative duration; wall-clock jumps during the wait do not
   re-adjust an already-queued deadline.
@@ -121,3 +127,23 @@ No user data beyond 32-bit futex words is read; nothing is logged.
   covered by a unit test.
 - Cancellation must re-validate route generation under the bucket lock.
 - Wakers must never be invoked while a bucket lock is held.
+
+## PI ownership
+
+`pi.rs` owns PI state; table code only stores its index and checks exclusions.
+Internal commands accept trusted task references. User commands obtain owners
+through `PiFutexContext`, recheck the word and exit flag under the bucket lock,
+and reject inconsistent ownership. All lock-held user accesses are nofault;
+fault-in and mapping re-resolution occur outside locks. A failed ownership
+repair releases its raw grant instead of stranding donation.
+
+Lock order is bucket -> PI graph. Deferred effects propagate priorities and
+wake only after bucket unlock, retaining preemption exclusion through delivery.
+No graph callback takes a bucket or scheduler lock. Cancellation losing to
+handoff retains ownership and reports success. User callers revalidate Arc
+identity before mutation, allowing a free entry to retire despite lookup pins.
+User entries with no call/waiter remaining retire even if owned; later
+contention adopts the word owner again. Raw destruction runs outside the bucket.
+Internal commands retain entries until free and unpinned. Hosts publish exit before the
+bucket sweep, preventing a new state from adopting an owner after its sweep.
+Exit scans the fixed bucket set; it does not introduce a hot-path task scan.

@@ -11,13 +11,9 @@ use kprocess::{AsThread, Pid};
 use ksignal::Signo;
 use ktimer::{PosixTimerCreateNotify, PosixTimerSigValue, TimerSigValue};
 use linux_raw_sys::general::{
-    SIGEV_NONE, SIGEV_SIGNAL, SIGEV_THREAD_ID, TIMER_ABSTIME, itimerspec,
+    CLOCK_PROCESS_CPUTIME_ID, SIGEV_NONE, SIGEV_SIGNAL, SIGEV_THREAD_ID, TIMER_ABSTIME, itimerspec,
 };
 use posix_types::{TimeSpanLike, UserConstPtr, UserPtr, k_sigevent};
-
-fn parse_signo(signo: i32) -> KResult<Signo> {
-    Signo::from_repr(signo as u8).ok_or(KError::InvalidInput)
-}
 
 fn parse_timespec(ts: linux_raw_sys::general::timespec) -> KResult<ktime_types::TimeSpan> {
     ts.try_into_time_span()
@@ -43,12 +39,16 @@ fn parse_sigevent(sevp: UserConstPtr<k_sigevent>) -> KResult<PosixTimerCreateNot
     };
 
     let sevp = sevp.read_vm()?;
+    // SAFETY: UserRead copied the complete sigevent record from userspace,
+    // including every byte of sigev_value. The pointer arm is read only to
+    // preserve those opaque bits; it is never dereferenced.
+    let value_bits = unsafe { sevp.sigev_value.sival_ptr as usize };
     match sevp.sigev_notify as u32 {
         SIGEV_NONE => Ok(PosixTimerCreateNotify::None),
         SIGEV_SIGNAL => Ok(PosixTimerCreateNotify::Signal {
-            signo: parse_signo(sevp.sigev_signo)?,
+            signo: Signo::from_raw(sevp.sigev_signo).ok_or(KError::InvalidInput)?,
             target_tid: None,
-            value: PosixTimerSigValue::Explicit(TimerSigValue::from_raw(sevp.sigev_value)),
+            value: PosixTimerSigValue::Explicit(TimerSigValue::from_raw_bits(value_bits)),
         }),
         SIGEV_THREAD_ID => {
             // SAFETY: `_sigev_un._tid` is the ABI-defined field for
@@ -69,9 +69,9 @@ fn parse_sigevent(sevp: UserConstPtr<k_sigevent>) -> KResult<PosixTimerCreateNot
                 return Err(KError::InvalidInput);
             }
             Ok(PosixTimerCreateNotify::Signal {
-                signo: parse_signo(sevp.sigev_signo)?,
+                signo: Signo::from_raw(sevp.sigev_signo).ok_or(KError::InvalidInput)?,
                 target_tid: Some(tid),
-                value: PosixTimerSigValue::Explicit(TimerSigValue::from_raw(sevp.sigev_value)),
+                value: PosixTimerSigValue::Explicit(TimerSigValue::from_raw_bits(value_bits)),
             })
         }
         _ => Err(KError::InvalidInput),
@@ -79,6 +79,10 @@ fn parse_sigevent(sevp: UserConstPtr<k_sigevent>) -> KResult<PosixTimerCreateNot
 }
 
 /// Creates a POSIX timer object for the current process.
+///
+/// A NULL `sevp` selects the default `SIGALRM` notification. The timer ID
+/// output is required; a failed output copy removes the newly created timer
+/// and returns the original user-memory error.
 pub(crate) fn sys_timer_create(
     clockid: i32,
     sevp: UserConstPtr<k_sigevent>,
@@ -86,8 +90,19 @@ pub(crate) fn sys_timer_create(
 ) -> KResult<isize> {
     let notify = parse_sigevent(sevp)?;
     let process = kprocess::current_user_process();
+    let clockid = if super::clock_id::is_current_process_sched_clock(clockid, process.visible_pid())
+    {
+        CLOCK_PROCESS_CPUTIME_ID as i32
+    } else {
+        clockid
+    };
     let timer_id = process.create_posix_timer(clockid, notify)?;
-    timerid.write_vm(timer_id)?;
+    if let Err(error) = timerid.write_vm(timer_id) {
+        // A peer may already have deleted this timer, or runtime teardown may
+        // have removed it. Neither case should replace the original copy error.
+        let _ = process.delete_posix_timer(timer_id);
+        return Err(error.into());
+    }
     Ok(0)
 }
 
@@ -139,3 +154,10 @@ pub(crate) fn sys_timer_getoverrun(timerid: i32) -> KResult<isize> {
     let overrun = kprocess::current_user_process().get_posix_timer_overrun(timerid)?;
     Ok(overrun as isize)
 }
+
+unittest::path_mod_test!(
+    tests_signal_number,
+    "../../ut-tests/time/posix_timer_signal_number.rs"
+);
+
+unittest::path_mod_test!(tests_create, "../../ut-tests/time/posix_timer_create.rs");

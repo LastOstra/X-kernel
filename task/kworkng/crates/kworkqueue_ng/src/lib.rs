@@ -49,13 +49,20 @@
 
 extern crate alloc;
 
+#[cfg(unittest)]
+#[path = "../ut-tests/callback.rs"]
+mod test_callback;
+
 #[cfg(feature = "stall-check")]
 mod diagnostics;
 
 mod queue;
 mod work;
 
-pub use queue::{CpuPolicy, QueueConfig, QueueConfigError, SubmitError};
+pub use queue::{
+    CpuPolicy, FrozenQueue, QueueConfig, QueueConfigError, QueueFreezeCancellation,
+    QueueFreezeError, SubmitError,
+};
 pub use work::{
     delayed::{ArmError, DelayedWork, FlushError as DelayedFlushError},
     wait::WaitError,

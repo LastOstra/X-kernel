@@ -7,6 +7,12 @@ TA builds.
 
 ## Goals
 
+PKIX `DerError` retains its rendered diagnostic as the original `String`,
+without converting it to `Box<str>`. Display, textual equality, cloning, and
+the serde message field retain their semantics. This avoids a capacity-shrink
+conversion, but retains the capacity word and any spare buffer capacity;
+it is not a zero-allocation or fallible-allocation change.
+
 - Provide stable, typed Rust APIs for the algorithms required by `rust-libutee`
   and TEE tests.
 - Keep backend dependencies behind small wrapper modules so callers do not
@@ -65,7 +71,7 @@ TA builds.
 
 Single-file algorithms stay as files under `src/algorithms/` to keep the tree
 compact. Directories are reserved for modules with real internal structure,
-currently root-level `src/bignum`.
+currently root-level `src/bignum`, `src/streaming_cipher`, `src/tee_ops`, `src/kdf`, `src/pkix`, and `src/pkix_path`.
 
 The module root files expose object-style or one-shot Rust APIs. The
 `tee_ops` files expose raw stateless operations that are easier for
@@ -147,7 +153,7 @@ mode dispatch.
 
 ## Error Model
 
-All public APIs return `Result<T, CryptoError>` unless they are pure metadata
+Fallible public APIs outside `pkix` return `Result<T, CryptoError>`; the `pkix` facade returns `tee_crypto::pkix::Result` with its own `pkix::Error`. Exceptions are infallible constructors, accessors, and pure metadata
 queries. `CryptoError` uses stable variants such as `InvalidKey`,
 `InvalidLength`, `BufferTooSmall`, `InvalidModulus`, and `VerificationFailed`.
 Backend failures are represented by `CryptoError::Backend(BackendError)`
@@ -170,9 +176,18 @@ different semantics.
 
 ## Tests
 
-All crate-level tests live in `tee/tee_crypto/tests/` as Cargo integration
-tests. They import `tee_crypto` through public APIs, which prevents tests from
-accidentally depending on private implementation details.
+Public-API Cargo integration tests live directly in `tee/tee_crypto/tests/`.
+They import `tee_crypto` through public APIs.
+
+Private host unit tests live in `tests/host/`, mounted with `#[path]` in
+their original source parents. They remain part of the Cargo `--lib` test
+target, not independent integration targets. Eleven `pkix_path::tests_*`
+modules contain 108 cases under `cfg(all(test, feature = "pkix-internal-tests"))`.
+The four `pkix_path::serde_der::tests` cases retain `cfg(test)` plus their
+parent `pkix` and `serde` gates. There are no guest `def_test` cases.
+Module names, private access, feature selection and test bodies are preserved.
+DER fixture paths still resolve to `tests/fixtures/pkix/`; fixtures and the
+existing integration-test manifest entries are unchanged.
 
 Shared test helpers live under `tests/common/`. Each integration test compiles
 as an independent crate, so helper functions should stay small and tolerate

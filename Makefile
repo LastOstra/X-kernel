@@ -11,6 +11,9 @@
 #     - UNITTEST            Build the unittest entry and run it under QEMU (y/n)
 #     - UNITTEST_CRATE      Limit unittest to crate(s), comma-separated
 #     - DYLINT_DRIVER_PATH  Directory for the Dylint driver cache
+#     - FACTS_OUT           `make dylint` also exports code facts and packs them
+#                           into this directory (see tools/lints/README.md)
+#     - FACTS_DEPS          With FACTS_OUT, export dependency crates too (y/n)
 #
 # * QEMU / runtime — `make run`, `make justrun`, `make debug`:
 #     - DISK_IMG            virtio-blk backing disk image (see RAMDISK_IMG below)
@@ -19,7 +22,11 @@
 #                           non-VMM kernels (y/n; default: n on macOS, y
 #                           elsewhere). KFEAT_VMM=y forces QEMU TCG because CI
 #                           hosts normally do not support nested virtualization.
-#     - GRAPHIC             Enable graphical output + virtio-gpu (y/n)
+#     - GRAPHIC             Enable graphical output + virtio-gpu (y/n). A
+#                           graphical run also gets a display backend and the
+#                           virtio keyboard/mouse devices unless QEMU_ARGS
+#                           already overrides them.
+#     - GPU_XRES/GPU_YRES   Resolution advertised by virtio-gpu (default: 1920x1080)
 #     - UEFI                Boot x86_64 via OVMF `.uefi.img` instead of LinuxBoot (y/n)
 #     - MEM                 Guest memory size (default 1g)
 #     - SMP                 Number of vCPUs (default: configured NR_CPUS)
@@ -57,7 +64,8 @@
 # * Root filesystem download (`make rootfs`):
 #     - ROOTFS_URL          Base URL for prebuilt rootfs images
 #     - ROOTFS_VARIANT      Rootfs variant (default debian-openrc;
-#                           also supports alpine-busybox, debian-busybox)
+#                           also supports alpine-busybox, debian-busybox,
+#                           and debian-systemd)
 
 .DEFAULT_GOAL := build
 
@@ -100,6 +108,10 @@ RAMDISK_IMG ?= $(CURDIR)/ramdisk.img
 RAMDISK_IMG_SIZE ?= 8
 RAMDISK_IMG_FS ?= ext4
 RAMDISK_ROOTFS ?= $(DISK_IMG)
+# Extra host files baked into the ramdisk, as space-separated "hostpath:/guest/path"
+# pairs. Used to carry test programs onto a board whose kernel has no storage
+# driver yet: make ramdisk_img RAMDISK_EXTRA="/path/dmatest:/usr/bin/dmatest"
+RAMDISK_EXTRA ?=
 ROOTFS_URL ?= https://gitee.com/openkylin/x-kernel-image/releases/download/rootfs
 ROOTFS_VARIANT ?= debian-openrc
 
@@ -116,9 +128,26 @@ ACCEL ?= y
 endif
 UEFI ?= n
 GRAPHIC ?= n
+GPU_XRES ?= 1920
+GPU_YRES ?= 1080
 MEM ?=
 SMP ?=
 QEMU_ARGS ?=
+
+# A graphical run needs a display backend and the virtio input devices the
+# compositor reads. Both are part of the `--graphic` contract, so GRAPHIC=y is
+# enough; an explicit -display/-device in QEMU_ARGS still wins.
+ifeq ($(filter y,$(GRAPHIC)),y)
+ifeq ($(findstring -display,$(QEMU_ARGS)),)
+override QEMU_ARGS += -display gtk,gl=on,zoom-to-fit=on
+endif
+ifeq ($(findstring -device virtio-keyboard,$(QEMU_ARGS)),)
+override QEMU_ARGS += -device virtio-keyboard-pci
+endif
+ifeq ($(findstring -device virtio-mouse,$(QEMU_ARGS)),)
+override QEMU_ARGS += -device virtio-mouse-pci
+endif
+endif
 
 UAPPS ?= all
 UAPP_DIR ?= $(CURDIR)/uapps
@@ -151,6 +180,8 @@ XKMAKE_RUN_ARGS := \
 	$(if $(filter n,$(VSOCK)),--no-vsock) \
 	$(if $(filter n,$(ACCEL)),--no-accel) \
 	$(if $(filter y,$(GRAPHIC)),--graphic) \
+	$(if $(strip $(GPU_XRES)),--gpu-xres "$(GPU_XRES)") \
+	$(if $(strip $(GPU_YRES)),--gpu-yres "$(GPU_YRES)") \
 	$(if $(strip $(MEM)),--memory "$(MEM)") \
 	$(if $(strip $(SMP)),--smp "$(SMP)")
 
@@ -167,7 +198,7 @@ _HOOKS_BOOTSTRAP := $(shell \
 .PHONY: unittest unittest_no_fail_fast
 .PHONY: defconfig oldconfig olddefconfig menuconfig saveconfig savedefconfig gen-const
 .PHONY: rootfs uapps rootfs-uapps teefs disk_img ramdisk_img
-.PHONY: install-tools check_deps deps check_header header fmt hooks clean distclean symbolize
+.PHONY: install-tools check_deps deps check_header header check_lints check_test_layout check_host_tests fmt hooks clean distclean symbolize
 .PHONY: ci-test
 
 all: build
@@ -195,7 +226,7 @@ justrun:
 
 debug: build
 	@set -eu; \
-	elf="$$($(XKMAKE) config bundle-elf --target-dir "$(TARGET_DIR)")"; \
+	elf="$$($(XKMAKE) config bundle-debug-elf --target-dir "$(TARGET_DIR)")"; \
 	$(XKMAKE) run --no-build $(XKMAKE_BUILD_ARGS) $(XKMAKE_RUN_ARGS) $(XKMAKE_ARGS) -- $(RUN_QEMU_ARGS) -s -S & \
 	qemu_pid=$$!; \
 	trap 'kill $$qemu_pid 2>/dev/null || true' EXIT INT TERM; \
@@ -207,7 +238,7 @@ debug: build
 
 disasm:
 	@set -eu; \
-	elf="$$($(XKMAKE) config bundle-elf --target-dir "$(TARGET_DIR)")"; \
+	elf="$$($(XKMAKE) config bundle-debug-elf --target-dir "$(TARGET_DIR)")"; \
 	test -f "$$elf" || { echo "kernel bundle not found: $$elf; run 'make build' first"; exit 1; }; \
 	$(OBJDUMP) "$$elf" | less
 
@@ -217,15 +248,15 @@ symbolize:
 	@$(XKMAKE) symbolize $(XKMAKE_BUILD_ARGS) $(XKMAKE_ARGS) $(if $(strip $(LOG)),--log $(LOG))
 
 clippy:
-	@$(MAKE) --no-print-directory check_deps check_header
+	@$(MAKE) --no-print-directory check_test_layout check_deps check_header check_lints
 	@$(XKMAKE) clippy $(XKMAKE_BUILD_ARGS) $(XKMAKE_ARGS)
 
 dylint:
-	@$(MAKE) --no-print-directory check_deps check_header
-	@$(XKMAKE) dylint $(XKMAKE_BUILD_ARGS) $(XKMAKE_ARGS)
+	@$(MAKE) --no-print-directory check_test_layout check_deps check_header check_lints
+	@$(XKMAKE) dylint $(XKMAKE_BUILD_ARGS) $(if $(strip $(FACTS_OUT)),--facts-out "$(FACTS_OUT)" $(if $(filter y,$(FACTS_DEPS)),--facts-deps)) $(XKMAKE_ARGS)
 
 dylint_test:
-	@$(MAKE) --no-print-directory check_deps check_header
+	@$(MAKE) --no-print-directory check_test_layout check_deps check_header check_lints
 	@$(XKMAKE) dylint --self-test $(XKMAKE_BUILD_ARGS) $(XKMAKE_ARGS)
 
 doc:
@@ -327,16 +358,31 @@ ramdisk_img:
 	if [ "$(RAMDISK_IMG_FS)" = ext4 ] && [ -f "$(RAMDISK_ROOTFS)" ]; then \
 		staging="$(TARGET_DIR)/ramdisk-staging"; \
 		rm -rf "$$staging"; \
-		mkdir -p "$$staging/bin" "$$staging/lib" "$$staging/root" "$$staging/tmp" \
-			"$$staging/proc" "$$staging/sys" "$$staging/dev" "$$staging/etc"; \
+		mkdir -p "$$staging/bin" "$$staging/sbin" "$$staging/usr/bin" "$$staging/lib" \
+			"$$staging/root" "$$staging/tmp" "$$staging/proc" "$$staging/sys" \
+			"$$staging/dev" "$$staging/etc"; \
 		loader="ld-musl-$$arch.so.1"; \
 		debugfs -R "dump /bin/busybox $$staging/bin/busybox" "$(RAMDISK_ROOTFS)" >/dev/null 2>&1; \
-		debugfs -R "dump /lib/$$loader $$staging/lib/$$loader" "$(RAMDISK_ROOTFS)" >/dev/null 2>&1; \
-		chmod 0755 "$$staging/bin/busybox" "$$staging/lib/$$loader"; \
+		chmod 0755 "$$staging/bin/busybox"; \
 		ln -s busybox "$$staging/bin/sh"; \
-		ln -s "$$loader" "$$staging/lib/libc.musl-$$arch.so.1"; \
 		for app in env ls cat mount umount mkdir rmdir uname ps dmesg cp mv rm echo pwd; do \
 			ln -s busybox "$$staging/bin/$$app"; \
+		done; \
+		debugfs -R "dump /lib/$$loader $$staging/lib/$$loader" "$(RAMDISK_ROOTFS)" >/dev/null 2>&1 || true; \
+		if [ -f "$$staging/lib/$$loader" ]; then \
+			chmod 0755 "$$staging/lib/$$loader"; \
+			ln -s "$$loader" "$$staging/lib/libc.musl-$$arch.so.1"; \
+		else \
+			rm -f "$$staging/lib/$$loader"; \
+			echo "ramdisk: busybox is static — no loader needed"; \
+		fi; \
+		for spec in $(RAMDISK_EXTRA); do \
+			src=$${spec%%:*}; dst=$${spec#*:}; \
+			case "$$dst" in /*) ;; *) echo "RAMDISK_EXTRA dest must be absolute: $$spec" >&2; exit 1;; esac; \
+			mkdir -p "$$staging$$(dirname $$dst)"; \
+			cp "$$src" "$$staging$$dst"; \
+			chmod 0755 "$$staging$$dst"; \
+			echo "ramdisk: +$$dst"; \
 		done; \
 	fi; \
 	dd if=/dev/zero of="$(RAMDISK_IMG)" bs=1M count="$(RAMDISK_IMG_SIZE)" >/dev/null 2>&1; \
@@ -366,12 +412,58 @@ check_header:
 header:
 	@$(XKMAKE) hygiene header --fix
 
+check_lints: check_hooks
+	@$(XKMAKE) hygiene lints
+
+.PHONY: check_hooks
+check_hooks:
+	@bash .githooks/tests/pre-commit.sh
+	@bash .githooks/tests/pre-push.sh
+
+check_test_layout:
+	@$(XKMAKE) hygiene test-layout
+
+check_host_tests:
+	@$(XKMAKE) hygiene host-tests
+
+# x86-only dependency regression; CI runs this on its native x86_64 leg.
+.PHONY: check_x2apic
+check_x2apic:
+	@cargo test --manifest-path vendor/x2apic/Cargo.toml --target x86_64-unknown-linux-gnu --target-dir $(TARGET_DIR)/vendor-x2apic-host --lib --locked
+
+.PHONY: check_uart
+check_uart:
+	@cargo test --manifest-path vendor/arm_pl011/Cargo.toml --target x86_64-unknown-linux-gnu --target-dir $(TARGET_DIR)/vendor-uart-host --lib --locked
+	@cargo test --manifest-path vendor/uart_16550/Cargo.toml --target x86_64-unknown-linux-gnu --target-dir $(TARGET_DIR)/vendor-uart-host --lib --locked
+
+# The AML fixture reads and writes a PCI-config OperationRegion through _CRS
+# and _SRS; it must observe the region base, not offset 0.
+.PHONY: check_acpi
+check_acpi:
+	@RUSTC_BOOTSTRAP=1 RUSTFLAGS='' CARGO_ENCODED_RUSTFLAGS='' cargo test --manifest-path vendor/acpi/Cargo.toml --target x86_64-unknown-linux-gnu --target-dir $(TARGET_DIR)/vendor-acpi-host --lib --locked
+
+# Host tests for the read-only VirtIO MMIO identification path. The crate is
+# outside the workspace, so it needs its own manifest and target directory.
+# Unlike the other vendored crates, its upstream .gitignore excludes Cargo.lock
+# (library convention), so cargo resolves the host-test graph on first use; the
+# kernel build still uses the workspace lock for the same crate.
+.PHONY: check_virtio
+check_virtio:
+	@cargo test --manifest-path vendor/kvirtiodrivers/Cargo.toml --target x86_64-unknown-linux-gnu --target-dir $(TARGET_DIR)/vendor-virtio-host --lib
+
+# GICv3 is compiled only on AArch64 in the pinned upstream release.
+GIC_TEST_TARGET ?= aarch64-unknown-linux-gnu
+.PHONY: check_gic
+check_gic:
+	@RUSTFLAGS='' CARGO_ENCODED_RUSTFLAGS='' cargo test --manifest-path vendor/arm-gic-driver/Cargo.toml --target $(GIC_TEST_TARGET) --target-dir $(TARGET_DIR)/vendor-gic-host --lib --locked
+
 fmt:
 	@cargo +nightly-2026-03-08 fmt --all
 
 hooks:
 	@git config core.hooksPath "$$(git rev-parse --show-toplevel)/.githooks"
 	@echo "x-kernel: git hooks enabled -> $$(git config --get core.hooksPath)"
+
 
 ci-test: build
 	@set -eu; \

@@ -45,17 +45,61 @@
 
 use alloc::{sync::Arc, vec::Vec};
 
+// eBPF opcode fields: class (bits 0-2), source (bit 3), operation (bits 4-7).
+// The bit values come from `crate::uapi` (generated from
+// `include/uapi/linux/bpf_common.h` / `bpf.h`) rather than being re-typed
+// here, so a wrong nibble cannot hide in the interpreter.
+use crate::uapi::defines as bpf;
 use crate::{
     error::{Error, Result},
     helpers::BPF_FUNC_TRACE_PRINTK,
     insn::{Insn, SLOT_SIZE},
 };
 
-// BPF_LD
+const OP_CALL: u8 = (bpf::BPF_JMP | bpf::BPF_CALL) as u8;
+const OP_EXIT: u8 = (bpf::BPF_JMP | bpf::BPF_EXIT) as u8;
+const CLASS_ALU: u8 = bpf::BPF_ALU as u8;
+const CLASS_JMP: u8 = bpf::BPF_JMP as u8;
+const CLASS_JMP32: u8 = bpf::BPF_JMP32 as u8;
+const CLASS_ALU64: u8 = bpf::BPF_ALU64 as u8;
+/// `BPF_X` — the source-operand bit (bit 3). A set bit means "the operand is
+/// a register", clear means "the operand is the immediate".
+const SOURCE_REG: u8 = bpf::BPF_X as u8;
 /// `lddw dst, imm64` (`BPF_LD | BPF_DW | BPF_IMM`).
-const OP_LD_DW_IMM: u8 = 0x18;
+const OP_LD_DW_IMM: u8 = (bpf::BPF_LD | bpf::BPF_DW | bpf::BPF_IMM) as u8;
 /// `lddw` source marker for map-value addresses.
-const BPF_PSEUDO_MAP_VALUE: u8 = 2;
+const BPF_PSEUDO_MAP_VALUE: u8 = bpf::BPF_PSEUDO_MAP_VALUE as u8;
+
+// ALU operations (bits 4-7).
+const ALU_ADD: u8 = bpf::BPF_ADD as u8;
+const ALU_SUB: u8 = bpf::BPF_SUB as u8;
+const ALU_MUL: u8 = bpf::BPF_MUL as u8;
+const ALU_DIV: u8 = bpf::BPF_DIV as u8;
+const ALU_OR: u8 = bpf::BPF_OR as u8;
+const ALU_AND: u8 = bpf::BPF_AND as u8;
+const ALU_LSH: u8 = bpf::BPF_LSH as u8;
+const ALU_RSH: u8 = bpf::BPF_RSH as u8;
+const ALU_NEG: u8 = bpf::BPF_NEG as u8;
+const ALU_MOD: u8 = bpf::BPF_MOD as u8;
+const ALU_XOR: u8 = bpf::BPF_XOR as u8;
+const ALU_MOV: u8 = bpf::BPF_MOV as u8;
+const ALU_ARSH: u8 = bpf::BPF_ARSH as u8;
+const ALU_END: u8 = bpf::BPF_END as u8;
+
+// Jump conditions (bits 4-7). The unsigned variants compare the operands as
+// unsigned; the `S` variants compare them as signed.
+const JMP_JA: u8 = bpf::BPF_JA as u8;
+const JMP_JEQ: u8 = bpf::BPF_JEQ as u8;
+const JMP_JGT: u8 = bpf::BPF_JGT as u8;
+const JMP_JGE: u8 = bpf::BPF_JGE as u8;
+const JMP_JSET: u8 = bpf::BPF_JSET as u8;
+const JMP_JNE: u8 = bpf::BPF_JNE as u8;
+const JMP_JSGT: u8 = bpf::BPF_JSGT as u8;
+const JMP_JSGE: u8 = bpf::BPF_JSGE as u8;
+const JMP_JLT: u8 = bpf::BPF_JLT as u8;
+const JMP_JLE: u8 = bpf::BPF_JLE as u8;
+const JMP_JSLT: u8 = bpf::BPF_JSLT as u8;
+const JMP_JSLE: u8 = bpf::BPF_JSLE as u8;
 
 // BPF_LDX | BPF_MEM
 /// `ldxb dst, [src+off]`.
@@ -87,26 +131,6 @@ const OP_STX_MEM_W: u8 = 0x63;
 /// `stxdw [dst+off], src`.
 const OP_STX_MEM_DW: u8 = 0x7b;
 
-// BPF_ALU64
-/// `add64 dst, imm`  (BPF_ALU64 | BPF_ADD | BPF_K).
-const OP_ADD64_IMM: u8 = 0x07;
-/// `add64 dst, src`  (BPF_ALU64 | BPF_ADD | BPF_X).
-const OP_ADD64_REG: u8 = 0x0f;
-/// `mov64 dst, imm`  (BPF_ALU64 | BPF_MOV | BPF_K).
-const OP_MOV64_IMM: u8 = 0xb7;
-/// `mov64 dst, src`  (BPF_ALU64 | BPF_MOV | BPF_X).
-const OP_MOV64_REG: u8 = 0xbf;
-
-// BPF_JMP
-/// `ja off`           (BPF_JMP   | BPF_JA).
-const OP_JA: u8 = 0x05;
-/// `jeq dst, imm, off` (BPF_JMP  | BPF_JEQ | BPF_K).
-const OP_JEQ_IMM: u8 = 0x15;
-/// `call imm`         (BPF_JMP   | BPF_CALL).
-const OP_CALL: u8 = 0x85;
-/// `exit`             (BPF_JMP   | BPF_EXIT).
-const OP_EXIT: u8 = 0x95;
-
 /// Number of general-purpose eBPF registers (`r0..=r10`).
 pub const NUM_REGS: usize = 11;
 /// Linux eBPF stack size in bytes.
@@ -134,14 +158,14 @@ pub const HELPER_TABLE_CAPACITY: usize = 32;
 /// ones.
 pub type HelperFn = fn(u64, u64, u64, u64, u64) -> u64;
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Clone, Copy, Debug)]
 struct HelperEntry {
     id: u32,
     func: HelperFn,
 }
 
 /// Immutable memory owned by the host and visible to a BPF program.
-#[derive(Debug, Clone)]
+#[derive(Clone, Debug)]
 pub struct ReadOnlyMemory {
     id: u32,
     base: u64,
@@ -156,6 +180,26 @@ impl ReadOnlyMemory {
             base: bytes.as_ptr() as u64,
             bytes,
         }
+    }
+
+    /// Exposes `bytes` as the program's context argument, returning the
+    /// memory and the base address the context pointer (`r1`) must carry.
+    ///
+    /// This is how a host hands a `struct ..._ctx` to a program: the bytes
+    /// become read-only program memory and `r1` points at their start.
+    pub fn context(bytes: Arc<[u8]>) -> (Self, u64) {
+        // `u32::MAX` is reserved for the context so an `lddw` map-value
+        // relocation keyed by a caller-chosen id (map fd numbers) can never
+        // alias the context region.
+        let base = bytes.as_ptr() as u64;
+        (
+            Self {
+                id: u32::MAX,
+                base,
+                bytes,
+            },
+            base,
+        )
     }
 
     fn addr_at_offset(&self, offset: u32) -> Result<u64> {
@@ -186,7 +230,7 @@ impl ReadOnlyMemory {
 /// when chained helpers want extra arguments, they live in `r2..=r5`.
 /// `r0` (return value) and `r6..=r10` (callee-saved / frame pointer)
 /// always start at zero.
-#[derive(Debug, Default, Clone, Copy)]
+#[derive(Clone, Copy, Debug, Default)]
 pub struct InitialRegs {
     /// Value placed in `r1` before the program starts (typically the
     /// "context" pointer).
@@ -357,40 +401,25 @@ impl Vm {
                     self.write_stack_value(addr, width, self.regs[src])?;
                 }
                 // BPF_ALU64
-                OP_ADD64_IMM => {
-                    let dst = reg_index(insn.dst)?;
-                    self.regs[dst] = self.regs[dst].wrapping_add(insn.imm as i64 as u64);
-                }
-                OP_ADD64_REG => {
-                    let dst = reg_index(insn.dst)?;
-                    let src = reg_index(insn.src)?;
-                    self.regs[dst] = self.regs[dst].wrapping_add(self.regs[src]);
-                }
-                OP_MOV64_IMM => {
-                    let dst = reg_index(insn.dst)?;
-                    self.regs[dst] = insn.imm as i64 as u64;
-                }
-                OP_MOV64_REG => {
-                    let dst = reg_index(insn.dst)?;
-                    let src = reg_index(insn.src)?;
-                    self.regs[dst] = self.regs[src];
-                }
-                // BPF_JMP
-                OP_JA => {
-                    pc = jump_target(pc, insn.off, num_slots)?;
-                }
-                OP_JEQ_IMM => {
-                    let dst = reg_index(insn.dst)?;
-                    if self.regs[dst] == insn.imm as i64 as u64 {
-                        pc = jump_target(pc, insn.off, num_slots)?;
-                    }
-                }
+                // BPF_ALU64 — the 64-bit ALU class.
+                opc if opc & 0x07 == CLASS_ALU64 => self.execute_alu(insn, true)?,
+                // BPF_ALU — the 32-bit ALU class; results zero-extend.
+                opc if opc & 0x07 == CLASS_ALU => self.execute_alu(insn, false)?,
+                // `call` and `exit` live in the jump class but terminate or
+                // dispatch instead of branching.
                 OP_CALL => {
-                    let id = insn.imm as u32;
-                    self.regs[0] = self.call_helper(id)?;
+                    self.regs[0] = self.call_helper(insn.imm as u32)?;
                 }
                 OP_EXIT => {
                     return Ok(self.regs[0]);
+                }
+                // BPF_JMP — 64-bit jump conditions.
+                opc if opc & 0x07 == CLASS_JMP => {
+                    pc = self.execute_jump(insn, pc, num_slots, false)?;
+                }
+                // BPF_JMP32 — jump conditions on the low 32 bits only.
+                opc if opc & 0x07 == CLASS_JMP32 => {
+                    pc = self.execute_jump(insn, pc, num_slots, true)?;
                 }
                 opc => return Err(Error::UnknownOpcode(opc)),
             }
@@ -404,6 +433,140 @@ impl Vm {
     /// Equivalent to `run_with_initial_regs(prog, InitialRegs::default())`.
     pub fn run(&mut self, prog: &[u8]) -> Result<u64> {
         self.run_with_initial_regs(prog, InitialRegs::default())
+    }
+
+    /// Executes one instruction of the ALU or ALU64 class.
+    ///
+    /// 64-bit operations work on the full register; 32-bit operations work on
+    /// the low 32 bits and zero-extend their result, per the eBPF
+    /// specification.
+    fn execute_alu(&mut self, insn: Insn, wide: bool) -> Result<()> {
+        let dst = reg_index(insn.dst)?;
+        let use_register = insn.opc & SOURCE_REG == SOURCE_REG;
+        let operation = insn.opc & 0xf0;
+
+        if operation == ALU_MOV {
+            self.regs[dst] = if wide {
+                if use_register {
+                    self.regs[reg_index(insn.src)?]
+                } else {
+                    insn.imm as i64 as u64
+                }
+            } else if use_register {
+                self.regs[reg_index(insn.src)?] as u32 as u64
+            } else {
+                insn.imm as u32 as u64
+            };
+            return Ok(());
+        }
+        if operation == ALU_END {
+            // The 6.8 interpreter's byte-order semantics on a little-endian
+            // host (`kernel/bpf/core.c`): the ALU-class encodings convert
+            // host order — TO_BE (0xdc) swaps within `imm` and TO_LE (0xd4)
+            // truncates — both zero-extending the result; the ALU64-class
+            // TO_LE encoding (0xd7) is the pure `BPF_BSWAP` form (swap
+            // within `imm`, zero-extended except width 64). The interpreter's
+            // ALU-class switches have no `imm == 64` case, so `end le64`/
+            // `end be64` in that class leave the register unchanged — the
+            // verifier accepts the encoding (`check_alu_op`: imm is
+            // 16/32/64; only the ALU64 class requires TO_LE). The ALU64
+            // TO_BE encoding (0xdf) has no interpreter label and
+            // `bpf_opcode_in_insntable()` rejects it at load.
+            let value = self.regs[dst];
+            let converted = match (insn.opc, insn.imm) {
+                (0xdc, 16) => (value as u16).swap_bytes() as u64,
+                (0xdc, 32) => (value as u32).swap_bytes() as u64,
+                (0xdc, 64) => value,
+                (0xd4, 16) => value as u16 as u64,
+                (0xd4, 32) => value as u32 as u64,
+                (0xd4, 64) => value,
+                (0xd7, 16) => (value as u16).swap_bytes() as u64,
+                (0xd7, 32) => (value as u32).swap_bytes() as u64,
+                (0xd7, 64) => value.swap_bytes(),
+                _ => return Err(Error::UnknownOpcode(insn.opc)),
+            };
+            self.regs[dst] = converted;
+            return Ok(());
+        }
+
+        let operand = if use_register {
+            self.regs[reg_index(insn.src)?]
+        } else if wide {
+            insn.imm as i64 as u64
+        } else {
+            insn.imm as u32 as u64
+        };
+        self.regs[dst] = if wide {
+            alu64_operation(operation, self.regs[dst], operand, insn.opc)?
+        } else {
+            alu32_operation(operation, self.regs[dst] as u32, operand as u32, insn.opc)? as u64
+        };
+        Ok(())
+    }
+
+    /// Executes one instruction of the JMP or JMP32 class.
+    ///
+    /// `wide == false` compares the full 64-bit registers; `wide == true`
+    /// (JMP32) compares only the low 32 bits. The branch target is a signed
+    /// slot delta from the instruction that follows the branch.
+    fn execute_jump(
+        &mut self,
+        insn: Insn,
+        pc: usize,
+        num_slots: usize,
+        narrow: bool,
+    ) -> Result<usize> {
+        let operation = insn.opc & 0xf0;
+        let use_register = insn.opc & SOURCE_REG == SOURCE_REG;
+        let dst = reg_index(insn.dst)?;
+
+        if operation == JMP_JA {
+            return jump_target(pc, insn.off, num_slots);
+        }
+
+        let (left, right) = if narrow {
+            let right = if use_register {
+                self.regs[reg_index(insn.src)?] as u32 as u64
+            } else {
+                insn.imm as u32 as u64
+            };
+            (self.regs[dst] as u32 as u64, right)
+        } else {
+            let right = if use_register {
+                self.regs[reg_index(insn.src)?]
+            } else {
+                insn.imm as i64 as u64
+            };
+            (self.regs[dst], right)
+        };
+
+        let taken = match operation {
+            JMP_JEQ => left == right,
+            JMP_JNE => left != right,
+            JMP_JGT => left > right,
+            JMP_JGE => left >= right,
+            // Linux jumps when the bitwise AND is non-zero.
+            JMP_JSET => left & right != 0,
+            JMP_JLT => left < right,
+            JMP_JLE => left <= right,
+            // The narrow (JMP32) class sign-extends both operands to compare
+            // them as `s32` — the zero-extended view used above would turn a
+            // negative low word into a huge positive number.
+            JMP_JSGT if narrow => (left as u32 as i32) as i64 > (right as u32 as i32) as i64,
+            JMP_JSGE if narrow => (left as u32 as i32) as i64 >= (right as u32 as i32) as i64,
+            JMP_JSLT if narrow => ((left as u32 as i32) as i64) < ((right as u32 as i32) as i64),
+            JMP_JSLE if narrow => ((left as u32 as i32) as i64) <= ((right as u32 as i32) as i64),
+            JMP_JSGT => (left as i64) > (right as i64),
+            JMP_JSGE => (left as i64) >= (right as i64),
+            JMP_JSLT => (left as i64) < (right as i64),
+            JMP_JSLE => (left as i64) <= (right as i64),
+            _ => return Err(Error::UnknownOpcode(insn.opc)),
+        };
+        if taken {
+            jump_target(pc, insn.off, num_slots)
+        } else {
+            Ok(pc)
+        }
     }
 
     fn call_helper(&self, id: u32) -> Result<u64> {
@@ -536,6 +699,54 @@ fn store_memory_value(dst: &mut [u8], value: u64) {
     }
 }
 
+/// Applies one ALU/ALU64 arithmetic-logic operation.
+///
+/// Division and modulo by zero yield zero and the dividend respectively,
+/// matching the kernel; shifts wrap by the operand width; the 32-bit results
+/// are computed on `u32` and returned for zero-extension.
+fn alu64_operation(operation: u8, left: u64, right: u64, opc: u8) -> Result<u64> {
+    // The interpreter masks register-source shift counts with 63/31
+    // (`SHT` in `kernel/bpf/core.c`) and leaves immediate shifts unmasked;
+    // this port uses the masked (wrapping) form for both so an over-wide
+    // immediate cannot panic — matching the kernel's documented
+    // implementation-defined over-shift behavior.
+    Ok(match operation {
+        ALU_ADD => left.wrapping_add(right),
+        ALU_SUB => left.wrapping_sub(right),
+        ALU_MUL => left.wrapping_mul(right),
+        ALU_DIV => left.checked_div(right).unwrap_or(0),
+        ALU_MOD => left.checked_rem(right).unwrap_or(left),
+        ALU_OR => left | right,
+        ALU_AND => left & right,
+        ALU_XOR => left ^ right,
+        ALU_LSH => left.wrapping_shl(right as u32 & 63),
+        ALU_RSH => left.wrapping_shr(right as u32 & 63),
+        ALU_ARSH => ((left as i64).wrapping_shr(right as u32 & 63)) as u64,
+        ALU_NEG => (left as i64).wrapping_neg() as u64,
+        _ => return Err(Error::UnknownOpcode(opc)),
+    })
+}
+
+/// Applies one ALU (32-bit) arithmetic-logic operation; the result is
+/// zero-extended by the caller.
+fn alu32_operation(operation: u8, left: u32, right: u32, opc: u8) -> Result<u32> {
+    Ok(match operation {
+        ALU_ADD => left.wrapping_add(right),
+        ALU_SUB => left.wrapping_sub(right),
+        ALU_MUL => left.wrapping_mul(right),
+        ALU_DIV => left.checked_div(right).unwrap_or(0),
+        ALU_MOD => left.checked_rem(right).unwrap_or(left),
+        ALU_OR => left | right,
+        ALU_AND => left & right,
+        ALU_XOR => left ^ right,
+        ALU_LSH => left.wrapping_shl(right & 31),
+        ALU_RSH => left.wrapping_shr(right & 31),
+        ALU_ARSH => (left as i32).wrapping_shr(right & 31) as u32,
+        ALU_NEG => (left as i32).wrapping_neg() as u32,
+        _ => return Err(Error::UnknownOpcode(opc)),
+    })
+}
+
 /// Compute the target slot of a relative jump.
 ///
 /// `pc` is the slot index of the instruction that follows the branch
@@ -548,298 +759,4 @@ fn jump_target(pc: usize, off: i16, num_slots: usize) -> Result<usize> {
         return Err(Error::JumpOutOfBounds);
     }
     Ok(target as usize)
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    /// `mov64 r0, 42 ; exit` should leave `r0 = 42`.
-    #[test]
-    fn run_returns_immediate() {
-        let prog: [u8; 16] = [
-            0xb7, 0x00, 0x00, 0x00, 0x2a, 0x00, 0x00, 0x00, // mov64 r0, 42
-            0x95, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, // exit
-        ];
-        let mut vm = Vm::new();
-        assert_eq!(vm.run(&prog).unwrap(), 42);
-    }
-
-    /// Unknown opcode bytes are surfaced rather than silently ignored.
-    #[test]
-    fn run_rejects_unknown_opcode() {
-        let prog: [u8; 8] = [0xff, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00];
-        let mut vm = Vm::new();
-        assert_eq!(vm.run(&prog), Err(Error::UnknownOpcode(0xff)));
-    }
-
-    /// `mov64 r0, 40 ; add64 r0, 2 ; exit` should leave `r0 = 42`.
-    #[test]
-    fn add64_imm_into_r0() {
-        let prog: [u8; 24] = [
-            0xb7, 0x00, 0x00, 0x00, 0x28, 0x00, 0x00, 0x00, // mov64 r0, 40
-            0x07, 0x00, 0x00, 0x00, 0x02, 0x00, 0x00, 0x00, // add64 r0, 2
-            0x95, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, // exit
-        ];
-        let mut vm = Vm::new();
-        assert_eq!(vm.run(&prog).unwrap(), 42);
-    }
-
-    /// `mov64 r1, 12 ; mov64 r0, 30 ; add64 r0, r1 ; exit` should give 42,
-    /// exercising both `mov64_reg` and `add64_reg`.
-    #[test]
-    fn add64_reg_via_mov64_reg() {
-        // The `add64 r0, r1` slot encodes its registers as
-        // `(src=1 << 4) | dst=0 = 0x10` in the regs byte.
-        let prog: [u8; 32] = [
-            0xb7, 0x01, 0x00, 0x00, 0x0c, 0x00, 0x00, 0x00, // mov64 r1, 12
-            0xb7, 0x00, 0x00, 0x00, 0x1e, 0x00, 0x00, 0x00, // mov64 r0, 30
-            0x0f, 0x10, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, // add64 r0, r1
-            0x95, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, // exit
-        ];
-        let mut vm = Vm::new();
-        assert_eq!(vm.run(&prog).unwrap(), 42);
-    }
-
-    /// `add64` wraps in two's complement: `(-1) + 1 == 0`.
-    #[test]
-    fn add64_wraps_around() {
-        let prog: [u8; 24] = [
-            0xb7, 0x00, 0x00, 0x00, 0xff, 0xff, 0xff, 0xff, // mov64 r0, -1
-            0x07, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, // add64 r0, 1
-            0x95, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, // exit
-        ];
-        let mut vm = Vm::new();
-        assert_eq!(vm.run(&prog).unwrap(), 0);
-    }
-
-    /// Sum 1..=5 in a `ja` / `jeq_imm` loop and assert `r0 == 15`.
-    ///
-    /// Layout (each line is one 8-byte slot, slot indices on the left):
-    ///
-    /// ```text
-    ///   0  mov64 r0, 0           ; accumulator
-    ///   1  mov64 r1, 1           ; counter
-    ///   2  add64 r0, r1          ; loop body: acc += counter
-    ///   3  add64 r1, 1           ; counter += 1
-    ///   4  jeq   r1, 6, +1       ; if counter == 6, skip the back-edge
-    ///   5  ja    -4              ; back-edge to slot 2
-    ///   6  exit
-    /// ```
-    #[test]
-    fn loop_sum_one_to_five() {
-        let prog: [u8; 56] = [
-            0xb7, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, // mov64 r0, 0
-            0xb7, 0x01, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, // mov64 r1, 1
-            0x0f, 0x10, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, // add64 r0, r1
-            0x07, 0x01, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, // add64 r1, 1
-            0x15, 0x01, 0x01, 0x00, 0x06, 0x00, 0x00, 0x00, // jeq r1, 6, +1
-            0x05, 0x00, 0xfc, 0xff, 0x00, 0x00, 0x00, 0x00, // ja -4
-            0x95, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, // exit
-        ];
-        let mut vm = Vm::new();
-        assert_eq!(vm.run(&prog).unwrap(), 15);
-    }
-
-    /// A branch whose target lies past the end of the program is
-    /// reported as [`Error::JumpOutOfBounds`].
-    #[test]
-    fn jump_out_of_bounds_is_rejected() {
-        let prog: [u8; 16] = [
-            0x05, 0x00, 0x05, 0x00, 0x00, 0x00, 0x00, 0x00, // ja +5
-            0x95, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, // exit
-        ];
-        let mut vm = Vm::new();
-        assert_eq!(vm.run(&prog), Err(Error::JumpOutOfBounds));
-    }
-
-    /// `ja -1` jumps back to itself; the limit must catch the runaway
-    /// loop instead of letting [`Vm::run`] hang.
-    #[test]
-    fn instruction_limit_catches_infinite_loop() {
-        let prog: [u8; 8] = [
-            0x05, 0x00, 0xff, 0xff, 0x00, 0x00, 0x00, 0x00, // ja -1
-        ];
-        let mut vm = Vm::new().with_instruction_limit(100);
-        assert_eq!(vm.run(&prog), Err(Error::InstructionLimitExceeded));
-    }
-
-    /// `InitialRegs` should land in `r1..=r5`. Add `r1 + r2` and return
-    /// it via `r0`.
-    #[test]
-    fn initial_regs_seed_r1_to_r5() {
-        let prog: [u8; 24] = [
-            0xbf, 0x10, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, // mov64 r0, r1
-            0x0f, 0x20, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, // add64 r0, r2
-            0x95, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, // exit
-        ];
-        let mut vm = Vm::new();
-        let result = vm
-            .run_with_initial_regs(
-                &prog,
-                InitialRegs {
-                    r1: 7,
-                    r2: 35,
-                    ..Default::default()
-                },
-            )
-            .unwrap();
-        assert_eq!(result, 42);
-    }
-
-    /// Two consecutive `run` calls must not see leftover register
-    /// state from the previous run.
-    #[test]
-    fn run_resets_registers_between_runs() {
-        let prog: [u8; 16] = [
-            0xbf, 0x10, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, // mov64 r0, r1
-            0x95, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, // exit
-        ];
-        let mut vm = Vm::new();
-        let _first = vm
-            .run_with_initial_regs(
-                &prog,
-                InitialRegs {
-                    r1: 99,
-                    ..Default::default()
-                },
-            )
-            .unwrap();
-        // Second call uses plain `run`, which seeds zeros.
-        assert_eq!(vm.run(&prog).unwrap(), 0);
-    }
-
-    /// `call 1; exit` should invoke the registered helper with
-    /// `r1..=r5` and place its return value in `r0`.
-    #[test]
-    fn call_dispatches_to_registered_helper() {
-        fn sum_args(r1: u64, r2: u64, r3: u64, r4: u64, r5: u64) -> u64 {
-            r1.wrapping_add(r2)
-                .wrapping_add(r3)
-                .wrapping_add(r4)
-                .wrapping_add(r5)
-        }
-
-        let prog: [u8; 16] = [
-            0x85, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, // call 1
-            0x95, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, // exit
-        ];
-
-        let mut vm = Vm::new();
-        vm.register_helper(1, sum_args).unwrap();
-
-        let result = vm
-            .run_with_initial_regs(
-                &prog,
-                InitialRegs {
-                    r1: 1,
-                    r2: 2,
-                    r3: 4,
-                    r4: 8,
-                    r5: 16,
-                },
-            )
-            .unwrap();
-        assert_eq!(result, 31);
-    }
-
-    /// `call 7` with no helper bound should surface
-    /// [`Error::UnknownHelper`].
-    #[test]
-    fn call_to_unregistered_helper_is_rejected() {
-        let prog: [u8; 16] = [
-            0x85, 0x00, 0x00, 0x00, 0x07, 0x00, 0x00, 0x00, // call 7
-            0x95, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, // exit
-        ];
-        let mut vm = Vm::new();
-        assert_eq!(vm.run(&prog), Err(Error::UnknownHelper(7)));
-    }
-
-    /// A typical `bpf_printk("hi\n")`-style sequence places the format
-    /// string on the BPF stack, passes its address in `r1`, and calls
-    /// helper #6 (`bpf_trace_printk`).
-    #[test]
-    fn trace_printk_helper_reads_stack_format_string() {
-        let prog: [u8; 64] = [
-            0x18, 0x01, 0x00, 0x00, 0x68, 0x69, 0x0a, 0x00, // lddw r1, "hi\n\0"
-            0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, // high imm32
-            0x7b, 0x1a, 0xf8, 0xff, 0x00, 0x00, 0x00, 0x00, // *(u64 *)(r10 - 8) = r1
-            0xbf, 0xa1, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, // r1 = r10
-            0x07, 0x01, 0x00, 0x00, 0xf8, 0xff, 0xff, 0xff, // r1 += -8
-            0xb7, 0x02, 0x00, 0x00, 0x04, 0x00, 0x00, 0x00, // r2 = 4
-            0x85, 0x00, 0x00, 0x00, 0x06, 0x00, 0x00, 0x00, // call bpf_trace_printk
-            0x95, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, // exit
-        ];
-
-        let mut vm = Vm::new();
-        assert_eq!(vm.run(&prog).unwrap(), 4);
-    }
-
-    /// Standard libbpf global data references use `BPF_PSEUDO_MAP_VALUE`
-    /// to pass helper-readable `.rodata` through a map value.
-    #[test]
-    fn trace_printk_helper_reads_rodata_map_value() {
-        const MAP_ID: u32 = 7;
-        let prog: [u8; 40] = [
-            0x18, 0x21, 0x00, 0x00, 0x07, 0x00, 0x00, 0x00, // lddw r1, map[7]+0
-            0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, // offset 0
-            0xb7, 0x02, 0x00, 0x00, 0x04, 0x00, 0x00, 0x00, // r2 = 4
-            0x85, 0x00, 0x00, 0x00, 0x06, 0x00, 0x00, 0x00, // call bpf_trace_printk
-            0x95, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, // exit
-        ];
-
-        let mut vm = Vm::new();
-        vm.add_read_only_memory(ReadOnlyMemory::map_value(
-            MAP_ID,
-            alloc::sync::Arc::from(&b"hi\n\0"[..]),
-        ));
-        assert_eq!(vm.run(&prog).unwrap(), 4);
-    }
-
-    /// "Hello, World!" via a print-style helper: the program just calls
-    /// helper #1, which sees the string buffer through `r1` (pointer)
-    /// and `r2` (length) and pushes it through a captured channel so
-    /// the test can verify the bytes round-tripped.
-    #[test]
-    fn hello_world_via_call_with_buffer() {
-        use std::sync::Mutex;
-
-        // Captured output. A `Mutex<Option<String>>` keeps the helper a
-        // plain `fn` (which can't close over local state). We rely on
-        // `cargo test` running each test in its own thread for
-        // isolation.
-        static OUTPUT: Mutex<Option<String>> = Mutex::new(None);
-
-        fn print_helper(ptr: u64, len: u64, _: u64, _: u64, _: u64) -> u64 {
-            // SAFETY: the test passes a valid `(ptr, len)` derived from
-            // the caller's stack-resident byte slice and keeps it alive
-            // for the duration of the call.
-            let bytes = unsafe { core::slice::from_raw_parts(ptr as *const u8, len as usize) };
-            let s = core::str::from_utf8(bytes).unwrap();
-            *OUTPUT.lock().unwrap() = Some(s.to_string());
-            0
-        }
-
-        let msg = b"Hello, World!\n";
-        let prog: [u8; 16] = [
-            0x85, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, // call 1
-            0x95, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, // exit
-        ];
-
-        let mut vm = Vm::new();
-        vm.register_helper(1, print_helper).unwrap();
-        let r0 = vm
-            .run_with_initial_regs(
-                &prog,
-                InitialRegs {
-                    r1: msg.as_ptr() as u64,
-                    r2: msg.len() as u64,
-                    ..Default::default()
-                },
-            )
-            .unwrap();
-
-        assert_eq!(r0, 0);
-        assert_eq!(OUTPUT.lock().unwrap().as_deref(), Some("Hello, World!\n"));
-    }
 }

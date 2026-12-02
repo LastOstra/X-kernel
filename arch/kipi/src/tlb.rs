@@ -47,6 +47,9 @@ use page_table::TlbFlushIf;
 /// Gate: shootdown IPIs are only sent after all APs are running.
 static ALL_CPUS_STARTED: AtomicBool = AtomicBool::new(false);
 
+#[cfg(unittest)]
+static BEFORE_ACK_HOOK: AtomicUsize = AtomicUsize::new(0);
+
 /// Monotonic sequence allocator per initiator CPU.
 static REQUEST_SLOTS: [ShootdownRequestSlot; kbuild_config::NR_CPUS] =
     [const { ShootdownRequestSlot::new() }; kbuild_config::NR_CPUS];
@@ -57,6 +60,11 @@ static REQUEST_SLOTS: [ShootdownRequestSlot; kbuild_config::NR_CPUS] =
 /// TLB IPI. The target CPU snapshots its local epoch at IPI entry and skips the
 /// O(NR_CPUS) slot scan when no epoch change has occurred since the last TLB
 /// scan on that CPU.
+///
+/// This epoch is a scan hint, not a completion acknowledgement: completion is
+/// tracked by each request slot's per-target sequence. The handler pins the CPU
+/// and masks local IRQs across its scan. It stores the entry epoch so a request
+/// published during the scan still forces a later scan.
 static PENDING_EPOCH_BY_CPU: [AtomicU64; kbuild_config::NR_CPUS] =
     [const { AtomicU64::new(0) }; kbuild_config::NR_CPUS];
 
@@ -66,23 +74,15 @@ cpu_slot_cell! {
 
 const SHOOTDOWN_WARN: TimeSpan = TimeSpan::from_secs(1);
 
-/// Bounded-wait policy for a target that has not acknowledged the request.
+/// Retry and diagnostic intervals while a required target has not acknowledged.
 ///
-/// A pending fixed IPI is latched and delivered on real x86 hardware even to
-/// an idle target with interrupts enabled, so an unbounded wait would only
-/// ever be correct there. Under emulated delivery (TCG wakeup races) a single
-/// IPI can be silently lost, so:
-/// - `SHOOTDOWN_RESEND_INTERVAL`: re-deliver the IPI periodically; this both
-///   feeds the IRQ-off inbound poll (`handle_shootdown`) and recovers from a
-///   transient delivery loss.
-/// - `SHOOTDOWN_ESCALATE_TIMEOUT`: after sustained non-ack, report loudly.
-/// - `SHOOTDOWN_GIVE_UP_TIMEOUT`: stop waiting, flush the local TLB and
-///   return so the system makes progress instead of hanging forever.
+/// An elapsed deadline cannot establish remote invalidation. Keep waiting for
+/// the exact request's acknowledgements, re-deliver IPIs to recover transient
+/// notification loss, and periodically report the stalled request for diagnosis.
 const SHOOTDOWN_RESEND_INTERVAL: TimeSpan = TimeSpan::from_secs(1);
-const SHOOTDOWN_ESCALATE_TIMEOUT: TimeSpan = TimeSpan::from_secs(10);
-const SHOOTDOWN_GIVE_UP_TIMEOUT: TimeSpan = TimeSpan::from_secs(30);
+const SHOOTDOWN_STALL_REPORT_INTERVAL: TimeSpan = TimeSpan::from_secs(10);
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
 struct RequestSeq(u64);
 
 impl RequestSeq {
@@ -137,8 +137,6 @@ struct ShootdownRequestSlot {
     published_seq: AtomicU64,
     published_vaddr: AtomicUsize,
     is_flush_all: AtomicBool,
-    is_active: AtomicBool,
-    needs_retry_full_flush: AtomicBool,
     targeted_cpus: [AtomicBool; kbuild_config::NR_CPUS],
     acked_seq_by_cpu: [AtomicU64; kbuild_config::NR_CPUS],
 }
@@ -150,8 +148,6 @@ impl ShootdownRequestSlot {
             published_seq: AtomicU64::new(RequestSeq::INITIAL.get()),
             published_vaddr: AtomicUsize::new(0),
             is_flush_all: AtomicBool::new(false),
-            is_active: AtomicBool::new(false),
-            needs_retry_full_flush: AtomicBool::new(false),
             targeted_cpus: [const { AtomicBool::new(false) }; kbuild_config::NR_CPUS],
             acked_seq_by_cpu: [const { AtomicU64::new(RequestSeq::INITIAL.get()) };
                 kbuild_config::NR_CPUS],
@@ -166,36 +162,12 @@ impl ShootdownRequestSlot {
             .store(RequestSeq::INITIAL.get(), Ordering::Relaxed);
         self.published_vaddr.store(0, Ordering::Relaxed);
         self.is_flush_all.store(false, Ordering::Relaxed);
-        self.is_active.store(false, Ordering::Relaxed);
-        self.needs_retry_full_flush.store(false, Ordering::Relaxed);
         for is_targeted in &self.targeted_cpus {
             is_targeted.store(false, Ordering::Relaxed);
         }
         for acked_seq in &self.acked_seq_by_cpu {
             acked_seq.store(RequestSeq::INITIAL.get(), Ordering::Relaxed);
         }
-    }
-
-    fn try_activate(&self) -> bool {
-        self.is_active
-            .compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed)
-            .is_ok()
-    }
-
-    fn deactivate(&self) {
-        let was_active = self.is_active.swap(false, Ordering::AcqRel);
-        debug_assert!(
-            was_active,
-            "deactivating an inactive shootdown request slot"
-        );
-    }
-
-    fn request_retry_full_flush(&self) {
-        self.needs_retry_full_flush.store(true, Ordering::Release);
-    }
-
-    fn take_retry_full_flush(&self) -> bool {
-        self.needs_retry_full_flush.swap(false, Ordering::AcqRel)
     }
 
     fn allocate_seq(&self) -> RequestSeq {
@@ -266,31 +238,32 @@ impl ShootdownRequestSlot {
 
 /// Active borrow of the current CPU's shootdown request slot.
 ///
-/// The guard disables preemption for the whole lifetime of the active slot so
-/// that no other task scheduled onto the same CPU can re-enter `flush_remote()`
-/// and reuse the same per-CPU slot before the current shootdown finishes.
+/// Disabling preemption pins the initiator and prevents another task from
+/// reusing its slot. Synchronous requests require IRQ-enabled task context, so
+/// IRQ, softirq, BH-excluded and NMI paths cannot initiate a nested request.
+/// Local IRQ delivery remains enabled throughout publication and waiting.
 ///
 /// Important: this guard must stay scoped to the request-slot publish/send/wait
 /// window only. It must be dropped before any path that can block or sleep.
 struct ActiveShootdownSlot<'a> {
-    _no_preempt: NoPreempt,
+    _guard: NoPreempt,
     slot: &'a ShootdownRequestSlot,
     initiator: usize,
 }
 
 impl<'a> ActiveShootdownSlot<'a> {
-    fn try_acquire_current() -> Option<Self> {
-        let no_preempt = NoPreempt::new();
+    fn acquire_current() -> Self {
+        assert!(
+            can_initiate_shootdown(),
+            "synchronous TLB shootdown requires IRQ-enabled task context"
+        );
+        let guard = NoPreempt::new();
         let initiator = this_cpu_id().as_usize();
-        let slot = &REQUEST_SLOTS[initiator];
-        if !slot.try_activate() {
-            return None;
-        }
-        Some(Self {
-            _no_preempt: no_preempt,
-            slot,
+        Self {
+            _guard: guard,
+            slot: &REQUEST_SLOTS[initiator],
             initiator,
-        })
+        }
     }
 
     fn initiator(&self) -> usize {
@@ -324,22 +297,12 @@ impl<'a> ActiveShootdownSlot<'a> {
     fn acked_snapshot(&self) -> [u64; kbuild_config::NR_CPUS] {
         self.slot.acked_snapshot()
     }
-
-    fn take_retry_full_flush(&self) -> bool {
-        self.slot.take_retry_full_flush()
-    }
-}
-
-impl Drop for ActiveShootdownSlot<'_> {
-    fn drop(&mut self) {
-        self.slot.deactivate();
-    }
 }
 
 /// Mark that all secondary CPUs have entered the runtime.
 ///
-/// Must be called exactly once from the primary CPU after
-/// `start_secondary_cpus()` returns. Before this point `kipi` suppresses TLB
+/// Must be called exactly once from the primary CPU after every present CPU's
+/// IPI and interrupt services are ready. Before this point `kipi` suppresses TLB
 /// shootdown IPIs because not every target CPU is guaranteed to be able to
 /// receive and acknowledge them.
 pub fn mark_all_cpus_started() {
@@ -349,19 +312,38 @@ pub fn mark_all_cpus_started() {
 #[kiface::provide]
 impl TlbFlushIf {
     fn flush_process_mask(vaddr: Option<VirtAddr>, target_mask: KCpuMask) {
-        if !ALL_CPUS_STARTED.load(Ordering::Acquire) {
-            return;
-        }
-        flush_remote(vaddr, target_mask);
+        flush_remote_ready(vaddr, target_mask)
     }
 
     fn flush_all_cpus(vaddr: Option<VirtAddr>) {
-        if !ALL_CPUS_STARTED.load(Ordering::Acquire) {
-            return;
-        }
-
-        flush_remote(vaddr, all_present_cpu_mask());
+        flush_remote_ready(vaddr, all_present_cpu_mask())
     }
+}
+
+fn flush_remote_ready(vaddr: Option<VirtAddr>, target_mask: KCpuMask) {
+    flush_with_readiness(
+        &ALL_CPUS_STARTED,
+        vaddr,
+        target_mask,
+        karch::flush_tlb,
+        flush_remote,
+    )
+}
+
+fn flush_with_readiness(
+    are_cpus_started: &AtomicBool,
+    vaddr: Option<VirtAddr>,
+    target_mask: KCpuMask,
+    flush_local: impl FnOnce(Option<VirtAddr>),
+    flush_targets: impl FnOnce(Option<VirtAddr>, KCpuMask),
+) {
+    // Shared mappings stay frozen throughout AP startup. Each AP flushes when
+    // installing the stable runtime root, before user residency can exist.
+    if !are_cpus_started.load(Ordering::Acquire) {
+        flush_local(vaddr);
+        return;
+    }
+    flush_targets(vaddr, target_mask)
 }
 
 fn all_present_cpu_mask() -> KCpuMask {
@@ -384,153 +366,125 @@ fn current_pending_epoch(cpu: usize) -> u64 {
 
 #[inline]
 fn last_handled_pending_epoch() -> u64 {
-    let guard = NoPreemptIrqSave::new();
-    LAST_HANDLED_PENDING_EPOCH.read(&guard)
+    LAST_HANDLED_PENDING_EPOCH.load_current()
 }
 
 #[inline]
 fn set_last_handled_pending_epoch(epoch: u64) {
-    let guard = NoPreemptIrqSave::new();
-    LAST_HANDLED_PENDING_EPOCH.write(&guard, epoch);
+    // The caller keeps CPU selection and IRQ exclusion stable for the scan.
+    LAST_HANDLED_PENDING_EPOCH.store_current(epoch);
+}
+
+fn can_initiate_shootdown() -> bool {
+    karch::local_irq_enabled()
+        && !kirq::context::is_in_interrupt_context()
+        && kiface_task_api::TaskExecutionIf::has_current_task()
 }
 
 /// Shared shootdown logic: publish `vaddr`, send IPIs to every CPU set in
 /// `target_mask` (except self), and spin-wait for acknowledgement of this
-/// exact request sequence.
+/// exact request sequence. The request waits until every target acknowledges,
+/// regardless of elapsed time. Preemption remains disabled while its per-CPU
+/// slot is borrowed; local IRQs stay enabled so peers can deliver their requests.
+/// Callers must already be in IRQ-enabled task context.
 fn flush_remote(vaddr: Option<VirtAddr>, target_mask: KCpuMask) {
-    let should_retry = {
-        let Some(active_slot) = ActiveShootdownSlot::try_acquire_current() else {
-            let initiator = this_cpu_id().as_usize();
-            REQUEST_SLOTS[initiator].request_retry_full_flush();
-            return;
-        };
-        let my_cpu = this_cpu_id();
+    let active_slot = ActiveShootdownSlot::acquire_current();
+    let my_cpu = this_cpu_id();
 
-        let targets: [Option<LogicalCpuId>; kbuild_config::NR_CPUS] = {
-            let mut buf = [None; kbuild_config::NR_CPUS];
-            let mut idx = 0;
-            for cpu in target_mask.iter_logical() {
-                if cpu != my_cpu {
-                    buf[idx] = Some(cpu);
-                    idx += 1;
-                }
-            }
-            buf
-        };
-
-        let request_seq = active_slot.allocate_seq();
-
-        active_slot.clear_targets();
-        for target in targets.iter().flatten() {
-            active_slot.mark_target(*target);
-        }
-        active_slot.publish(request_seq, vaddr);
-
-        if targets[0].is_some() {
-            for target in targets.iter().flatten() {
-                note_pending_for_cpu(*target);
-            }
-            // `notify_cpu()` is responsible for publish-before-notify ordering
-            // on each architecture, so the target cannot observe the IPI
-            // before this request becomes visible.
-            for target in targets.iter().flatten() {
-                kirq::notify_cpu(IPI_IRQ, TargetCpu::Specific(target.as_usize()));
-            }
-
-            let start = khal::time::monotonic_time();
-            let mut warned = false;
-            let mut escalated = false;
-            for target in targets.iter().flatten() {
-                let mut last_resend = start;
-                while !active_slot.is_acked_by(target.as_usize(), request_seq) {
-                    let now = khal::time::monotonic_time();
-                    let elapsed = now.saturating_duration_since(start);
-                    // Bounded fallback: the target never acknowledged despite
-                    // periodic re-delivery. On real hardware this is only
-                    // reachable when the target is truly wedged; under TCG it
-                    // also covers an emulator delivery/wakeup loss. Do not spin
-                    // forever: flush the local TLB, report loudly, and return
-                    // so the rest of the system can keep making progress.
-                    if elapsed >= SHOOTDOWN_GIVE_UP_TIMEOUT {
-                        error!(
-                            "tlb shootdown GAVE UP: initiator_cpu={} target_cpu={} elapsed_ms={} \
-                             flush_all={} vaddr={:?} request_seq={} targeted={:?} acked={:?}",
-                            active_slot.initiator(),
-                            target.as_usize(),
-                            elapsed.into_core().as_millis() as u64,
-                            vaddr.is_none(),
-                            vaddr,
-                            request_seq.get(),
-                            active_slot.targeted_snapshot(),
-                            active_slot.acked_snapshot()
-                        );
-                        karch::flush_tlb(vaddr);
-                        return;
-                    }
-                    // Incoming shootdowns must be drained here. `flush_remote`
-                    // is often reached with IRQs already off (page-table
-                    // `SpinNoIrq`, syscall/fault paths). Waiting only for the
-                    // IPI handler deadlocks when two CPUs wait on each other:
-                    // neither can ack. `handle_shootdown` reads published
-                    // slots directly, so a missed IPI still completes.
-                    handle_shootdown();
-                    // Re-deliver the IPI periodically. This feeds the IRQ-off
-                    // inbound poll above and, critically, recovers from a
-                    // transient delivery loss (e.g. TCG wakeup races) instead
-                    // of waiting on a single IPI that never arrived.
-                    if now.saturating_duration_since(last_resend) >= SHOOTDOWN_RESEND_INTERVAL {
-                        last_resend = now;
-                        kirq::notify_cpu(IPI_IRQ, TargetCpu::Specific(target.as_usize()));
-                    }
-                    if !warned && elapsed >= SHOOTDOWN_WARN {
-                        warned = true;
-                        warn!(
-                            "tlb shootdown wait: initiator_cpu={} stuck_on_target_cpu={} \
-                             flush_all={} vaddr={:?} request_seq={} targeted={:?} acked={:?}",
-                            active_slot.initiator(),
-                            target.as_usize(),
-                            vaddr.is_none(),
-                            vaddr,
-                            request_seq.get(),
-                            active_slot.targeted_snapshot(),
-                            active_slot.acked_snapshot()
-                        );
-                    }
-                    if !escalated && elapsed >= SHOOTDOWN_ESCALATE_TIMEOUT {
-                        escalated = true;
-                        error!(
-                            "tlb shootdown STALL sustained: initiator_cpu={} target_cpu={} \
-                             elapsed_ms={} request_seq={}; re-delivering but target still not \
-                             acknowledging",
-                            active_slot.initiator(),
-                            target.as_usize(),
-                            elapsed.into_core().as_millis() as u64,
-                            request_seq.get()
-                        );
-                    }
-                    core::hint::spin_loop();
-                }
+    let targets: [Option<LogicalCpuId>; kbuild_config::NR_CPUS] = {
+        let mut buf = [None; kbuild_config::NR_CPUS];
+        let mut idx = 0;
+        for cpu in target_mask.iter_logical() {
+            if cpu != my_cpu {
+                buf[idx] = Some(cpu);
+                idx += 1;
             }
         }
-
-        active_slot.take_retry_full_flush()
+        buf
     };
 
-    if should_retry {
-        flush_remote(None, all_present_cpu_mask());
+    let request_seq = active_slot.allocate_seq();
+
+    active_slot.clear_targets();
+    for target in targets.iter().flatten() {
+        active_slot.mark_target(*target);
+    }
+    active_slot.publish(request_seq, vaddr);
+
+    if targets[0].is_some() {
+        for target in targets.iter().flatten() {
+            note_pending_for_cpu(*target);
+        }
+        // `notify_cpu()` is responsible for publish-before-notify ordering
+        // on each architecture, so the target cannot observe the IPI
+        // before this request becomes visible.
+        for target in targets.iter().flatten() {
+            kirq::notify_cpu(IPI_IRQ, TargetCpu::Specific(target.as_usize()));
+        }
+
+        let start = khal::time::monotonic_time();
+        let mut warned = false;
+        let mut last_stall_report = start;
+        for target in targets.iter().flatten() {
+            let mut last_resend = start;
+            while !active_slot.is_acked_by(target.as_usize(), request_seq) {
+                let now = khal::time::monotonic_time();
+                let elapsed = now.saturating_duration_since(start);
+                // IRQ delivery stays enabled while waiting. Retry the
+                // notification to recover transient delivery loss; requests
+                // are consumed by the target's ordinary IPI handler.
+                if now.saturating_duration_since(last_resend) >= SHOOTDOWN_RESEND_INTERVAL {
+                    last_resend = now;
+                    kirq::notify_cpu(IPI_IRQ, TargetCpu::Specific(target.as_usize()));
+                }
+                if !warned && elapsed >= SHOOTDOWN_WARN {
+                    warned = true;
+                    warn!(
+                        "tlb shootdown wait: initiator_cpu={} stuck_on_target_cpu={} flush_all={} \
+                         vaddr={:?} request_seq={} targeted={:?} acked={:?}",
+                        active_slot.initiator(),
+                        target.as_usize(),
+                        vaddr.is_none(),
+                        vaddr,
+                        request_seq.get(),
+                        active_slot.targeted_snapshot(),
+                        active_slot.acked_snapshot()
+                    );
+                }
+                if now.saturating_duration_since(last_stall_report)
+                    >= SHOOTDOWN_STALL_REPORT_INTERVAL
+                {
+                    last_stall_report = now;
+                    error!(
+                        "tlb shootdown STALL sustained: initiator_cpu={} target_cpu={} \
+                         elapsed_ms={} flush_all={} vaddr={:?} request_seq={} targeted={:?} \
+                         acked={:?}; still waiting for remote acknowledgement",
+                        active_slot.initiator(),
+                        target.as_usize(),
+                        elapsed.into_core().as_millis() as u64,
+                        vaddr.is_none(),
+                        vaddr,
+                        request_seq.get(),
+                        active_slot.targeted_snapshot(),
+                        active_slot.acked_snapshot()
+                    );
+                }
+                core::hint::spin_loop();
+            }
+        }
     }
 }
 
 /// Handle any pending TLB shootdown requests targeting the current CPU.
 ///
-/// Called from the shared IPI interrupt handler, and also polled from
-/// [`flush_remote`] while waiting for remote acks so an IRQ-off waiter can
-/// still acknowledge inbound requests.
+/// Called from the shared IPI interrupt handler. Synchronous initiators keep
+/// local IRQ delivery enabled, including while waiting for remote acks.
 ///
 /// The fast path checks this CPU's pending epoch first and returns immediately
 /// when no TLB request has targeted the CPU since the last scan, so generic
 /// IPI callbacks do not pay the full request-slot walk cost.
 pub fn handle_shootdown() {
+    let _guard = NoPreemptIrqSave::new();
     let cpu: usize = this_cpu_id().into();
     let pending_epoch = current_pending_epoch(cpu);
     if pending_epoch == last_handled_pending_epoch() {
@@ -557,6 +511,8 @@ pub fn handle_shootdown() {
             karch::flush_tlb(None);
         }
 
+        #[cfg(unittest)]
+        run_before_ack_hook_for_test();
         request_slot.ack(cpu, request.seq());
     });
 
@@ -566,217 +522,36 @@ pub fn handle_shootdown() {
     set_last_handled_pending_epoch(pending_epoch);
 }
 
+/// Runs a serial integration test with a scoped hook before remote ACKs.
+/// The hook must obey the IRQ-safe shootdown-handler contract. The previous
+/// hook is restored on scope exit; this does not drain in-flight handlers.
+#[cfg(unittest)]
+pub fn with_before_ack_hook_for_test<R>(hook: fn(), operation: impl FnOnce() -> R) -> R {
+    struct RestoreHook(usize);
+    impl Drop for RestoreHook {
+        fn drop(&mut self) {
+            BEFORE_ACK_HOOK.store(self.0, Ordering::Release);
+        }
+    }
+    let _restore = RestoreHook(BEFORE_ACK_HOOK.swap(hook as usize, Ordering::AcqRel));
+    operation()
+}
+
+#[cfg(unittest)]
+fn run_before_ack_hook_for_test() {
+    let hook = BEFORE_ACK_HOOK.load(Ordering::Acquire);
+    if hook != 0 {
+        // SAFETY: only with_before_ack_hook_for_test stores static function
+        // pointers or zero; restoring a prior hook cannot invalidate a pointer.
+        let hook = unsafe { core::mem::transmute::<usize, fn()>(hook) };
+        hook();
+    }
+}
+
 /// Test helper: trigger a TLB shootdown directly through the kiface facade.
 #[cfg(unittest)]
 pub fn trigger_flush_all(vaddr: Option<VirtAddr>) {
     TlbFlushIf::flush_all_cpus(vaddr);
 }
 
-#[unittest::mod_test]
-mod tests {
-    use unittest::{assert, def_test};
-
-    use super::*;
-
-    struct AllCpusStartedGuard(bool);
-
-    impl AllCpusStartedGuard {
-        fn save() -> Self {
-            Self(ALL_CPUS_STARTED.load(Ordering::Acquire))
-        }
-    }
-
-    impl Drop for AllCpusStartedGuard {
-        fn drop(&mut self) {
-            ALL_CPUS_STARTED.store(self.0, Ordering::Release);
-        }
-    }
-
-    fn reset_request_state() {
-        for pending_epoch in &PENDING_EPOCH_BY_CPU {
-            pending_epoch.store(0, Ordering::Relaxed);
-        }
-        crate::run_on_each_cpu(|| {
-            set_last_handled_pending_epoch(0);
-        })
-        .expect("reset per-cpu handled epochs");
-        for request_slot in &REQUEST_SLOTS {
-            request_slot.reset_for_test();
-        }
-    }
-
-    fn publish_test_request(
-        slot: &ShootdownRequestSlot,
-        request_seq: RequestSeq,
-        target_cpu: LogicalCpuId,
-        vaddr: Option<VirtAddr>,
-    ) {
-        slot.mark_target(target_cpu);
-        slot.publish(request_seq, vaddr);
-        note_pending_for_cpu(target_cpu);
-        slot.ack(target_cpu.as_usize(), RequestSeq::INITIAL);
-    }
-
-    #[def_test(serial)]
-    fn test_handle_shootdown_no_pending() {
-        reset_request_state();
-        let cpu: usize = this_cpu_id().into();
-        let request_slot = &REQUEST_SLOTS[cpu];
-        request_slot.ack(cpu, RequestSeq::INITIAL);
-        handle_shootdown();
-        assert!(request_slot.is_acked_by(cpu, RequestSeq::INITIAL));
-    }
-
-    #[def_test(serial)]
-    fn test_mark_all_cpus_started_gate() {
-        let _all_cpus_started_guard = AllCpusStartedGuard::save();
-        reset_request_state();
-        ALL_CPUS_STARTED.store(false, Ordering::Relaxed);
-        mark_all_cpus_started();
-        assert!(ALL_CPUS_STARTED.load(Ordering::Acquire));
-    }
-
-    #[def_test(serial)]
-    fn test_shootdown_receive_path() {
-        reset_request_state();
-        let cpu: usize = this_cpu_id().into();
-        let request_slot = &REQUEST_SLOTS[cpu];
-        let request_seq = RequestSeq(1);
-        publish_test_request(
-            request_slot,
-            request_seq,
-            this_cpu_id(),
-            Some(VirtAddr::from(0xDEAD_BEEF)),
-        );
-
-        handle_shootdown();
-
-        assert!(request_slot.is_acked_by(cpu, request_seq));
-    }
-
-    #[def_test(serial)]
-    fn test_shootdown_full_flush() {
-        reset_request_state();
-        let cpu: usize = this_cpu_id().into();
-        let request_slot = &REQUEST_SLOTS[cpu];
-        let request_seq = RequestSeq(1);
-        publish_test_request(request_slot, request_seq, this_cpu_id(), None);
-
-        handle_shootdown();
-
-        assert!(request_slot.is_acked_by(cpu, request_seq));
-    }
-
-    #[def_test(serial)]
-    fn test_double_handle_is_safe() {
-        reset_request_state();
-        let cpu: usize = this_cpu_id().into();
-        let request_slot = &REQUEST_SLOTS[cpu];
-        let request_seq = RequestSeq(1);
-        publish_test_request(request_slot, request_seq, this_cpu_id(), None);
-        handle_shootdown();
-        handle_shootdown();
-        assert!(request_slot.is_acked_by(cpu, request_seq));
-    }
-
-    #[def_test(serial)]
-    fn test_pending_epoch_fast_path_gates_empty_ipi() {
-        reset_request_state();
-        let cpu: usize = this_cpu_id().into();
-        assert_eq!(current_pending_epoch(cpu), 0);
-        assert_eq!(last_handled_pending_epoch(), 0);
-        handle_shootdown();
-        assert_eq!(last_handled_pending_epoch(), 0);
-    }
-
-    /// Proves IPI reaches a remote CPU and `handle_shootdown()` executes.
-    #[def_test(serial)]
-    fn test_cross_cpu_shootdown_via_run_on_cpu() {
-        reset_request_state();
-        let cpu_num = kcpu_id_map::nr_cpus();
-        if cpu_num >= 2 {
-            let my_cpu = this_cpu_id();
-            let mut remote_cpu = None;
-            for_each_present_logical_cpu(|_, cpu_id, _| {
-                if remote_cpu.is_some() || cpu_id == my_cpu {
-                    return;
-                }
-                if crate::IPI_QUEUE_READY[cpu_id.as_usize()].load(Ordering::Acquire) {
-                    remote_cpu = Some(cpu_id);
-                }
-            });
-            let Some(remote_cpu) = remote_cpu else {
-                return unittest::TestResult::Ok;
-            };
-
-            static REMOTE_DONE: AtomicBool = AtomicBool::new(false);
-            REMOTE_DONE.store(false, Ordering::Relaxed);
-
-            let request_slot = &REQUEST_SLOTS[my_cpu.as_usize()];
-            let request_seq = RequestSeq(1);
-            publish_test_request(request_slot, request_seq, remote_cpu, None);
-
-            crate::run_on_cpu(remote_cpu, || {
-                REMOTE_DONE.store(true, Ordering::Release);
-            })
-            .unwrap();
-
-            while !request_slot.is_acked_by(remote_cpu.as_usize(), request_seq) {
-                core::hint::spin_loop();
-            }
-            // The callback runs from `ipi_handler()` after its TLB shootdown
-            // pass, so observing `REMOTE_DONE` also implies the remote CPU has
-            // already had a chance to acknowledge `request_slot`.
-            while !REMOTE_DONE.load(Ordering::Acquire) {
-                core::hint::spin_loop();
-            }
-
-            assert!(request_slot.is_acked_by(remote_cpu.as_usize(), request_seq));
-            assert!(REMOTE_DONE.load(Ordering::Acquire));
-        }
-    }
-
-    /// Proves distinct initiator slots keep independent target and
-    /// acknowledgement state.
-    ///
-    /// The live remote-handler path is covered by
-    /// `test_cross_cpu_shootdown_via_run_on_cpu()`. This test stays purely
-    /// local so it does not race with background kernel activity that may
-    /// legitimately reuse another CPU's global request slot during full-system
-    /// unit-test runs.
-    #[def_test(serial)]
-    fn test_dual_initiator_requests_are_isolated() {
-        let cpu_num = kcpu_id_map::nr_cpus();
-        if cpu_num < 2 {
-            return unittest::TestResult::Ok;
-        }
-
-        let first_cpu = LogicalCpuId::new(0);
-        let second_cpu = LogicalCpuId::new(1);
-        let first_slot = ShootdownRequestSlot::new();
-        let second_slot = ShootdownRequestSlot::new();
-
-        let first_seq = RequestSeq(1);
-        let second_seq = RequestSeq(2);
-
-        first_slot.mark_target(second_cpu);
-        second_slot.mark_target(first_cpu);
-        first_slot.publish(first_seq, Some(VirtAddr::from(0x1000)));
-        second_slot.publish(second_seq, Some(VirtAddr::from(0x2000)));
-
-        first_slot.ack(second_cpu.as_usize(), first_seq);
-        second_slot.ack(first_cpu.as_usize(), second_seq);
-
-        assert!(first_slot.is_acked_by(second_cpu.as_usize(), first_seq));
-        assert!(second_slot.is_acked_by(first_cpu.as_usize(), second_seq));
-        assert!(!first_slot.is_acked_by(first_cpu.as_usize(), first_seq));
-        assert!(!second_slot.is_acked_by(second_cpu.as_usize(), second_seq));
-        assert_eq!(first_slot.targeted_snapshot()[second_cpu.as_usize()], true);
-        assert_eq!(second_slot.targeted_snapshot()[first_cpu.as_usize()], true);
-        assert_eq!(first_slot.targeted_snapshot()[first_cpu.as_usize()], false);
-        assert_eq!(
-            second_slot.targeted_snapshot()[second_cpu.as_usize()],
-            false
-        );
-    }
-}
+unittest::path_mod_test!(tlb_unittest, "../ut-tests/tlb_unittest.rs");

@@ -2,16 +2,44 @@
 // Copyright 2025 KylinSoft Co., Ltd. <https://www.kylinos.cn/>
 // See LICENSES for license details.
 
-use alloc::{vec, vec::Vec};
+use alloc::{sync::Arc, vec, vec::Vec};
 
 use crate::{
     BlockCount, CorruptKind, Ext4Error, Ext4Result, Ext4SbInfo, FilesystemBlock, LogicalBlock,
     UnsupportedKind,
     extent::{self, BlockMapping, ExtentMappingState},
     inode::{Ext4Inode, Ext4Timestamp, InodeKind},
-    jbd2::JournalCredits,
+    jbd2::{JournalCredits, TransactionId},
     mballoc::{Ext4AllocationFlags, Ext4AllocationRequest},
 };
+
+mod async_writeback;
+mod legacy;
+mod mapped_writeback;
+
+pub(crate) use async_writeback::PreparedWriteback;
+pub(crate) use legacy::DirectWritePins;
+pub(crate) use mapped_writeback::{MappedWriteback, PendingMappedWriteback};
+
+/// Completed data reuses the ordered metadata engine without issuing I/O again.
+#[derive(Clone, Copy)]
+enum OrderedWritebackData<'a> {
+    Write(&'a [u8]),
+    Completed(usize),
+}
+
+impl OrderedWritebackData<'_> {
+    fn len(self) -> usize {
+        match self {
+            Self::Write(bytes) => bytes.len(),
+            Self::Completed(bytes) => bytes,
+        }
+    }
+
+    fn is_empty(self) -> bool {
+        self.len() == 0
+    }
+}
 
 struct AllocatedWriteRun {
     first_block: FilesystemBlock,
@@ -67,6 +95,8 @@ impl OrderedWritebackCreditUsage {
 struct OrderedWritebackCursor {
     input_offset: usize,
     settled_input_offset: usize,
+    // Dependency identity only; completion remains owned by the journal.
+    transaction: Option<TransactionId>,
     remaining_extra_prealloc_blocks: u32,
 }
 
@@ -75,6 +105,7 @@ impl OrderedWritebackCursor {
         Self {
             input_offset: 0,
             settled_input_offset: 0,
+            transaction: None,
             remaining_extra_prealloc_blocks,
         }
     }
@@ -99,6 +130,7 @@ impl OrderedWritebackCursor {
 
     const fn settle(&mut self) {
         self.settled_input_offset = self.input_offset;
+        self.transaction = None;
     }
 
     const fn settled_failure(&self, error: Ext4Error) -> Ext4WritebackError {
@@ -113,6 +145,7 @@ impl OrderedWritebackCursor {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum OrderedWritebackTransactionProgress {
     Complete,
+    Readmit,
     Restart,
 }
 
@@ -145,9 +178,10 @@ pub enum Ext4SyncIntent {
 /// Ordered-writeback failure together with its completed byte prefix.
 ///
 /// The prefix is measured from the beginning of the submitted input. Bytes in
-/// that prefix have completed the backing-filesystem transaction boundary and
-/// may be ended as successful PageCache writeback; the remaining suffix must
-/// stay dirty for retry.
+/// that prefix have completed device I/O and their metadata handle, or an
+/// earlier committed transaction restart, and may be ended as successful
+/// PageCache writeback; the remaining suffix must stay dirty for retry. Handle
+/// completion alone does not imply durability until the shared transaction commits.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Ext4WritebackError {
     completed_bytes: usize,
@@ -155,7 +189,7 @@ pub struct Ext4WritebackError {
 }
 
 impl Ext4WritebackError {
-    const fn new(completed_bytes: usize, error: Ext4Error) -> Self {
+    pub(crate) const fn new(completed_bytes: usize, error: Ext4Error) -> Self {
         Self {
             completed_bytes,
             error,
@@ -204,19 +238,12 @@ impl Ext4SyncIntent {
     pub const fn requires_full_metadata(self) -> bool {
         matches!(self, Self::FullMetadata)
     }
-
-    const fn write_metadata(self, timestamp: Ext4Timestamp) -> RegularWriteMetadata {
-        match self {
-            Self::DataOnly => RegularWriteMetadata::SizeOnly,
-            Self::FullMetadata => RegularWriteMetadata::Full { timestamp },
-        }
-    }
 }
 
-/// Regular-file metadata to commit after ordered data has reached storage.
+/// Regular-file metadata protected by its transaction's ordered-data barrier.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum RegularWriteMetadata {
-    /// Commit only the size needed to make flushed data reachable.
+    /// Commit only the size needed to make ordered data reachable.
     SizeOnly,
     /// Commit size and timestamp metadata.
     Full {
@@ -225,42 +252,29 @@ pub(crate) enum RegularWriteMetadata {
     },
 }
 
-impl Ext4SbInfo {
+impl Ext4SbInfo<'_> {
     pub(crate) fn ensure_regular_file_mutation_supported(
         &self,
         inode: &Ext4Inode,
     ) -> Ext4Result<()> {
-        crate::inode::regular_file_extent_mutation_supported(
+        crate::inode::regular_file_mutation_supported(
             inode.kind(),
             inode.flags(),
             self.superblock().features().has_huge_file(),
-        )
-    }
-
-    /// Commits metadata needed by this inode without forcing a checkpoint.
-    ///
-    /// KExt4 currently commits the whole running transaction because sync tids
-    /// belong to the runtime inode rather than the mount-wide journal. The VFS
-    /// inode will own targeted cursors once mutation completion reports tids;
-    /// committing the shared transaction is conservative and correct meanwhile.
-    pub(crate) fn sync_inode(
-        &mut self,
-        _inode: &Ext4Inode,
-        _intent: Ext4SyncIntent,
-    ) -> Ext4Result<()> {
-        let result = match self.commit_running_metadata_transaction() {
-            Ok(true) => Ok(()),
-            Ok(false) => {
-                // A mapped overwrite may dirty only file data and therefore have no
-                // metadata transaction whose commit barrier can carry durability.
-                self.flush_device()
-            }
-            Err(error) => Err(error),
-        };
-        result.map_err(|error| self.fail_journal_operation(error))
+        )?;
+        if !inode.has_extents() {
+            self.ensure_legacy_direct_mutation_supported(inode)?;
+        }
+        Ok(())
     }
 
     /// Reads bytes from a regular file inode.
+    ///
+    /// The destination may begin at any byte address. Block backends own device
+    /// buffer requirements; filesystem staging only handles partial blocks.
+    ///
+    /// On failure, output contents may have been modified by backing I/O and
+    /// must not be published as a completed read.
     pub(crate) fn read_at(
         &self,
         inode: &Ext4Inode,
@@ -360,6 +374,21 @@ impl Ext4SbInfo {
                         .ok_or(Ext4Error::Overflow)?;
                     let read_len = (total - copied).min(max_bytes);
                     let first_block = FilesystemBlock::new(physical.get());
+                    if in_block == 0 && read_len.is_multiple_of(block_size_usize) {
+                        // The caller already owns this complete-block destination.
+                        // The block contract accepts any start address; device
+                        // alignment and DMA adaptation belong to the backend.
+                        // Avoid another filesystem allocation and copy.
+                        let block_count = u32::try_from(read_len / block_size_usize)
+                            .map_err(|_| Ext4Error::Overflow)?;
+                        self.read_blocks(
+                            first_block,
+                            block_count,
+                            &mut output[copied..copied + read_len],
+                        )?;
+                        copied += read_len;
+                        continue;
+                    }
                     let covered_bytes =
                         read_len.checked_add(in_block).ok_or(Ext4Error::Overflow)?;
                     let rounded_bytes = covered_bytes
@@ -454,52 +483,101 @@ impl Ext4SbInfo {
     }
 
     /// Writes a dirty page-cache range through the ordered-data path.
+    /// Timestamp mutations belong to writes/setattr; writeback preserves them.
     ///
+    /// Successful writeback completes device I/O. Batches publishing metadata
+    /// become durable when the shared transaction commits through inode/filesystem
+    /// sync or credit pressure. Data-only mapped overwrites instead rely on the
+    /// device flush performed by inode/filesystem sync, including a journal flush
+    /// when inode sync commits an existing transaction on the same device.
     /// A request may span multiple journal transactions. If a later
     /// transaction fails, [`Ext4WritebackError::completed_bytes`] identifies
     /// the earlier completed prefix so callers only retain or redirty the
     /// remaining suffix.
     /// Device or journal failures may abort the mounted journal, in which case
     /// recovery is required before the data can be submitted again.
+    ///
+    /// `is_open_for_write` answers whether a writable open currently holds the
+    /// inode, re-evaluated at each settlement (Linux `inode_is_open_for_write`);
+    /// prealloc spaces survive writeback settlement only while it holds.
+    #[allow(clippy::too_many_arguments)]
+    #[cfg(unittest)]
     pub(crate) fn writeback_ordered_at(
         &mut self,
-        inode: &Ext4Inode,
+        inode: &Arc<Ext4Inode>,
         offset: u64,
         input: &[u8],
         visible_size: u64,
-        timestamp: Ext4Timestamp,
         intent: Ext4SyncIntent,
+        is_open_for_write: impl Fn() -> bool,
     ) -> Ext4WritebackResult {
         self.writeback_ordered_at_with_prealloc_budget(
             inode,
             offset,
             input,
             visible_size,
-            timestamp,
             intent,
             u32::MAX,
+            is_open_for_write,
         )
     }
 
     /// Writes a dirty page-cache range through the ordered-data path with a
     /// cap on optional preallocation beyond the dirty range itself.
     ///
+    /// Successful writeback completes device I/O. Metadata-publishing batches
+    /// depend on the shared transaction's precommit data barrier; mapped data-only
+    /// overwrites rely on the inode/filesystem sync device flush.
     /// A request may span multiple journal transactions. If a later
     /// transaction fails, [`Ext4WritebackError::completed_bytes`] identifies
     /// the earlier completed prefix so callers only retain or redirty the
     /// remaining suffix.
     /// Device or journal failures may abort the mounted journal, in which case
     /// recovery is required before the data can be submitted again.
+    ///
+    /// `is_open_for_write` answers whether a writable open currently holds the
+    /// inode, re-evaluated at each settlement (Linux `inode_is_open_for_write`);
+    /// prealloc spaces survive writeback settlement only while it holds.
     #[allow(clippy::too_many_arguments)]
+    #[cfg(unittest)]
     pub(crate) fn writeback_ordered_at_with_prealloc_budget(
         &mut self,
-        inode: &Ext4Inode,
+        inode: &Arc<Ext4Inode>,
         offset: u64,
         input: &[u8],
         visible_size: u64,
-        timestamp: Ext4Timestamp,
         intent: Ext4SyncIntent,
         max_extra_prealloc_blocks: u32,
+        is_open_for_write: impl Fn() -> bool,
+    ) -> Ext4WritebackResult {
+        let result = self.writeback_ordered_data(
+            inode,
+            offset,
+            OrderedWritebackData::Write(input),
+            visible_size,
+            intent,
+            max_extra_prealloc_blocks,
+            is_open_for_write,
+        );
+        inode.note_data_completion();
+        result
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "CG-024-lint-exceptions: clippy::too_many_arguments: shared data and completion \
+                  engine needs independent range, visibility, sync, allocation, and live \
+                  writer-state inputs; grouping them would hide their contracts"
+    )]
+    fn writeback_ordered_data(
+        &mut self,
+        inode: &Arc<Ext4Inode>,
+        offset: u64,
+        input: OrderedWritebackData<'_>,
+        visible_size: u64,
+        intent: Ext4SyncIntent,
+        max_extra_prealloc_blocks: u32,
+        is_open_for_write: impl Fn() -> bool,
     ) -> Ext4WritebackResult {
         self.ensure_regular_file_mutation_supported(inode)?;
         if self.journal.is_none() && intent.requires_full_metadata() {
@@ -511,8 +589,16 @@ impl Ext4SbInfo {
         if write_end > visible_size || visible_size < inode.disk_size() {
             return Err(Ext4Error::Unsupported(UnsupportedKind::UnallocatedWrite).into());
         }
-        if intent.requires_full_metadata() {
-            self.validate_inode_timestamp_update(inode, timestamp)?;
+
+        if !inode.has_extents() && !input.is_empty() {
+            return match input {
+                OrderedWritebackData::Write(bytes) => {
+                    self.writeback_legacy_direct_at(inode, offset, bytes, visible_size, intent)
+                }
+                OrderedWritebackData::Completed(_) => {
+                    Err(Ext4Error::Unsupported(UnsupportedKind::NonExtentInode).into())
+                }
+            };
         }
 
         if input.is_empty() {
@@ -523,7 +609,7 @@ impl Ext4SbInfo {
                 .commit_regular_inode_write_metadata(
                     inode,
                     visible_size,
-                    intent.write_metadata(timestamp),
+                    RegularWriteMetadata::SizeOnly,
                 )
                 .map(|()| 0)
                 .map_err(Into::into);
@@ -541,11 +627,14 @@ impl Ext4SbInfo {
             )?;
 
         if !needs_metadata {
+            // Existing mappings and i_disksize already make these bytes reachable.
+            // No new metadata depends on this overwrite; sync supplies durability
+            // through the shared device's journal flush or its direct flush fallback.
             let runs =
                 self.collect_allocated_write_runs(inode, offset, input.len(), block_size_usize)?;
             let mut completed_bytes = 0usize;
             for run in &runs {
-                if let Err(error) = self.write_allocated_run(
+                if let Err(error) = self.write_ordered_run(
                     run,
                     input,
                     block_size_usize,
@@ -564,16 +653,18 @@ impl Ext4SbInfo {
                 offset,
                 block_size_usize,
                 &cursor,
+                &is_open_for_write,
             ) {
                 return Err(cursor.current_failure(error));
             }
             return Ok(input.len());
         }
 
-        // Required dirty data has already been reserved by write_begin or
-        // page_mkwrite. Optional preallocation is limited to currently
-        // unreserved space; execution re-reads the live mapping before every
-        // mutation and reports any later ENOSPC with its completed prefix.
+        // Required dirty data has already been reserved by write_begin,
+        // batch_write_begin or page_mkwrite. Optional preallocation is limited
+        // to currently unreserved space; execution re-reads the live mapping
+        // before every mutation and reports any later ENOSPC with its completed
+        // prefix.
         let extra_prealloc_blocks = u32::try_from(
             self.unreserved_blocks_count()
                 .min(u64::from(max_extra_prealloc_blocks)),
@@ -605,21 +696,50 @@ impl Ext4SbInfo {
                 )
                 .map_err(|error| cursor.settled_failure(error))?,
             );
-            let journal = self
-                .metadata_journal_for_mutation(
-                    credits,
-                    crate::journal::RecoveryFlagPolicy::ClearAfterCheckpoint,
+            let credits = self.quota_metadata_credits(credits);
+            let allocation_blocks = if self
+                .has_pending_block_frees()
+                .map_err(|error| cursor.settled_failure(error))?
+            {
+                // Optional preallocation must not force persistence of unrelated frees.
+                cursor.remaining_extra_prealloc_blocks = 0;
+                let remaining_blocks = block_count_for_byte_span(
+                    usize::try_from(absolute % block_size_usize as u64)
+                        .map_err(|_| cursor.settled_failure(Ext4Error::Overflow))?,
+                    input.len() - cursor.input_offset,
+                    block_size_usize,
                 )
                 .map_err(|error| cursor.settled_failure(error))?;
+                self.ordered_writeback_allocation_blocks(inode, logical, remaining_blocks)
+                    .map_err(|error| cursor.settled_failure(error))?
+            } else {
+                0
+            };
+            let admission = self.metadata_journal_for_allocation(
+                credits,
+                crate::journal::RecoveryFlagPolicy::ClearAfterCheckpoint,
+                allocation_blocks,
+            );
+            // Admission may commit the preceding handle, even if a later step
+            // fails. Confirm that prefix before propagating an admission error.
+            self.settle_committed_writeback_prefix(
+                inode,
+                offset,
+                block_size_usize,
+                &mut cursor,
+                &is_open_for_write,
+            )
+            .map_err(|error| cursor.current_failure(error))?;
+            let journal = admission.map_err(|error| cursor.settled_failure(error))?;
             let mut handle = journal
                 .begin(credits)
                 .map_err(|error| cursor.settled_failure(error))?;
+            cursor.transaction = Some(handle.id());
             let result = self.writeback_ordered_metadata_transaction(
                 inode,
                 offset,
                 input,
                 visible_size,
-                timestamp,
                 intent,
                 block_size_usize,
                 first_mapping,
@@ -627,56 +747,95 @@ impl Ext4SbInfo {
                 &mut cursor,
                 &mut handle,
             );
-            let progress = match result {
-                Ok(progress) => progress,
-                Err(error) => {
-                    #[expect(
-                        clippy::expect_used,
-                        reason = "CG-021-no-panic-on-reachable-failure: \
-                                  complete_metadata_mutation preserves the supplied operation \
-                                  error even when transaction completion also fails"
-                    )]
-                    let error = self
-                        .complete_metadata_mutation::<()>(handle, Err(error))
-                        .expect_err("ordered writeback transaction returned an error");
-                    return Err(cursor.settled_failure(error));
+            let completion = match result {
+                Ok(OrderedWritebackTransactionProgress::Restart) => {
+                    // Close the handle before the device barrier, so unrelated
+                    // metadata may enter the next transaction during log I/O.
+                    let size = inode.disk_size().max(cursor.absolute_offset(offset)?);
+                    let transaction = handle.id();
+                    inode.commit_writeback_size(size, || {
+                        let staged = self
+                            .update_regular_inode_write_metadata(
+                                inode,
+                                size,
+                                RegularWriteMetadata::SizeOnly,
+                                &mut handle,
+                            )
+                            .map(|()| OrderedWritebackTransactionProgress::Restart);
+                        let completion = self.complete_metadata_mutation_and_commit_with_policy(
+                            handle,
+                            staged,
+                            crate::journal::RecoveryFlagPolicy::ClearAfterCheckpoint,
+                        );
+                        (completion, journal.is_committed(transaction))
+                    })
                 }
+                _ => self.complete_metadata_mutation(handle, result),
             };
-            match progress {
-                OrderedWritebackTransactionProgress::Complete => {
-                    if let Err(error) = self.complete_metadata_mutation(handle, Ok(())) {
-                        return Err(cursor.settled_failure(error));
-                    }
-                    if let Err(error) = self.release_ordered_writeback_cursor_range(
-                        inode,
-                        offset,
-                        block_size_usize,
-                        &cursor,
-                    ) {
-                        return Err(cursor.current_failure(error));
-                    }
-                    return Ok(input.len());
-                }
-                OrderedWritebackTransactionProgress::Restart => {
-                    if let Err(error) = self.complete_metadata_mutation_and_commit_with_policy(
-                        handle,
-                        Ok(()),
-                        crate::journal::RecoveryFlagPolicy::ClearAfterCheckpoint,
-                    ) {
-                        return Err(cursor.settled_failure(error));
-                    }
-                    if let Err(error) = self.release_ordered_writeback_cursor_range(
-                        inode,
-                        offset,
-                        block_size_usize,
-                        &cursor,
-                    ) {
-                        return Err(cursor.current_failure(error));
-                    }
-                    cursor.settle();
-                }
+            // Both explicit restart and handle completion can commit. Query
+            // durable state even on error: a later failure cannot undo a commit.
+            self.settle_committed_writeback_prefix(
+                inode,
+                offset,
+                block_size_usize,
+                &mut cursor,
+                &is_open_for_write,
+            )
+            .map_err(|error| cursor.current_failure(error))?;
+            let progress = completion.map_err(|error| cursor.settled_failure(error))?;
+            if progress == OrderedWritebackTransactionProgress::Complete {
+                self.release_ordered_writeback_cursor_range(
+                    inode,
+                    offset,
+                    block_size_usize,
+                    &cursor,
+                    &is_open_for_write,
+                )
+                .map_err(|error| cursor.current_failure(error))?;
+                return Ok(input.len());
             }
         }
+    }
+
+    /// Admits the physical blocks the next mapping operation needs: data blocks
+    /// it must allocate plus any new extent-tree blocks.
+    ///
+    /// A registered space that covers the run's first block serves its prefix
+    /// without allocating, and those blocks are already excluded from the free
+    /// pool, so only the unserved remainder counts as new data demand and the
+    /// tree estimate follows the run actually inserted. The lookup is a
+    /// leaf-lock hint; consumption re-validates it under the allocator lock, so
+    /// a space reclaimed in between sends the run down the normal allocation
+    /// path instead of trusting a cached plan.
+    fn ordered_writeback_allocation_blocks(
+        &self,
+        inode: &Ext4Inode,
+        logical: LogicalBlock,
+        remaining_blocks: u32,
+    ) -> Ext4Result<u64> {
+        let mapping = self.map_blocks(inode, logical)?;
+        let count = validate_ordered_writeback_mapping(mapping)?.min(remaining_blocks);
+        let blocks = match mapping {
+            BlockMapping::Mapped { .. } => 0,
+            BlockMapping::Unwritten { .. } => {
+                self.extent_conversion_allocation_blocks(inode, logical, BlockCount::new(count))?
+            }
+            // Physical placement is not known before allocation. A contiguous
+            // run needs at most the insertion layout for an unmerged extent;
+            // with optional preallocation disabled, conversion adds no entry.
+            BlockMapping::Hole { .. } => {
+                let count = count.min(u32::from(crate::disk::extent::EXT_UNWRITTEN_MAX_LEN));
+                let served = inode.prealloc_map().servable_prefix(logical, count);
+                let run = if served == 0 { count } else { served };
+                u64::from(count - served)
+                    + self.extent_insert_metadata_block_bound(
+                        inode,
+                        logical,
+                        BlockCount::new(run),
+                    )?
+            }
+        };
+        Ok(blocks + self.inode_extra_isize_allocation_blocks(inode))
     }
 
     fn ordered_writeback_range_needs_metadata(
@@ -708,12 +867,56 @@ impl Ext4SbInfo {
         Ok(false)
     }
 
+    /// Confirms only prefixes whose transaction has actually committed.
+    /// Closing a handle alone leaves the cursor and delalloc reservations
+    /// unchanged.
+    fn settle_committed_writeback_prefix(
+        &mut self,
+        inode: &Ext4Inode,
+        write_offset: u64,
+        block_size_usize: usize,
+        cursor: &mut OrderedWritebackCursor,
+        is_open_for_write: &impl Fn() -> bool,
+    ) -> Ext4Result<()> {
+        let Some(transaction) = cursor.transaction else {
+            return Ok(());
+        };
+        let journal = self
+            .journal
+            .as_ref()
+            .ok_or(Ext4Error::InvalidJournalTransaction)?;
+        if journal.is_committed(transaction) {
+            self.release_ordered_writeback_cursor_range(
+                inode,
+                write_offset,
+                block_size_usize,
+                cursor,
+                is_open_for_write,
+            )?;
+            cursor.settle();
+        }
+        Ok(())
+    }
+
+    /// Releases the delalloc reservation for the bytes this cursor settled and,
+    /// when neither a reservation nor a writable open remains, drops the inode's
+    /// prealloc spaces.
+    ///
+    /// - `inode`: the written file.
+    /// - `write_offset`: absolute byte offset of the submitted input.
+    /// - `block_size_usize`: filesystem block size in bytes.
+    /// - `cursor`: the completed writeback cursor.
+    /// - `is_open_for_write`: gate answering whether a writable open still
+    ///   holds the inode.
+    ///
+    /// Locking: caller holds the filesystem write guard; may sleep.
     fn release_ordered_writeback_cursor_range(
         &mut self,
         inode: &Ext4Inode,
         write_offset: u64,
         block_size_usize: usize,
         cursor: &OrderedWritebackCursor,
+        is_open_for_write: &impl Fn() -> bool,
     ) -> Ext4Result<()> {
         if cursor.input_offset == cursor.settled_input_offset {
             return Ok(());
@@ -736,7 +939,35 @@ impl Ext4SbInfo {
             inode,
             LogicalBlock::new(first),
             end.checked_sub(first).ok_or(Ext4Error::Overflow)?,
-        )
+        )?;
+        // Writeback completing may have cleared the last delalloc reservation
+        // that kept prealloc spaces alive past close, matching Linux
+        // `ext4_da_update_reserve_space` (`ext4_discard_preallocations` when
+        // `i_reserved_data_blocks == 0 && !inode_is_open_for_write`). While a
+        // writer still holds the inode, the spaces this writeback produced
+        // stay for a later run to reuse.
+        //
+        // The gate is the live writer count. The VFS decrements it only after
+        // the release hook returns, so a settlement that runs inside that
+        // window still observes a writable open and keeps the spaces; a later
+        // settlement or eviction reclaims them. No historical close state is
+        // kept, so a writer that reopened the inode is always judged by its
+        // current count.
+        //
+        // `is_empty` is a leaf-lock hint that keeps the allocator mutex out of
+        // the no-space case. Births and consumptions for one inode are
+        // serialized by its writeback lock, so a space born by an earlier batch
+        // of this same call is visible here; close and eviction hold the mount
+        // lock this settlement holds, and a group-driven ENOSPC discard can
+        // only remove spaces, so an empty result never hides a space this
+        // settlement must release.
+        if !is_open_for_write()
+            && !inode.has_delalloc_reservations()
+            && !inode.prealloc_map().is_empty()
+        {
+            self.release_preallocs(inode);
+        }
+        Ok(())
     }
 
     /// Commits regular-file size and timestamps after ordered data writeback.
@@ -753,10 +984,13 @@ impl Ext4SbInfo {
         if let RegularWriteMetadata::Full { timestamp } = metadata {
             self.validate_inode_timestamp_update(inode, timestamp)?;
         }
+        self.initialize_inode_quotas(inode)?;
         let credits = JournalCredits::for_regular_inode_write_metadata();
-        let journal = self.metadata_journal_for_mutation(
+        let credits = self.quota_metadata_credits(credits);
+        let journal = self.metadata_journal_for_allocation(
             credits,
             crate::journal::RecoveryFlagPolicy::ClearAfterCheckpoint,
+            self.inode_extra_isize_allocation_blocks(inode),
         )?;
         let mut handle = journal.begin(credits)?;
         let result =
@@ -767,11 +1001,10 @@ impl Ext4SbInfo {
     #[allow(clippy::too_many_arguments)]
     fn writeback_ordered_metadata_transaction(
         &mut self,
-        inode: &Ext4Inode,
+        inode: &Arc<Ext4Inode>,
         offset: u64,
-        input: &[u8],
+        input: OrderedWritebackData<'_>,
         visible_size: u64,
-        timestamp: Ext4Timestamp,
         intent: Ext4SyncIntent,
         block_size_usize: usize,
         mut mapping: BlockMapping,
@@ -809,12 +1042,13 @@ impl Ext4SbInfo {
                         in_block,
                         write_len,
                     };
-                    self.write_allocated_run(
+                    self.write_ordered_run(
                         &run,
                         input,
                         block_size_usize,
                         PartialBlockWrite::PreserveExisting,
                     )?;
+                    handle.require_ordered_data_flush()?;
                     cursor.advance(write_len)?;
                 }
                 BlockMapping::Unwritten { physical, len, .. } => {
@@ -836,12 +1070,13 @@ impl Ext4SbInfo {
                         in_block,
                         write_len,
                     };
-                    self.write_allocated_run(
+                    self.write_ordered_run(
                         &run,
                         input,
                         block_size_usize,
                         PartialBlockWrite::ZeroFill,
                     )?;
+                    handle.require_ordered_data_flush()?;
                     self.convert_unwritten_extent_range(
                         inode,
                         logical,
@@ -859,37 +1094,26 @@ impl Ext4SbInfo {
                             .ok_or(Ext4Error::OutOfBounds)?,
                         block_size_usize,
                     )?;
-                    let requested = remaining_blocks.min(len.get());
+                    let requested = remaining_blocks
+                        .min(len.get())
+                        .min(u32::from(crate::disk::extent::EXT_UNWRITTEN_MAX_LEN));
                     if requested == 0 {
                         return Err(Ext4Error::Corrupt(CorruptKind::InvalidExtent));
                     }
-                    let locality_group = self.block_group_for_inode(inode.number())?;
-                    let goal = self.allocation_goal_after_previous_extent(inode, logical)?;
-                    let normalized =
-                        normalize_write_allocation_len(requested, len.get(), goal.is_some());
-                    let extra = normalized
-                        .checked_sub(requested)
-                        .ok_or(Ext4Error::Overflow)?
-                        .min(cursor.remaining_extra_prealloc_blocks);
-                    let expected = requested.checked_add(extra).ok_or(Ext4Error::Overflow)?;
-                    let request = Ext4AllocationRequest::new(
-                        logical,
-                        goal,
-                        BlockCount::new(expected),
-                        BlockCount::new(1),
-                        Ext4AllocationFlags::ALLOW_PARTIAL,
-                        locality_group,
-                    )?;
-                    let allocation = self.allocate_blocks_for_write(request, handle)?;
-                    let allocated_blocks = allocation.block_count();
-                    self.insert_extent_mapping(
-                        inode,
-                        logical,
-                        allocation.physical_start(),
-                        allocated_blocks,
-                        ExtentMappingState::Unwritten,
-                        handle,
-                    )?;
+                    if matches!(input, OrderedWritebackData::Completed(_)) {
+                        // Preparation installed every mapping and truncate drains
+                        // this request before removal. Never allocate at completion.
+                        return Err(Ext4Error::Corrupt(CorruptKind::InvalidExtent));
+                    }
+                    let (physical_start, allocated_blocks) = self
+                        .allocate_unwritten_writeback_run(
+                            inode,
+                            logical,
+                            requested,
+                            len.get(),
+                            &mut cursor.remaining_extra_prealloc_blocks,
+                            handle,
+                        )?;
 
                     let write_len = mapping_write_len(
                         input
@@ -902,25 +1126,20 @@ impl Ext4SbInfo {
                     )?;
                     let block_count =
                         block_count_for_byte_span(in_block, write_len, block_size_usize)?;
-                    if allocated_blocks.get() > block_count {
-                        let extra_blocks = allocated_blocks.get() - block_count;
-                        cursor.remaining_extra_prealloc_blocks = cursor
-                            .remaining_extra_prealloc_blocks
-                            .saturating_sub(extra_blocks);
-                    }
                     let run = AllocatedWriteRun {
-                        first_block: FilesystemBlock::new(allocation.physical_start().get()),
+                        first_block: FilesystemBlock::new(physical_start.get()),
                         block_count,
                         input_offset: cursor.input_offset,
                         in_block,
                         write_len,
                     };
-                    self.write_allocated_run(
+                    self.write_ordered_run(
                         &run,
                         input,
                         block_size_usize,
                         PartialBlockWrite::ZeroFill,
                     )?;
+                    handle.require_ordered_data_flush()?;
                     self.convert_unwritten_extent_range(
                         inode,
                         logical,
@@ -932,7 +1151,6 @@ impl Ext4SbInfo {
             }
 
             if cursor.is_complete(input.len()) {
-                self.flush_device()?;
                 let write_end = cursor.absolute_offset(offset)?;
                 let disk_size = if intent.is_data_only() {
                     inode.disk_size().max(write_end)
@@ -942,10 +1160,21 @@ impl Ext4SbInfo {
                 self.update_regular_inode_write_metadata(
                     inode,
                     disk_size,
-                    intent.write_metadata(timestamp),
+                    RegularWriteMetadata::SizeOnly,
                     handle,
                 )?;
                 return Ok(OrderedWritebackTransactionProgress::Complete);
+            }
+
+            if self.has_pending_block_frees()? {
+                let size = inode.disk_size().max(cursor.absolute_offset(offset)?);
+                self.update_regular_inode_write_metadata(
+                    inode,
+                    size,
+                    RegularWriteMetadata::SizeOnly,
+                    handle,
+                )?;
+                return Ok(OrderedWritebackTransactionProgress::Readmit);
             }
 
             let next_absolute = cursor.absolute_offset(offset)?;
@@ -967,14 +1196,6 @@ impl Ext4SbInfo {
                 match handle.reserve_more(JournalCredits::new(additional_credits)) {
                     Ok(()) => {}
                     Err(Ext4Error::InsufficientJournalCredits) => {
-                        self.flush_device()?;
-                        let durable_size = inode.disk_size().max(cursor.absolute_offset(offset)?);
-                        self.update_regular_inode_write_metadata(
-                            inode,
-                            durable_size,
-                            RegularWriteMetadata::SizeOnly,
-                            handle,
-                        )?;
                         return Ok(OrderedWritebackTransactionProgress::Restart);
                     }
                     Err(error) => return Err(error),
@@ -983,6 +1204,51 @@ impl Ext4SbInfo {
             usage = candidate_usage;
             mapping = next_mapping;
         }
+    }
+
+    /// Allocates only an unwritten mapping. It is safe to commit before data I/O.
+    fn allocate_unwritten_writeback_run(
+        &mut self,
+        inode: &Arc<Ext4Inode>,
+        logical: LogicalBlock,
+        requested: u32,
+        hole_len: u32,
+        remaining_extra_prealloc_blocks: &mut u32,
+        handle: &mut crate::jbd2::JournalHandle<'_>,
+    ) -> Ext4Result<(crate::PhysicalBlock, BlockCount)> {
+        let goal = self.allocation_goal_after_previous_extent(inode, logical)?;
+        let normalized = normalize_write_allocation_len(requested, hole_len, goal.is_some());
+        let surplus_budget = normalized
+            .checked_sub(requested)
+            .ok_or(Ext4Error::Overflow)?
+            .min(*remaining_extra_prealloc_blocks)
+            .min(u32::from(crate::disk::extent::EXT_UNWRITTEN_MAX_LEN) - requested);
+        let request = Ext4AllocationRequest::new(
+            inode,
+            logical,
+            goal,
+            BlockCount::new(requested),
+            BlockCount::new(1),
+            Ext4AllocationFlags::ALLOW_PARTIAL,
+        )?;
+        let (allocation, registered) =
+            self.allocate_blocks_for_write_with_prealloc(request, inode, surplus_budget, handle)?;
+        *remaining_extra_prealloc_blocks =
+            (*remaining_extra_prealloc_blocks).saturating_sub(registered);
+        let physical_start = allocation.physical_start();
+        let allocated_blocks = allocation.block_count();
+        // Registration stays inside the allocation lock section (it
+        // cannot move below), so a failed mapping insert leaves the
+        // space in memory for close or eviction to reclaim.
+        self.insert_extent_mapping(
+            inode,
+            logical,
+            physical_start,
+            allocated_blocks,
+            ExtentMappingState::Unwritten,
+            handle,
+        )?;
+        Ok((physical_start, allocated_blocks))
     }
 
     /// Calculate the next allocation target (physical block number) after the given logical block.
@@ -1010,6 +1276,52 @@ impl Ext4SbInfo {
             }
             BlockMapping::Hole { .. } => Ok(None),
         }
+    }
+
+    /// Resolves a complete aligned overwrite before any I/O is submitted.
+    /// Partial filesystem blocks, growth, holes and unwritten extents retain
+    /// the existing ordered path. Caller holds inode submission and KVFS
+    /// invalidate protection until deferred queue installation, or through all
+    /// completion when the preparing task retains the waited request.
+    pub(crate) fn prepare_mapped_writeback(
+        &self,
+        inode: &Ext4Inode,
+        offset: u64,
+        input: &[u8],
+        visible_size: u64,
+        intent: Ext4SyncIntent,
+    ) -> Ext4Result<Option<MappedWriteback>> {
+        let block_size = self.device.block_size();
+        if input.is_empty()
+            || visible_size != inode.disk_size()
+            || !offset.is_multiple_of(block_size as u64)
+            || !input.len().is_multiple_of(block_size)
+        {
+            return Ok(None);
+        }
+        self.ensure_regular_file_mutation_supported(inode)?;
+        if self.journal.is_none() && (intent.requires_full_metadata() || !inode.has_extents()) {
+            return Err(Ext4Error::Unsupported(UnsupportedKind::JournaledWrite));
+        }
+        let end = offset
+            .checked_add(input.len() as u64)
+            .ok_or(Ext4Error::Overflow)?;
+        if end > inode.disk_size() {
+            return Ok(None);
+        }
+        if self
+            .journal
+            .as_ref()
+            .is_some_and(|journal| journal.is_aborted())
+        {
+            return Err(Ext4Error::JournalAborted);
+        }
+        let runs = match self.collect_allocated_write_runs(inode, offset, input.len(), block_size) {
+            Ok(runs) => runs,
+            Err(Ext4Error::Unsupported(UnsupportedKind::UnallocatedWrite)) => return Ok(None),
+            Err(error) => return Err(error),
+        };
+        Ok(Some(MappedWriteback::new(self.device.clone(), runs)))
     }
 
     fn collect_allocated_write_runs(
@@ -1072,6 +1384,23 @@ impl Ext4SbInfo {
 
         Ok(runs)
     }
+}
+
+impl crate::superblock::Ext4Storage {
+    fn write_ordered_run(
+        &self,
+        run: &AllocatedWriteRun,
+        input: OrderedWritebackData<'_>,
+        block_size: usize,
+        partial: PartialBlockWrite,
+    ) -> Ext4Result<()> {
+        match input {
+            OrderedWritebackData::Write(bytes) => {
+                self.write_allocated_run(run, bytes, block_size, partial)
+            }
+            OrderedWritebackData::Completed(_) => Ok(()),
+        }
+    }
 
     fn write_allocated_run(
         &self,
@@ -1091,7 +1420,11 @@ impl Ext4SbInfo {
         let is_full_aligned_write =
             run.in_block == 0 && run.write_len == block_count * block_size_usize;
         if is_full_aligned_write {
-            return self.write_contiguous_blocks(run.first_block, run.block_count, input_slice);
+            return self.device.write_contiguous_blocks(
+                run.first_block,
+                run.block_count,
+                input_slice,
+            );
         }
 
         let mut block_bytes = vec![
@@ -1102,7 +1435,8 @@ impl Ext4SbInfo {
         ];
         match partial_block_write {
             PartialBlockWrite::PreserveExisting => {
-                self.read_blocks(run.first_block, run.block_count, &mut block_bytes)?;
+                self.device
+                    .read_blocks(run.first_block, run.block_count, &mut block_bytes)?;
             }
             PartialBlockWrite::ZeroFill => {}
         }
@@ -1114,7 +1448,8 @@ impl Ext4SbInfo {
             .get_mut(run.in_block..target_end)
             .ok_or(Ext4Error::OutOfBounds)?
             .copy_from_slice(input_slice);
-        self.write_contiguous_blocks(run.first_block, run.block_count, &block_bytes)
+        self.device
+            .write_contiguous_blocks(run.first_block, run.block_count, &block_bytes)
     }
 }
 
@@ -1184,103 +1519,17 @@ fn block_count_for_byte_span(
     u32::try_from(block_count).map_err(|_| Ext4Error::Overflow)
 }
 
-#[unittest::mod_test]
-mod tests {
-    use unittest::def_test;
+unittest::path_mod_test!(tests, "../ut-tests/file/tests.rs");
 
-    use super::normalize_write_allocation_len;
-
-    #[def_test]
-    fn normalized_allocation_keeps_single_block_writes_exact() {
-        assert_eq!(normalize_write_allocation_len(1, 64, true), 1);
-        assert_eq!(normalize_write_allocation_len(1, 64, false), 1);
-    }
-
-    #[def_test]
-    fn normalized_allocation_expands_streaming_requests_within_hole() {
-        assert_eq!(normalize_write_allocation_len(4, 128, true), 32);
-        assert_eq!(normalize_write_allocation_len(4, 10, true), 10);
-    }
-
-    #[def_test]
-    fn normalized_allocation_caps_random_requests() {
-        assert_eq!(normalize_write_allocation_len(2, 128, false), 2);
-        assert_eq!(normalize_write_allocation_len(4, 128, false), 8);
-        assert_eq!(normalize_write_allocation_len(512, 4096, true), 1024);
-    }
-}
-
-#[unittest::mod_test]
-mod unittests {
-    use unittest::{assert_eq, def_test};
-
-    use super::*;
-    use crate::{PhysicalBlock, extent::BlockMappingFlags};
-
-    #[def_test]
-    fn hole_writeback_credits_grow_by_actual_allocation_run() {
-        let hole = BlockMapping::Hole {
-            len: BlockCount::new(8),
-            flags: BlockMappingFlags::empty(),
-        };
-        let first = OrderedWritebackCreditUsage::default().with_mapping_operation(hole);
-        assert_eq!(first.and_then(|usage| usage.credit_bound()), Ok(75));
-        assert_eq!(
-            first
-                .and_then(|usage| usage.with_mapping_operation(hole))
-                .and_then(|usage| usage.credit_bound()),
-            Ok(142)
-        );
-    }
-
-    #[def_test]
-    fn fragmented_unwritten_credits_follow_actual_conversion_count() {
-        let mut usage = OrderedWritebackCreditUsage::default();
-        for logical in 0..8u64 {
-            let mapping = if logical % 2 == 0 {
-                BlockMapping::Mapped {
-                    physical: PhysicalBlock::new(100 + logical),
-                    len: BlockCount::new(1),
-                    flags: BlockMappingFlags::empty(),
-                }
-            } else {
-                BlockMapping::Unwritten {
-                    physical: PhysicalBlock::new(100 + logical),
-                    len: BlockCount::new(1),
-                    flags: BlockMappingFlags::empty(),
-                }
-            };
-            usage = usage.with_mapping_operation(mapping).unwrap();
-        }
-        assert_eq!(usage.credit_bound(), Ok(136));
-    }
-
-    #[def_test]
-    fn writeback_cursor_carries_preallocation_budget_across_transactions() {
-        let mut cursor = OrderedWritebackCursor::new(12);
-        assert_eq!(cursor.advance(4096), Ok(()));
-        cursor.remaining_extra_prealloc_blocks -= 3;
-        cursor.settle();
-        assert_eq!(cursor.input_offset, 4096);
-        assert_eq!(cursor.settled_input_offset, 4096);
-        assert_eq!(cursor.remaining_extra_prealloc_blocks, 9);
-    }
-
-    #[def_test]
-    fn mapped_writeback_does_not_grow_metadata_operation_credits() {
-        let mapped = BlockMapping::Mapped {
-            physical: PhysicalBlock::new(100),
-            len: BlockCount::new(4),
-            flags: BlockMappingFlags::empty(),
-        };
-        assert_eq!(
-            OrderedWritebackCreditUsage::default()
-                .with_mapping_operation(mapped)
-                .map(|usage| (usage.allocation_runs, usage.extent_mutations)),
-            Ok((0, 0))
-        );
-    }
-}
+unittest::path_mod_test!(unittests, "../ut-tests/file/unittests.rs");
 
 #[cfg(unittest)]
-mod component_tests;
+unittest::path_mod_test!(component_tests, "../ut-tests/file/component_tests.rs");
+
+#[cfg(unittest)]
+unittest::path_mod_test!(pub(crate) mod read_tests, "../ut-tests/file/read_tests.rs");
+
+unittest::path_mod_test!(
+    async_writeback_tests,
+    "../ut-tests/file/async_writeback_tests.rs"
+);

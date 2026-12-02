@@ -25,7 +25,7 @@ use core::sync::atomic::{AtomicU64, Ordering};
 use memaddr::PAGE_SIZE_4K;
 
 /// Stable identity for one file-backed VM object family.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+#[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
 pub struct FileObjectId(u64);
 
 impl FileObjectId {
@@ -41,7 +41,7 @@ impl FileObjectId {
 }
 
 /// Stable identity for one anonymous VM object family.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+#[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
 pub struct AnonObjectId(u64);
 
 impl AnonObjectId {
@@ -57,7 +57,7 @@ impl AnonObjectId {
 }
 
 /// Stable identifier for one backing object.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub enum VmObjectId {
     /// File-backed object owner, analogous to `address_space`.
     File(FileObjectId),
@@ -66,7 +66,7 @@ pub enum VmObjectId {
 }
 
 /// Stable identity for one object-side mapped view.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+#[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
 pub struct MappingViewId(u64);
 
 impl MappingViewId {
@@ -89,7 +89,7 @@ pub fn next_mapping_view_id() -> MappingViewId {
 }
 
 /// High-level mapping mode registered against a backing object.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum MappingViewKind {
     /// `MAP_SHARED` or equivalent shared file-backed mapping.
     Shared,
@@ -98,7 +98,7 @@ pub enum MappingViewKind {
 }
 
 /// One mapped VMA range as seen from a backing object.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct MappingViewRange {
     /// VMA start address.
     pub vma_start: u64,
@@ -139,7 +139,7 @@ impl MappingViewRange {
 }
 
 /// Formal object-side record of one mapped VMA view.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub struct MappingView {
     id: MappingViewId,
     mm_id: u64,
@@ -299,7 +299,7 @@ pub struct MappingViewSpec {
 }
 
 /// One object-side invalidation hit against a registered view.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub struct ObjectViewHit {
     view: MappingView,
     object_start: u64,
@@ -408,7 +408,7 @@ impl ObjectViewHit {
 }
 
 /// Object-side invalidation work emitted by one backing object operation.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub struct ObjectInvalidateWork {
     object: VmObjectId,
     object_start: u64,
@@ -524,7 +524,7 @@ impl ObjectInvalidateWork {
 
 /// Neutral request sent from object-side rmap infrastructure to one address
 /// space consumer.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub struct ObjectInvalidateRequest {
     object: VmObjectId,
     hit: ObjectViewHit,
@@ -563,190 +563,19 @@ impl ObjectInvalidateRequest {
 pub trait MappingViewNotifier: Send + Sync {
     /// Applies object-driven invalidate work to the registered VMA view.
     fn invalidate(&self, work: &ObjectInvalidateWork, hit: &ObjectViewHit);
-}
 
-#[unittest::mod_test]
-mod tests {
-    use alloc::vec;
-
-    use memaddr::PAGE_SIZE_4K;
-    use unittest::def_test;
-
-    use super::{
-        FileObjectId, MappingView, MappingViewId, MappingViewKind, MappingViewRange,
-        ObjectInvalidateRequest, ObjectInvalidateWork, ObjectViewHit, VmObjectId,
-    };
-
-    fn sample_view() -> MappingView {
-        MappingView::new(
-            MappingViewId::from_raw(1),
-            7,
-            MappingViewRange {
-                vma_start: 0x4000,
-                vma_len: 0x3000,
-                object_start: 0x8000,
-                object_len: 0x3000,
-            },
-            MappingViewKind::Shared,
-        )
-    }
-
-    #[def_test]
-    fn mapping_view_rejects_empty_or_overflowing_ranges() {
-        assert!(
-            !MappingViewRange {
-                vma_start: 0x4000,
-                vma_len: 0,
-                object_start: 0x8000,
-                object_len: 0x1000,
-            }
-            .is_valid()
-        );
-        assert!(
-            !MappingViewRange {
-                vma_start: 0x4000,
-                vma_len: 0x1000,
-                object_start: 0x8000,
-                object_len: 0,
-            }
-            .is_valid()
-        );
-        assert!(
-            !MappingViewRange {
-                vma_start: 0x4000,
-                vma_len: 0x1000,
-                object_start: u64::MAX,
-                object_len: 2,
-            }
-            .is_valid()
-        );
-        assert!(
-            MappingView::try_new(
-                MappingViewId::from_raw(1),
-                7,
-                MappingViewRange {
-                    vma_start: 0x4000,
-                    vma_len: 0,
-                    object_start: 0x8000,
-                    object_len: 0x1000,
-                },
-                MappingViewKind::Shared,
-            )
-            .is_none()
-        );
-        assert!(
-            !MappingViewRange {
-                vma_start: u64::MAX,
-                vma_len: 2,
-                object_start: 0x8000,
-                object_len: 0x1000,
-            }
-            .is_valid()
-        );
-    }
-
-    #[def_test]
-    fn object_hit_must_stay_inside_registered_view() {
-        let view = sample_view();
-        let hit = ObjectViewHit::try_new(view.clone(), 0x9000, 0x1000)
-            .expect("hit inside view should be accepted");
-
-        assert_eq!(hit.vma_start(), 0x5000);
-        assert_eq!(hit.vma_len(), 0x1000);
-        assert!(ObjectViewHit::try_new(view.clone(), 0x7000, 0x1000).is_none());
-        assert!(ObjectViewHit::try_new(view, 0xa000, 0x2000).is_none());
-    }
-
-    #[def_test]
-    fn page_hit_clips_object_event_to_view_overlap() {
-        let view = sample_view();
-        let hit = view
-            .page_hit(0x7000, 0x3000)
-            .expect("partially overlapping event should hit view");
-
-        assert_eq!(hit.object_start(), 0x8000);
-        assert_eq!(hit.object_len(), 0x2000);
-        assert_eq!(hit.vma_start(), 0x4000);
-        assert!(view.page_hit(0xb000, 0x1000).is_none());
-    }
-
-    #[def_test]
-    fn invalidate_work_range_must_cover_hits() {
-        let view = sample_view();
-        let hit = ObjectViewHit::try_new(view, 0x9000, 0x1000).expect("valid hit");
-        let work = ObjectInvalidateWork::new(
-            VmObjectId::File(FileObjectId::from_raw(11)),
-            0x8000,
-            0x3000,
-            vec![hit.clone()],
-        );
-
-        assert_eq!(work.object(), VmObjectId::File(FileObjectId::from_raw(11)));
-        assert_eq!(work.object_start(), 0x8000);
-        assert_eq!(work.object_end(), 0xb000);
-        assert_eq!(work.hits(), core::slice::from_ref(&hit));
-        assert!(
-            ObjectInvalidateWork::try_new(
-                VmObjectId::File(FileObjectId::from_raw(11)),
-                0x8000,
-                0x1000,
-                vec![hit],
-            )
-            .is_none()
-        );
-    }
-
-    #[def_test]
-    fn invalidate_work_only_derives_requests_for_carried_hits() {
-        let view = sample_view();
-        let carried = ObjectViewHit::try_new(view.clone(), 0x9000, 0x1000).expect("valid hit");
-        let not_carried =
-            ObjectViewHit::try_new(view.clone(), 0x8000, 0x1000).expect("valid uncarried hit");
-        let work = ObjectInvalidateWork::new(
-            VmObjectId::File(FileObjectId::from_raw(11)),
-            0x8000,
-            0x3000,
-            vec![carried.clone()],
-        );
-
-        assert!(work.request_for_hit(&carried).is_some());
-        assert!(work.request_for_hit(&not_carried).is_none());
-
-        let suffix = carried
-            .aligned_object_suffix(PAGE_SIZE_4K as u64)
-            .expect("aligned carried hit should produce itself");
-        assert!(work.request_for_subhit(&carried, &suffix).is_some());
-        assert!(work.request_for_subhit(&not_carried, &suffix).is_none());
-    }
-
-    #[def_test]
-    fn object_hit_can_produce_aligned_suffix() {
-        let view = sample_view();
-        let hit = ObjectViewHit::try_new(view, 0x8001, 0x1fff).expect("valid unaligned hit");
-        let suffix = hit
-            .aligned_object_suffix(PAGE_SIZE_4K as u64)
-            .expect("hit should have a 4K-aligned suffix");
-
-        assert_eq!(suffix.object_start(), 0x9000);
-        assert_eq!(suffix.object_len(), 0x1000);
-        assert_eq!(suffix.vma_start(), 0x5000);
-    }
-
-    #[def_test]
-    fn invalidate_request_uses_shared_view_hit_language() {
-        let view = sample_view();
-        let request = ObjectInvalidateRequest::from_page_hit(
-            VmObjectId::File(FileObjectId::from_raw(11)),
-            &view,
-            0x9000,
-            0x1000,
-        )
-        .expect("request should be produced for a covered hit");
-
-        assert_eq!(
-            request.object(),
-            VmObjectId::File(FileObjectId::from_raw(11))
-        );
-        assert_eq!(request.hit().vma_start(), 0x5000);
+    /// Attempts synchronous PTE removal and TLB invalidation without waiting
+    /// for the target MM lock. Returns false while that lock is busy. Owners
+    /// must retain backing pages until every affected view reports completion.
+    /// The default rejects synchronous invalidation rather than claiming that
+    /// a deferred notification has completed.
+    fn try_invalidate(
+        &self,
+        _work: &ObjectInvalidateWork,
+        _hit: &ObjectViewHit,
+    ) -> kerrno::KResult<bool> {
+        Err(kerrno::LinuxError::EOPNOTSUPP.into())
     }
 }
+
+unittest::path_mod_test!(tests, "../ut-tests/lib.rs");

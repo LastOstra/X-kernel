@@ -15,7 +15,7 @@
 //!
 //! This module knows about the **NMI mode** (hardware vs. pseudo), not about
 //! the NMI **source** (PMU today, future sources).  Source‑specific setup
-//! belongs to the source's own subsystem (see `NmiPeriodic` in `kplat`).
+//! belongs to the source's own subsystem (see `PeriodicNmiSourceIf` in `kplat`).
 
 #[macro_export]
 macro_rules! nmi_if_impl {
@@ -110,7 +110,7 @@ macro_rules! nmi_if_impl {
         }
 
         #[kiface::provide]
-        impl kplat::nm_irq::NmiDef {
+        impl kplat::nm_irq::NmiMechanismIf {
             fn early_init() -> bool {
                 let mode = detect_mode();
                 CURRENT_MODE.init_once(mode);
@@ -168,24 +168,6 @@ macro_rules! nmi_if_impl {
 
             fn mode() -> NmiMode {
                 current_mode()
-            }
-
-            fn configure_nmi(hwirq: usize) -> bool {
-                #[cfg(feature = "nmi-hardware")]
-                if matches!(current_mode(), NmiMode::Hardware) {
-                    // Propagate controller-level failures (unsupported
-                    // INTID, missing redistributor frame) so the caller can
-                    // report that NMI delivery was never actually enabled.
-                    return gic::set_nmi_attr(hwirq, true);
-                }
-                #[cfg(feature = "nmi-pseudo")]
-                if matches!(current_mode(), NmiMode::Pseudo) {
-                    // Promote to pseudo‑NMI by raising GIC priority to 0.
-                    gic::set_prio(hwirq, 0);
-                    return true;
-                }
-                warn!("configure_nmi: NMI not supported on this platform; hwirq {hwirq}");
-                false
             }
 
             fn info() -> NmiSourceInfo {

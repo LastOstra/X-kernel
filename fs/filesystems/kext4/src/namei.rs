@@ -2,7 +2,7 @@
 // Copyright 2025 KylinSoft Co., Ltd. <https://www.kylinos.cn/>
 // See LICENSES for license details.
 
-//! Linux-style namespace mutation helpers for ext4 directories.
+//! Namespace mutation helpers for ext4 directories.
 
 use alloc::{sync::Arc, vec, vec::Vec};
 
@@ -24,40 +24,15 @@ use crate::{
 
 const EXT4_LINK_MAX: u16 = 65_000;
 
-/// Credit total for the Phase C eviction finish transaction.
+/// Credit total for the Phase C eviction finish handle.
 ///
 /// `update_unlinked_inode_metadata` (1) + `remove_orphan` (2) +
 /// `release_allocated_inode` (8).
 const EVICTION_FINISH_CREDITS: u32 = 11;
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-enum DirectoryInsertPath {
-    InPlace,
-    LinearAppend,
-    IndexedLeafSplit,
-    LinearToIndexed,
-    LinearToIndexedAndSplit,
-}
-
-impl DirectoryInsertPath {
-    const fn uses_htree(self) -> bool {
-        matches!(
-            self,
-            Self::IndexedLeafSplit | Self::LinearToIndexed | Self::LinearToIndexedAndSplit
-        )
-    }
-}
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-struct DirectoryInsertPlan {
-    required_blocks: u64,
-    path: DirectoryInsertPath,
-}
-
 struct Ext4Credits;
 
 impl Ext4Credits {
-    const DIRECTORY_BLOCK_GROW: u32 = 4;
     const DIRECTORY_BLOCK_UPDATE: u32 = 1;
     const FILE_BLOCK_ALLOCATOR: u32 = 8;
     const FILE_EXTENT_UPDATE: u32 = 8;
@@ -68,60 +43,46 @@ impl Ext4Credits {
     const ORPHAN_LINK_UPDATE: u32 = 2;
     const SYMLINK_DATA_BLOCK: u32 = 1;
 
-    fn create(
-        _filesystem: &Ext4SbInfo,
-        directory: &Ext4Inode,
-        insert: DirectoryInsertPlan,
-    ) -> JournalCredits {
-        Self::credits(
-            Self::INODE_ALLOCATOR
-                + Self::dirent_insert(directory, insert)
-                + Self::DIRECTORY_BLOCK_GROW,
-        )
+    fn create(filesystem: &Ext4SbInfo, directory: &Ext4Inode) -> Ext4Result<JournalCredits> {
+        Ok(Self::credits(
+            Self::INODE_ALLOCATOR + Self::dirent_insert(filesystem, directory)?,
+        ))
     }
 
-    fn mkdir(
-        _filesystem: &Ext4SbInfo,
-        directory: &Ext4Inode,
-        insert: DirectoryInsertPlan,
-    ) -> JournalCredits {
-        Self::credits(
+    fn mkdir(filesystem: &Ext4SbInfo, directory: &Ext4Inode) -> Ext4Result<JournalCredits> {
+        Ok(Self::credits(
             Self::INODE_ALLOCATOR
                 + Self::DIRECTORY_BLOCK_UPDATE
-                + Self::dirent_insert(directory, insert)
-                + Self::DIRECTORY_BLOCK_GROW
+                + Self::dirent_insert(filesystem, directory)?
+                + crate::balloc::BLOCK_ALLOCATION_METADATA_CREDITS
                 + Self::FILE_BLOCK_ALLOCATOR
                 + Self::FILE_EXTENT_UPDATE
                 + Self::INODE_UPDATE,
-        )
+        ))
     }
 
     fn block_mapped_symlink(
-        _filesystem: &Ext4SbInfo,
+        filesystem: &Ext4SbInfo,
         directory: &Ext4Inode,
-        insert: DirectoryInsertPlan,
-    ) -> JournalCredits {
-        Self::credits(
+    ) -> Ext4Result<JournalCredits> {
+        Ok(Self::credits(
             Self::INODE_ALLOCATOR
                 + Self::DIRECTORY_BLOCK_UPDATE
-                + Self::dirent_insert(directory, insert)
-                + Self::DIRECTORY_BLOCK_GROW
+                + Self::dirent_insert(filesystem, directory)?
+                + crate::balloc::BLOCK_ALLOCATION_METADATA_CREDITS
                 + Self::INODE_UPDATE
                 + Self::SYMLINK_DATA_BLOCK,
-        )
+        ))
     }
 
-    fn link(
-        _filesystem: &Ext4SbInfo,
-        directory: &Ext4Inode,
-        _target: &Ext4Inode,
-        insert: DirectoryInsertPlan,
-    ) -> JournalCredits {
-        Self::credits(Self::INODE_UPDATE + Self::dirent_insert(directory, insert))
+    fn link(filesystem: &Ext4SbInfo, directory: &Ext4Inode) -> Ext4Result<JournalCredits> {
+        Ok(Self::credits(
+            Self::INODE_UPDATE + Self::dirent_insert(filesystem, directory)?,
+        ))
     }
 
     fn unlink(
-        _filesystem: &Ext4SbInfo,
+        filesystem: &Ext4SbInfo,
         directory: &Ext4Inode,
         victim: &Ext4Inode,
     ) -> JournalCredits {
@@ -130,29 +91,28 @@ impl Ext4Credits {
         } else {
             Self::INODE_UPDATE
         };
-        Self::credits(Self::dirent_update(directory) + zero_link)
+        Self::credits(Self::dirent_update(filesystem, directory) + zero_link)
     }
 
     fn rmdir(
-        _filesystem: &Ext4SbInfo,
+        filesystem: &Ext4SbInfo,
         directory: &Ext4Inode,
         _victim: &Ext4Inode,
     ) -> JournalCredits {
         Self::credits(
-            Self::dirent_update(directory)
+            Self::dirent_update(filesystem, directory)
                 + Self::INODE_UPDATE
                 + Self::namespace_zero_link_update(),
         )
     }
 
     fn rename(
-        _filesystem: &Ext4SbInfo,
+        filesystem: &Ext4SbInfo,
         old_directory: &Ext4Inode,
         new_directory: &Ext4Inode,
         moved: &Ext4Inode,
         replaced: Option<&Ext4Inode>,
-        target_insert: Option<DirectoryInsertPlan>,
-    ) -> JournalCredits {
+    ) -> Ext4Result<JournalCredits> {
         let parent_link_updates = if moved.kind() == InodeKind::Directory {
             Self::INODE_UPDATE * 2
         } else {
@@ -165,41 +125,56 @@ impl Ext4Credits {
                 Self::INODE_UPDATE
             }
         });
-        let target_dirent = target_insert.map_or_else(
-            || Self::dirent_update(new_directory),
-            |insert| Self::dirent_insert(new_directory, insert),
-        );
-        Self::credits(
+        let target_dirent = if replaced.is_some() {
+            Self::dirent_update(filesystem, new_directory)
+        } else {
+            Self::dirent_insert(filesystem, new_directory)?
+        };
+        Ok(Self::credits(
             target_dirent
-                + Self::dirent_update(old_directory)
+                + Self::dirent_update(filesystem, old_directory)
                 + Self::INODE_UPDATE
                 + parent_link_updates
                 + replaced_update,
-        )
+        ))
     }
 
     const fn credits(blocks: u32) -> JournalCredits {
         JournalCredits::new(blocks)
     }
 
-    fn dirent_update(directory: &Ext4Inode) -> u32 {
+    fn dirent_update(filesystem: &Ext4SbInfo, directory: &Ext4Inode) -> u32 {
         Self::DIRECTORY_BLOCK_UPDATE
             + Self::INODE_UPDATE
-            + if directory.has_indexed_directory() {
+            + if filesystem.is_indexed_directory(directory) {
                 Self::HTREE_INDEX_EXTRA
             } else {
                 0
             }
     }
 
-    fn dirent_insert(directory: &Ext4Inode, insert: DirectoryInsertPlan) -> u32 {
-        Self::DIRECTORY_BLOCK_UPDATE
+    fn dirent_insert(filesystem: &Ext4SbInfo, directory: &Ext4Inode) -> Ext4Result<u32> {
+        let is_indexed = filesystem.is_indexed_directory(directory);
+        let can_convert = filesystem.superblock().features().has_dir_index()
+            && !is_indexed
+            && directory.size() == u64::from(filesystem.layout().block_size());
+        // Conversion may append a leaf and immediately split it.
+        let append_credits = if directory.has_extents() {
+            filesystem
+                .directory_append_metadata_credits(directory, if can_convert { 2 } else { 1 })?
+        } else {
+            // Capacity validation rejects unsupported mapping growth before
+            // admission; existing pointer-mapped directory slots remain usable.
+            0
+        };
+        Ok(Self::DIRECTORY_BLOCK_UPDATE
             + Self::INODE_UPDATE
-            + if directory.has_indexed_directory() || insert.path.uses_htree() {
+            + append_credits
+            + if is_indexed || can_convert {
                 Self::HTREE_INDEX_EXTRA
             } else {
                 0
-            }
+            })
     }
 
     // Namespace removal persists the orphan before the last VFS reference
@@ -219,7 +194,7 @@ impl Ext4Credits {
         let extent_delete = if filesystem.unlinked_inode_data_blocks(inode)? == 0 {
             0
         } else {
-            filesystem.extent_truncate_metadata_credits(inode, LogicalBlock::new(0))?
+            filesystem.mapping_truncate_metadata_credits(inode, LogicalBlock::new(0))?
         };
         let credits = Self::ORPHAN_LINK_UPDATE
             .checked_add(Self::INODE_UPDATE)
@@ -231,7 +206,7 @@ impl Ext4Credits {
     }
 }
 
-impl Ext4SbInfo {
+impl Ext4SbInfo<'_> {
     /// Creates a regular file in a linear ext4 directory.
     ///
     /// This is the first R7 namei write path. It keeps ext4-specific work in
@@ -249,15 +224,22 @@ impl Ext4SbInfo {
         gid: u32,
         timestamp: Ext4Timestamp,
     ) -> Ext4Result<Ext4Inode> {
+        self.initialize_owner_quotas(
+            uid,
+            gid,
+            parent.inherited_project_id(self.superblock().features().has_project()),
+        )?;
         self.ensure_namespace_create_supported(parent, name)?;
         if self.lookup_bytes(parent, name)?.is_some() {
             return Err(Ext4Error::AlreadyExists);
         }
         self.validate_inode_timestamp_update(parent, timestamp)?;
-        let insert = self.ensure_namespace_insert_capacity(parent, name, 0)?;
+        let required_blocks = self.ensure_namespace_insert_capacity(parent, name, 0)?;
 
-        let credits = Ext4Credits::create(self, parent, insert);
-        let journal = self.namei_metadata_journal(credits)?;
+        let credits = Ext4Credits::create(self, parent)?;
+        let credits = self.quota_metadata_credits(credits);
+        let journal =
+            self.namei_metadata_journal_for_allocation(credits, required_blocks, [parent])?;
         let mut handle = journal.begin(credits)?;
         let result = self.create_regular_file_in_transaction(
             parent,
@@ -281,6 +263,11 @@ impl Ext4SbInfo {
         gid: u32,
         timestamp: Ext4Timestamp,
     ) -> Ext4Result<Ext4Inode> {
+        self.initialize_owner_quotas(
+            uid,
+            gid,
+            parent.inherited_project_id(self.superblock().features().has_project()),
+        )?;
         self.ensure_namespace_create_supported(parent, name)?;
         if self.lookup_bytes(parent, name)?.is_some() {
             return Err(Ext4Error::AlreadyExists);
@@ -291,10 +278,12 @@ impl Ext4SbInfo {
             .checked_add(1)
             .filter(|links| *links <= EXT4_LINK_MAX)
             .ok_or(Ext4Error::Unsupported(UnsupportedKind::LinkCountLimit))?;
-        let insert = self.ensure_namespace_insert_capacity(parent, name, 1)?;
+        let required_blocks = self.ensure_namespace_insert_capacity(parent, name, 1)?;
 
-        let credits = Ext4Credits::mkdir(self, parent, insert);
-        let journal = self.namei_metadata_journal(credits)?;
+        let credits = Ext4Credits::mkdir(self, parent)?;
+        let credits = self.quota_metadata_credits(credits);
+        let journal =
+            self.namei_metadata_journal_for_allocation(credits, required_blocks, [parent])?;
         let mut handle = journal.begin(credits)?;
         let result = self.create_directory_in_transaction(
             parent,
@@ -365,15 +354,22 @@ impl Ext4SbInfo {
         if !self.superblock().features().has_extents() {
             return Err(Ext4Error::Unsupported(UnsupportedKind::NonExtentInode));
         }
+        self.initialize_owner_quotas(
+            uid,
+            gid,
+            parent.inherited_project_id(self.superblock().features().has_project()),
+        )?;
         self.ensure_namespace_create_supported(parent, name)?;
         if self.lookup_bytes(parent, name)?.is_some() {
             return Err(Ext4Error::AlreadyExists);
         }
         self.validate_inode_timestamp_update(parent, timestamp)?;
-        let insert = self.ensure_namespace_insert_capacity(parent, name, 1)?;
+        let required_blocks = self.ensure_namespace_insert_capacity(parent, name, 1)?;
 
-        let credits = Ext4Credits::block_mapped_symlink(self, parent, insert);
-        let journal = self.namei_metadata_journal(credits)?;
+        let credits = Ext4Credits::block_mapped_symlink(self, parent)?;
+        let credits = self.quota_metadata_credits(credits);
+        let journal =
+            self.namei_metadata_journal_for_allocation(credits, required_blocks, [parent])?;
         let mut handle = journal.begin(credits)?;
         let result = self.create_block_mapped_symlink_in_transaction(
             parent,
@@ -414,6 +410,11 @@ impl Ext4SbInfo {
         target: &Ext4Inode,
         timestamp: Ext4Timestamp,
     ) -> Ext4Result<()> {
+        if parent.flags() & disk_inode::EXT4_PROJINHERIT_FL != 0
+            && parent.project_id() != target.project_id()
+        {
+            return Err(Ext4Error::CrossProject);
+        }
         self.ensure_namespace_mutation_supported(parent, name)?;
         if self.lookup_bytes(parent, name)?.is_some() {
             return Err(Ext4Error::AlreadyExists);
@@ -427,10 +428,12 @@ impl Ext4SbInfo {
         self.validate_inode_timestamp_update(parent, timestamp)?;
         self.validate_inode_timestamp_update(target, timestamp)?;
         let file_type = directory_file_type_for_inode_kind(target.kind());
-        let insert = self.ensure_namespace_insert_capacity(parent, name, 0)?;
+        let required_blocks = self.ensure_namespace_insert_capacity(parent, name, 0)?;
 
-        let credits = Ext4Credits::link(self, parent, target, insert);
-        let journal = self.namei_metadata_journal(credits)?;
+        let credits = Ext4Credits::link(self, parent)?;
+        let credits = self.quota_metadata_credits(credits);
+        let journal =
+            self.namei_metadata_journal_for_allocation(credits, required_blocks, [parent, target])?;
         let mut handle = journal.begin(credits)?;
         let result =
             self.link_in_transaction(parent, name, target, file_type, timestamp, &mut handle);
@@ -468,7 +471,10 @@ impl Ext4SbInfo {
         self.validate_inode_timestamp_update(child, timestamp)?;
 
         let credits = Ext4Credits::unlink(self, parent, child);
-        let journal = self.namei_metadata_journal(credits)?;
+        let credits = self.quota_metadata_credits(credits);
+        let required_blocks = 0;
+        let journal =
+            self.namei_metadata_journal_for_allocation(credits, required_blocks, [parent, child])?;
         let mut handle = journal.begin(credits)?;
         let result = self.unlink_in_transaction(parent, name, child, timestamp, &mut handle);
         self.complete_metadata_mutation(handle, result)
@@ -506,7 +512,10 @@ impl Ext4SbInfo {
         self.validate_inode_timestamp_update(child, timestamp)?;
 
         let credits = Ext4Credits::rmdir(self, parent, child);
-        let journal = self.namei_metadata_journal(credits)?;
+        let credits = self.quota_metadata_credits(credits);
+        let required_blocks = 0;
+        let journal =
+            self.namei_metadata_journal_for_allocation(credits, required_blocks, [parent, child])?;
         let mut handle = journal.begin(credits)?;
         let result =
             self.remove_directory_in_transaction(parent, name, child, timestamp, &mut handle);
@@ -535,6 +544,11 @@ impl Ext4SbInfo {
         replaced: Option<&Ext4Inode>,
         timestamp: Ext4Timestamp,
     ) -> Ext4Result<()> {
+        if target_parent.flags() & disk_inode::EXT4_PROJINHERIT_FL != 0
+            && target_parent.project_id() != moved.project_id()
+        {
+            return Err(Ext4Error::CrossProject);
+        }
         self.ensure_namespace_mutation_supported(source_parent, source_name)?;
         self.ensure_namespace_mutation_supported(target_parent, target_name)?;
         let same_parent = source_parent.number() == target_parent.number();
@@ -582,10 +596,10 @@ impl Ext4SbInfo {
                 self.ensure_unlinked_inode_eviction_supported(target)?;
             }
         }
-        let target_insert = if replaced.is_none() {
-            Some(self.ensure_namespace_insert_capacity(target_parent, target_name, 0)?)
+        let required_blocks = if replaced.is_none() {
+            self.ensure_namespace_insert_capacity(target_parent, target_name, 0)?
         } else {
-            None
+            0
         };
         if moved.kind() == InodeKind::Directory
             && !same_parent
@@ -597,15 +611,15 @@ impl Ext4SbInfo {
                 .filter(|links| *links <= EXT4_LINK_MAX)
                 .ok_or(Ext4Error::Unsupported(UnsupportedKind::LinkCountLimit))?;
         }
-        let credits = Ext4Credits::rename(
-            self,
-            source_parent,
-            target_parent,
-            moved,
-            replaced,
-            target_insert,
-        );
-        let journal = self.namei_metadata_journal(credits)?;
+        let credits = Ext4Credits::rename(self, source_parent, target_parent, moved, replaced)?;
+        let credits = self.quota_metadata_credits(credits);
+        let journal = self.namei_metadata_journal_for_allocation(
+            credits,
+            required_blocks,
+            [source_parent, target_parent, moved]
+                .into_iter()
+                .chain(replaced),
+        )?;
         let mut handle = journal.begin(credits)?;
         let result = self.rename_in_transaction(
             source_parent,
@@ -634,7 +648,9 @@ impl Ext4SbInfo {
         let allocation = self.allocate_named_inode(
             Some(parent.number()),
             name,
-            InodeInitialization::regular_file(permissions, uid, gid).with_timestamp(timestamp),
+            InodeInitialization::regular_file(permissions, uid, gid)
+                .with_timestamp(timestamp)
+                .with_parent(parent, self.superblock().features().has_project()),
             handle,
         )?;
         let child = self.internal_iget(allocation.inode())?;
@@ -663,10 +679,13 @@ impl Ext4SbInfo {
         let allocation = self.allocate_named_inode(
             Some(parent.number()),
             name,
-            InodeInitialization::directory(permissions, uid, gid).with_timestamp(timestamp),
+            InodeInitialization::directory(permissions, uid, gid)
+                .with_timestamp(timestamp)
+                .with_parent(parent, self.superblock().features().has_project()),
             handle,
         )?;
         let child = self.internal_iget(allocation.inode())?;
+        self.bind_inode_quotas(&child)?;
         self.initialize_directory_data_block(&child, parent.number(), timestamp, handle)?;
         self.insert_directory_entry(
             parent,
@@ -681,6 +700,7 @@ impl Ext4SbInfo {
             .checked_add(1)
             .ok_or(Ext4Error::Overflow)?;
         self.update_inode_links_count_metadata(parent, parent_links, timestamp, handle)?;
+        child.drop_quota_records(None);
         Ok(child)
     }
 
@@ -692,15 +712,24 @@ impl Ext4SbInfo {
         file_type: DirectoryFileType,
         timestamp: Ext4Timestamp,
     ) -> Ext4Result<Ext4Inode> {
+        let initialization =
+            initialization.with_parent(parent, self.superblock().features().has_project());
+        self.initialize_owner_quotas(
+            initialization.uid(),
+            initialization.gid(),
+            initialization.project_id(),
+        )?;
         self.ensure_namespace_create_supported(parent, name)?;
         if self.lookup_bytes(parent, name)?.is_some() {
             return Err(Ext4Error::AlreadyExists);
         }
         self.validate_inode_timestamp_update(parent, timestamp)?;
-        let insert = self.ensure_namespace_insert_capacity(parent, name, 0)?;
+        let required_blocks = self.ensure_namespace_insert_capacity(parent, name, 0)?;
 
-        let credits = Ext4Credits::create(self, parent, insert);
-        let journal = self.namei_metadata_journal(credits)?;
+        let credits = Ext4Credits::create(self, parent)?;
+        let credits = self.quota_metadata_credits(credits);
+        let journal =
+            self.namei_metadata_journal_for_allocation(credits, required_blocks, [parent])?;
         let mut handle = journal.begin(credits)?;
         let result = self.create_initialized_child_in_transaction(
             parent,
@@ -744,10 +773,12 @@ impl Ext4SbInfo {
             Some(parent.number()),
             name,
             InodeInitialization::block_mapped_symlink(target.len(), uid, gid)?
-                .with_timestamp(timestamp),
+                .with_timestamp(timestamp)
+                .with_parent(parent, self.superblock().features().has_project()),
             handle,
         )?;
         let child = self.internal_iget(allocation.inode())?;
+        self.bind_inode_quotas(&child)?;
         self.initialize_symlink_data_block(&child, target, handle)?;
         self.insert_directory_entry(
             parent,
@@ -757,6 +788,7 @@ impl Ext4SbInfo {
             timestamp,
             handle,
         )?;
+        child.drop_quota_records(None);
         Ok(child)
     }
 
@@ -773,8 +805,10 @@ impl Ext4SbInfo {
             .links_count()
             .checked_add(1)
             .ok_or(Ext4Error::Unsupported(UnsupportedKind::LinkCountLimit))?;
-        self.update_inode_links_count_ctime_metadata(target, links_count, timestamp, handle)?;
-        self.insert_directory_entry(parent, name, target.number(), file_type, timestamp, handle)
+        // Directory growth may reject quota admission. Publish the target's
+        // persistent link count only after the directory insertion succeeds.
+        self.insert_directory_entry(parent, name, target.number(), file_type, timestamp, handle)?;
+        self.update_inode_links_count_ctime_metadata(target, links_count, timestamp, handle)
     }
 
     fn unlink_in_transaction(
@@ -957,8 +991,11 @@ impl Ext4SbInfo {
     ) -> Ext4Result<()> {
         self.ensure_unlinked_inode_eviction_supported(inode)?;
         self.validate_inode_timestamp_update(inode, timestamp)?;
+        self.initialize_inode_quotas_with_policy(inode, recovery_flag_policy)?;
+        self.validate_external_xattr_release(inode)?;
 
         let credits = Ext4Credits::final_eviction(self, inode)?;
+        let credits = self.quota_metadata_credits(credits);
         let journal = self.namei_metadata_journal_with_policy(credits, recovery_flag_policy)?;
         let mut handle = journal.begin(credits)?;
         let result = self.evict_zero_link_inode(inode, None, timestamp, &mut handle);
@@ -971,9 +1008,9 @@ impl Ext4SbInfo {
 
     /// Phase A — prepare eviction.
     ///
-    /// In a single journal transaction:
+    /// In a bounded handle that may share the running transaction:
     /// 1. Read and verify the zero-link inode.
-    /// 2. `add_namespace_orphan` — persist the orphan link.
+    /// 2. `add_namespace_orphan` — stage the orphan link.
     /// 3. `release_external_xattr_block_for_eviction` — free the xattr block.
     ///
     /// The extent tree is **not** truncated in this phase.  It remains on disk
@@ -981,23 +1018,35 @@ impl Ext4SbInfo {
     /// Phase B completes, the orphan inode recovery will find the extent tree
     /// and finish the truncation.
     ///
-    /// After this call the inode is orphaned.  The caller should release the
-    /// `KExt4Core` lock before calling Phase B.
+    /// Phase boundaries do not force durability; any committed prefix retains
+    /// the orphan and the remaining mappings needed for recovery.
+    /// After this call the inode is orphaned in the running transaction. The
+    /// caller should release the `KExt4Core` lock before calling Phase B.
     pub(crate) fn eviction_prepare(&mut self, inode: &Ext4Inode) -> Ext4Result<()> {
         if inode.links_count() != 0 {
             return Err(Ext4Error::Corrupt(CorruptKind::InvalidInode));
         }
         self.ensure_unlinked_inode_eviction_supported(inode)?;
+        self.initialize_inode_quotas(inode)?;
+        self.validate_external_xattr_release(inode)?;
 
         let credits = Ext4Credits::eviction_prepare(inode)?;
-        let journal = self.namei_metadata_journal(credits)?;
+        let credits = self.quota_metadata_credits(credits);
+        let journal = self.metadata_journal_without_allocation(
+            credits,
+            crate::journal::RecoveryFlagPolicy::ClearAfterCheckpoint,
+        )?;
         let mut handle = journal.begin(credits)?;
+        // VFS has removed the last live reference before eviction; this inode
+        // cannot return to fd operations, even on failure. Suppress optional EA
+        // growth only after admission succeeds, before publishing any cleanup.
+        inode.disable_extra_isize_expansion();
         let result = (|| -> Ext4Result<()> {
             self.add_namespace_orphan(inode, &mut handle)?;
             self.release_external_xattr_block_for_eviction(inode, &mut handle)
         })();
 
-        self.complete_metadata_mutation_and_commit_with_policy(
+        self.complete_metadata_mutation_with_policy(
             handle,
             result,
             crate::journal::RecoveryFlagPolicy::ClearAfterCheckpoint,
@@ -1008,14 +1057,12 @@ impl Ext4SbInfo {
     ///
     /// Each batch removes at most `max_blocks` physical blocks' worth of
     /// extent mappings from the tail of the file and releases the underlying
-    /// physical blocks in a single atomic journal transaction.  This approach
-    /// is crash-safe: the extent tree on disk always reflects exactly the
-    /// blocks that have not yet been freed.
+    /// physical blocks in a bounded handle. Freed blocks remain withheld until
+    /// commit. The durable extent tree always reflects exactly the blocks that
+    /// have not yet been durably freed.
     ///
     /// Returns `(freed, done)` where:
-    /// - `freed` is the number of blocks actually released (best-effort
-    ///   upper bound; the actual count may be slightly higher if an extent
-    ///   crosses the `max_blocks` boundary),
+    /// - `freed` is the number of data blocks released, at most `max_blocks`,
     /// - `done` is `true` when the extent tree is fully empty.
     ///
     /// The caller should release the `KExt4Core` lock between batches.
@@ -1029,67 +1076,41 @@ impl Ext4SbInfo {
             return Ok((0, true));
         }
 
-        // Collect current extent tree to determine how much to release.
-        let collected = self.collect_extent_tree(inode)?;
-
-        // From the tail, accumulate at most `max_blocks` physical blocks.
-        let mut physical_count = 0u32;
-        let mut keep_count = collected.extents.len();
-        for i in (0..collected.extents.len()).rev() {
-            let extent_blocks = collected.extents[i].len;
-            if physical_count.saturating_add(extent_blocks) > max_blocks {
-                break;
+        let policy = crate::journal::RecoveryFlagPolicy::ClearAfterCheckpoint;
+        let journal = self.metadata_journal()?;
+        let mut batch_limit = max_blocks;
+        let plan = loop {
+            let plan = self.plan_extent_tail_release(inode, batch_limit)?;
+            if plan.freed == 0 {
+                return Err(Ext4Error::Corrupt(CorruptKind::InvalidExtent));
             }
-            physical_count += extent_blocks;
-            keep_count = i;
-        }
-
-        // Determine the truncation point.
-        let (new_blocks, estimated_freed) = if keep_count == collected.extents.len() {
-            // Even the last extent alone exceeds max_blocks.  Truncate a
-            // portion of it by computing a logical block inside the extent.
-            let last = collected
-                .extents
-                .last()
-                .copied()
-                .ok_or(Ext4Error::Corrupt(CorruptKind::InvalidExtent))?;
-            let release_len = max_blocks.min(last.len);
-            let keep_logical = last
-                .logical
-                .checked_add(last.len.saturating_sub(release_len))
-                .ok_or(Ext4Error::Overflow)?;
-            (LogicalBlock::new(u64::from(keep_logical)), release_len)
-        } else if keep_count == 0 {
-            // All remaining extents fit in this batch.
-            (LogicalBlock::new(0), physical_count)
-        } else {
-            // Truncate from the first extent in the release batch.
-            let start = collected.extents[keep_count].logical;
-            (LogicalBlock::new(u64::from(start)), physical_count)
+            if journal
+                .can_fit_handle(self.quota_metadata_credits(JournalCredits::new(plan.credits)))
+            {
+                break plan;
+            }
+            // Capacity is a planning constraint, not an allocator/commit error.
+            // A smaller batch cannot help once even one block exceeds it.
+            if batch_limit <= 1 {
+                return Err(Ext4Error::NoSpace);
+            }
+            batch_limit /= 2;
         };
-
-        // Get conservative credits for this truncation scope, reusing the tree
-        // already collected above to avoid a second full tree walk.
-        let credits = self.extent_truncate_metadata_credits_from(inode, &collected, new_blocks)?;
-        // Fast check above confirmed there are data blocks, so a zero-credit
-        // result means the extent tree is inconsistent with the inode block
-        // count — refuse to proceed.
-        if credits == 0 {
-            return Err(Ext4Error::Corrupt(CorruptKind::InvalidExtent));
-        }
-
-        let credits = JournalCredits::new(credits);
-        let journal = self.namei_metadata_journal(credits)?;
+        let credits = JournalCredits::new(plan.credits);
+        let credits = self.quota_metadata_credits(credits);
+        let journal = self.metadata_journal_without_allocation(credits, policy)?;
         let mut jh = journal.begin(credits)?;
+        // Enforce this phase's no-EA-allocation premise locally, rather than
+        // relying on the policy left by eviction_prepare.
+        inode.disable_extra_isize_expansion();
 
         let result = (|| -> Ext4Result<(u32, bool)> {
-            self.truncate_extent_mappings_with(inode, &collected, new_blocks, &mut jh)?;
+            let freed = self.release_extent_tail(inode, plan, &mut jh)?;
             let done = self.unlinked_inode_data_blocks(inode)? == 0;
-            let freed = estimated_freed;
             Ok((freed, done))
         })();
 
-        self.complete_metadata_mutation_and_commit_with_policy(
+        self.complete_metadata_mutation_with_policy(
             jh,
             result,
             crate::journal::RecoveryFlagPolicy::ClearAfterCheckpoint,
@@ -1098,7 +1119,7 @@ impl Ext4SbInfo {
 
     /// Phase C — finish eviction.
     ///
-    /// In a single journal transaction:
+    /// In a bounded handle that may share the running transaction:
     /// 1. `update_unlinked_inode_metadata` — update ctime (i_size left as-is;
     ///    orphan recovery will handle it on crash).
     /// 2. `remove_orphan` — remove from the orphan list.
@@ -1114,17 +1135,24 @@ impl Ext4SbInfo {
         }
 
         let credits = JournalCredits::new(EVICTION_FINISH_CREDITS);
-        let journal = self.namei_metadata_journal(credits)?;
+        let credits = self.quota_metadata_credits(credits);
+        let journal = self.metadata_journal_without_allocation(
+            credits,
+            crate::journal::RecoveryFlagPolicy::ClearAfterCheckpoint,
+        )?;
         let mut jh = journal.begin(credits)?;
+        // Enforce this phase's no-EA-allocation premise locally, rather than
+        // relying on the policy left by eviction_prepare.
+        inode.disable_extra_isize_expansion();
 
         let result = (|| -> Ext4Result<()> {
             self.update_unlinked_inode_metadata(inode, None, timestamp, &mut jh)?;
             self.remove_orphan(inode, &mut jh)?;
-            self.release_allocated_inode(inode.number(), inode.kind(), &mut jh)?;
+            self.release_allocated_inode(inode, &mut jh)?;
             Ok(())
         })();
 
-        self.complete_metadata_mutation_and_commit_with_policy(
+        self.complete_metadata_mutation_with_policy(
             jh,
             result,
             crate::journal::RecoveryFlagPolicy::ClearAfterCheckpoint,
@@ -1141,7 +1169,7 @@ impl Ext4SbInfo {
         let block_size =
             usize::try_from(self.layout().block_size()).map_err(|_| Ext4Error::Overflow)?;
         let block_size_u64 = u64::try_from(block_size).map_err(|_| Ext4Error::Overflow)?;
-        let allocation = self.allocate_block(None, handle)?;
+        let allocation = self.allocate_block(directory, None, handle)?;
         let block = FilesystemBlock::new(allocation.block().get());
         let access = self.metadata_io.create_access(block, handle)?;
         let mut bytes = initial_directory_block_bytes(
@@ -1172,15 +1200,14 @@ impl Ext4SbInfo {
     ) -> Ext4Result<()> {
         let block_size =
             usize::try_from(self.layout().block_size()).map_err(|_| Ext4Error::Overflow)?;
-        let locality_group = self.block_group_for_inode(symlink.number())?;
         let allocation = self.allocate_blocks_for_write(
             Ext4AllocationRequest::new(
+                symlink,
                 LogicalBlock::new(0),
                 None,
                 BlockCount::new(1),
                 BlockCount::new(1),
                 Ext4AllocationFlags::EXACT,
-                locality_group,
             )?,
             handle,
         )?;
@@ -1306,7 +1333,7 @@ impl Ext4SbInfo {
         inode: &Ext4Inode,
     ) -> Ext4Result<()> {
         if self.unlinked_inode_data_blocks(inode)? != 0 && !inode.has_extents() {
-            return Err(Ext4Error::Unsupported(UnsupportedKind::NonExtentInode));
+            self.ensure_legacy_direct_mutation_supported(inode)?;
         }
         Ok(())
     }
@@ -1333,11 +1360,11 @@ impl Ext4SbInfo {
         self.add_namespace_orphan(inode, handle)?;
         self.release_external_xattr_block_for_eviction(inode, handle)?;
         if self.unlinked_inode_data_blocks(inode)? != 0 {
-            self.truncate_extent_mappings(inode, LogicalBlock::new(0), handle)?;
+            self.truncate_inode_mappings(inode, LogicalBlock::new(0), false, handle)?;
         }
         self.update_unlinked_inode_metadata(inode, size, timestamp, handle)?;
         self.remove_orphan(inode, handle)?;
-        self.release_allocated_inode(inode.number(), inode.kind(), handle)?;
+        self.release_allocated_inode(inode, handle)?;
         Ok(())
     }
 
@@ -1364,7 +1391,7 @@ impl Ext4SbInfo {
         };
         let buffer = self.read_metadata_block(FilesystemBlock::new(physical.get()))?;
         block.copy_from_slice(&buffer.as_ref()[..block_size]);
-        if directory.has_indexed_directory() {
+        if self.is_indexed_directory(directory) {
             let (_, count_limit) = self.decode_htree_root(&block, block_size)?;
             self.verify_htree_block_checksum(
                 directory,
@@ -1386,7 +1413,7 @@ impl Ext4SbInfo {
             .metadata_io
             .write_access(FilesystemBlock::new(physical.get()), handle)?;
         let mut bytes = metadata_access_bytes(&access)?;
-        let root_count_limit = if directory.has_indexed_directory() {
+        let root_count_limit = if self.is_indexed_directory(directory) {
             let (_, count_limit) = self.decode_htree_root(&bytes, block_size)?;
             self.verify_htree_block_checksum(
                 directory,
@@ -1430,7 +1457,7 @@ impl Ext4SbInfo {
         timestamp: Ext4Timestamp,
         handle: &mut crate::jbd2::JournalHandle<'_>,
     ) -> Ext4Result<()> {
-        if directory.has_indexed_directory() {
+        if self.is_indexed_directory(directory) {
             return self.insert_indexed_directory_entry(
                 directory, name, inode, file_type, timestamp, handle,
             );
@@ -1443,28 +1470,29 @@ impl Ext4SbInfo {
         directory: &Ext4Inode,
         name: &[u8],
         additional_blocks: u64,
-    ) -> Ext4Result<DirectoryInsertPlan> {
-        let plan = self.preflight_directory_entry_insert(directory, name)?;
-        let required = plan
-            .required_blocks
+    ) -> Ext4Result<u64> {
+        let required = self
+            .directory_insert_required_blocks(directory, name)?
             .checked_add(additional_blocks)
             .ok_or(Ext4Error::Overflow)?;
         if required > self.free_blocks_count() {
             return Err(Ext4Error::NoSpace);
         }
-        Ok(plan)
+        Ok(required)
     }
 
-    fn preflight_directory_entry_insert(
+    // Capacity checks keep ordinary allocation failures ahead of metadata
+    // publication. Credit reservation does not depend on this prediction.
+    fn directory_insert_required_blocks(
         &self,
         directory: &Ext4Inode,
         name: &[u8],
-    ) -> Ext4Result<DirectoryInsertPlan> {
+    ) -> Ext4Result<u64> {
         let block_size =
             usize::try_from(self.layout().block_size()).map_err(|_| Ext4Error::Overflow)?;
         let block_size_u64 = u64::try_from(block_size).map_err(|_| Ext4Error::Overflow)?;
 
-        if directory.has_indexed_directory() {
+        if self.is_indexed_directory(directory) {
             let target = self.probe_htree_insert_target(directory, name, block_size)?;
             let mut leaf = vec![0; block_size];
             let read_len = self.read_directory_block_for_write(
@@ -1478,10 +1506,7 @@ impl Ext4SbInfo {
                 return Err(Ext4Error::Corrupt(CorruptKind::Truncated));
             }
             if find_linear_insert_slot(&leaf, block_size, name.len())?.is_some() {
-                return Ok(DirectoryInsertPlan {
-                    required_blocks: 0,
-                    path: DirectoryInsertPath::InPlace,
-                });
+                return Ok(0);
             }
             if usize::from(target.parent.count_limit.count())
                 >= usize::from(target.parent.count_limit.limit())
@@ -1519,10 +1544,7 @@ impl Ext4SbInfo {
                 LogicalBlock::new(logical),
                 BlockCount::new(1),
             )?;
-            return Ok(DirectoryInsertPlan {
-                required_blocks: extent_blocks.checked_add(1).ok_or(Ext4Error::Overflow)?,
-                path: DirectoryInsertPath::IndexedLeafSplit,
-            });
+            return extent_blocks.checked_add(1).ok_or(Ext4Error::Overflow);
         }
 
         let block_count = directory_block_count_exact(directory.size(), block_size_u64)?;
@@ -1539,17 +1561,12 @@ impl Ext4SbInfo {
                 return Err(Ext4Error::Corrupt(CorruptKind::Truncated));
             }
             if find_linear_insert_slot(&block, block_size, name.len())?.is_some() {
-                return Ok(DirectoryInsertPlan {
-                    required_blocks: 0,
-                    path: DirectoryInsertPath::InPlace,
-                });
+                return Ok(0);
             }
         }
 
         let mut additional_directory_blocks = BlockCount::new(1);
-        let mut insert_path = DirectoryInsertPath::LinearAppend;
         if block_count == 1 && self.superblock().features().has_dir_index() {
-            insert_path = DirectoryInsertPath::LinearToIndexed;
             let conversion = collect_linear_records_for_index_conversion(
                 &block,
                 block_size,
@@ -1567,11 +1584,10 @@ impl Ext4SbInfo {
             // splits that leaf and therefore needs a second directory block.
             if find_linear_insert_slot(&leaf, block_size, name.len())?.is_none() {
                 additional_directory_blocks = BlockCount::new(2);
-                insert_path = DirectoryInsertPath::LinearToIndexedAndSplit;
             }
         }
 
-        let extent_blocks = if insert_path == DirectoryInsertPath::LinearToIndexedAndSplit {
+        let extent_blocks = if additional_directory_blocks.get() == 2 {
             self.extent_insert_independent_blocks_metadata_bound(
                 directory,
                 LogicalBlock::new(block_count),
@@ -1584,12 +1600,9 @@ impl Ext4SbInfo {
                 additional_directory_blocks,
             )?
         };
-        Ok(DirectoryInsertPlan {
-            required_blocks: extent_blocks
-                .checked_add(u64::from(additional_directory_blocks.get()))
-                .ok_or(Ext4Error::Overflow)?,
-            path: insert_path,
-        })
+        extent_blocks
+            .checked_add(u64::from(additional_directory_blocks.get()))
+            .ok_or(Ext4Error::Overflow)
     }
 
     fn replace_directory_entry(
@@ -1601,7 +1614,7 @@ impl Ext4SbInfo {
         timestamp: Ext4Timestamp,
         handle: &mut crate::jbd2::JournalHandle<'_>,
     ) -> Ext4Result<ReplacedDirectoryEntry> {
-        if directory.has_indexed_directory() {
+        if self.is_indexed_directory(directory) {
             return self.replace_indexed_directory_entry(
                 directory, name, inode, file_type, timestamp, handle,
             );
@@ -1770,7 +1783,7 @@ impl Ext4SbInfo {
         if new_logical != 1 {
             return Err(Ext4Error::Corrupt(CorruptKind::InvalidDirectoryEntry));
         }
-        let allocation = self.allocate_block(None, handle)?;
+        let allocation = self.allocate_block(directory, None, handle)?;
         let new_physical = allocation.block();
 
         let mut root = indexed_root_block_bytes(
@@ -1837,7 +1850,7 @@ impl Ext4SbInfo {
         timestamp: Ext4Timestamp,
         handle: &mut crate::jbd2::JournalHandle<'_>,
     ) -> Ext4Result<RemovedLinearDirectoryEntry> {
-        if directory.has_indexed_directory() {
+        if self.is_indexed_directory(directory) {
             return self.remove_indexed_directory_entry(directory, name, timestamp, handle);
         }
         self.remove_linear_directory_entry(directory, name, timestamp, handle)
@@ -2416,7 +2429,7 @@ impl Ext4SbInfo {
         }
         self.update_directory_block_checksum(directory, &mut left_bytes)?;
         self.update_directory_block_checksum(directory, &mut right_bytes)?;
-        let allocation = self.allocate_block(None, handle)?;
+        let allocation = self.allocate_block(directory, None, handle)?;
         let new_physical = allocation.block();
 
         let old_access = self
@@ -2625,7 +2638,7 @@ impl Ext4SbInfo {
             .size()
             .checked_div(block_size_u64)
             .ok_or(Ext4Error::Overflow)?;
-        let allocation = self.allocate_block(None, handle)?;
+        let allocation = self.allocate_block(directory, None, handle)?;
         let block = FilesystemBlock::new(allocation.block().get());
         let access = self.metadata_io.create_access(block, handle)?;
         let mut bytes = vec![0; block_size];
@@ -2662,13 +2675,23 @@ impl Ext4SbInfo {
         )
     }
 
-    fn namei_metadata_journal(
+    fn namei_metadata_journal_for_allocation<'a>(
         &mut self,
         credits: JournalCredits,
+        required_blocks: u64,
+        inodes: impl IntoIterator<Item = &'a Ext4Inode>,
     ) -> Ext4Result<Arc<MountedJournal>> {
-        self.namei_metadata_journal_with_policy(
+        let mut required = required_blocks;
+        for inode in inodes {
+            self.initialize_inode_quotas(inode)?;
+            required = required
+                .checked_add(self.inode_extra_isize_allocation_blocks(inode))
+                .ok_or(Ext4Error::Overflow)?;
+        }
+        self.metadata_journal_for_allocation(
             credits,
             crate::journal::RecoveryFlagPolicy::ClearAfterCheckpoint,
+            required,
         )
     }
 
@@ -3128,7 +3151,7 @@ fn insert_htree_index_entry(
     disk_dir::HTreeCountLimit::decode(bytes, count_offset)
 }
 
-impl Ext4SbInfo {
+impl Ext4SbInfo<'_> {
     fn collect_leaf_records_for_split(
         &self,
         bytes: &[u8],
@@ -3555,7 +3578,7 @@ fn put_u32(output: &mut [u8], offset: usize, value: u32) -> Ext4Result<()> {
 }
 
 #[cfg(unittest)]
-mod tests;
+unittest::path_mod_test!(tests, "../ut-tests/namei/tests.rs");
 
 #[cfg(unittest)]
-mod component_tests;
+unittest::path_mod_test!(component_tests, "../ut-tests/namei/component_tests.rs");

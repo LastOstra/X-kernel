@@ -18,7 +18,11 @@ pub(crate) const CHECKSUM_HI_OFFSET: usize = 0x82;
 pub(crate) const CTIME_EXTRA_OFFSET: usize = 0x84;
 pub(crate) const MTIME_EXTRA_OFFSET: usize = 0x88;
 pub(crate) const ATIME_EXTRA_OFFSET: usize = 0x8c;
+pub(crate) const PROJID_OFFSET: usize = 0x9c;
 pub(crate) const EXT4_ROOT_INO: u32 = 2;
+pub(crate) const EXT4_USR_QUOTA_INO: u32 = 3;
+pub(crate) const EXT4_GRP_QUOTA_INO: u32 = 4;
+pub(crate) const EXT4_GOOD_OLD_FIRST_INO: u32 = 11;
 
 pub(crate) const S_IFMT: u16 = 0xf000;
 pub(crate) const S_IFIFO: u16 = 0x1000;
@@ -30,12 +34,14 @@ pub(crate) const S_IFLNK: u16 = 0xa000;
 pub(crate) const S_IFSOCK: u16 = 0xc000;
 
 pub(crate) const EXT4_IMMUTABLE_FL: u32 = 0x0000_0010;
+pub(crate) const EXT4_NOATIME_FL: u32 = 0x0000_0080;
 pub(crate) const EXT4_APPEND_FL: u32 = 0x0000_0020;
 pub(crate) const EXT4_ENCRYPT_FL: u32 = 0x0000_0800;
 pub(crate) const EXT4_INDEX_FL: u32 = 0x0000_1000;
 pub(crate) const EXT4_HUGE_FILE_FL: u32 = 0x0004_0000;
 pub(crate) const EXT4_EXTENTS_FL: u32 = 0x0008_0000;
 pub(crate) const EXT4_INLINE_DATA_FL: u32 = 0x1000_0000;
+pub(crate) const EXT4_PROJINHERIT_FL: u32 = 0x2000_0000;
 pub(crate) const EXT4_CASEFOLD_FL: u32 = 0x4000_0000;
 #[cfg(unittest)]
 pub(crate) const EXT4_EA_INODE_FL: u32 = 0x0020_0000;
@@ -60,6 +66,7 @@ pub(crate) struct RawInode {
     atime_extra: Option<u32>,
     ctime_extra: Option<u32>,
     mtime_extra: Option<u32>,
+    project_id: Option<u32>,
     checksum_lo: u16,
     extra_isize: u16,
     checksum_hi: u16,
@@ -111,6 +118,7 @@ impl RawInode {
         let ctime_extra = decode_extra_u32(input, extra_isize, CTIME_EXTRA_OFFSET)?;
         let mtime_extra = decode_extra_u32(input, extra_isize, MTIME_EXTRA_OFFSET)?;
         let atime_extra = decode_extra_u32(input, extra_isize, ATIME_EXTRA_OFFSET)?;
+        let project_id = decode_extra_u32(input, extra_isize, PROJID_OFFSET)?;
 
         Ok(Self {
             mode,
@@ -131,6 +139,7 @@ impl RawInode {
             atime_extra,
             ctime_extra,
             mtime_extra,
+            project_id,
             checksum_lo,
             extra_isize,
             checksum_hi,
@@ -217,6 +226,10 @@ impl RawInode {
         self.extra_isize
     }
 
+    pub(crate) const fn project_id(&self) -> Option<u32> {
+        self.project_id
+    }
+
     pub(crate) const fn checksum_hi(&self) -> u16 {
         self.checksum_hi
     }
@@ -237,51 +250,4 @@ fn extra_field_fits(extra_isize: u16, offset: usize, size: usize) -> Ext4Result<
     Ok(end <= available)
 }
 
-#[unittest::mod_test]
-mod tests {
-    use unittest::def_test;
-
-    use super::{
-        ATIME_EXTRA_OFFSET, CTIME_EXTRA_OFFSET, EXTRA_ISIZE_OFFSET, MTIME_EXTRA_OFFSET, RawInode,
-    };
-
-    #[def_test]
-    fn decodes_owner_and_timestamp_fields() {
-        let mut bytes = [0; 256];
-        put_u16(&mut bytes, 0x02, 0x5678);
-        put_u32(&mut bytes, 0x08, 11);
-        put_u32(&mut bytes, 0x0c, 22);
-        put_u32(&mut bytes, 0x10, 33);
-        put_u32(&mut bytes, 0x14, 44);
-        put_u16(&mut bytes, 0x18, 0xdef0);
-        put_u32(&mut bytes, 0x68, 0x7654_3210);
-        put_u16(&mut bytes, 0x70, 0xfedc);
-        put_u16(&mut bytes, 0x78, 0x1234);
-        put_u16(&mut bytes, 0x7a, 0x9abc);
-        put_u16(&mut bytes, EXTRA_ISIZE_OFFSET, 16);
-        put_u32(&mut bytes, CTIME_EXTRA_OFFSET, 0x0000_0001);
-        put_u32(&mut bytes, MTIME_EXTRA_OFFSET, 0x0000_0002);
-        put_u32(&mut bytes, ATIME_EXTRA_OFFSET, 0x0000_0003);
-
-        let inode = RawInode::decode(&bytes).expect("decode inode metadata fields");
-
-        assert_eq!(inode.uid(), 0x1234_5678);
-        assert_eq!(inode.gid(), 0x9abc_def0);
-        assert_eq!(inode.file_acl(), 0xfedc_7654_3210);
-        assert_eq!(inode.atime(), 11);
-        assert_eq!(inode.ctime(), 22);
-        assert_eq!(inode.mtime(), 33);
-        assert_eq!(inode.dtime(), 44);
-        assert_eq!(inode.atime_extra(), Some(0x0000_0003));
-        assert_eq!(inode.ctime_extra(), Some(0x0000_0001));
-        assert_eq!(inode.mtime_extra(), Some(0x0000_0002));
-    }
-
-    fn put_u16(bytes: &mut [u8], offset: usize, value: u16) {
-        bytes[offset..offset + 2].copy_from_slice(&value.to_le_bytes());
-    }
-
-    fn put_u32(bytes: &mut [u8], offset: usize, value: u32) {
-        bytes[offset..offset + 4].copy_from_slice(&value.to_le_bytes());
-    }
-}
+unittest::path_mod_test!(tests, "../../ut-tests/disk/inode/tests.rs");

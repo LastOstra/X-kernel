@@ -5,6 +5,8 @@
 //! devfs device node definitions.
 
 pub(crate) mod cpu_dma_latency;
+#[cfg(feature = "dma-heap")]
+pub(crate) mod dma_heap;
 pub(crate) mod dri;
 pub(crate) mod dtb;
 pub(crate) mod fb;
@@ -29,3 +31,7 @@ pub(crate) mod log;
 pub(crate) mod memtrack;
 #[cfg(feature = "serial")]
 pub(crate) mod serial;
+unittest::path_mod_test!(
+    pub(crate) mod test_device,
+    "../../ut-tests/test_device.rs"
+);

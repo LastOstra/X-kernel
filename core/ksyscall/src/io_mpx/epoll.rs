@@ -30,12 +30,22 @@ pub(crate) fn sys_epoll_create1(flags: u32) -> KResult<isize> {
     let flags = EpollCreateFlags::from_bits(flags).ok_or(KError::InvalidInput)?;
     debug!("sys_epoll_create1 <= flags: {flags:?}");
 
-    kprocess::current_resources()
+    kprocess::current_files()
         .add_file(
             Epoll::new_file(kprocess::current_cred())?,
             flags.contains(EpollCreateFlags::CLOEXEC),
         )
         .map(|fd| fd as isize)
+}
+
+/// Creates an epoll instance (legacy `epoll_create`): `size` must be
+/// positive but is otherwise ignored, exactly like `epoll_create1(0)`.
+#[cfg(target_arch = "x86_64")]
+pub(crate) fn sys_epoll_create(size: i32) -> KResult<isize> {
+    if size <= 0 {
+        return Err(KError::InvalidInput);
+    }
+    sys_epoll_create1(0)
 }
 
 /// Adds, modifies, or removes an epoll interest.
@@ -45,13 +55,30 @@ pub(crate) fn sys_epoll_ctl(
     fd: i32,
     event: UserConstPtr<k_epoll_event>,
 ) -> KResult<isize> {
-    let epoll_file = kprocess::current_resources().get_file(epfd)?;
+    let epoll_file = kprocess::current_files().get_file(epfd)?;
     let epoll = Epoll::from_file(&epoll_file)?;
-    let file = kprocess::current_resources().get_file(fd)?;
+    let file = kprocess::current_files().get_file(fd)?;
     debug!("sys_epoll_ctl <= epfd: {epfd}, op: {op}, fd: {fd}");
 
-    let parse_event = || -> KResult<(EpollEvent, EpollFlags)> {
-        let event = event.read_vm()?;
+    // Linux orders this exactly so: the syscall wrapper copies the user event
+    // for every operation except `DEL` (`ep_op_has_event`, `__do_sys_epoll_ctl`
+    // -> EFAULT), then `do_epoll_ctl` tests `file_can_poll` (-> EPERM) *before*
+    // dispatching on `op`, and only the dispatch reports an unknown operation
+    // (-> EINVAL). Keeping the copy here and the gate before the dispatch means
+    // an unpollable target answers EPERM even when `op` is also invalid, as
+    // Linux does.
+    let user_event = if op == EPOLL_CTL_DEL {
+        None
+    } else {
+        Some(event.read_vm()?)
+    };
+    if !file.can_poll() {
+        return Err(KError::OperationNotPermitted);
+    }
+
+    // Bit validation stays with the operation that needs the event, after the
+    // gate: Linux rejects unknown event bits inside `ep_insert`/`ep_modify`.
+    let parse_event = |event: k_epoll_event| -> KResult<(EpollEvent, EpollFlags)> {
         let events = IoEvents::from_bits_truncate(event.events());
         let flags =
             EpollFlags::from_bits(event.events() & !events.bits()).ok_or(KError::InvalidInput)?;
@@ -66,11 +93,11 @@ pub(crate) fn sys_epoll_ctl(
 
     match op {
         EPOLL_CTL_ADD => {
-            let (event, flags) = parse_event()?;
+            let (event, flags) = parse_event(user_event.ok_or(KError::InvalidInput)?)?;
             epoll.add(fd, file.clone(), event, flags)?;
         }
         EPOLL_CTL_MOD => {
-            let (event, flags) = parse_event()?;
+            let (event, flags) = parse_event(user_event.ok_or(KError::InvalidInput)?)?;
             epoll.modify(fd, file.clone(), event, flags)?;
         }
         EPOLL_CTL_DEL => {
@@ -89,14 +116,21 @@ fn do_epoll_wait(
     sigmask: UserConstPtr<k_sigset>,
     sigsetsize: usize,
 ) -> KResult<isize> {
-    posix_types::check_sigset_size(sigsetsize)?;
+    // Linux validates `sigsetsize` only when a sigmask pointer is supplied:
+    // `do_epoll_pwait` hands both arguments to `set_user_sigmask`, which returns
+    // early for a NULL mask (fs/eventpoll.c). Go's runtime calls sigmask-less
+    // `epoll_pwait` and leaves the size register uninitialized, so a residual
+    // value outside `{0, size_of::<k_sigset>()}` failed the wait with EINVAL.
+    if sigmask.check_non_null().is_some() {
+        posix_types::check_sigset_size(sigsetsize)?;
+    }
     debug!("sys_epoll_wait <= epfd: {epfd}, maxevents: {maxevents}, timeout: {timeout:?}");
 
     if maxevents <= 0 {
         return Err(KError::InvalidInput);
     }
 
-    let epoll_file = kprocess::current_resources().get_file(epfd)?;
+    let epoll_file = kprocess::current_files().get_file(epfd)?;
     let epoll = Epoll::from_file(&epoll_file)?;
     // `posix-types::UserPtr` models copy-to-user semantics rather than a borrowed
     // mutable user slice, so we stage ready events in kernel memory and copy them
@@ -125,20 +159,41 @@ fn do_epoll_wait(
 }
 
 /// Waits for epoll events with a millisecond timeout.
+///
+/// Any negative timeout waits indefinitely; zero polls without waiting.
 pub(crate) fn sys_epoll_pwait(
     epfd: i32,
     events: UserPtr<k_epoll_event>,
     maxevents: i32,
-    timeout: i32,
+    timeout_ms: i32,
     sigmask: UserConstPtr<k_sigset>,
     sigsetsize: usize,
 ) -> KResult<isize> {
-    let timeout = match timeout {
-        -1 => None,
-        t if t >= 0 => Some(TimeSpan::from_millis(t as u64)),
-        _ => return Err(KError::InvalidInput),
+    let timeout = if timeout_ms < 0 {
+        None
+    } else {
+        Some(TimeSpan::from_millis(timeout_ms as u64))
     };
     do_epoll_wait(epfd, events, maxevents, timeout, sigmask, sigsetsize)
+}
+
+/// Waits for epoll events with a millisecond timeout (legacy `epoll_wait`):
+/// identical to `epoll_pwait` without a signal mask.
+#[cfg(target_arch = "x86_64")]
+pub(crate) fn sys_epoll_wait(
+    epfd: i32,
+    events: UserPtr<k_epoll_event>,
+    maxevents: i32,
+    timeout_ms: i32,
+) -> KResult<isize> {
+    sys_epoll_pwait(
+        epfd,
+        events,
+        maxevents,
+        timeout_ms,
+        UserConstPtr::default(),
+        0,
+    )
 }
 
 /// Waits for epoll events with a high-precision timeout.
@@ -159,60 +214,28 @@ pub(crate) fn sys_epoll_pwait2(
     do_epoll_wait(epfd, events, maxevents, timeout, sigmask, sigsetsize)
 }
 
-#[unittest::mod_test]
-mod tests_epoll_padding {
-    use alloc::vec;
-    use core::mem::size_of;
+unittest::path_mod_test!(
+    tests_epoll_padding,
+    "../../ut-tests/io_mpx/epoll/tests_epoll_padding.rs"
+);
 
-    use linux_raw_sys::general::{EPOLL_CTL_ADD, EPOLLIN};
-    use posix_types::{UserConstPtr, UserPtr, k_epoll_event};
-    use unittest::def_test;
-    use unittest_support::{TestUserBuffer, TestUserValue};
+unittest::path_mod_test!(
+    tests_epoll_negative_timeout,
+    "../../ut-tests/io_mpx/epoll/tests_epoll_negative_timeout.rs"
+);
 
-    use super::{sys_epoll_create1, sys_epoll_ctl, sys_epoll_pwait};
-    use crate::{ipc::sys_eventfd2, vfs::sys_close};
+unittest::path_mod_test!(
+    #[cfg(target_arch = "x86_64")]
+    mod tests_epoll_legacy,
+    "../../ut-tests/io_mpx/epoll/tests_epoll_legacy.rs"
+);
 
-    #[def_test(user)]
-    fn test_epoll_wait_zeroes_abi_padding() {
-        const EVENTS: usize = 4;
-        let epfd = sys_epoll_create1(0).unwrap() as i32;
-        let interest = TestUserValue::from_value(k_epoll_event::new(EPOLLIN, 7)).unwrap();
-        let mut fds = vec![];
-        for _ in 0..EVENTS {
-            let fd = sys_eventfd2(1, 0).unwrap() as i32;
-            sys_epoll_ctl(
-                epfd,
-                EPOLL_CTL_ADD,
-                fd,
-                UserConstPtr::from(interest.as_user_ptr().addr()),
-            )
-            .unwrap();
-            fds.push(fd);
-        }
+unittest::path_mod_test!(
+    tests_epoll_sigmask,
+    "../../ut-tests/io_mpx/epoll/tests_epoll_sigmask.rs"
+);
 
-        let event_size = size_of::<k_epoll_event>();
-        let buf = TestUserBuffer::new(EVENTS * event_size).unwrap();
-        buf.write_bytes(&vec![0x5a; EVENTS * event_size]).unwrap();
-        let ready = sys_epoll_pwait(
-            epfd,
-            UserPtr::from(buf.as_user_ptr::<k_epoll_event>()),
-            EVENTS as i32,
-            0,
-            UserConstPtr::default(),
-            0,
-        )
-        .unwrap();
-
-        assert_eq!(ready, EVENTS as isize);
-        // The padding sits between the `u32` events and the `u64` data; the
-        // range is empty on x86_64, where the ABI packs the structure.
-        let pad = size_of::<u32>()..event_size - size_of::<u64>();
-        let bytes = buf.read_bytes(EVENTS * event_size).unwrap();
-        for event in bytes.chunks_exact(event_size) {
-            assert!(event[pad.clone()].iter().all(|&byte| byte == 0));
-        }
-        for fd in fds.into_iter().chain([epfd]) {
-            sys_close(fd).unwrap();
-        }
-    }
-}
+unittest::path_mod_test!(
+    tests_epoll_pollable,
+    "../../ut-tests/io_mpx/epoll/tests_epoll_pollable.rs"
+);

@@ -6,55 +6,57 @@
 
 use alloc::{boxed::Box, sync::Arc};
 
-use block::completion::{BlockSignals, BlockWaiter};
+use block::completion::{BlockSignals, BlockWaitProvider, BlockWaiter};
 use driver_base::{DriverError, DriverResult};
-use kpoll::{Completion, PollRegisterError, PollRegistration};
-use ktask::future::PreparedTaskWait;
+use kcompletion::Completion;
+use ktask::completion::CompletionWait;
 
-#[cfg_attr(all(not(unittest), not(feature = "virtio-blk")), expect(dead_code))]
 pub(crate) fn prepare_block_wait() -> DriverResult<Box<dyn BlockWaiter>> {
     Ok(Box::new(HostBlockWaiter::prepare()?))
 }
 
+pub(crate) struct HostBlockWaitProvider;
+
+impl BlockWaitProvider for HostBlockWaitProvider {
+    fn validate_context(&self) -> DriverResult {
+        if ktask::current_may_uninit().is_none() || !ktask::is_sleepable_context() {
+            return Err(DriverError::InvalidInput);
+        }
+        Ok(())
+    }
+
+    fn prepare_wait(&self) -> Box<dyn BlockWaiter> {
+        #[expect(
+            clippy::expect_used,
+            reason = "CG-021-no-panic-on-reachable-failure: BioWait validates the current task \
+                      context before calling the provider; allocation is infallible"
+        )]
+        prepare_block_wait().expect("validated bio wait context")
+    }
+}
+
 struct HostSignals {
-    admission: Completion,
     terminal: Completion,
 }
 
 impl BlockSignals for HostSignals {
-    fn notify_admission(&self) {
-        self.admission.complete();
-    }
-
     fn notify_completion(&self) {
         self.terminal.complete_all();
     }
 }
 
 struct HostBlockWaiter {
-    // Cancel the registration before releasing either the source or the task.
-    _terminal_registration: PollRegistration,
     signals: Arc<HostSignals>,
-    task: PreparedTaskWait,
+    task: CompletionWait,
 }
 
 impl HostBlockWaiter {
     fn prepare() -> DriverResult<Self> {
-        let task = PreparedTaskWait::prepare().map_err(|_| DriverError::InvalidInput)?;
+        let task = CompletionWait::prepare().map_err(|_| DriverError::InvalidInput)?;
         let signals = Arc::new(HostSignals {
-            admission: Completion::new(),
             terminal: Completion::new(),
         });
-        let waker = task.waker();
-        let registration = signals
-            .terminal
-            .register_owned(&waker)
-            .map_err(registration_error)?;
-        Ok(Self {
-            _terminal_registration: registration,
-            signals,
-            task,
-        })
+        Ok(Self { signals, task })
     }
 }
 
@@ -63,40 +65,12 @@ impl BlockWaiter for HostBlockWaiter {
         self.signals.clone()
     }
 
-    fn wait_admission(&mut self) -> DriverResult<()> {
-        let waker = self.task.waker();
-        loop {
-            if self.signals.admission.try_wait() {
-                return Ok(());
-            }
-            let _registration = self
-                .signals
-                .admission
-                .register_owned(&waker)
-                .map_err(registration_error)?;
-            if self.signals.admission.try_wait() {
-                return Ok(());
-            }
-            self.task.park();
-        }
-    }
-
     fn wait_completion(&mut self) {
-        // The private terminal source never resets. Keep its initial
-        // registration even when admission or an unrelated task wake fires.
-        while !self.signals.terminal.try_wait() {
-            self.task.park();
-        }
+        self.task.wait(&self.signals.terminal);
     }
 }
 
-fn registration_error(error: PollRegisterError) -> DriverError {
-    match error {
-        PollRegisterError::NoMemory | PollRegisterError::IdExhausted => DriverError::NoMemory,
-        PollRegisterError::InvalidState => DriverError::InvalidInput,
-    }
-}
-
-#[cfg(unittest)]
-#[path = "tests/block_completion.rs"]
-mod tests;
+unittest::path_mod_test!(
+    block_completion_unittest,
+    "../ut-tests/block_completion_unittest.rs"
+);

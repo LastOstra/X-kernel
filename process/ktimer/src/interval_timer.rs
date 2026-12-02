@@ -4,6 +4,8 @@
 
 //! Legacy `setitimer` state and scheduling policy.
 
+use alloc::sync::Arc;
+
 use ksignal::Signo;
 use ktime_types::{BoottimeInstant, MonotonicInstant, ProcessCpuInstant, SystemTime, TimeSpan};
 use posix_types::ITimerType;
@@ -20,7 +22,7 @@ pub(crate) fn timer_signal(timer_type: ITimerType) -> Signo {
     }
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
 pub(crate) enum TimerInstant {
     Realtime(SystemTime),
     Monotonic(MonotonicInstant),
@@ -68,11 +70,16 @@ impl TimerInstant {
 pub(crate) struct ITimer {
     interval: TimeSpan,
     deadline: Option<TimerInstant>,
-    runtime_deadline: Option<MonotonicInstant>,
+    runtime_deadline: Option<TimerInstant>,
     alarm_pid: Option<Pid>,
+    alarm_ticket: Option<Arc<runtime::AlarmTicket>>,
 }
 
 impl ITimer {
+    pub(crate) fn is_periodic(&self) -> bool {
+        !self.interval.is_zero()
+    }
+
     pub(crate) fn snapshot(&self, now: TimerInstant) -> (TimeSpan, TimeSpan) {
         (self.interval, self.remaining(now))
     }
@@ -91,13 +98,18 @@ impl ITimer {
     ) -> (TimeSpan, TimeSpan) {
         let old = self.snapshot(now);
 
+        self.replace(interval, deadline);
+        old
+    }
+
+    pub(crate) fn replace(&mut self, interval: TimeSpan, deadline: Option<TimerInstant>) {
         *self = Self {
             interval,
             deadline,
             runtime_deadline: None,
             alarm_pid: None,
+            alarm_ticket: None,
         };
-        old
     }
 
     pub(crate) fn update(&mut self, now: TimerInstant) -> usize {
@@ -112,6 +124,7 @@ impl ITimer {
 
         self.runtime_deadline = None;
         self.alarm_pid = None;
+        self.alarm_ticket = None;
 
         if self.interval.is_zero() {
             self.deadline = None;
@@ -130,119 +143,53 @@ impl ITimer {
         self.deadline
     }
 
-    pub(crate) fn set_alarm(
-        &mut self,
-        runtime_deadline: Option<MonotonicInstant>,
-        pid: Option<Pid>,
-    ) {
-        self.runtime_deadline = runtime_deadline;
-        self.alarm_pid = pid;
-        self.renew_alarm();
-    }
-
-    fn renew_alarm(&self) {
-        if let (Some(runtime_deadline), Some(pid)) = (self.runtime_deadline, self.alarm_pid) {
-            runtime::enqueue_alarm(runtime_deadline, pid);
+    /// The armed CPU-clock deadline in nanoseconds since the clock origin, if
+    /// this timer is armed on a process-CPU clock.
+    ///
+    /// Consumed by `ProcessTimerManager::cpu_timer_nextevt` to cache the
+    /// earliest expiry per CPU clock base for the periodic-tick fastpath.
+    /// Returns `None` for an unarmed or wall-clock timer.
+    pub(crate) fn cpu_deadline_ns(&self) -> Option<u64> {
+        match self.deadline? {
+            TimerInstant::ProcessCpu(instant) => Some(
+                instant
+                    .span_since_origin()
+                    .as_nanos()
+                    .try_into()
+                    .unwrap_or(u64::MAX),
+            ),
+            _ => None,
         }
     }
+
+    /// Test observation of the runtime alarm registration.
+    #[cfg(unittest)]
+    pub(crate) fn alarm_deadline(&self) -> Option<MonotonicInstant> {
+        self.runtime_deadline.map(|deadline| match deadline {
+            TimerInstant::Monotonic(deadline) => deadline,
+            TimerInstant::Realtime(deadline) => ktime::realtime_deadline_to_monotonic(deadline),
+            TimerInstant::Boottime(deadline) => ktime::boottime_deadline_to_monotonic(deadline),
+            TimerInstant::ProcessCpu(_) => MonotonicInstant::ORIGIN,
+        })
+    }
+
+    pub(crate) fn set_alarm(&mut self, runtime_deadline: Option<TimerInstant>, pid: Option<Pid>) {
+        if self.runtime_deadline == runtime_deadline
+            && self.alarm_pid == pid
+            && self
+                .alarm_ticket
+                .as_ref()
+                .is_some_and(|ticket| ticket.is_queued())
+        {
+            return;
+        }
+        self.runtime_deadline = runtime_deadline;
+        self.alarm_pid = pid;
+        self.alarm_ticket = match (runtime_deadline, pid) {
+            (Some(deadline), Some(pid)) => runtime::enqueue_alarm(deadline, pid),
+            _ => None,
+        };
+    }
 }
 
-#[unittest::mod_test]
-mod tests {
-    use ksignal::Signo;
-    use ktime_types::{ProcessCpuInstant, TimeSpan};
-    use posix_types::ITimerType;
-    use unittest::def_test;
-
-    use super::{ITimer, TimerInstant, timer_signal};
-
-    fn cpu_instant(nanos: u64) -> TimerInstant {
-        TimerInstant::ProcessCpu(ProcessCpuInstant::from_span_since_origin(
-            TimeSpan::from_nanos(nanos),
-        ))
-    }
-
-    #[def_test]
-    fn test_timer_signal_mapping() {
-        assert_eq!(timer_signal(ITimerType::Real), Signo::SIGALRM);
-        assert_eq!(timer_signal(ITimerType::Virtual), Signo::SIGVTALRM);
-        assert_eq!(timer_signal(ITimerType::Prof), Signo::SIGPROF);
-    }
-
-    #[def_test]
-    fn test_time_value_from_nanos_basic() {
-        let tv = TimeSpan::from_nanos(0);
-        assert_eq!(tv.as_secs(), 0);
-        assert_eq!(tv.subsec_nanos(), 0);
-    }
-
-    #[def_test]
-    fn test_time_value_from_nanos_subsec() {
-        let tv = TimeSpan::from_nanos(500_000_000);
-        assert_eq!(tv.as_secs(), 0);
-        assert_eq!(tv.subsec_nanos(), 500_000_000);
-    }
-
-    #[def_test]
-    fn test_time_value_from_nanos_multi_sec() {
-        let tv = TimeSpan::from_nanos(2_500_000_000);
-        assert_eq!(tv.as_secs(), 2);
-        assert_eq!(tv.subsec_nanos(), 500_000_000);
-    }
-
-    #[def_test]
-    fn test_itimer_update_zero_remained() {
-        let mut timer = ITimer::default();
-        assert_eq!(timer.update(cpu_instant(100)), 0);
-    }
-
-    #[def_test]
-    fn test_itimer_update_counts_down_without_firing() {
-        let mut timer = ITimer {
-            interval: TimeSpan::ZERO,
-            deadline: Some(cpu_instant(10)),
-            runtime_deadline: None,
-            alarm_pid: None,
-        };
-        assert_eq!(timer.update(cpu_instant(3)), 0);
-        assert_eq!(timer.remaining(cpu_instant(3)), TimeSpan::from_nanos(7));
-    }
-
-    #[def_test]
-    fn test_itimer_update_fires_and_resets_to_interval() {
-        let mut timer = ITimer {
-            interval: TimeSpan::ZERO,
-            deadline: Some(cpu_instant(5)),
-            runtime_deadline: None,
-            alarm_pid: None,
-        };
-        assert_eq!(timer.update(cpu_instant(5)), 1);
-        assert_eq!(timer.remaining(cpu_instant(5)), TimeSpan::ZERO);
-    }
-
-    #[def_test]
-    fn test_itimer_update_rearms_from_previous_deadline() {
-        let mut timer = ITimer {
-            interval: TimeSpan::from_nanos(10),
-            deadline: Some(cpu_instant(10)),
-            runtime_deadline: None,
-            alarm_pid: None,
-        };
-
-        assert_eq!(timer.update(cpu_instant(35)), 3);
-        assert_eq!(timer.remaining(cpu_instant(35)), TimeSpan::from_nanos(5));
-    }
-
-    #[def_test]
-    fn test_itimer_update_periodic_rearms_from_previous_deadline() {
-        let mut timer = ITimer {
-            interval: TimeSpan::from_nanos(5),
-            deadline: Some(cpu_instant(3)),
-            runtime_deadline: None,
-            alarm_pid: None,
-        };
-
-        assert_eq!(timer.update(cpu_instant(8)), 2);
-        assert_eq!(timer.remaining(cpu_instant(8)), TimeSpan::from_nanos(5));
-    }
-}
+unittest::path_mod_test!(tests, "../ut-tests/interval_timer.rs");

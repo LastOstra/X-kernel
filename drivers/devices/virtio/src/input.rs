@@ -4,10 +4,17 @@
 
 //! VirtIO input driver adapter.
 use alloc::{string::String, sync::Arc};
+use core::{
+    mem::size_of,
+    sync::atomic::{AtomicBool, Ordering},
+};
 
-use device_res::{IrqEvent, IrqHandler};
 use driver_base::{Device, DeviceKind, DriverError, DriverResult};
-use input::{Event, EventType, InputDevice, InputDeviceId, InputEventNotifier};
+use driver_os_api::{IrqEvent, IrqHandler};
+use input::{
+    ABS_BITMAP_LEN, ABS_CNT, AbsInfo, Event, EventType, InputDevice, InputDeviceId,
+    InputEventNotifier, PROP_BITMAP_LEN,
+};
 use kspin::SpinNoIrq;
 use virtio_drivers::{
     Hal,
@@ -31,7 +38,7 @@ use crate::as_driver_error;
 /// # Example
 ///
 /// ```ignore
-/// let (kind, transport) = virtio::probe_pci_device::<HalImpl, _>(...).unwrap();
+/// let (kind, transport, irq) = virtio::probe_pci_device::<HalImpl, _>(...).unwrap();
 /// let input = VirtIoInputDev::<HalImpl, _>::try_new(transport, irq)?;
 /// let handler = input.irq_handler();
 /// let event = input.read_event()?;
@@ -45,7 +52,14 @@ pub struct VirtIoInputDev<H: Hal, T: Transport> {
 
 struct VirtIoInputState<H: Hal, T: Transport> {
     inner: SpinNoIrq<InnerDev<H, T>>,
+    /// Sticky conservative readiness hint. It starts true so events that
+    /// predate the first read cannot be hidden by an idle check.
+    is_readable: AtomicBool,
     notifier: SpinNoIrq<Option<Arc<dyn InputEventNotifier>>>,
+    /// Immutable after probing; the input core owns live axis values.
+    abs_info: [Option<AbsInfo>; ABS_CNT],
+    prop_bits: [u8; PROP_BITMAP_LEN],
+    has_prop: bool,
 }
 
 // SAFETY: moving the state does not move its DMA allocations or MMIO regions,
@@ -72,6 +86,9 @@ impl<H: Hal + 'static, T: Transport + 'static> IrqHandler for VirtIoInputIrqHand
             return IrqEvent::NOT_HANDLED;
         }
         if status.contains(InterruptStatus::QUEUE_INTERRUPT) {
+            // Advisory hint only: this publishes no queue data, and the queue
+            // itself is synchronized by the `inner` lock. Relaxed is sufficient.
+            self.state.is_readable.store(true, Ordering::Relaxed);
             let notifier = self.state.notifier.lock().clone();
             if let Some(notifier) = notifier {
                 notifier.notify_events();
@@ -79,6 +96,63 @@ impl<H: Hal + 'static, T: Transport + 'static> IrqHandler for VirtIoInputIrqHand
         }
         IrqEvent::HANDLED
     }
+}
+
+fn parse_abs_info(raw: &[u8; 5 * size_of::<u32>()]) -> AbsInfo {
+    let mut fields = [0i32; 5];
+    for (field, word) in fields.iter_mut().zip(raw.chunks_exact(size_of::<i32>())) {
+        *field = i32::from_le_bytes([word[0], word[1], word[2], word[3]]);
+    }
+    let [min, max, fuzz, flat, res] = fields;
+    AbsInfo::new(min, max, fuzz, flat, res)
+}
+
+/// Probes the axes advertised by `EV_ABS` and caches their static metadata.
+///
+/// Config-space reads are best-effort: a device that does not answer a
+/// capability query still probes, and the evdev layer then exposes the Linux
+/// zero-filled view of that axis. The one-time cost also removes a config
+/// transaction from every subsequent `EVIOCGABS`.
+fn load_abs_info<H: Hal, T: Transport>(device: &mut InnerDev<H, T>) -> [Option<AbsInfo>; ABS_CNT] {
+    let mut abs_info = [None; ABS_CNT];
+    let mut bits = [0u8; ABS_BITMAP_LEN];
+    let Ok(written) = device.query_config_select(
+        InputConfigSelect::EvBits,
+        EventType::Absolute as u8,
+        &mut bits,
+    ) else {
+        return abs_info;
+    };
+    if written == 0 {
+        return abs_info;
+    }
+
+    for (code, info) in abs_info.iter_mut().enumerate() {
+        if bits[code / u8::BITS as usize] & (1 << (code % u8::BITS as usize)) == 0 {
+            continue;
+        }
+        let mut raw = [0u8; 5 * size_of::<i32>()];
+        let Ok(written) =
+            device.query_config_select(InputConfigSelect::AbsInfo, code as u8, &mut raw)
+        else {
+            continue;
+        };
+        if usize::from(written) == raw.len() {
+            *info = Some(parse_abs_info(&raw));
+        }
+    }
+    abs_info
+}
+
+/// Probes the `INPUT_PROP_*` bitmap once at device initialization.
+fn load_prop_bits<H: Hal, T: Transport>(
+    device: &mut InnerDev<H, T>,
+) -> Option<([u8; PROP_BITMAP_LEN], bool)> {
+    let mut bits = [0u8; PROP_BITMAP_LEN];
+    let written = device
+        .query_config_select(InputConfigSelect::PropBits, 0, &mut bits)
+        .ok()?;
+    Some((bits, written != 0))
 }
 
 impl<H: Hal, T: Transport> VirtIoInputDev<H, T> {
@@ -92,11 +166,18 @@ impl<H: Hal, T: Transport> VirtIoInputDev<H, T> {
         let name = device.name().unwrap_or_else(|_| String::from("<unknown>"));
         let name = String::from(name.trim_end_matches('\0'));
         let ids = device.ids().map_err(as_driver_error)?;
+        let abs_info = load_abs_info(&mut device);
+        let (prop_bits, has_prop) =
+            load_prop_bits(&mut device).unwrap_or(([0u8; PROP_BITMAP_LEN], false));
 
         Ok(Self {
             state: Arc::new(VirtIoInputState {
                 inner: SpinNoIrq::new(device),
+                is_readable: AtomicBool::new(true),
                 notifier: SpinNoIrq::new(None),
+                abs_info,
+                prop_bits,
+                has_prop,
             }),
             device_id: InputDeviceId {
                 bus_type: ids.bustype,
@@ -166,8 +247,34 @@ impl<H: Hal, T: Transport> InputDevice for VirtIoInputDev<H, T> {
         self.load_event_bits(ty, out)
     }
 
+    fn abs_info(&self, code: u16) -> DriverResult<Option<AbsInfo>> {
+        Ok(self
+            .state
+            .abs_info
+            .get(usize::from(code))
+            .copied()
+            .flatten())
+    }
+
+    fn get_prop_bits(&self, out: &mut [u8]) -> DriverResult<bool> {
+        let len = out.len().min(PROP_BITMAP_LEN);
+        out[..len].copy_from_slice(&self.state.prop_bits[..len]);
+        Ok(self.state.has_prop)
+    }
+
     fn read_event(&self) -> DriverResult<Event> {
-        let Some(event) = self.state.inner.lock().pop_pending_event() else {
+        // Keep the queue lock across the hint update: otherwise an interrupt
+        // could enqueue an event and set the hint true between the pop and a
+        // stale false store, hiding the new event from the next poll.
+        let mut inner = self.state.inner.lock();
+        let event = inner.pop_pending_event();
+        // Advisory hint only; queue contents are synchronized by `inner`, so
+        // no data is published through this atomic ordering.
+        self.state
+            .is_readable
+            .store(event.is_some(), Ordering::Relaxed);
+        drop(inner);
+        let Some(event) = event else {
             return Err(DriverError::WouldBlock);
         };
         Ok(Event {
@@ -177,120 +284,18 @@ impl<H: Hal, T: Transport> InputDevice for VirtIoInputDev<H, T> {
         })
     }
 
+    fn poll_event_ready(&self) -> Option<bool> {
+        // Never read/clear the transport ISR here. That read is destructive and
+        // would race the hard-IRQ handler, swallowing the notification that
+        // schedules the input endpoint drain. The IRQ handler owns that
+        // acknowledgement and updates the same advisory hint.
+        Some(self.state.is_readable.load(Ordering::Relaxed))
+    }
+
     fn set_event_notifier(&self, notifier: Option<Arc<dyn InputEventNotifier>>) -> DriverResult {
         *self.state.notifier.lock() = notifier;
         Ok(())
     }
 }
 
-#[unittest::mod_test]
-mod tests {
-    use core::sync::atomic::{AtomicUsize, Ordering};
-
-    use unittest::{assert, assert_eq, def_test};
-    use virtio_drivers::transport::{DeviceType, InterruptStatus};
-
-    use super::*;
-    use crate::mock_virtio::{MockHal, MockTransport};
-
-    struct CountingNotifier(AtomicUsize);
-
-    impl InputEventNotifier for CountingNotifier {
-        fn notify_events(&self) {
-            self.0.fetch_add(1, Ordering::Relaxed);
-        }
-    }
-
-    #[def_test]
-    fn test_virtio_input_init_failure() {
-        let mut transport = MockTransport::new();
-        transport.device_type = DeviceType::Input;
-        let dev = VirtIoInputDev::<MockHal, MockTransport>::try_new(transport, 11);
-        assert!(dev.is_err());
-    }
-
-    #[def_test]
-    fn test_virtio_input_traits() {
-        fn assert_send_sync<T: Send + Sync>() {}
-        assert_send_sync::<VirtIoInputDev<MockHal, MockTransport>>();
-    }
-
-    fn input_transport() -> MockTransport {
-        let transport = MockTransport::new_with_type(DeviceType::Input);
-        let mut config = transport.config_space.borrow_mut();
-        config[2] = 8;
-        config[8..16].copy_from_slice(&[1, 0, 2, 0, 3, 0, 4, 0]);
-        drop(config);
-        transport
-    }
-
-    #[def_test]
-    fn test_virtio_input_irq_reports_line_and_ignores_empty_isr() {
-        let transport = input_transport();
-        let ack_count = transport.interrupt_ack_count.clone();
-        let device = VirtIoInputDev::<MockHal, MockTransport>::try_new(transport, 11).unwrap();
-        let handler = device.irq_handler();
-
-        assert_eq!(device.irq(), Some(11));
-        assert!(!handler.handle(11).handled());
-        assert_eq!(ack_count.load(Ordering::Relaxed), 1);
-    }
-
-    #[def_test]
-    fn test_virtio_input_irq_handles_queue_and_config_isr() {
-        let transport = input_transport();
-        let ack_count = transport.interrupt_ack_count.clone();
-        let interrupt_status = transport.interrupt_status.clone();
-        let device = VirtIoInputDev::<MockHal, MockTransport>::try_new(transport, 11).unwrap();
-        let handler = device.irq_handler();
-
-        for status in [
-            InterruptStatus::QUEUE_INTERRUPT,
-            InterruptStatus::DEVICE_CONFIGURATION_INTERRUPT,
-        ] {
-            interrupt_status.store(status.bits() as usize, Ordering::Release);
-            assert!(handler.handle(11).handled());
-        }
-        assert_eq!(ack_count.load(Ordering::Relaxed), 2);
-    }
-
-    #[def_test]
-    fn test_virtio_input_notifies_only_for_event_queue_interrupts() {
-        let transport = input_transport();
-        let interrupt_status = transport.interrupt_status.clone();
-        let device = VirtIoInputDev::<MockHal, MockTransport>::try_new(transport, 11).unwrap();
-        let notifier = Arc::new(CountingNotifier(AtomicUsize::new(0)));
-        device.set_event_notifier(Some(notifier.clone())).unwrap();
-        let handler = device.irq_handler();
-
-        interrupt_status.store(
-            InterruptStatus::DEVICE_CONFIGURATION_INTERRUPT.bits() as usize,
-            Ordering::Release,
-        );
-        assert!(handler.handle(11).handled());
-        assert_eq!(notifier.0.load(Ordering::Relaxed), 0);
-
-        interrupt_status.store(
-            InterruptStatus::QUEUE_INTERRUPT.bits() as usize,
-            Ordering::Release,
-        );
-        assert!(handler.handle(11).handled());
-        assert_eq!(notifier.0.load(Ordering::Relaxed), 1);
-    }
-
-    #[def_test]
-    fn test_virtio_input_irq_rejects_other_line_without_ack() {
-        let transport = input_transport();
-        let ack_count = transport.interrupt_ack_count.clone();
-        let interrupt_status = transport.interrupt_status.clone();
-        let device = VirtIoInputDev::<MockHal, MockTransport>::try_new(transport, 11).unwrap();
-        let handler = device.irq_handler();
-        interrupt_status.store(
-            InterruptStatus::QUEUE_INTERRUPT.bits() as usize,
-            Ordering::Release,
-        );
-
-        assert!(!handler.handle(12).handled());
-        assert_eq!(ack_count.load(Ordering::Relaxed), 0);
-    }
-}
+unittest::path_mod_test!(input_unittest, "../ut-tests/input_unittest.rs");

@@ -11,6 +11,7 @@ use kerrno::LinuxError;
 use super::udp::{self, UdpSocketQueuedError};
 use crate::{
     SocketErrorInfo, SocketErrorOrigin,
+    buf::PacketBuf,
     ipv4::{self, Ipv4Header},
 };
 
@@ -101,19 +102,23 @@ fn icmpv4_errno(icmp: &Icmpv4Slice<'_>) -> Option<(LinuxError, u32)> {
 /// Inspect an IPv4 ICMP error and queue it for the affected UDP socket.
 ///
 /// ICMP errors quote the packet that triggered the error, so this path parses
-/// the outer IPv4 and ICMP headers, then the quoted IPv4 and UDP headers. The
+/// the ICMP and quoted IPv4/UDP headers after IPv4 input normalization. The
 /// quoted UDP 4-tuple and `ingress_ifindex` determine the receiving socket: a
 /// connected socket that matches the peer is preferred, and an unconnected
 /// socket bound to the local endpoint is used as a fallback.
 ///
 /// This mirrors Linux's UDP ICMP error lookup in
 /// `net/ipv4/udp.c::__udp4_lib_err()`.
-pub(crate) fn inspect_icmpv4_error(packet: &[u8], ingress_ifindex: i32) {
-    let ip_packet = match Ipv4Header::parse_input(packet) {
-        Ok(header) if header.protocol() == ipv4::PROTOCOL_ICMP => header,
+pub(crate) fn inspect_icmpv4_error(packet: &PacketBuf) {
+    let ip_packet = match packet
+        .network_packet()
+        .and_then(|bytes| Ipv4Header::parse_header_only(bytes).ok())
+    {
+        Some(header) if header.protocol() == ipv4::PROTOCOL_ICMP => header,
         _ => return,
     };
-    let icmp_packet = match ipv4::payload(packet, &ip_packet) {
+    let ingress_ifindex = packet.ifindex();
+    let icmp_packet = match packet.transport_packet() {
         Some(payload) => payload,
         _ => return,
     };
@@ -131,10 +136,17 @@ pub(crate) fn inspect_icmpv4_error(packet: &[u8], ingress_ifindex: i32) {
     };
 
     let original_packet = icmp.payload();
-    let original_ip = match Ipv4Header::parse_icmp_quote(original_packet) {
-        Ok(header) if header.protocol() == ipv4::PROTOCOL_UDP => header,
-        _ => return,
+    let original_ip = match Ipv4Header::parse_header_only(original_packet) {
+        Ok(header) => header,
+        Err(_) => return,
     };
+    // ICMP quotes may omit the original payload, but must retain a valid header.
+    if original_ip.total_len() < original_ip.header_len()
+        || original_ip.check_checksum().is_err()
+        || original_ip.protocol() != ipv4::PROTOCOL_UDP
+    {
+        return;
+    }
     let original_udp = match original_packet.get(original_ip.header_len()..) {
         Some(payload) => payload,
         _ => return,
@@ -165,253 +177,4 @@ pub(crate) fn inspect_icmpv4_error(packet: &[u8], ingress_ifindex: i32) {
     queue_ipv4_error(local, remote, ingress_ifindex, error);
 }
 
-#[unittest::mod_test]
-mod tests {
-    extern crate alloc;
-
-    use alloc::vec;
-
-    use ::core::net::{Ipv4Addr, SocketAddr, SocketAddrV4};
-    use unittest::def_test;
-
-    use super::*;
-    use crate::{
-        SocketErrorOrigin,
-        buf::PacketType,
-        ip::{IpAddress, IpEndpoint},
-        ipv4::{Icmpv4Error, Ipv4Header},
-        udp::{UdpSocketState, register_udp_state_for_test},
-    };
-
-    fn endpoint(addr: Ipv4Addr, port: u16) -> IpEndpoint {
-        SocketAddrV4::new(addr, port).into()
-    }
-
-    fn icmp_packet(ty: u8, code: u8, info: u16) -> [u8; 8] {
-        let mut bytes = [0; 8];
-        bytes[0] = ty;
-        bytes[1] = code;
-        bytes[6..8].copy_from_slice(&info.to_be_bytes());
-        bytes
-    }
-
-    fn assert_icmpv4_errno(ty: u8, code: u8, info: u16, expected: Option<(LinuxError, u32)>) {
-        let bytes = icmp_packet(ty, code, info);
-        let icmp = Icmpv4Slice::from_slice(&bytes).unwrap();
-        assert_eq!(icmpv4_errno(&icmp), expected);
-    }
-
-    fn queued_error(errno: LinuxError, payload_byte: u8) -> QueuedUdpError {
-        QueuedUdpError {
-            payload: vec![payload_byte],
-            addr: SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::new(192, 0, 2, 1), 1234)),
-            ancillary: SocketErrorInfo {
-                errno,
-                origin: SocketErrorOrigin::Icmp,
-                error_type: 3,
-                error_code: 3,
-                info: 0,
-                data: 0,
-                offender: Some(SocketAddr::V4(SocketAddrV4::new(
-                    Ipv4Addr::new(192, 0, 2, 254),
-                    0,
-                ))),
-            },
-        }
-    }
-
-    fn clear_registry() {
-        udp::clear_udp_registry_for_test();
-    }
-
-    #[def_test]
-    fn test_icmpv4_errno_maps_error_types() {
-        assert_icmpv4_errno(
-            ICMPV4_DST_UNREACHABLE,
-            ICMPV4_CODE_PORT_UNREACHABLE,
-            0,
-            Some((LinuxError::ECONNREFUSED, 0)),
-        );
-        assert_icmpv4_errno(
-            ICMPV4_DST_UNREACHABLE,
-            ICMPV4_CODE_FRAG_REQUIRED,
-            1400,
-            Some((LinuxError::EMSGSIZE, 1400)),
-        );
-        assert_icmpv4_errno(
-            ICMPV4_DST_UNREACHABLE,
-            ICMPV4_CODE_PROTO_UNREACHABLE,
-            0,
-            Some((LinuxError::ENOPROTOOPT, 0)),
-        );
-        assert_icmpv4_errno(
-            ICMPV4_DST_UNREACHABLE,
-            ICMPV4_CODE_SR_FAILED,
-            0,
-            Some((LinuxError::EOPNOTSUPP, 0)),
-        );
-        assert_icmpv4_errno(
-            ICMPV4_TIME_EXCEEDED,
-            ICMPV4_CODE_TTL_EXPIRED,
-            0,
-            Some((LinuxError::EHOSTUNREACH, 0)),
-        );
-        assert_icmpv4_errno(ICMPV4_TIME_EXCEEDED, ICMPV4_CODE_FRAG_EXPIRED, 0, None);
-        assert_icmpv4_errno(ICMPV4_ECHO_REQUEST, 0, 0, None);
-    }
-
-    #[def_test(serial)]
-    fn test_connected_udp_error_state_takes_precedence() {
-        clear_registry();
-
-        let local = SocketAddrV4::new(Ipv4Addr::new(10, 0, 0, 2), 8080);
-        let remote = SocketAddrV4::new(Ipv4Addr::new(192, 0, 2, 1), 5353);
-        let bound = UdpSocketState::new();
-        bound.set_recv_err(true);
-        bound.set_local_endpoint(Some(endpoint(*local.ip(), local.port())));
-        let connected = UdpSocketState::new();
-        connected.set_recv_err(true);
-        connected.set_local_endpoint(Some(endpoint(*local.ip(), local.port())));
-        connected.set_peer_endpoint(Some((
-            endpoint(*remote.ip(), remote.port()),
-            IpAddress::Ipv4((*local.ip()).into()),
-        )));
-
-        register_udp_state_for_test(bound.clone());
-        register_udp_state_for_test(connected.clone());
-        queue_ipv4_error(local, remote, 1, queued_error(LinuxError::ECONNREFUSED, 1));
-
-        assert!(!bound.has_pending_error());
-        assert!(connected.has_pending_error());
-
-        clear_registry();
-    }
-
-    #[def_test(serial)]
-    fn test_connected_udp_error_sets_socket_error_without_recverr() {
-        clear_registry();
-
-        let local = SocketAddrV4::new(Ipv4Addr::new(10, 0, 0, 2), 8080);
-        let remote = SocketAddrV4::new(Ipv4Addr::new(192, 0, 2, 1), 5353);
-        let connected = UdpSocketState::new();
-        connected.set_local_endpoint(Some(endpoint(*local.ip(), local.port())));
-        connected.set_peer_endpoint(Some((
-            endpoint(*remote.ip(), remote.port()),
-            IpAddress::Ipv4((*local.ip()).into()),
-        )));
-
-        register_udp_state_for_test(connected.clone());
-        queue_ipv4_error(local, remote, 1, queued_error(LinuxError::ECONNREFUSED, 1));
-
-        assert_eq!(
-            connected.consume_socket_error(),
-            LinuxError::ECONNREFUSED.into_raw()
-        );
-        assert!(!connected.has_pending_error());
-
-        clear_registry();
-    }
-
-    #[def_test(serial)]
-    fn test_udp_error_respects_bound_device() {
-        clear_registry();
-
-        let local = SocketAddrV4::new(Ipv4Addr::new(10, 0, 0, 2), 8080);
-        let remote = SocketAddrV4::new(Ipv4Addr::new(192, 0, 2, 1), 5353);
-        let connected = UdpSocketState::new();
-        connected.set_recv_err(true);
-        connected.set_local_endpoint(Some(endpoint(*local.ip(), local.port())));
-        connected.set_peer_endpoint(Some((
-            endpoint(*remote.ip(), remote.port()),
-            IpAddress::Ipv4((*local.ip()).into()),
-        )));
-        connected.set_bound_dev_if_for_test(2);
-        register_udp_state_for_test(connected.clone());
-
-        queue_ipv4_error(local, remote, 0, queued_error(LinuxError::ECONNREFUSED, 0));
-        assert!(!connected.has_pending_error());
-
-        queue_ipv4_error(local, remote, 1, queued_error(LinuxError::ECONNREFUSED, 1));
-        assert!(!connected.has_pending_error());
-
-        queue_ipv4_error(local, remote, 2, queued_error(LinuxError::ECONNREFUSED, 2));
-        assert!(connected.has_pending_error());
-
-        clear_registry();
-    }
-
-    #[def_test(serial)]
-    fn test_icmpv4_error_accepts_truncated_original_datagram() {
-        clear_registry();
-
-        let local = SocketAddrV4::new(Ipv4Addr::new(10, 0, 0, 2), 8080);
-        let remote = SocketAddrV4::new(Ipv4Addr::new(192, 0, 2, 1), 5353);
-        let connected = UdpSocketState::new();
-        connected.set_recv_err(true);
-        connected.set_local_endpoint(Some(endpoint(*local.ip(), local.port())));
-        connected.set_peer_endpoint(Some((
-            endpoint(*remote.ip(), remote.port()),
-            IpAddress::Ipv4((*local.ip()).into()),
-        )));
-        register_udp_state_for_test(connected.clone());
-
-        let mut udp = vec![0u8; 24];
-        let udp_len = udp.len() as u16;
-        udp[0..2].copy_from_slice(&local.port().to_be_bytes());
-        udp[2..4].copy_from_slice(&remote.port().to_be_bytes());
-        udp[4..6].copy_from_slice(&udp_len.to_be_bytes());
-        let original = ipv4::build_ipv4_packet(
-            (*local.ip()).into(),
-            (*remote.ip()).into(),
-            ipv4::PROTOCOL_UDP,
-            64,
-            &udp,
-        )
-        .unwrap();
-        let original_header = Ipv4Header::parse_input(&original).unwrap();
-        let error = ipv4::build_icmpv4_error_packet(
-            Icmpv4Error::PortUnreachable,
-            PacketType::Host,
-            original_header,
-            &original,
-        )
-        .unwrap();
-
-        inspect_icmpv4_error(&error, 1);
-
-        assert_eq!(
-            connected.consume_socket_error(),
-            LinuxError::ECONNREFUSED.into_raw()
-        );
-        let queued = connected.pop_error().unwrap();
-        assert!(queued.payload.is_empty());
-        assert_eq!(queued.addr, SocketAddr::V4(remote));
-        clear_registry();
-    }
-
-    #[def_test]
-    fn test_udp_error_queue_drops_oldest_entry_when_full() {
-        let state = UdpSocketState::new();
-        state.set_recv_err(true);
-
-        for byte in 0..33 {
-            state.enqueue_error(queued_error(LinuxError::ECONNREFUSED, byte));
-        }
-
-        let first = state.pop_error().unwrap();
-        assert_eq!(first.payload, vec![1]);
-    }
-
-    #[def_test]
-    fn test_udp_socket_error_is_read_and_clear() {
-        let state = UdpSocketState::new();
-        state.set_recv_err(true);
-        state.enqueue_error(queued_error(LinuxError::ECONNREFUSED, 1));
-
-        assert_eq!(
-            state.consume_socket_error(),
-            LinuxError::ECONNREFUSED.into_raw()
-        );
-        assert_eq!(state.consume_socket_error(), 0);
-    }
-}
+unittest::path_mod_test!(tests, "../../ut-tests/transport/udp_err/tests.rs");

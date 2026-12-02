@@ -35,6 +35,7 @@ use kpoll::IoEvents;
 use kvfs::{DeviceFileOps, NodeFlags, VfsError, VfsFile, VfsFileBuilder, VfsInode, VfsResult};
 use kvmm::{Vm, arch::CurrentArch};
 
+#[cfg(any(target_arch = "riscv64", target_arch = "aarch64"))]
 use crate::loader;
 
 /// Default guest memory base (riscv64; QEMU virt DRAM starts at 0x80000000).
@@ -157,7 +158,7 @@ impl DeviceFileOps for KvmmVmDevice {
         Ok(())
     }
 
-    fn poll(&self, file: &VfsFile) -> IoEvents {
+    fn poll(&self, file: &VfsFile) -> Option<IoEvents> {
         // Always writable (console input is accepted whenever the VM runs).
         // Readable only when the guest has produced output, so a poll-driven
         // reader (e.g. `kvmm-run`) calls `read` exactly when `drain_console`
@@ -169,7 +170,7 @@ impl DeviceFileOps for KvmmVmDevice {
         {
             events |= IoEvents::IN;
         }
-        events
+        Some(events)
     }
 
     fn flags(&self) -> NodeFlags {
@@ -252,9 +253,12 @@ fn build_and_start_rv64(
     dtb_path: &str,
     initrd_path: Option<&str>,
 ) -> VfsResult<Vm<CurrentArch>> {
-    use alloc::boxed::Box;
-
+    use kalloc_types::{AllocFlags, KBox};
     use kvmm::{VmConfig, arch::VmmArch};
+
+    let net_owner = KBox::<vdev_virtio_net::VirtioNet>::new_uninit_with_flags(AllocFlags::NOWAIT)?;
+    let block_owner =
+        KBox::<vdev_virtio_blk::bus::VirtioBlkDevice>::new_uninit_with_flags(AllocFlags::NOWAIT)?;
 
     /// Linux Image entry offset from RAM base.
     const LINUX_KERNEL_OFF: u64 = 0x0020_0000;
@@ -281,10 +285,9 @@ fn build_and_start_rv64(
         .max(1);
 
     let cfg = VmConfig::new(base, MEM_SIZE, nr_vcpus);
-    let mut vm: Vm<CurrentArch> = Vm::new(cfg).ok_or(VfsError::NoMemory)?;
+    let vm: Vm<CurrentArch> = Vm::new(cfg).ok_or(VfsError::NoMemory)?;
 
-    {
-        let gm = vm.shared().guest_mem().ok_or(VfsError::NoSuchDevice)?;
+    let Some(load_result) = vm.shared().with_guest_mem_locked(|gm| -> VfsResult<()> {
         let kernel_size =
             loader::load_image_to_guest(gm, kernel_path, kernel_load).map_err(|err| {
                 log::error!(
@@ -344,43 +347,48 @@ fn build_and_start_rv64(
             dtb_size,
             dtb_load,
         );
-    }
+        Ok(())
+    }) else {
+        return Err(VfsError::NoSuchDevice);
+    };
+    load_result?;
 
     // Console UART + its RX/TX channels. Installing the TX channel switches
     // guest output from the host kernel log into the channel drained by this
     // device's `read`.
-    let uart = {
-        let (uart, rx, tx) = vdev_uart16550::Uart16550::new(vm_id);
-        vm.shared().devices().set_console_rx(rx);
-        vm.shared().devices().set_console_tx(tx);
-        vm.shared()
-            .devices()
-            .register_mmio(Box::new(vdev_uart16550::Uart16550Mmio::new(uart.clone())));
-        uart
-    };
+    let uart =
+        {
+            let (uart, rx, tx) = vdev_uart16550::Uart16550::new(vm_id);
+            vm.shared().devices().set_console_rx(rx);
+            vm.shared().devices().set_console_tx(tx);
+            vm.shared().devices().register_mmio(KBox::new_nowait(
+                vdev_uart16550::Uart16550Mmio::new(uart.clone()),
+            )?);
+            uart
+        };
 
     // Unmap emulated MMIO ranges so guest accesses trap into the VMM.
-    unmap_rv64_mmio(&mut vm)?;
+    unmap_rv64_mmio(&vm)?;
 
     // PLIC + timer validation devices, and the UART interrupt line.
-    setup_rv64_devices(&vm, &uart);
+    setup_rv64_devices(&vm, &uart)?;
 
     if let Some(irq_sender) = vm.shared().devices().irq_sender() {
         let dma = kvmm::vdev::dma::make_guest_dma(Arc::clone(vm.shared()));
-        vm.shared()
-            .devices()
-            .register_mmio(Box::new(vdev_virtio_net::VirtioNet::new(
-                vm_id,
-                irq_sender.clone(),
-                dma.clone(),
-            )));
-        vm.shared()
-            .devices()
-            .register_mmio(Box::new(vdev_virtio_blk::bus::VirtioBlkDevice::new(
+        let net_device = KBox::write(
+            net_owner,
+            vdev_virtio_net::VirtioNet::new(vm_id, irq_sender.clone(), dma.clone()),
+        );
+        vm.shared().devices().register_mmio(net_device);
+        let block_device = KBox::write(
+            block_owner,
+            vdev_virtio_blk::bus::VirtioBlkDevice::new(
                 irq_sender,
                 dma,
                 vdev_virtio_blk::bus::DEFAULT_CAPACITY_BYTES,
-            )));
+            ),
+        );
+        vm.shared().devices().register_mmio(block_device);
     }
 
     if !CurrentArch::percpu_hw_init() {
@@ -411,8 +419,8 @@ fn build_and_start_rv64(
 }
 
 #[cfg(target_arch = "riscv64")]
-fn unmap_rv64_mmio(vm: &mut Vm<CurrentArch>) -> VfsResult<()> {
-    use kvmm::{mm::GuestMem, vdev::riscv64::irq};
+fn unmap_rv64_mmio(vm: &Vm<CurrentArch>) -> VfsResult<()> {
+    use kvmm::vdev::riscv64::irq;
 
     let ranges = [
         (
@@ -433,13 +441,8 @@ fn unmap_rv64_mmio(vm: &mut Vm<CurrentArch>) -> VfsResult<()> {
         ),
     ];
 
-    let Some(gm) = vm.guest_mem_mut() else {
-        log::error!("[kvmm-api] guest_mem_mut unavailable for MMIO unmap");
-        return Err(VfsError::NoSuchDevice);
-    };
-
     for (name, mmio_base, size) in ranges {
-        if !gm.unmap_range(mmio_base, size) {
+        if !vm.unmap_guest_region(mmio_base, size) {
             log::error!(
                 "[kvmm-api] failed to unmap MMIO range {} @ {:#x}+{:#x}",
                 name,
@@ -453,9 +456,11 @@ fn unmap_rv64_mmio(vm: &mut Vm<CurrentArch>) -> VfsResult<()> {
 }
 
 #[cfg(target_arch = "riscv64")]
-fn setup_rv64_devices(vm: &Vm<CurrentArch>, console: &Arc<vdev_uart16550::Uart16550>) {
-    use alloc::boxed::Box;
-
+fn setup_rv64_devices(
+    vm: &Vm<CurrentArch>,
+    console: &Arc<vdev_uart16550::Uart16550>,
+) -> VfsResult<()> {
+    use kalloc_types::KBox;
     use kvmm::vdev::{
         IrqController, IrqSender, VcpuWaker,
         riscv64::{irq, timer},
@@ -465,7 +470,7 @@ fn setup_rv64_devices(vm: &Vm<CurrentArch>, console: &Arc<vdev_uart16550::Uart16
     let irqc = irq::RiscvIrq::new(vm.shared().nr_vcpus(), waker);
     vm.shared()
         .devices()
-        .register_mmio(Box::new(irq::RiscvPlicMmio::new(irqc.clone())));
+        .register_mmio(KBox::new_nowait(irq::RiscvPlicMmio::new(irqc.clone()))?);
     vm.shared()
         .devices()
         .set_irq_controller(irqc.clone() as Arc<dyn IrqController>);
@@ -485,6 +490,7 @@ fn setup_rv64_devices(vm: &Vm<CurrentArch>, console: &Arc<vdev_uart16550::Uart16
         .devices()
         .add_hook_factory(Arc::new(timer::RiscvTimerHookFactory));
     log::info!("[kvmm-api] RISC-V IRQ/timer devices wired");
+    Ok(())
 }
 
 /// Load an aarch64 Linux Image, DTB, and optional initrd, then start vCPU0.
@@ -505,9 +511,12 @@ fn build_and_start_aarch64(
     dtb_path: &str,
     initrd_path: Option<&str>,
 ) -> VfsResult<Vm<CurrentArch>> {
-    use alloc::boxed::Box;
-
+    use kalloc_types::{AllocFlags, KBox};
     use kvmm::{VmConfig, arch::VmmArch};
+
+    let net_owner = KBox::<vdev_virtio_net::VirtioNet>::new_uninit_with_flags(AllocFlags::NOWAIT)?;
+    let block_owner =
+        KBox::<vdev_virtio_blk::bus::VirtioBlkDevice>::new_uninit_with_flags(AllocFlags::NOWAIT)?;
 
     /// Linux Image entry offset from RAM base.
     const LINUX_KERNEL_OFF: u64 = 0x0008_0000;
@@ -534,10 +543,9 @@ fn build_and_start_aarch64(
         .max(1);
 
     let cfg = VmConfig::new(base, MEM_SIZE, nr_vcpus);
-    let mut vm: Vm<CurrentArch> = Vm::new(cfg).ok_or(VfsError::NoMemory)?;
+    let vm: Vm<CurrentArch> = Vm::new(cfg).ok_or(VfsError::NoMemory)?;
 
-    {
-        let gm = vm.shared().guest_mem().ok_or(VfsError::NoSuchDevice)?;
+    let Some(load_result) = vm.shared().with_guest_mem_locked(|gm| -> VfsResult<()> {
         let kernel_size =
             loader::load_image_to_guest(gm, kernel_path, kernel_load).map_err(|err| {
                 log::error!(
@@ -597,7 +605,11 @@ fn build_and_start_aarch64(
             dtb_size,
             dtb_load,
         );
-    }
+        Ok(())
+    }) else {
+        return Err(VfsError::NoSuchDevice);
+    };
+    load_result?;
 
     // Console PL011 + its RX/TX channels. The PL011 is itself the MmioDevice
     // (no separate front-end wrapper as on riscv64). Installing the TX channel
@@ -607,32 +619,31 @@ fn build_and_start_aarch64(
         let (uart, rx, tx) = vdev_vpl011::Vpl011::new(vm_id);
         vm.shared().devices().set_console_rx(rx);
         vm.shared().devices().set_console_tx(tx);
-        vm.shared().devices().register_mmio(Box::new(uart));
+        vm.shared().devices().register_mmio(KBox::new_nowait(uart)?);
     }
 
     // Unmap emulated MMIO ranges so guest accesses trap into the VMM.
-    unmap_aarch64_mmio(&mut vm)?;
+    unmap_aarch64_mmio(&vm)?;
 
-    // GIC: emulated GICD, GICC→GICV passthrough, host-only GICH. Must run while
-    // the shared Arc is still unique (before create_vcpu clones it).
-    setup_gic(&mut vm)?;
+    // GIC: emulated GICD, GICC→GICV passthrough, host-only GICH.
+    setup_gic(&vm)?;
 
     if let Some(irq_sender) = vm.shared().devices().irq_sender() {
         let dma = kvmm::vdev::dma::make_guest_dma(Arc::clone(vm.shared()));
-        vm.shared()
-            .devices()
-            .register_mmio(Box::new(vdev_virtio_net::VirtioNet::new(
-                vm_id,
-                irq_sender.clone(),
-                dma.clone(),
-            )));
-        vm.shared()
-            .devices()
-            .register_mmio(Box::new(vdev_virtio_blk::bus::VirtioBlkDevice::new(
+        let net_device = KBox::write(
+            net_owner,
+            vdev_virtio_net::VirtioNet::new(vm_id, irq_sender.clone(), dma.clone()),
+        );
+        vm.shared().devices().register_mmio(net_device);
+        let block_device = KBox::write(
+            block_owner,
+            vdev_virtio_blk::bus::VirtioBlkDevice::new(
                 irq_sender,
                 dma,
                 vdev_virtio_blk::bus::DEFAULT_CAPACITY_BYTES,
-            )));
+            ),
+        );
+        vm.shared().devices().register_mmio(block_device);
     }
 
     if !CurrentArch::percpu_hw_init() {
@@ -666,17 +677,11 @@ fn build_and_start_aarch64(
 /// Unmap every registered emulated MMIO range from second-stage translation so
 /// guest accesses fault out to the VMM.
 #[cfg(target_arch = "aarch64")]
-fn unmap_aarch64_mmio(vm: &mut Vm<CurrentArch>) -> VfsResult<()> {
-    use kvmm::mm::GuestMem;
-
+fn unmap_aarch64_mmio(vm: &Vm<CurrentArch>) -> VfsResult<()> {
     let ranges = vm.shared().devices().mmio_ranges();
-    let Some(gm) = vm.guest_mem_mut() else {
-        log::error!("[kvmm-api] guest_mem_mut unavailable for MMIO unmap");
-        return Err(VfsError::NoSuchDevice);
-    };
 
     for (name, mmio_base, size) in ranges {
-        if !gm.unmap_range(mmio_base, size) {
+        if !vm.unmap_guest_region(mmio_base, size) {
             log::error!(
                 "[kvmm-api] failed to unmap MMIO range {} @ {:#x}+{:#x}",
                 name,
@@ -693,40 +698,35 @@ fn unmap_aarch64_mmio(vm: &mut Vm<CurrentArch>) -> VfsResult<()> {
 /// CPU interface (GICC) through to the hardware virtual interface (GICV), and
 /// create the vGIC (GICH list-register injector).
 #[cfg(target_arch = "aarch64")]
-fn setup_gic(vm: &mut Vm<CurrentArch>) -> VfsResult<()> {
-    use alloc::boxed::Box;
-
+fn setup_gic(vm: &Vm<CurrentArch>) -> VfsResult<()> {
+    use kalloc_types::{AllocFlags, KBox};
     use kvmm::{
-        mm::{GuestMem, GuestPerm},
+        mm::GuestPerm,
         vdev::{
             IrqController, IrqSender, VcpuWaker,
             aarch64::{vgic, vgicd, vtimer},
         },
     };
 
-    const GICC_BASE: u64 = 0x0801_0000;
-    const GICH_BASE: u64 = 0x0803_0000;
-    const GICV_BASE: u64 = 0x0804_0000;
-    const GIC_IF_SIZE: u64 = 0x1_0000;
+    let distributor_owner = KBox::<vgicd::Vgicd>::new_uninit_with_flags(AllocFlags::NOWAIT)?;
+    let register_storage = KBox::new_nowait([0u8; vgicd::REG_SIZE])?;
 
-    // GICC (guest) → GICV (hardware). Must run while the shared Arc is unique
-    // (before create_vcpu clones it), since guest_mem_mut needs Arc::get_mut.
-    match vm.guest_mem_mut() {
-        Some(gm) => {
-            if !gm.map_region(GICC_BASE, GICV_BASE, GIC_IF_SIZE, GuestPerm::DeviceRw) {
-                log::error!("[kvmm-api] GICC→GICV map_region failed");
-                return Err(VfsError::NoSuchDevice);
-            }
-        }
-        None => {
-            log::error!("[kvmm-api] guest_mem_mut unavailable for GIC map");
-            return Err(VfsError::NoSuchDevice);
-        }
+    const GICC_BASE: u64 = 0x0801_0000;
+    let Some(kirq::GuestIrqInterface::GicV2 {
+        control_paddr,
+        cpu_paddr,
+    }) = kirq::IntrManagerIf::guest_interface()
+    else {
+        return Err(VfsError::NoSuchDevice);
+    };
+
+    if !vtimer::VtimerHookFactory::prepare_route() {
+        return Err(VfsError::NoSuchDevice);
     }
 
     // Map GICH (host-only) for the vGIC to program list registers.
     let gich_va = memspace::iomap_device(
-        memaddr::PhysAddr::from(GICH_BASE as usize),
+        memaddr::PhysAddr::from(control_paddr),
         0x1000,
         "kvmm-api-gich",
     )
@@ -735,10 +735,26 @@ fn setup_gic(vm: &mut Vm<CurrentArch>) -> VfsResult<()> {
         VfsError::NoSuchDevice
     })?;
 
+    use tock_registers::{interfaces::Readable, registers::ReadOnly};
+
+    // SAFETY: the validated GICH page remains device-mapped throughout this
+    // read; +4 is aligned and in bounds. VTR is a read-only capability register
+    // with no read side effects, so concurrent setup may share this accessor.
+    let vtr_register = unsafe { &*((gich_va.as_usize() + 4) as *const ReadOnly<u32>) };
+    let vtr = vtr_register.get();
+    if (vtr & 0x3f) + 1 < 4 {
+        return Err(VfsError::NoSuchDevice);
+    }
+    // Map only GICV's two CPU-interface pages, not the surrounding aperture.
+    if !vm.map_guest_region(GICC_BASE, cpu_paddr as u64, 0x2000, GuestPerm::DeviceRw) {
+        return Err(VfsError::NoSuchDevice);
+    }
+
     let waker = Arc::downgrade(&(vm.shared().clone() as Arc<dyn VcpuWaker>));
     let vgic = vgic::Vgic::new(vm.shared().nr_vcpus(), gich_va.as_usize(), waker);
-    let vgicd = vgicd::Vgicd::new(vgic.clone(), vm.shared().nr_vcpus());
-    vm.shared().devices().register_mmio(Box::new(vgicd));
+    let vgicd = vgicd::Vgicd::new(vgic.clone(), vm.shared().nr_vcpus(), register_storage);
+    let distributor = KBox::write(distributor_owner, vgicd);
+    vm.shared().devices().register_mmio(distributor);
     vm.shared()
         .devices()
         .set_irq_controller(vgic.clone() as Arc<dyn IrqController>);
@@ -764,3 +780,7 @@ fn setup_gic(vm: &mut Vm<CurrentArch>) -> VfsResult<()> {
     );
     Ok(())
 }
+
+#[cfg(target_arch = "aarch64")]
+#[cfg(feature = "kernel-tests")]
+unittest::path_mod_test!(timer_guest_tests, "../ut-tests/timer_guest.rs");

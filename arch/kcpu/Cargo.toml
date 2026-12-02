@@ -13,12 +13,13 @@ default = []
 nmi = []
 nmi-hardware = ["nmi", "karch/nmi-hardware"]
 fp-simd = []
-tls = []
 vmm = []
 arm-el2 = ["karch/arm-el2"]
 nmi-pseudo = ["nmi", "karch/nmi-pseudo"]
 
 [dependencies]
+kiface.workspace = true
+kiface-cpu-api.workspace = true
 backtrace = { workspace = true }
 karch = { workspace = true }
 linkme = { workspace = true }
@@ -30,8 +31,12 @@ kcpu_slot = { workspace = true }
 static_assertions = "1.1.0"
 unittest.workspace = true
 kerrno = { workspace = true }
+kcpu_id_map.workspace = true
+kbuild_config.workspace = true
+klazy.workspace = true
 
 [target.'cfg(target_arch = "x86_64")'.dependencies]
+raw-cpuid.workspace = true
 lazyinit = "0.2"
 x86 = "0.52"
 x86_64 = { workspace = true }
@@ -42,10 +47,7 @@ tock-registers = "0.9"
 
 [target.'cfg(any(target_arch = "riscv32", target_arch = "riscv64"))'.dependencies]
 kaddr_layout = { workspace = true }
-kbuild_config = { workspace = true }
-kcpu_id_map = { workspace = true }
-klazy = { workspace = true }
-of = { workspace = true }
+rs_fdtree = { workspace = true }
 riscv = "0.14"
 
 [target.'cfg(target_arch = "loongarch64")'.dependencies]

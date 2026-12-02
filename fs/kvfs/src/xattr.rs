@@ -9,7 +9,19 @@ use alloc::vec::Vec;
 use kcred::Cred;
 use kerrno::LinuxError;
 
-use crate::{NodePermission, NodeType, Path, Permission, VfsError, VfsInode, VfsResult};
+use crate::{
+    FileCapabilityState, NodePermission, NodeType, Path, Permission, VfsError, VfsInode, VfsResult,
+};
+
+/// Publishes an absence only when no capability operation overtook the
+/// snapshot taken before the backend removal. A losing update degrades to
+/// `Unknown` so the next revocation re-reads the store instead of trusting a
+/// stale `Absent`.
+fn publish_capability_removal(inode: &VfsInode, observed: u64) {
+    if !inode.try_mark_file_capability(observed, FileCapabilityState::Absent) {
+        inode.mark_file_capability(FileCapabilityState::Unknown);
+    }
+}
 
 /// Maximum byte length of a Linux extended-attribute name, excluding NUL.
 pub const XATTR_NAME_MAX: usize = 255;
@@ -18,6 +30,14 @@ const USER_PREFIX: &[u8] = b"user.";
 const TRUSTED_PREFIX: &[u8] = b"trusted.";
 const SECURITY_PREFIX: &[u8] = b"security.";
 const SYSTEM_PREFIX: &[u8] = b"system.";
+const POSIX_ACL_ACCESS: &[u8] = b"system.posix_acl_access";
+const POSIX_ACL_DEFAULT: &[u8] = b"system.posix_acl_default";
+
+/// POSIX ACL attributes are rejected until KVFS parses, enforces and applies
+/// the ACL mask; a stored-but-ignored ACL would silently misrepresent access.
+fn is_posix_acl_name(name: &[u8]) -> bool {
+    name == POSIX_ACL_ACCESS || name == POSIX_ACL_DEFAULT
+}
 
 bitflags::bitflags! {
     /// Creation policy for an extended-attribute update.
@@ -102,6 +122,16 @@ impl<'a> XattrNameRef<'a> {
     fn is_trusted(self) -> bool {
         self.starts_with(TRUSTED_PREFIX)
     }
+
+    fn is_posix_acl(self) -> bool {
+        self.equals(POSIX_ACL_ACCESS) || self.equals(POSIX_ACL_DEFAULT)
+    }
+
+    fn equals(self, name: &[u8]) -> bool {
+        self.encoded_len() == name.len()
+            && name.starts_with(self.first)
+            && &name[self.first.len()..] == self.second
+    }
 }
 
 /// Receives borrowed complete xattr names from an inode implementation.
@@ -116,12 +146,12 @@ pub trait XattrNameSink {
 
 struct CredentialFilteringSink<'a> {
     inner: &'a mut dyn XattrNameSink,
-    is_privileged: bool,
+    can_read_trusted: bool,
 }
 
 impl XattrNameSink for CredentialFilteringSink<'_> {
     fn emit(&mut self, name: XattrNameRef<'_>) -> VfsResult<()> {
-        if !self.is_privileged && name.is_trusted() {
+        if name.is_posix_acl() || (!self.can_read_trusted && name.is_trusted()) {
             return Ok(());
         }
         self.inner.emit(name)
@@ -166,25 +196,42 @@ fn check_xattr_permission(
 
     let name = name.as_bytes();
 
+    if is_posix_acl_name(name) {
+        return Err(VfsError::OperationNotSupported);
+    }
+
     // Linux delegates security.* authorization to LSM hooks. Until KVFS has
-    // that hook boundary, require the privileged-credential approximation for
-    // mutations instead of letting an unprivileged caller forge security data.
+    // that hook boundary, require `CAP_SYS_ADMIN` for mutations instead of
+    // letting a caller without that authority forge security data. The
+    // file-capability attribute is the exception: Linux gates
+    // `security.capability` on effective `CAP_SETFCAP`, so packaging tools can
+    // manage file capabilities without `CAP_SYS_ADMIN`.
     if name.starts_with(SECURITY_PREFIX) {
-        return if matches!(access, XattrAccess::Write) && !cred.is_privileged() {
+        if matches!(access, XattrAccess::Write)
+            && name == kcred::SECURITY_CAPABILITY_XATTR.as_bytes()
+        {
+            return if cred.has_cap(kcred::CAP_SETFCAP) {
+                Ok(())
+            } else {
+                Err(VfsError::OperationNotPermitted)
+            };
+        }
+        return if matches!(access, XattrAccess::Write) && !cred.has_sys_admin() {
             Err(VfsError::OperationNotPermitted)
         } else {
             Ok(())
         };
     }
 
-    // Linux leaves system.* authorization to the filesystem and ACL layers
-    // instead of applying generic inode DAC here.
+    // Linux leaves the remaining system.* authorization to the filesystem
+    // instead of applying generic inode DAC here. POSIX ACL names were
+    // rejected above because this VFS does not enforce or mask them yet.
     if name.starts_with(SYSTEM_PREFIX) {
         return Ok(());
     }
 
     if name.starts_with(TRUSTED_PREFIX) {
-        return if cred.is_privileged() {
+        return if cred.has_sys_admin() {
             Ok(())
         } else {
             Err(access.namespace_error())
@@ -199,7 +246,15 @@ fn check_xattr_permission(
                 if matches!(access, XattrAccess::Write)
                     && metadata.mode.permission().contains(NodePermission::STICKY)
                     && cred.fsuid() != metadata.uid
-                    && !cred.is_privileged()
+                    && !crate::permission::capable_wrt_inode_uidgid(
+                        cred,
+                        &inode
+                            .super_block()
+                            .map(|super_block| super_block.user_ns())
+                            .unwrap_or_else(|_| kcred::initial_user_namespace()),
+                        &metadata,
+                        kcred::CAP_FOWNER,
+                    )
                 {
                     return Err(VfsError::OperationNotPermitted);
                 }
@@ -221,20 +276,20 @@ impl Path {
 
     /// Streams complete names of extended attributes visible to `cred`.
     ///
-    /// `trusted.*` names are filtered before reaching `sink` for
-    /// unprivileged credentials.
+    /// `trusted.*` names are filtered before reaching `sink` unless `cred`
+    /// holds effective `CAP_SYS_ADMIN`.
     pub fn list_xattrs(&self, cred: &Cred, sink: &mut dyn XattrNameSink) -> VfsResult<()> {
         let inode = self.inode();
         let mut filtering_sink = CredentialFilteringSink {
             inner: sink,
-            is_privileged: cred.is_privileged(),
+            can_read_trusted: cred.has_sys_admin(),
         };
         inode.list_xattrs(self.dentry(), &mut filtering_sink)
     }
 
     /// Creates or replaces one extended attribute.
     ///
-    /// Mutating `security.*` requires a privileged credential until KVFS has
+    /// Mutating `security.*` requires effective `CAP_SYS_ADMIN` until KVFS has
     /// an LSM authorization hook.
     pub fn set_xattr(
         &self,
@@ -243,195 +298,82 @@ impl Path {
         flags: XattrSetFlags,
         cred: &Cred,
     ) -> VfsResult<()> {
-        self.check_writable_mount()?;
+        let _write_guard = self.lock_writable_mount()?;
         let inode = self.inode();
-        check_xattr_permission(&inode, name, XattrAccess::Write, cred)?;
+        let _inode_guard = inode.lock_inode_exclusive();
         let _data_guard = inode.lock_data();
-        inode.set_xattr(self.dentry(), name, value, flags)
+        check_xattr_permission(&inode, name, XattrAccess::Write, cred)?;
+        // A file-capability attribute that does not decode is rejected here, so
+        // the exec path never has to distinguish "no capabilities" from
+        // "corrupt capabilities" once the value is stored.
+        if name.as_bytes() == kcred::SECURITY_CAPABILITY_XATTR.as_bytes() {
+            kcred::FileCapabilities::validate_for_write(value).map_err(|error| {
+                if error == VfsError::OperationNotPermitted {
+                    VfsError::OperationNotPermitted
+                } else {
+                    VfsError::InvalidInput
+                }
+            })?;
+        }
+        let result = inode.set_xattr(self.dentry(), name, value, flags);
+        if result.is_ok() {
+            inode.mark_extended_attributes();
+            if name.as_bytes() == kcred::SECURITY_CAPABILITY_XATTR.as_bytes() {
+                inode.mark_file_capability(crate::FileCapabilityState::Present);
+            }
+        }
+        result
     }
 
     /// Removes one extended attribute.
     ///
-    /// Removing `security.*` requires a privileged credential until KVFS has
+    /// Removing `security.*` requires effective `CAP_SYS_ADMIN` until KVFS has
     /// an LSM authorization hook.
     pub fn remove_xattr(&self, name: &XattrName, cred: &Cred) -> VfsResult<()> {
-        self.check_writable_mount()?;
+        let _write_guard = self.lock_writable_mount()?;
         let inode = self.inode();
-        check_xattr_permission(&inode, name, XattrAccess::Write, cred)?;
+        let _inode_guard = inode.lock_inode_exclusive();
         let _data_guard = inode.lock_data();
-        inode.remove_xattr(self.dentry(), name)
+        check_xattr_permission(&inode, name, XattrAccess::Write, cred)?;
+        let observed = inode.file_capability_snapshot();
+        let result = inode.remove_xattr(self.dentry(), name);
+        if result.is_ok() && name.as_bytes() == kcred::SECURITY_CAPABILITY_XATTR.as_bytes() {
+            publish_capability_removal(&inode, observed);
+        }
+        result
+    }
+
+    /// Reads one extended attribute without the caller-policy checks.
+    ///
+    /// Trusted kernel paths use this for attributes whose namespace policy
+    /// would demand authority the operation does not require, as Linux's
+    /// `vfs_getxattr_alloc()` does for `get_vfs_caps_from_disk()`: the
+    /// executing task may hold no capability at all.
+    pub fn get_xattr_unchecked(&self, name: &XattrName) -> VfsResult<Vec<u8>> {
+        self.inode().get_xattr(self.dentry(), name)
+    }
+
+    /// Removes one extended attribute without the caller-policy checks.
+    ///
+    /// This backs kernel-initiated removals such as
+    /// `security_inode_killpriv()`, which Linux performs on behalf of the
+    /// kernel rather than the caller. The caller must hold the superblock
+    /// write admission.
+    ///
+    /// It deliberately does not take the inode data lock: the write path calls
+    /// it while a filesystem writeback may already hold its superblock lock,
+    /// and nesting the data lock under that order inverts the writeback lock
+    /// order. The backend serializes the attribute update itself. The caller
+    /// must hold the inode lock.
+    pub fn remove_xattr_unchecked(&self, name: &XattrName) -> VfsResult<()> {
+        let inode = self.inode();
+        let observed = inode.file_capability_snapshot();
+        let result = inode.remove_xattr(self.dentry(), name);
+        if result.is_ok() && name.as_bytes() == kcred::SECURITY_CAPABILITY_XATTR.as_bytes() {
+            publish_capability_removal(&inode, observed);
+        }
+        result
     }
 }
 
-#[unittest::mod_test]
-mod tests {
-    use alloc::{sync::Arc, vec};
-
-    use kcred::Cred;
-    use kerrno::LinuxError;
-    use unittest::{assert, assert_eq, def_test};
-
-    use super::{XattrAccess, XattrName, XattrNameRef, check_xattr_permission};
-    use crate::{
-        FileOperations, InodeOperations, NodeFlags, NodePermission, NodeType, Umode, VfsInode,
-        VfsInodeInit,
-    };
-
-    struct TestOps;
-
-    impl InodeOperations for TestOps {}
-    impl FileOperations for TestOps {}
-
-    fn inode_with_flags(
-        node_type: NodeType,
-        permission: u16,
-        uid: u32,
-        flags: NodeFlags,
-    ) -> Arc<VfsInode> {
-        let init = VfsInodeInit::new(
-            1,
-            0,
-            Umode::new(node_type, NodePermission::from_bits_truncate(permission)),
-        )
-        .with_owner_links_and_rdev(uid, uid, 1, Default::default());
-        if node_type == NodeType::Directory {
-            VfsInode::new_dir_with_defaults(flags, init)
-        } else {
-            VfsInode::new_file_with_flags(Arc::new(TestOps), flags, init)
-        }
-    }
-
-    fn inode(node_type: NodeType, permission: u16, uid: u32) -> Arc<VfsInode> {
-        inode_with_flags(node_type, permission, uid, NodeFlags::empty())
-    }
-
-    #[def_test]
-    fn validates_xattr_names() {
-        assert_eq!(
-            XattrName::new(vec![b'a'; super::XATTR_NAME_MAX])
-                .unwrap()
-                .as_bytes()
-                .len(),
-            super::XATTR_NAME_MAX
-        );
-        assert!(matches!(
-            XattrName::new(vec![b'a'; super::XATTR_NAME_MAX + 1]),
-            Err(err) if LinuxError::from(err) == LinuxError::ERANGE
-        ));
-        assert!(matches!(
-            XattrName::new(vec![]),
-            Err(err) if LinuxError::from(err) == LinuxError::ERANGE
-        ));
-
-        let split = XattrNameRef::from_parts(b"trusted.", b"test").unwrap();
-        assert_eq!(split.encoded_len(), b"trusted.test".len());
-        assert!(split.is_trusted());
-        assert!(matches!(
-            XattrNameRef::from_parts(b"user.", b"bad\0name"),
-            Err(err) if LinuxError::from(err) == LinuxError::ERANGE
-        ));
-    }
-
-    #[def_test]
-    fn user_namespace_follows_inode_type_and_dac() {
-        let name = XattrName::new(b"user.test".to_vec()).unwrap();
-        let owner = Cred::new(1000, 1000);
-        let other = Cred::new(2000, 2000);
-        let regular = inode(NodeType::RegularFile, 0o600, 1000);
-        assert_eq!(
-            check_xattr_permission(&regular, &name, XattrAccess::Write, &owner),
-            Ok(())
-        );
-        assert!(matches!(
-            check_xattr_permission(&regular, &name, XattrAccess::Read, &other),
-            Err(err) if LinuxError::from(err) == LinuxError::EACCES
-        ));
-
-        let group_or_other_writable = inode(NodeType::RegularFile, 0o666, 1000);
-        assert_eq!(
-            check_xattr_permission(&group_or_other_writable, &name, XattrAccess::Write, &other),
-            Ok(())
-        );
-
-        let socket = inode(NodeType::Socket, 0o600, 1000);
-        assert_eq!(
-            check_xattr_permission(&socket, &name, XattrAccess::Write, &owner),
-            Ok(())
-        );
-
-        let symlink = inode(NodeType::Symlink, 0o777, 1000);
-        assert!(matches!(
-            check_xattr_permission(&symlink, &name, XattrAccess::Write, &owner),
-            Err(err) if LinuxError::from(err) == LinuxError::EPERM
-        ));
-        assert!(matches!(
-            check_xattr_permission(&symlink, &name, XattrAccess::Read, &owner),
-            Err(err) if LinuxError::from(err) == LinuxError::ENODATA
-        ));
-    }
-
-    #[def_test]
-    fn trusted_and_sticky_user_namespaces_require_privilege_or_owner() {
-        let root = Cred::new(0, 0);
-        let other = Cred::new(2000, 2000);
-        let trusted = XattrName::new(b"trusted.test".to_vec()).unwrap();
-        let regular = inode(NodeType::RegularFile, 0o666, 1000);
-        assert_eq!(
-            check_xattr_permission(&regular, &trusted, XattrAccess::Write, &root),
-            Ok(())
-        );
-        assert!(matches!(
-            check_xattr_permission(&regular, &trusted, XattrAccess::Read, &other),
-            Err(err) if LinuxError::from(err) == LinuxError::ENODATA
-        ));
-
-        let user = XattrName::new(b"user.test".to_vec()).unwrap();
-        let sticky = inode(NodeType::Directory, 0o1777, 1000);
-        assert!(matches!(
-            check_xattr_permission(&sticky, &user, XattrAccess::Write, &other),
-            Err(err) if LinuxError::from(err) == LinuxError::EPERM
-        ));
-    }
-
-    #[def_test]
-    fn security_namespace_mutations_require_privilege() {
-        let root = Cred::new(0, 0);
-        let other = Cred::new(2000, 2000);
-        let security = XattrName::new(b"security.test".to_vec()).unwrap();
-        let regular = inode(NodeType::RegularFile, 0o000, 1000);
-
-        assert_eq!(
-            check_xattr_permission(&regular, &security, XattrAccess::Write, &root),
-            Ok(())
-        );
-        assert!(matches!(
-            check_xattr_permission(&regular, &security, XattrAccess::Write, &other),
-            Err(err) if LinuxError::from(err) == LinuxError::EPERM
-        ));
-        assert_eq!(
-            check_xattr_permission(&regular, &security, XattrAccess::Read, &other),
-            Ok(())
-        );
-    }
-
-    #[def_test]
-    fn immutable_and_append_only_inodes_reject_all_xattr_mutations() {
-        let root = Cred::new(0, 0);
-        let security = XattrName::new(b"security.test".to_vec()).unwrap();
-        let system = XattrName::new(b"system.test".to_vec()).unwrap();
-
-        for flags in [NodeFlags::IMMUTABLE, NodeFlags::APPEND_ONLY] {
-            let regular = inode_with_flags(NodeType::RegularFile, 0o600, 0, flags);
-            for name in [&security, &system] {
-                assert!(matches!(
-                    check_xattr_permission(&regular, name, XattrAccess::Write, &root),
-                    Err(err) if LinuxError::from(err) == LinuxError::EPERM
-                ));
-            }
-            assert_eq!(
-                check_xattr_permission(&regular, &security, XattrAccess::Read, &root),
-                Ok(())
-            );
-        }
-    }
-}
+unittest::path_mod_test!(tests, "../ut-tests/xattr.rs");

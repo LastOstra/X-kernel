@@ -6,8 +6,7 @@
 
 use alloc::{collections::BTreeMap, sync::Arc, vec};
 
-use block::BlockDeviceOperations;
-use ksync::Mutex;
+use ksync::{Mutex, MutexGuard};
 
 use crate::{
     disk::{Ext4DiskSuperblock, superblock},
@@ -16,14 +15,14 @@ use crate::{
         JournalBlock, JournalBlockMapper, JournalBlockReader, JournalBlockWriter,
         JournalCommitBlock, JournalCredits, JournalHandle, JournalPersistedCommit,
         JournalReplayApplied, JournalReplayReport, JournalSuperblock, JournalTransactions,
-        RuntimeTransaction, TransactionId, enable_superblock_revoke, finish_journal_checkpoint,
-        mark_superblock_empty, persist_journal_commit,
+        RuntimeTransaction, TransactionId, enable_superblock_revoke,
+        finish_journal_checkpoint_batch, mark_superblock_empty, persist_journal_commit,
     },
     superblock::{
-        Ext4Recovery, Ext4RecoveryCleared, Ext4RecoveryReport, Ext4SbInfo, InternalJournal,
+        Ext4RecoveryCleared, Ext4RecoveryReport, Ext4SbInfo, Ext4Storage, InternalJournal,
         JournalMarkedEmpty, lock,
     },
-    types::FilesystemBlock,
+    types::{BlockCount, FilesystemBlock},
 };
 
 const JBD2_FEATURE_INCOMPAT_REVOKE: u32 = 0x0000_0001;
@@ -33,9 +32,8 @@ fn transaction_credit_limit(superblock: &JournalSuperblock) -> Ext4Result<u32> {
         .max_blocks()
         .checked_sub(superblock.first_log_block().get())
         .ok_or(Ext4Error::Corrupt(CorruptKind::InvalidJournal))?;
-    // Linux bounds a normal transaction below roughly one third of the
-    // journal so descriptor, revoke, and commit overhead still fit while a
-    // checkpoint can make progress.
+    // Keep room for descriptor, revoke and commit overhead while a checkpoint
+    // makes progress alongside the running transaction.
     Ok((log_blocks / 3).max(1))
 }
 
@@ -53,6 +51,14 @@ pub(crate) enum RecoveryFlagPolicy {
 pub(crate) struct MountedJournal {
     transactions: JournalTransactions,
     state: Mutex<MountedJournalState>,
+    persistence: Mutex<()>,
+}
+
+/// Serializes append, checkpoint and recovery-bit I/O for one journal.
+/// Short state/transaction/buffer guards must be dropped before device I/O.
+struct JournalPersistence<'a> {
+    journal: &'a MountedJournal,
+    _guard: MutexGuard<'a, ()>,
 }
 
 struct MountedJournalState {
@@ -72,6 +78,7 @@ impl MountedJournal {
         );
         Ok(Arc::new(Self {
             transactions,
+            persistence: Mutex::new(()),
             state: Mutex::new(MountedJournalState {
                 storage,
                 checkpoint_policies: BTreeMap::new(),
@@ -79,8 +86,24 @@ impl MountedJournal {
         }))
     }
 
+    fn lock_persistence(&self) -> JournalPersistence<'_> {
+        JournalPersistence {
+            journal: self,
+            _guard: lock(&self.persistence),
+        }
+    }
+
     pub(crate) fn superblock(&self) -> JournalSuperblock {
         lock(&self.state).storage.superblock.clone()
+    }
+
+    /// Visits physical journal extents while holding journal-state protection.
+    /// The visitor must not re-enter this journal.
+    pub(crate) fn for_each_physical_extent(
+        &self,
+        visit_fn: impl FnMut(FilesystemBlock, BlockCount) -> Ext4Result<()>,
+    ) -> Ext4Result<()> {
+        lock(&self.state).storage.for_each_physical_extent(visit_fn)
     }
 
     fn supports_revoke(&self) -> bool {
@@ -98,10 +121,6 @@ impl MountedJournal {
 
     fn has_pending_checkpoints(&self) -> bool {
         self.transactions.has_checkpoint_transactions()
-    }
-
-    fn next_checkpoint_persisted_commit(&self) -> Ext4Result<Option<JournalPersistedCommit>> {
-        self.transactions.next_checkpoint_persisted_commit()
     }
 
     fn newest_persisted_commit(&self) -> Ext4Result<Option<JournalPersistedCommit>> {
@@ -163,13 +182,26 @@ impl MountedJournal {
         Ok(())
     }
 
+    /// Whether one operation's credits fit the mounted journal's transaction capacity.
+    pub(crate) fn can_fit_handle(&self, credits: JournalCredits) -> bool {
+        self.transactions.can_fit_handle(credits)
+    }
+
+    /// Queries durable completion for an issued transaction, including after abort.
+    pub(crate) fn is_committed(&self, transaction: TransactionId) -> bool {
+        self.transactions.is_committed(transaction)
+    }
+
     pub(crate) fn begin(&self, credits: JournalCredits) -> Ext4Result<JournalHandle<'_>> {
         self.transactions.begin(credits)
     }
 
-    #[cfg(unittest)]
     pub(crate) fn is_aborted(&self) -> bool {
         self.transactions.is_aborted()
+    }
+
+    pub(crate) fn latest_metadata_owner(&self) -> Option<Arc<RuntimeTransaction>> {
+        self.transactions.latest_metadata_owner()
     }
 
     #[cfg(unittest)]
@@ -178,7 +210,133 @@ impl MountedJournal {
     }
 }
 
-impl Ext4SbInfo {
+impl Ext4Storage {
+    /// Stable metadata needs only a barrier covering the captured data generation.
+    pub(crate) fn sync_data(
+        &self,
+        inode: &crate::Ext4Inode,
+        generation: u64,
+        needs_barrier: bool,
+    ) -> Ext4Result<()> {
+        if let Some(journal) = &self.journal {
+            journal.transactions.ensure_writable()?;
+        }
+        if needs_barrier {
+            self.flush_device()
+                .map_err(|error| self.fail_journal_operation(error))?;
+            inode.acknowledge_data(generation);
+        }
+        Ok(())
+    }
+}
+
+impl Ext4SbInfo<'_> {
+    /// Sync the inode target sampled after this caller's finite data range
+    /// completed. A concurrent commit may have flushed before that sample.
+    pub(crate) fn sync_inode(
+        &mut self,
+        inode: &crate::Ext4Inode,
+        intent: crate::Ext4SyncIntent,
+    ) -> Ext4Result<()> {
+        use crate::inode::InodeSyncTarget;
+        self.ensure_writable()?;
+        let snapshot = inode.sync_target(intent);
+        if let Some(journal) = self.journal.clone() {
+            let owner = match snapshot.metadata {
+                InodeSyncTarget::Transaction(owner) => Some(owner),
+                InodeSyncTarget::Durable => None,
+                InodeSyncTarget::Untracked => journal.latest_metadata_owner(),
+            };
+            if let Some(owner) = owner
+                && !owner.is_committed()
+            {
+                let issued_barrier =
+                    self.with_persistence(&journal, |storage, persistence, release| {
+                        journal.transactions.ensure_writable()?;
+                        if owner.is_committed() {
+                            return Ok(false);
+                        }
+                        storage.commit_metadata_transaction_inner(
+                            persistence,
+                            owner.id(),
+                            RecoveryFlagPolicy::ClearAfterCheckpoint,
+                            release,
+                        )?;
+                        Ok(true)
+                    })?;
+                if issued_barrier {
+                    inode.acknowledge_data(snapshot.generation);
+                    return Ok(());
+                }
+            }
+        }
+        self.with_journal_io(|storage, release| {
+            release();
+            storage.sync_data(inode, snapshot.generation, snapshot.needs_data_barrier)
+        })
+    }
+
+    /// The journal coordinator can be contended by an earlier fsync or pressure
+    /// commit. A writer that can release admission yields it while waiting, then
+    /// reacquires in the original order and retries before freezing a new target.
+    fn with_persistence<R>(
+        &mut self,
+        journal: &MountedJournal,
+        operation: impl FnOnce(&Ext4Storage, &JournalPersistence<'_>, &mut dyn FnMut()) -> Ext4Result<R>,
+    ) -> Ext4Result<R> {
+        loop {
+            if let Some(guard) = journal.persistence.try_lock() {
+                let persistence = JournalPersistence {
+                    journal,
+                    _guard: guard,
+                };
+                return self.with_journal_io(|storage, release| {
+                    let result = operation(storage, &persistence, release)
+                        .map_err(|error| storage.fail_journal_operation(error));
+                    drop(persistence);
+                    result
+                });
+            }
+            self.with_journal_io(|_, release| {
+                release();
+                drop(journal.lock_persistence());
+            });
+        }
+    }
+
+    pub(crate) fn commit_metadata_transaction_with_policy(
+        &mut self,
+        transaction: TransactionId,
+        policy: RecoveryFlagPolicy,
+    ) -> Ext4Result<()> {
+        let journal = self
+            .journal
+            .clone()
+            .ok_or(Ext4Error::Unsupported(UnsupportedKind::JournaledWrite))?;
+        self.with_persistence(&journal, |storage, persistence, release| {
+            storage.commit_metadata_transaction_inner(persistence, transaction, policy, release)
+        })
+    }
+
+    pub(crate) fn commit_metadata_transaction(
+        &mut self,
+        transaction: TransactionId,
+    ) -> Ext4Result<()> {
+        self.commit_metadata_transaction_with_policy(
+            transaction,
+            RecoveryFlagPolicy::ClearAfterCheckpoint,
+        )
+    }
+
+    /// Rejects further writes using the journal's authoritative abort state.
+    pub(crate) fn ensure_writable(&self) -> Ext4Result<()> {
+        self.ensure_quota_feature_supported()?;
+        if let Some(journal) = self.journal.as_ref() {
+            journal.transactions.ensure_writable()?;
+        }
+        Ok(())
+    }
+
     /// Returns whether the mounted journal can persist revoke records.
     pub(crate) fn journal_supports_revoke(&self) -> bool {
         self.journal
@@ -193,61 +351,198 @@ impl Ext4SbInfo {
     /// writeback, and journal-space pressure drive the queue. Freeze should
     /// call the same drain path once that lifecycle hook exists in KVFS.
     pub(crate) fn sync_filesystem(&mut self) -> Ext4Result<()> {
+        // Unsupported writable features leave recovery evidence untouched.
+        // Such mounts cannot own metadata transactions or orphan cleanup.
+        if self.ensure_quota_feature_supported().is_err() {
+            return Ok(());
+        }
+        let clear = self.can_clear_orphan_present()?;
+        self.with_journal_io(|storage, _| storage.sync_filesystem(clear))
+    }
+
+    pub(crate) fn can_clear_orphan_present(&self) -> Ext4Result<bool> {
+        if self.has_orphan_present() {
+            self.orphan_file_empty()
+                .map_err(|error| self.fail_journal_operation(error))
+        } else {
+            Ok(false)
+        }
+    }
+}
+
+impl Ext4Storage {
+    pub(crate) fn sync_filesystem(&self, clear_orphan_present: bool) -> Ext4Result<()> {
+        let journal = self.journal.as_ref().cloned();
+        let persistence = journal.as_ref().map(|journal| journal.lock_persistence());
         let result = (|| {
-            self.commit_running_metadata_transaction()?;
-            self.drain_pending_checkpoints()?;
-            self.clear_ext4_orphan_present_feature_on_disk()?;
+            if let Some(persistence) = persistence.as_ref() {
+                let journal = persistence.journal;
+                if let Some(transaction) = journal.transactions.running_transaction()? {
+                    self.commit_metadata_transaction_inner(
+                        persistence,
+                        transaction,
+                        RecoveryFlagPolicy::ClearAfterCheckpoint,
+                        &mut || {},
+                    )?;
+                }
+                self.drain_pending_checkpoints_inner(persistence)?;
+            }
+            if clear_orphan_present {
+                self.write_ext4_superblock_feature_update(
+                    superblock::clear_ext4_orphan_present_feature,
+                )?;
+                lock(&self.allocator).has_orphan_present = false;
+            }
             self.flush_device()?;
             let _ = self.metadata_io.reclaim_unused(usize::MAX);
             Ok(())
         })();
         result.map_err(|error| self.fail_journal_operation(error))
     }
+}
 
+impl Ext4SbInfo<'_> {
     pub(crate) fn metadata_journal(&mut self) -> Ext4Result<Arc<MountedJournal>> {
-        if !self.journal_supports_revoke() {
-            self.drain_pending_checkpoints()?;
-            self.enable_journal_revoke_feature()?;
-        }
+        self.ensure_writable()?;
         let journal = self
             .journal
             .as_ref()
             .cloned()
             .ok_or(Ext4Error::Unsupported(UnsupportedKind::JournaledWrite))?;
-        self.set_ext4_orphan_present_feature()?;
+        journal.transactions.ensure_writable()?;
+        let has_orphan_file = self.superblock.features().has_orphan_file();
+        if journal.supports_revoke() && (!has_orphan_file || self.has_orphan_present()) {
+            return Ok(journal);
+        }
+        self.with_journal_io(|storage, _| {
+            let persistence = journal.lock_persistence();
+            let result = (|| {
+                if !journal.supports_revoke() {
+                    storage.drain_pending_checkpoints_inner(&persistence)?;
+                    storage.enable_journal_revoke_feature(&journal)?;
+                }
+                if has_orphan_file && !storage.has_orphan_present() {
+                    storage.write_ext4_superblock_feature_update(
+                        superblock::set_ext4_orphan_present_feature,
+                    )?;
+                    lock(&storage.allocator).has_orphan_present = true;
+                }
+                Ok(())
+            })();
+            result.map_err(|error| storage.fail_journal_operation(error))
+        })?;
         Ok(journal)
     }
 
+    /// Admits a complete mutation under exclusive mount protection.
+    ///
+    /// The previous handle must have stopped before admission. An active handle
+    /// violates this serialization contract and is rejected before any wait.
     pub(crate) fn metadata_journal_for_mutation(
         &mut self,
         credits: JournalCredits,
         recovery_flag_policy: RecoveryFlagPolicy,
     ) -> Ext4Result<Arc<MountedJournal>> {
+        loop {
+            let journal =
+                self.metadata_journal_without_allocation(credits, recovery_flag_policy)?;
+            let Some(transaction) = self.freeing_transaction_to_commit(&journal)? else {
+                return Ok(journal);
+            };
+            self.commit_metadata_transaction_with_policy(transaction, recovery_flag_policy)?;
+        }
+    }
+
+    /// Whether physical-space admission can release space by committing frees.
+    pub(crate) fn has_pending_block_frees(&self) -> Ext4Result<bool> {
+        if let Some(journal) = self.journal.as_ref() {
+            journal.transactions.ensure_writable()?;
+        }
+        Ok(lock(&self.allocator).pending_frees.block_count() != 0)
+    }
+
+    fn freeing_transaction_to_commit(
+        &self,
+        journal: &MountedJournal,
+    ) -> Ext4Result<Option<TransactionId>> {
+        journal.transactions.ensure_no_active_handles()?;
+        Ok(lock(&self.allocator).pending_frees.transaction_to_release())
+    }
+
+    /// Admits a bounded physical allocation before opening its handle.
+    ///
+    /// `required_blocks` includes data and new metadata blocks, not journal
+    /// credits. Callers without a bound use the conservative mutation entry.
+    /// Mount mutation exclusion keeps this check valid until the handle stops.
+    pub(crate) fn metadata_journal_for_allocation(
+        &mut self,
+        credits: JournalCredits,
+        recovery_flag_policy: RecoveryFlagPolicy,
+        required_blocks: u64,
+    ) -> Ext4Result<Arc<MountedJournal>> {
+        loop {
+            let journal =
+                self.metadata_journal_without_allocation(credits, recovery_flag_policy)?;
+            let shortage = |alloc: &crate::superblock::AllocatorState| {
+                let pending = alloc.pending_frees.block_count();
+                if pending == 0 {
+                    return 0;
+                }
+                let available = alloc
+                    .free_blocks_count
+                    .saturating_sub(alloc.preallocated_blocks)
+                    .saturating_sub(alloc.direct_write_pins.len() as u64)
+                    .saturating_sub(pending);
+                required_blocks.saturating_sub(available)
+            };
+            let needed = shortage(&lock(&self.allocator));
+            if needed == 0 {
+                return Ok(journal);
+            }
+            self.discard_preallocs_for_space(needed);
+            let transaction = {
+                let alloc = lock(&self.allocator);
+                if shortage(&alloc) == 0 {
+                    return Ok(journal);
+                }
+                alloc.pending_frees.transaction_to_release()
+            };
+            let Some(transaction) = transaction else {
+                return Ok(journal);
+            };
+            self.commit_metadata_transaction_with_policy(transaction, recovery_flag_policy)?;
+        }
+    }
+
+    /// Admits credits without imposing a physical-allocation boundary.
+    /// Callers must not allocate blocks unless a separate admission covers them.
+    pub(crate) fn metadata_journal_without_allocation(
+        &mut self,
+        credits: JournalCredits,
+        recovery_flag_policy: RecoveryFlagPolicy,
+    ) -> Ext4Result<Arc<MountedJournal>> {
+        if let Some(journal) = self.journal.as_ref() {
+            journal.transactions.ensure_no_active_handles()?;
+        }
         let journal = self.metadata_journal()?;
         if recovery_flag_policy == RecoveryFlagPolicy::PreserveDuringRecovery {
-            self.commit_running_metadata_transaction_with_policy(recovery_flag_policy)?;
-            self.drain_pending_checkpoints()?;
+            self.with_journal_io(|storage, _| {
+                storage.commit_running_metadata_transaction_with_policy(recovery_flag_policy)?;
+                storage.drain_pending_checkpoints()
+            })?;
             return Ok(journal);
         }
 
-        if let Some(transaction) = journal
-            .transactions
-            .transaction_to_commit_before_reservation(credits)?
-        {
+        while let Some(transaction) = journal.transactions.prepare_reservation(credits)? {
             self.commit_metadata_transaction(transaction)?;
         }
         Ok(journal)
     }
+}
 
-    fn enable_journal_revoke_feature(&mut self) -> Ext4Result<()> {
-        if self.journal_supports_revoke() {
-            return Ok(());
-        }
-        let superblock = self
-            .journal
-            .as_ref()
-            .ok_or(Ext4Error::Unsupported(UnsupportedKind::JournaledWrite))?
-            .superblock();
+impl Ext4Storage {
+    fn enable_journal_revoke_feature(&self, journal: &MountedJournal) -> Ext4Result<()> {
+        let superblock = journal.superblock();
         if superblock.has_nonzero_log_start() {
             return Ok(());
         }
@@ -264,37 +559,39 @@ impl Ext4SbInfo {
             superblock.max_blocks(),
             superblock.uuid(),
         )?;
-        self.journal
-            .as_ref()
-            .ok_or(Ext4Error::Corrupt(CorruptKind::InvalidJournal))?
-            .replace_superblock(updated);
+        journal.replace_superblock(updated);
         Ok(())
     }
+}
 
-    pub(crate) fn commit_metadata_transaction(
-        &mut self,
-        transaction: TransactionId,
-    ) -> Ext4Result<()> {
-        self.commit_metadata_transaction_with_policy(
-            transaction,
-            RecoveryFlagPolicy::ClearAfterCheckpoint,
-        )
-    }
-
-    pub(crate) fn commit_metadata_transaction_with_policy(
-        &mut self,
+impl Ext4Storage {
+    fn commit_metadata_transaction_inner(
+        &self,
+        persistence: &JournalPersistence<'_>,
         transaction: TransactionId,
         recovery_flag_policy: RecoveryFlagPolicy,
+        release: &mut dyn FnMut(),
     ) -> Ext4Result<()> {
-        let requires_synchronous_checkpoint = !self.journal_supports_revoke()
+        let requires_synchronous_checkpoint = !persistence.journal.supports_revoke()
             || recovery_flag_policy == RecoveryFlagPolicy::PreserveDuringRecovery;
-        self.append_metadata_checkpoint(transaction, recovery_flag_policy)?;
+        self.append_metadata_checkpoint_inner(
+            persistence,
+            transaction,
+            recovery_flag_policy,
+            &mut || {
+                if !requires_synchronous_checkpoint {
+                    release();
+                }
+            },
+        )?;
         if requires_synchronous_checkpoint {
-            self.run_checkpoint_worker()?;
+            self.run_checkpoint_worker_inner(persistence, None)?;
         }
         Ok(())
     }
+}
 
+impl Ext4SbInfo<'_> {
     pub(crate) fn finish_metadata_mutation_with_policy(
         &mut self,
         transaction: TransactionId,
@@ -375,15 +672,18 @@ impl Ext4SbInfo {
             Err(error) => Err(self.fail_metadata_mutation(has_updates, error)),
         }
     }
+}
 
-    pub(crate) fn commit_running_metadata_transaction(&mut self) -> Ext4Result<bool> {
+impl Ext4Storage {
+    #[cfg(unittest)]
+    pub(crate) fn commit_running_metadata_transaction(&self) -> Ext4Result<bool> {
         self.commit_running_metadata_transaction_with_policy(
             RecoveryFlagPolicy::ClearAfterCheckpoint,
         )
     }
 
     fn commit_running_metadata_transaction_with_policy(
-        &mut self,
+        &self,
         recovery_flag_policy: RecoveryFlagPolicy,
     ) -> Ext4Result<bool> {
         let Some(journal) = self.journal.as_ref().cloned() else {
@@ -392,73 +692,91 @@ impl Ext4SbInfo {
         let Some(transaction) = journal.transactions.running_transaction()? else {
             return Ok(false);
         };
-        self.commit_metadata_transaction_with_policy(transaction, recovery_flag_policy)?;
+        let persistence = journal.lock_persistence();
+        self.commit_metadata_transaction_inner(
+            &persistence,
+            transaction,
+            recovery_flag_policy,
+            &mut || {},
+        )
+        .map_err(|error| self.fail_journal_operation(error))?;
         Ok(true)
     }
+}
 
+impl Ext4SbInfo<'_> {
     #[cfg(unittest)]
     pub(crate) fn pending_checkpoint_count(&self) -> usize {
         self.journal
             .as_ref()
             .map_or(0, |journal| journal.pending_checkpoint_count())
     }
+}
 
-    pub(crate) fn drain_pending_checkpoints(&mut self) -> Ext4Result<()> {
-        while self
-            .journal
-            .as_ref()
-            .is_some_and(|journal| journal.has_pending_checkpoints())
-        {
-            self.run_checkpoint_worker()?;
-        }
-        Ok(())
-    }
-
-    fn append_metadata_checkpoint(
-        &mut self,
-        transaction: TransactionId,
-        recovery_flag_policy: RecoveryFlagPolicy,
-    ) -> Ext4Result<()> {
-        let result = self.append_metadata_checkpoint_inner(transaction, recovery_flag_policy);
+impl Ext4Storage {
+    pub(crate) fn drain_pending_checkpoints(&self) -> Ext4Result<()> {
+        let Some(journal) = self.journal.as_ref().cloned() else {
+            return Ok(());
+        };
+        let persistence = journal.lock_persistence();
+        let result = self.drain_pending_checkpoints_inner(&persistence);
         result.map_err(|error| self.fail_journal_operation(error))
     }
 
-    fn append_metadata_checkpoint_inner(
-        &mut self,
-        transaction: TransactionId,
-        recovery_flag_policy: RecoveryFlagPolicy,
+    fn drain_pending_checkpoints_inner(
+        &self,
+        persistence: &JournalPersistence<'_>,
     ) -> Ext4Result<()> {
-        let journal = self
-            .journal
-            .as_ref()
-            .cloned()
-            .ok_or(Ext4Error::Unsupported(UnsupportedKind::JournaledWrite))?;
-        let commit = journal.transactions.force_commit(transaction)?;
-        let persisted = loop {
-            match self.persist_metadata_journal_commit(&commit) {
-                Ok(persisted) => break persisted,
-                Err(Ext4Error::JournalBusy)
-                    if self
-                        .journal
-                        .as_ref()
-                        .is_some_and(|journal| journal.has_pending_checkpoints()) =>
-                {
-                    self.run_checkpoint_worker()?;
-                }
-                Err(error) => return Err(error),
-            }
-        };
-        journal.insert_checkpoint_policy(transaction, recovery_flag_policy)?;
-        if let Err(error) = journal.transactions.start_checkpoint(&commit, persisted) {
-            // Rollback is best effort; return the original checkpoint-start error.
-            let _ = journal.remove_checkpoint_policy(transaction);
-            return Err(error);
+        while persistence.journal.has_pending_checkpoints() {
+            self.run_checkpoint_worker_inner(persistence, None)?;
         }
         Ok(())
     }
 
+    fn append_metadata_checkpoint_inner(
+        &self,
+        persistence: &JournalPersistence<'_>,
+        transaction: TransactionId,
+        recovery_flag_policy: RecoveryFlagPolicy,
+        on_log_reserved: &mut dyn FnMut(),
+    ) -> Ext4Result<()> {
+        let journal = persistence.journal;
+        let Some(commit) = journal.transactions.prepare_commit(transaction)? else {
+            return Ok(());
+        };
+        // Once frozen, this caller owns persistence. An error must not leave
+        // a healthy journal with an ownerless committing transaction. Space
+        // pressure is retried inside the operation before it reaches this exit.
+        let result = (|| {
+            let persisted = loop {
+                match self.persist_metadata_journal_commit_inner(
+                    persistence,
+                    &commit,
+                    on_log_reserved,
+                ) {
+                    Ok(persisted) => break persisted,
+                    Err(Ext4Error::JournalBusy) if journal.has_pending_checkpoints() => {
+                        self.run_checkpoint_worker_inner(persistence, Some(&commit))?;
+                    }
+                    Err(error) => return Err(error),
+                }
+            };
+            journal.insert_checkpoint_policy(transaction, recovery_flag_policy)?;
+            if let Err(error) = journal.transactions.start_checkpoint(&commit, persisted) {
+                // Rollback is best effort; return the original checkpoint-start error.
+                let _ = journal.remove_checkpoint_policy(transaction);
+                return Err(error);
+            }
+            lock(&self.allocator).pending_frees.complete(transaction);
+            Ok(())
+        })();
+        result.map_err(|error| self.abort_metadata_journal(error))
+    }
+}
+
+impl Ext4SbInfo<'_> {
     pub(crate) fn fail_metadata_mutation(
-        &mut self,
+        &self,
         has_updates: bool,
         mutation_error: Ext4Error,
     ) -> Ext4Error {
@@ -477,46 +795,76 @@ impl Ext4SbInfo {
         self.abort_metadata_journal(abort_error)
     }
 
+    #[cfg(unittest)]
     fn run_checkpoint_worker(&mut self) -> Ext4Result<()> {
-        let result = self.run_checkpoint_worker_inner();
-        result.map_err(|error| self.fail_journal_operation(error))
-    }
-
-    fn run_checkpoint_worker_inner(&mut self) -> Ext4Result<()> {
-        let Some((commit, persisted)) = self
-            .journal
-            .as_ref()
-            .ok_or(Ext4Error::Corrupt(CorruptKind::InvalidJournal))?
-            .transactions
-            .checkpoint_transaction()?
-        else {
-            return Ok(());
-        };
-        let transaction = commit.id();
-        let recovery_flag_policy = self
-            .journal
-            .as_ref()
-            .ok_or(Ext4Error::Corrupt(CorruptKind::InvalidJournal))?
-            .checkpoint_policy(transaction)?;
-        let next_oldest = self
-            .journal
-            .as_ref()
-            .ok_or(Ext4Error::Corrupt(CorruptKind::InvalidJournal))?
-            .next_checkpoint_persisted_commit()?;
-        self.checkpoint_metadata_journal_commit_with_policy(
-            &commit,
-            &persisted,
-            next_oldest.as_ref(),
-            recovery_flag_policy,
-        )?;
         let journal = self
             .journal
             .as_ref()
             .cloned()
             .ok_or(Ext4Error::Corrupt(CorruptKind::InvalidJournal))?;
-        journal.transactions.finish_checkpoint(&commit)?;
-        journal.remove_checkpoint_policy(transaction)?;
-        let _ = self.metadata_io.reclaim_unused(usize::MAX);
+        let persistence = journal.lock_persistence();
+        let result = self.run_checkpoint_worker_inner(&persistence, None);
+        result.map_err(|error| self.fail_journal_operation(error))
+    }
+}
+
+impl Ext4Storage {
+    /// Restores an append plus transaction budget, or drains for explicit sync.
+    fn run_checkpoint_worker_inner(
+        &self,
+        persistence: &JournalPersistence<'_>,
+        append: Option<&Arc<RuntimeTransaction>>,
+    ) -> Ext4Result<()> {
+        let journal = persistence.journal;
+        let (batch, next_oldest) = match append {
+            Some(commit) => {
+                let selected = journal
+                    .transactions
+                    .checkpoint_batch_for_append(&journal.superblock(), commit)?;
+                (selected.transactions, selected.next_oldest)
+            }
+            None => (journal.transactions.checkpoint_batch()?, None),
+        };
+        let Some((last, _)) = batch.last() else {
+            return Ok(());
+        };
+        // PreserveDuringRecovery is appended and checkpointed synchronously
+        // under the persistence coordinator. If present, it is the last transaction:
+        // no later ClearAfterCheckpoint can join before this batch drains.
+        // Earlier ClearAfterCheckpoint entries may share its preserving batch.
+        let recovery_flag_policy = journal.checkpoint_policy(last.id())?;
+        // Validate selected policies before consuming any frozen image. Recovery
+        // cleanup is needed only when this batch leaves no pending transaction.
+        for (commit, _) in &batch {
+            journal.checkpoint_policy(commit.id())?;
+        }
+        // The persistence coordinator excludes append and other checkpoint workers.
+        // Preserve frozen-version order when transactions share blocks. Metadata
+        // mutation still follows the outer mount/allocator protection rules.
+        let writeback_result = (|| {
+            for (commit, _) in &batch {
+                self.metadata_io.write_checkpoint_committed(commit)?;
+            }
+            self.flush_device()
+        })();
+        if let Err(error) = writeback_result {
+            self.reset_block_allocation_caches();
+            return Err(error);
+        }
+        self.finish_metadata_journal_checkpoint_batch_with_policy(
+            persistence,
+            batch.iter().map(|(_, persisted)| persisted),
+            next_oldest.as_ref(),
+            recovery_flag_policy,
+        )?;
+        // Keep the selected prefix and its space reserved until both barriers have
+        // succeeded. Any I/O error reaches the worker's journal-abort wrapper.
+        for (commit, _) in &batch {
+            let blocks = commit.metadata_blocks()?;
+            journal.transactions.finish_checkpoint(commit)?;
+            journal.remove_checkpoint_policy(commit.id())?;
+            let _ = self.metadata_io.reclaim_checkpointed_blocks(&blocks);
+        }
         Ok(())
     }
 
@@ -534,7 +882,9 @@ impl Ext4SbInfo {
         }
         error
     }
+}
 
+impl Ext4SbInfo<'_> {
     #[allow(dead_code)]
     pub(crate) fn persist_metadata_journal_commit(
         &mut self,
@@ -545,9 +895,23 @@ impl Ext4SbInfo {
             .as_ref()
             .cloned()
             .ok_or(Ext4Error::Corrupt(CorruptKind::InvalidJournal))?;
+        let persistence = journal.lock_persistence();
+        self.persist_metadata_journal_commit_inner(&persistence, commit, &mut || {})
+    }
+}
+
+impl Ext4Storage {
+    fn persist_metadata_journal_commit_inner(
+        &self,
+        persistence: &JournalPersistence<'_>,
+        commit: &Arc<RuntimeTransaction>,
+        on_log_reserved: &mut dyn FnMut(),
+    ) -> Ext4Result<JournalPersistedCommit> {
+        let journal = persistence.journal;
         journal.transactions.validate_committing(commit)?;
+        // Batches that publish metadata join this dependency. Freeze excludes
+        // new handles, so one barrier orders their data before journal I/O.
         let previous = journal.newest_persisted_commit()?;
-        self.set_ext4_needs_recovery_feature()?;
         let superblock = journal.superblock();
         let mut blocks = self.metadata_io.journal_commit_blocks(commit)?;
         self.merge_runtime_features_into_journaled_superblock(commit.id(), &mut blocks)?;
@@ -557,6 +921,11 @@ impl Ext4SbInfo {
             previous.as_ref(),
             commit.as_ref(),
             &blocks,
+            || {
+                on_log_reserved();
+                commit.flush_ordered_data(|| self.flush_device())?;
+                self.set_ext4_needs_recovery_feature()
+            },
         ) {
             Ok(persisted) => persisted,
             Err(error) => {
@@ -590,7 +959,7 @@ impl Ext4SbInfo {
             if self.has_orphan_present() {
                 superblock::set_ext4_orphan_present_feature(superblock_bytes)?;
             }
-            let bytes: Arc<[u8]> = Arc::from(bytes.into_boxed_slice());
+            let bytes: Arc<[u8]> = Arc::from(bytes);
             self.metadata_io.replace_checkpoint_bytes(
                 superblock_block,
                 transaction,
@@ -601,41 +970,30 @@ impl Ext4SbInfo {
         Ok(())
     }
 
-    #[allow(dead_code)]
-    pub(crate) fn finish_metadata_journal_checkpoint(
-        &mut self,
-        persisted: &JournalPersistedCommit,
-    ) -> Ext4Result<()> {
-        self.finish_metadata_journal_checkpoint_with_policy(
-            persisted,
-            None,
-            RecoveryFlagPolicy::ClearAfterCheckpoint,
-        )
-    }
-
-    pub(crate) fn finish_metadata_journal_checkpoint_with_policy(
-        &mut self,
-        persisted: &JournalPersistedCommit,
-        next_oldest: Option<&JournalPersistedCommit>,
+    /// Finishes a pending prefix after its home-block writes are durable.
+    ///
+    /// The persistence guard spans selection through retirement, so
+    /// `next_oldest` identifies the unchanged suffix, if one remains.
+    fn finish_metadata_journal_checkpoint_batch_with_policy<'a>(
+        &self,
+        persistence: &JournalPersistence<'_>,
+        persisted: impl IntoIterator<Item = &'a JournalPersistedCommit>,
+        next_oldest: Option<&'a JournalPersistedCommit>,
         recovery_flag_policy: RecoveryFlagPolicy,
     ) -> Ext4Result<()> {
-        let superblock = self
-            .journal
-            .as_ref()
-            .ok_or(Ext4Error::Corrupt(CorruptKind::InvalidJournal))?
-            .superblock();
-        let advanced = match finish_journal_checkpoint(&superblock, self, persisted, next_oldest) {
-            Ok(advanced) => advanced,
-            Err(error) => {
-                self.reset_block_allocation_caches();
-                return Err(error);
-            }
-        };
-        self.journal
-            .as_ref()
-            .ok_or(Ext4Error::Corrupt(CorruptKind::InvalidJournal))?
-            .replace_superblock(advanced);
+        let superblock = persistence.journal.superblock();
+        let advanced =
+            match finish_journal_checkpoint_batch(&superblock, self, persisted, next_oldest) {
+                Ok(advanced) => advanced,
+                Err(error) => {
+                    self.reset_block_allocation_caches();
+                    return Err(error);
+                }
+            };
+        persistence.journal.replace_superblock(advanced);
         if next_oldest.is_some() {
+            // Remaining commits still require recovery, and their newer frozen
+            // superblock images must not be invalidated by a prefix checkpoint.
             return Ok(());
         }
         self.ensure_journal_superblock_has_zero_start()?;
@@ -660,44 +1018,9 @@ impl Ext4SbInfo {
         }
         Ok(())
     }
+}
 
-    #[allow(dead_code)]
-    pub(crate) fn checkpoint_metadata_journal_commit(
-        &mut self,
-        commit: &Arc<RuntimeTransaction>,
-        persisted: &JournalPersistedCommit,
-    ) -> Ext4Result<()> {
-        self.checkpoint_metadata_journal_commit_with_policy(
-            commit,
-            persisted,
-            None,
-            RecoveryFlagPolicy::ClearAfterCheckpoint,
-        )
-    }
-
-    pub(crate) fn checkpoint_metadata_journal_commit_with_policy(
-        &mut self,
-        commit: &Arc<RuntimeTransaction>,
-        persisted: &JournalPersistedCommit,
-        next_oldest: Option<&JournalPersistedCommit>,
-        recovery_flag_policy: RecoveryFlagPolicy,
-    ) -> Ext4Result<()> {
-        self.journal
-            .as_ref()
-            .ok_or(Ext4Error::Corrupt(CorruptKind::InvalidJournal))?
-            .transactions
-            .validate_checkpoint(commit, persisted)?;
-        if let Err(error) = self.metadata_io.checkpoint_committed(commit) {
-            self.reset_block_allocation_caches();
-            return Err(error);
-        }
-        self.finish_metadata_journal_checkpoint_with_policy(
-            persisted,
-            next_oldest,
-            recovery_flag_policy,
-        )
-    }
-
+impl Ext4SbInfo<'_> {
     fn mark_journal_clean(
         &mut self,
         applied: JournalReplayApplied,
@@ -763,7 +1086,9 @@ impl Ext4SbInfo {
             report: Ext4RecoveryReport::from_journal_report(marked.report),
         })
     }
+}
 
+impl Ext4Storage {
     fn ensure_journal_superblock_has_zero_start(&self) -> Ext4Result<()> {
         let journal = self
             .journal
@@ -775,7 +1100,7 @@ impl Ext4SbInfo {
         Ok(())
     }
 
-    fn set_ext4_needs_recovery_feature(&mut self) -> Ext4Result<()> {
+    fn set_ext4_needs_recovery_feature(&self) -> Ext4Result<()> {
         if self.needs_recovery() {
             return Ok(());
         }
@@ -785,31 +1110,17 @@ impl Ext4SbInfo {
         lock(&self.allocator).needs_recovery = true;
         Ok(())
     }
+}
 
-    fn set_ext4_orphan_present_feature(&mut self) -> Ext4Result<()> {
-        if !self.superblock.features().has_orphan_file() || self.has_orphan_present() {
-            return Ok(());
-        }
-        self.write_ext4_superblock_feature_update(superblock::set_ext4_orphan_present_feature)?;
-        lock(&self.allocator).has_orphan_present = true;
-        Ok(())
-    }
-
-    fn clear_ext4_orphan_present_feature_on_disk(&mut self) -> Ext4Result<()> {
-        if !self.has_orphan_present() || !self.orphan_file_empty()? {
-            return Ok(());
-        }
-        self.write_ext4_superblock_feature_update(superblock::clear_ext4_orphan_present_feature)?;
-        lock(&self.allocator).has_orphan_present = false;
-        Ok(())
-    }
-
-    fn clear_ext4_needs_recovery_feature_on_disk(&mut self) -> Ext4Result<()> {
+impl Ext4Storage {
+    fn clear_ext4_needs_recovery_feature_on_disk(&self) -> Ext4Result<()> {
         self.write_ext4_superblock_feature_update(superblock::clear_ext4_needs_recovery_feature)?;
         lock(&self.allocator).needs_recovery = false;
         Ok(())
     }
+}
 
+impl Ext4SbInfo<'_> {
     fn clear_ext4_recovery_features_on_disk(&mut self) -> Ext4Result<()> {
         self.write_ext4_superblock_feature_update(|bytes| {
             superblock::clear_ext4_needs_recovery_feature(bytes)?;
@@ -820,7 +1131,9 @@ impl Ext4SbInfo {
         alloc.has_orphan_present = false;
         Ok(())
     }
+}
 
+impl Ext4Storage {
     fn write_ext4_superblock_feature_update(
         &self,
         update: impl FnOnce(&mut [u8]) -> Ext4Result<()>,
@@ -839,12 +1152,20 @@ impl Ext4SbInfo {
     }
 }
 
+// `InsufficientJournalCredits` intentionally does NOT abort the journal. Linux
+// treats credit exhaustion as retryable: `jbd2_journal_extend` only refuses the
+// extension (fs/jbd2/transaction.c), callers then commit and restart the
+// transaction (`ext4_journal_restart`, fs/ext4/ext4_jbd2.h) or drop the optional
+// operation (`ext4_try_to_expand_extra_isize` returns `-ENOSPC`, fs/ext4/inode.c),
+// and `jbd2_journal_abort` is reserved for I/O and commit errors. This only covers
+// a handle that has not published metadata yet; `fail_metadata_mutation` still
+// aborts once the handle consumed credits.
 fn mutation_error_requires_abort(error: Ext4Error) -> bool {
     matches!(
         error,
-        Ext4Error::Device(_)
+        Ext4Error::Quota(kerrno::LinuxError::EIO | kerrno::LinuxError::EUCLEAN)
+            | Ext4Error::Device(_)
             | Ext4Error::JournalAborted
-            | Ext4Error::InsufficientJournalCredits
             | Ext4Error::JournalBusy
             | Ext4Error::InvalidJournalTransaction
             | Ext4Error::ChecksumMismatch { .. }
@@ -853,69 +1174,93 @@ fn mutation_error_requires_abort(error: Ext4Error) -> bool {
     )
 }
 
-impl Ext4Recovery {
-    pub(super) fn open(device: Arc<dyn BlockDeviceOperations>) -> Ext4Result<Self> {
-        Ok(Self {
-            filesystem: Ext4SbInfo::open(device, true)?,
-        })
-    }
-
+impl Ext4SbInfo<'_> {
     /// Cleans orphan metadata left after a fully checkpointed transaction.
     ///
     /// Structurally valid inodes whose format KExt4 cannot yet mutate remain
-    /// hard recovery errors. The orphan entry and recovery feature are kept
-    /// so a later implementation or Linux can finish the cleanup; silently
-    /// skipping such an inode would report a filesystem with live orphaned
-    /// resources as recovered.
+    /// hard recovery errors. Keep their orphan entries and recovery features
+    /// intact so an unsuccessful cleanup cannot publish a recovered filesystem.
     fn recover_clean_orphans(&mut self) -> Ext4Result<()> {
-        self.filesystem.cleanup_orphans_preserving_recovery()?;
-        self.filesystem.ensure_journal_superblock_has_zero_start()?;
-        if !self.filesystem.orphan_file_empty()? {
+        self.cleanup_orphans_preserving_recovery()?;
+        self.ensure_journal_superblock_has_zero_start()?;
+        if !self.orphan_file_empty()? {
             return Err(Ext4Error::Corrupt(CorruptKind::InvalidOrphanFile));
         }
-        self.filesystem.clear_ext4_recovery_features_on_disk()
+        self.clear_ext4_recovery_features_on_disk()
     }
 
-    pub(super) fn replay(mut self) -> Ext4Result<Option<Ext4RecoveryReport>> {
-        if !self.filesystem.needs_recovery() {
-            if self.filesystem.orphan_head().is_some()
-                || !self.filesystem.orphan_file_empty()?
-                || self.filesystem.has_orphan_present()
-            {
-                self.recover_clean_orphans()?;
-            }
+    /// Replays metadata before mount capabilities and inode identities are fixed.
+    ///
+    /// Requires exclusive access to an unpublished mount. The returned replay
+    /// evidence belongs to this instance and must be passed to `finish_recovery`.
+    pub(crate) fn prepare_recovery(&mut self) -> Ext4Result<Option<JournalReplayApplied>> {
+        if !self.needs_recovery() {
             return Ok(None);
         }
-        let applied = self.filesystem.replay_internal_journal_updates()?;
-        self.filesystem.metadata_io.invalidate_all();
-        // The reload takes the allocator lock internally; replay paths must
-        // never be entered while holding it — ksync mutexes are not
-        // reentrant and reentry panics.
-        self.filesystem.reload_mutable_metadata_state()?;
-        self.filesystem.initialize_orphan_info()?;
-        self.filesystem
-            .stage_replayed_journal_clean_state(applied)?;
-        let cleaned_orphans =
-            if self.filesystem.orphan_head().is_some() || !self.filesystem.orphan_file_empty()? {
-                self.filesystem.cleanup_orphans_preserving_recovery()?
-            } else {
-                0
-            };
-        let marked = if cleaned_orphans == 0 {
-            self.filesystem.mark_journal_clean(applied)?
+        let applied = self.replay_internal_journal_updates()?;
+        self.refresh_recovered_superblock()?;
+        self.initialize_orphan_info()?;
+        self.stage_replayed_journal_clean_state(applied)?;
+        Ok(Some(applied))
+    }
+
+    pub(crate) fn quota_recovery_needed(&self) -> Ext4Result<bool> {
+        Ok(self.orphan_head().is_some()
+            || self.has_orphan_present()
+            || !self.orphan_file_empty()?)
+    }
+
+    /// Finishes orphan cleanup after mount-private state has been installed.
+    ///
+    /// Requires exclusive access before creating or publishing resident inodes.
+    pub(crate) fn finish_recovery(
+        &mut self,
+        applied: Option<JournalReplayApplied>,
+    ) -> Ext4Result<Option<Ext4RecoveryReport>> {
+        // Journal replay preserves committed quota updates. Orphan allocation
+        // changes need writable feature support; preserve their recovery
+        // evidence when serving a read-only mount without that support.
+        if self.ensure_quota_feature_supported().is_err() {
+            return Ok(None);
+        }
+        let Some(applied) = applied else {
+            if self.orphan_head().is_some()
+                || !self.orphan_file_empty()?
+                || self.has_orphan_present()
+            {
+                self.recover_clean_orphans()?;
+                self.refresh_recovered_superblock()?;
+            }
+            return Ok(None);
+        };
+        let cleaned_orphans = if self.orphan_head().is_some() || !self.orphan_file_empty()? {
+            self.cleanup_orphans_preserving_recovery()?
         } else {
-            self.filesystem.ensure_journal_superblock_has_zero_start()?;
+            0
+        };
+        let marked = if cleaned_orphans == 0 {
+            self.mark_journal_clean(applied)?
+        } else {
+            self.ensure_journal_superblock_has_zero_start()?;
             JournalMarkedEmpty {
                 report: applied.report(),
             }
         };
-        let cleared = self.filesystem.clear_ext4_recovery_features(marked)?;
+        let cleared = self.clear_ext4_recovery_features(marked)?;
         let report = cleared.into_report();
+        self.refresh_recovered_superblock()?;
         Ok(Some(report))
+    }
+
+    #[cfg(unittest)]
+    pub(crate) fn recover_in_place(&mut self) -> Ext4Result<Option<Ext4RecoveryReport>> {
+        self.ensure_writable()?;
+        let applied = self.prepare_recovery()?;
+        self.finish_recovery(applied)
     }
 }
 
-impl JournalBlockMapper for Ext4SbInfo {
+impl JournalBlockMapper for crate::superblock::Ext4Storage {
     fn map_journal_block(&self, block: JournalBlock) -> Ext4Result<FilesystemBlock> {
         self.journal
             .as_ref()
@@ -924,7 +1269,7 @@ impl JournalBlockMapper for Ext4SbInfo {
     }
 }
 
-impl JournalBlockReader for Ext4SbInfo {
+impl JournalBlockReader for crate::superblock::Ext4Storage {
     fn read_journal_block(&self, block: JournalBlock, output: &mut [u8]) -> Ext4Result<()> {
         let expected =
             usize::try_from(self.layout.block_size()).map_err(|_| Ext4Error::Overflow)?;
@@ -939,7 +1284,7 @@ impl JournalBlockReader for Ext4SbInfo {
     }
 }
 
-impl JournalBlockWriter for Ext4SbInfo {
+impl JournalBlockWriter for crate::superblock::Ext4Storage {
     fn write_journal_block(&self, block: JournalBlock, input: &[u8]) -> Ext4Result<()> {
         let expected =
             usize::try_from(self.layout.block_size()).map_err(|_| Ext4Error::Overflow)?;
@@ -1012,7 +1357,7 @@ impl JournalBlockWriter for Ext4SbInfo {
     }
 }
 
-impl Ext4SbInfo {
+impl Ext4Storage {
     fn write_journal_physical_run(
         &self,
         physical: FilesystemBlock,
@@ -1039,10 +1384,39 @@ impl Ext4SbInfo {
 }
 
 #[cfg(unittest)]
-pub(crate) mod tests;
+unittest::path_mod_test!(pub(crate) mod tests, "../ut-tests/journal/tests.rs");
 
 #[cfg(unittest)]
-mod recovery_tests;
+unittest::path_mod_test!(recovery_tests, "../ut-tests/journal/recovery_tests.rs");
 
 #[cfg(unittest)]
-mod component_tests;
+unittest::path_mod_test!(component_tests, "../ut-tests/journal/component_tests.rs");
+
+impl JournalBlockMapper for Ext4SbInfo<'_> {
+    fn map_journal_block(&self, block: JournalBlock) -> Ext4Result<FilesystemBlock> {
+        self.storage.map_journal_block(block)
+    }
+}
+impl JournalBlockReader for Ext4SbInfo<'_> {
+    fn read_journal_block(&self, block: JournalBlock, output: &mut [u8]) -> Ext4Result<()> {
+        self.storage.read_journal_block(block, output)
+    }
+}
+impl JournalBlockWriter for Ext4SbInfo<'_> {
+    fn write_journal_block(&self, block: JournalBlock, input: &[u8]) -> Ext4Result<()> {
+        self.storage.write_journal_block(block, input)
+    }
+
+    fn write_journal_blocks(
+        &self,
+        start: JournalBlock,
+        count: u32,
+        input: &[u8],
+    ) -> Ext4Result<()> {
+        self.storage.write_journal_blocks(start, count, input)
+    }
+
+    fn flush_journal(&self) -> Ext4Result<()> {
+        self.storage.flush_journal()
+    }
+}

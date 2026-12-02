@@ -1,8 +1,36 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
+LEG_ARCH=""
+FMT_ONLY=0
+while [ $# -gt 0 ]; do
+    case "$1" in
+        --leg)
+            LEG_ARCH="${2:?--leg requires guest arch (x86_64, aarch64, or riscv64)}"
+            shift 2
+            ;;
+        --fmt)
+            FMT_ONLY=1
+            shift
+            ;;
+        *)
+            echo "Unknown argument: $1 (expected --fmt or --leg <arch>)" >&2
+            exit 1
+            ;;
+    esac
+done
+if [ "${FMT_ONLY}" = 1 ] && [ -n "${LEG_ARCH}" ]; then
+    echo "--fmt and --leg are mutually exclusive" >&2
+    exit 1
+fi
+
 echo "==> Checking Rust build environment..."
-NIGHTLY_TOOLCHAIN="${AUX_RUST_TOOLCHAIN}"
+if [ "${FMT_ONLY}" = 1 ]; then
+    echo "==> Prepare: rustfmt toolchain only"
+elif [ -n "${LEG_ARCH}" ]; then
+    echo "==> Arch CI leg (${LEG_ARCH}): prepare the complete project toolchain"
+fi
+NIGHTLY_TOOLCHAIN="${AUX_RUST_TOOLCHAIN:?AUX_RUST_TOOLCHAIN is required}"
 CARGO_SHEAR_VERSION="1.13.2"
 LICENSURE_VERSION="0.8.1"
 
@@ -19,6 +47,51 @@ retry() {
         sleep 5
     done
 }
+
+# rustup downloads many components (especially on a fresh toolchains volume);
+# rsproxy.cn often needs longer backoff than the generic retry() sleep.
+retry_rustup_install() {
+    local raw="${RUSTUP_INSTALL_RETRIES:-}"
+    local attempts=6
+    case "${raw}" in
+        '')
+            attempts=6
+            ;;
+        *[!0-9]*)
+            echo "RUSTUP_INSTALL_RETRIES=${raw} is not a positive integer; using 6" >&2
+            attempts=6
+            ;;
+        *)
+            attempts="${raw}"
+            if [ "${attempts}" -lt 1 ]; then
+                echo "RUSTUP_INSTALL_RETRIES=${raw} is not a positive integer; using 1" >&2
+                attempts=1
+            fi
+            ;;
+    esac
+    local i
+    for i in $(seq 1 "${attempts}"); do
+        if "$@"; then
+            return 0
+        fi
+        if [ "${i}" = "${attempts}" ]; then
+            return 1
+        fi
+        local delay=$((15 * i))
+        echo "rustup install failed, retrying (${i}/${attempts}) in ${delay}s: $*" >&2
+        sleep "${delay}"
+    done
+    return 1
+}
+
+if [ "${FMT_ONLY}" = 1 ]; then
+    echo "==> Installing rustfmt toolchain: ${NIGHTLY_TOOLCHAIN}"
+    retry_rustup_install rustup toolchain install \
+        "${NIGHTLY_TOOLCHAIN}" --profile minimal --component rustfmt --no-self-update
+    echo "==> rustfmt"
+    cargo +"${NIGHTLY_TOOLCHAIN}" fmt --version
+    exit 0
+fi
 
 eval "$(
 python3 <<'PY_TOOLCHAIN'
@@ -39,21 +112,52 @@ PY_TOOLCHAIN
 
 DEFAULT_EXTRA_TARGETS=(
     x86_64-unknown-uefi
-    x86_64-unknown-linux-musl
-    aarch64-unknown-linux-musl
-    riscv64gc-unknown-linux-musl
+    x86_64-unknown-linux-gnu
+    aarch64-unknown-linux-gnu
+    riscv64gc-unknown-linux-gnu
 )
 NIGHTLY_TARGETS=(
-    x86_64-unknown-linux-musl
-    aarch64-unknown-linux-musl
-    riscv64gc-unknown-linux-musl
+    x86_64-unknown-linux-gnu
+    aarch64-unknown-linux-gnu
+    riscv64gc-unknown-linux-gnu
 )
 
 dedup_words() {
     printf '%s\n' "$@" | awk 'NF && !seen[$0]++'
 }
 
+validate_leg_arch() {
+    case "${1}" in
+        x86_64 | aarch64 | riscv64) return 0 ;;
+        *)
+            echo "Unsupported arch CI leg: ${1} (expected x86_64, aarch64, or riscv64; must match Jenkins ciMatrixArchitectures())" >&2
+            exit 1
+            ;;
+    esac
+}
+
+leg_host_gnu_target() {
+    case "${1}" in
+        x86_64) printf '%s\n' x86_64-unknown-linux-gnu ;;
+        aarch64) printf '%s\n' aarch64-unknown-linux-gnu ;;
+        riscv64) printf '%s\n' riscv64gc-unknown-linux-gnu ;;
+    esac
+}
+
+SKIP_NIGHTLY_INSTALL=""
+# Rustup proxies honor every target in rust-toolchain.toml, even on a single
+# architecture leg. Install them under the caller's lock so later Cargo calls
+# cannot start an implicit installation alongside builds sharing this volume.
 mapfile -t DEFAULT_TARGETS < <(dedup_words "${XKERNEL_TARGETS[@]}" "${DEFAULT_EXTRA_TARGETS[@]}")
+if [ -n "${LEG_ARCH}" ]; then
+    validate_leg_arch "${LEG_ARCH}"
+    mapfile -t _leg_gnu < <(leg_host_gnu_target "${LEG_ARCH}")
+    LEG_GNU_TARGET="${_leg_gnu[0]}"
+    # riscv64 leg has no TEE stage; x86_64/aarch64 need nightly + host GNU for libutee.
+    if [ "${LEG_ARCH}" = riscv64 ]; then
+        SKIP_NIGHTLY_INSTALL=1
+    fi
+fi
 
 default_install_args=("${XKERNEL_TOOLCHAIN}" --profile minimal --no-self-update)
 for component in "${XKERNEL_COMPONENTS[@]}"; do
@@ -64,15 +168,23 @@ for target in "${DEFAULT_TARGETS[@]}"; do
 done
 
 nightly_install_args=("${NIGHTLY_TOOLCHAIN}" --profile minimal --component rustfmt --no-self-update)
-for target in "${NIGHTLY_TARGETS[@]}"; do
-    nightly_install_args+=(--target "${target}")
-done
+if [ -n "${LEG_ARCH}" ] && [ -z "${SKIP_NIGHTLY_INSTALL:-}" ]; then
+    nightly_install_args+=(--target "${LEG_GNU_TARGET}")
+else
+    for target in "${NIGHTLY_TARGETS[@]}"; do
+        nightly_install_args+=(--target "${target}")
+    done
+fi
 
 echo "==> Installing x-kernel toolchain: ${XKERNEL_TOOLCHAIN}"
-retry 3 rustup toolchain install "${default_install_args[@]}"
+retry_rustup_install rustup toolchain install "${default_install_args[@]}"
 
-echo "==> Installing auxiliary nightly toolchain: ${NIGHTLY_TOOLCHAIN}"
-retry 3 rustup toolchain install "${nightly_install_args[@]}"
+if [ -z "${SKIP_NIGHTLY_INSTALL:-}" ]; then
+    echo "==> Installing auxiliary nightly toolchain: ${NIGHTLY_TOOLCHAIN}"
+    retry_rustup_install rustup toolchain install "${nightly_install_args[@]}"
+else
+    echo "==> Skipping auxiliary nightly toolchain on ${LEG_ARCH} leg (no TEE / rustfmt on this leg)"
+fi
 
 echo "==> Active default toolchain"
 cargo --version
@@ -92,51 +204,8 @@ tool_version_token() {
     "$program" --version 2>/dev/null | awk '{print $NF}'
 }
 
-cargo_install_root_for() {
-    local program="$1"
-    local executable install_root
-    executable="$(command -v "${program}" 2>/dev/null || true)"
-    if [ -z "${executable}" ]; then
-        return 1
-    fi
-    install_root="$(dirname "$(dirname "${executable}")")"
-    if [ "$(basename "$(dirname "${executable}")")" != "bin" ]; then
-        return 1
-    fi
-    printf '%s\n' "${install_root}"
-}
-
-# .crates.toml lines look like:
-#   "cargo-shear 1.13.2 (registry+https://github.com/rust-lang/crates.io-index)" = ["cargo-shear"]
-cargo_crates_toml_has() {
-    local package="$1"
-    local version="$2"
-    local root="$3"
-    local crates_toml="${root}/.crates.toml"
-    if [ ! -f "${crates_toml}" ]; then
-        return 1
-    fi
-    grep -E "^\"${package} ${version} " "${crates_toml}" >/dev/null 2>&1
-}
-
-cargo_install_list_has() {
-    local package="$1"
-    local version="$2"
-    local root="$3"
-    cargo install --list --root "${root}" 2>/dev/null \
-        | awk -v expect="${package} v${version}:" '
-            { gsub(/\r/, ""); if ($0 == expect) found=1 }
-            END { exit found ? 0 : 1 }
-        '
-}
-
-cargo_root_has_package() {
-    local package="$1"
-    local version="$2"
-    local root="$3"
-    cargo_crates_toml_has "${package}" "${version}" "${root}" \
-        || cargo_install_list_has "${package}" "${version}" "${root}"
-}
+# shellcheck source=scripts/ci/cargo_tool_receipts.sh
+source "$(dirname "$0")/cargo_tool_receipts.sh"
 
 # cargo install embeds registry paths like .../cargo-shear-1.13.2/... in the bin.
 image_bin_embeds_version() {
@@ -213,73 +282,10 @@ ensure_cargo_tool licensure licensure "${LICENSURE_VERSION}"
 echo "==> License header analyzer"
 licensure --version
 
-# The CI image provides the Dylint tools, the lint toolchain and a driver
-# prebuilt for that toolchain. Installing any of them here would make every
-# node build its own driver, so a mismatch means the pins changed without a
-# new image. The pins live in xtask/xkmake/src/hygiene.rs (DYLINT_VERSION) and
-# tools/lints/rust-toolchain.toml.
-DYLINT_VERSION="$(sed -n 's/^\(pub(crate) \)\{0,1\}const DYLINT_VERSION: &str = "\(.*\)";$/\2/p' xtask/xkmake/src/hygiene.rs)"
-eval "$(
-python3 <<'PY_LINT_TOOLCHAIN'
-import shlex
-import tomllib
-
-with open("tools/lints/rust-toolchain.toml", "rb") as f:
-    toolchain = tomllib.load(f)["toolchain"]
-
-print("LINT_TOOLCHAIN=" + shlex.quote(toolchain["channel"]))
-print("LINT_COMPONENTS=(" + " ".join(shlex.quote(c) for c in toolchain.get("components", [])) + ")")
-PY_LINT_TOOLCHAIN
-)"
-# Kernel targets of the platforms scanned by the Jenkins dylint stages.
-LINT_TARGETS=(
-    aarch64-unknown-none-softfloat
-    x86_64-unknown-none
-)
-
-dylint_image_error() {
-    echo "error: $*" >&2
-    echo "error: the Dylint tools, the lint toolchain and its driver come from the CI builder image." >&2
-    echo "error: Publish a new image version for cargo-dylint ${DYLINT_VERSION:-?} and ${LINT_TOOLCHAIN:-?}," >&2
-    echo "error: then point Jenkinsfile at it and bump the Rustup volume suffix." >&2
-    exit 1
-}
-
-[ -n "${DYLINT_VERSION}" ] || dylint_image_error "cannot read DYLINT_VERSION from xtask/xkmake/src/hygiene.rs"
-
-# cargo-dylint needs its subcommand to report a version; dylint-link forwards
-# its arguments to the linker, so only its installation receipt is checked.
-reported="$(cargo-dylint dylint --version 2>/dev/null || true)"
-[ "${reported}" = "cargo-dylint ${DYLINT_VERSION}" ] \
-    || dylint_image_error "expected cargo-dylint ${DYLINT_VERSION}, found '${reported:-none}'"
-root="$(cargo_install_root_for dylint-link || true)"
-{ [ -n "${root}" ] && cargo_root_has_package dylint-link "${DYLINT_VERSION}" "${root}"; } \
-    || dylint_image_error "dylint-link ${DYLINT_VERSION} is not installed"
-
-grep -q "^${LINT_TOOLCHAIN}-" <<<"$(rustup toolchain list)" \
-    || dylint_image_error "lint toolchain ${LINT_TOOLCHAIN} is not installed"
-installed_components="$(rustup +"${LINT_TOOLCHAIN}" component list --installed)"
-for component in "${LINT_COMPONENTS[@]}"; do
-    grep -q "^${component}\(-\|\$\)" <<<"${installed_components}" \
-        || dylint_image_error "lint toolchain ${LINT_TOOLCHAIN} lacks component ${component}"
-done
-installed_targets="$(rustup +"${LINT_TOOLCHAIN}" target list --installed)"
-for target in "${LINT_TARGETS[@]}"; do
-    grep -qx "${target}" <<<"${installed_targets}" \
-        || dylint_image_error "lint toolchain ${LINT_TOOLCHAIN} lacks target ${target}"
-done
-
-lint_host="$(rustc +"${LINT_TOOLCHAIN}" -vV | sed -n 's/^host: //p')"
-lint_driver="${DYLINT_DRIVER_PATH:-}/${LINT_TOOLCHAIN}-${lint_host}/dylint-driver"
-{ [ -n "${DYLINT_DRIVER_PATH:-}" ] && [ -x "${lint_driver}" ]; } \
-    || dylint_image_error "no prebuilt Dylint driver at ${lint_driver}"
-
-echo "==> Dylint tools"
-echo "${reported}; dylint-link ${DYLINT_VERSION} (installation receipt)"
-echo "lint toolchain ${LINT_TOOLCHAIN}; driver ${lint_driver}"
-
 echo "==> Installed default targets"
 rustup target list --installed
 
-echo "==> Installed nightly targets"
-rustup +"${NIGHTLY_TOOLCHAIN}" target list --installed
+if [ -z "${SKIP_NIGHTLY_INSTALL:-}" ]; then
+    echo "==> Installed nightly targets"
+    rustup +"${NIGHTLY_TOOLCHAIN}" target list --installed
+fi

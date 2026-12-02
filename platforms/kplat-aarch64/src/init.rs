@@ -5,10 +5,10 @@
 //! Platform initialization hooks for aarch64.
 
 use kbuild_config::PSCI_METHOD;
-use kplat::boot::{BootHandler, BootInfo};
+use kplat::boot::{BootInfo, PlatformBootIf};
 
 #[kiface::provide]
-impl BootHandler {
+impl PlatformBootIf {
     fn prepare_boot_memory(_boot_info: &BootInfo) {
         crate::mmio::prepare_boot_memory();
     }
@@ -16,7 +16,8 @@ impl BootHandler {
     fn firmware_init(_boot_info: &BootInfo) {
         // PSCI conduit method ("smc"/"hvc") from the /psci FDT node, falling
         // back to the Kconfig default when the node is absent.
-        let method = of::find_node("/psci")
+        let method = rs_fdtree::boot::fdt()
+            .and_then(|fdt| fdt.find_node("/psci"))
             .and_then(|node| node.property_str("method"))
             .unwrap_or(PSCI_METHOD);
         crate::peripherals::psci::init(method);
@@ -51,24 +52,44 @@ impl BootHandler {
                 kernel_boot::bootln!("rtc init skipped (non-fatal): no pl031 RTC in device tree");
             }
         }
-        irq_driver::gic::init_from_device_tree();
-        console_driver::register_input_irq_handler();
+        #[expect(
+            clippy::expect_used,
+            reason = "CG-021-no-panic-on-reachable-failure: Fatal boot: firmware root publication \
+                      is required before GIC discovery; this boot hook has no error return or \
+                      recovery"
+        )]
+        let root = khal::firmware::fwnode_root().expect("firmware root node unavailable");
+        #[expect(
+            clippy::expect_used,
+            reason = "CG-021-no-panic-on-reachable-failure: Fatal boot: mandatory GIC preparation \
+                      failed; this boot hook has no error return and must not activate sources"
+        )]
+        irq_driver::gic::init_from_fwnode(root).expect("primary GIC initialization failed");
         #[cfg(feature = "nmi")]
         khal::nmi::early_init();
     }
 
-    fn final_init(_boot_info: &BootInfo) {
-        irq_driver::gic::init_current_cpu();
-        timer_driver::arm_generic::init_percpu();
+    fn prepare_interrupts(_boot_info: &BootInfo) -> kerrno::KResult<()> {
+        // Early GIC discovery already prepared the primary CPU interface.
+        // Reinitializing it would reset private IRQ state and priority masks.
         #[cfg(feature = "nmi")]
         khal::nmi::late_init();
+        Ok(())
     }
 
     #[cfg(feature = "smp")]
-    fn final_init_ap(_cpu_id: kcpu_id_map::LogicalCpuId) {
-        irq_driver::gic::init_current_cpu();
-        timer_driver::arm_generic::init_percpu();
+    fn prepare_local_interrupts(_cpu_id: kcpu_id_map::LogicalCpuId) -> kerrno::KResult<()> {
+        irq_driver::gic::init_current_cpu().map_err(|error| {
+            error!("secondary GIC preparation failed: {error}");
+            kerrno::KError::BadState
+        })?;
         #[cfg(feature = "nmi")]
         khal::nmi::late_init();
+        Ok(())
+    }
+
+    fn activate_local_interrupts() -> kerrno::KResult<()> {
+        timer_driver::arm_generic::init_percpu();
+        Ok(())
     }
 }

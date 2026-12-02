@@ -89,7 +89,7 @@ When writing or editing Rust kernel code:
 When reviewing Rust kernel code:
 
 1. Read the applicable CG files and their backend coverage from
-   `docs/code-guidelines/README.md` and `lints.md`. For x-review-ng, only
+   `docs/code-guidelines/README.md` and `lints.md`. For xreview, only
    rules with an `ai` check enter AI review; rustc/Clippy-only files have
    no triggers. Check whether names reflect the real semantics and units.
 2. Check whether comments explain intent rather than paraphrasing code.
@@ -113,13 +113,8 @@ Before considering a code change aligned with this skill, verify:
 
 - names are descriptive, accurate, and unit-aware where needed;
 - comments and rustdoc explain intent and contracts;
-- current-context semantics are explicit where the API depends on them;
-- every `unsafe` site has a concrete safety argument;
 - `unsafe` review uses the scenario catalog from `unsafety.md`
   instead of ad hoc reasoning;
-- uninitialized storage uses `MaybeUninit<T>` or an equivalent explicit model;
-- raw-pointer and FFI code states validity, alignment,
-  lifetime, aliasing, and ABI assumptions where relevant;
 - shared-state code has sane lock scope and lock ordering;
 - boundary validation happens at subsystem edges;
 - modules, visibility, imports, and attributes stay narrowly scoped;
@@ -128,7 +123,7 @@ Before considering a code change aligned with this skill, verify:
 - container choices match their access pattern; queues needing middle
   removal, stable element addresses, or IRQ-safe enqueue are not built
   on growable `Vec` bookkeeping, and linked-list needs use the
-  project-standard intrusive `linked_list_r4l`;
+  project-standard intrusive `intrusive-collections`;
 - the patch does not introduce obvious hot-path regressions.
 
 ## Canonical Human References

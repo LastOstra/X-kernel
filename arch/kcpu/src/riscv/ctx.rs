@@ -14,12 +14,10 @@ use core::arch::naked_asm;
 use memaddr::VirtAddr;
 use riscv::register::sstatus::{self, FS};
 
-/// General registers of RISC-V.
+/// RISC-V general registers x1 through x31 in architectural order.
 #[repr(C)]
 #[derive(Debug, Default, Clone, Copy)]
 pub struct GeneralRegisters {
-    /// Constant zero register x0.
-    pub zero: usize,
     /// Return address register x1.
     pub ra: usize,
     /// Stack pointer register x2.
@@ -158,6 +156,8 @@ impl FpState {
 #[repr(C)]
 #[derive(Debug, Clone, Copy)]
 pub struct ExceptionContext {
+    /// Kernel stack pointer saved by `enter_user` for the return from user mode.
+    pub(super) kernel_sp: usize,
     /// All general registers.
     pub regs: GeneralRegisters,
     /// Supervisor Exception Program Counter.
@@ -176,6 +176,7 @@ pub struct ExceptionContext {
 impl Default for ExceptionContext {
     fn default() -> Self {
         Self {
+            kernel_sp: 0,
             regs: GeneralRegisters::default(),
             sepc: 0,
             sstatus: sstatus::Sstatus::from_bits(0),
@@ -264,6 +265,14 @@ impl ExceptionContext {
     /// Sets the instruction pointer.
     pub const fn set_ip(&mut self, pc: usize) {
         self.sepc = pc;
+    }
+
+    /// Returns whether this trap interrupted user mode.
+    ///
+    /// `sstatus.SPP` (Supervisor Previous Privilege) is `User` when the
+    /// interrupted context ran in U-mode.
+    pub fn user_mode(&self) -> bool {
+        self.sstatus.spp() == sstatus::SPP::User
     }
 
     /// Gets the stack pointer.
@@ -366,7 +375,6 @@ impl ExceptionContext {
 ///
 /// - Callee-saved registers
 /// - Stack pointer register
-/// - Thread pointer register (for kernel-space thread-local storage)
 /// - FP/SIMD registers
 ///
 /// On context switch, current task saves its context from CPU to memory,
@@ -404,8 +412,6 @@ pub struct TaskContext {
     pub s10: usize,
     /// Callee-saved register s11 (x27).
     pub s11: usize,
-    /// Thread Pointer
-    pub tp: usize,
     /// The `satp` register value, i.e., the page table root.
     pub satp: karch::HwPageTableRoot,
     #[cfg(feature = "fp-simd")]
@@ -413,26 +419,26 @@ pub struct TaskContext {
 }
 
 impl TaskContext {
-    /// Creates a dummy context for a new task.
+    /// Creates a kernel-only context using the permanent kernel page-table root.
     ///
-    /// Note the context is not initialized, it will be filled by [`switch_to`]
-    /// (for initial tasks) and [`init`] (for regular tasks) methods.
-    ///
-    /// [`init`]: TaskContext::init
-    /// [`switch_to`]: TaskContext::switch_to
-    pub fn new() -> Self {
+    /// `kernel_root` must retain the kernel mappings for the task's lifetime.
+    /// This constructor does not read the creator's active address-space root.
+    /// Call [`Self::init`] before first execution; a boot context instead has
+    /// its execution state saved by [`Self::switch_to`] when first switched out.
+    /// User-task callers must install their own retained root through
+    /// [`Self::set_page_table_root`] before making the task runnable.
+    pub fn new_kernel(kernel_root: karch::HwPageTableRoot) -> Self {
         Self {
-            satp: karch::read_kernel_page_table(),
+            satp: kernel_root,
             ..Default::default()
         }
     }
 
     /// Initializes the context for a new task, with the given entry point and
     /// kernel stack.
-    pub fn init(&mut self, entry: usize, kstack_top: VirtAddr, tls_area: VirtAddr) {
+    pub fn init(&mut self, entry: usize, kstack_top: VirtAddr) {
         self.sp = kstack_top.as_usize();
         self.ra = entry;
-        self.tp = tls_area.as_usize();
     }
 
     /// Changes the page table root in this context.
@@ -447,13 +453,22 @@ impl TaskContext {
     ///
     /// It first saves the current task's context from CPU to this place, and then
     /// restores the next task's context from `next_ctx` to CPU.
-    pub fn switch_to(&mut self, next_ctx: &Self) {
-        #[cfg(feature = "tls")]
-        {
-            self.tp = karch::read_thread_pointer();
-            // SAFETY: Writing `tp` register for TLS; per-CPU operation with interrupts off during `switch_to`.
-            unsafe { karch::write_thread_pointer(next_ctx.tp) };
-        }
+    ///
+    /// Publishes `next_task` immediately before the low-level stack switch.
+    /// This function does not acquire or release task references.
+    ///
+    /// # Safety
+    ///
+    /// Exclude normal IRQs, migration and concurrent execution of either
+    /// context. `self` must be the running context; `next_ctx` must be a
+    /// distinct, initialized context belonging to the live `next_task`.
+    /// Retain both tasks and stacks through the switch and keep the incoming
+    /// task owned while current. Release the outgoing owner on the incoming
+    /// stack, not on the suspended continuation. Local NMI observers must
+    /// finish before interrupted execution resumes.
+    pub unsafe fn switch_to(&mut self, next_ctx: &Self, next_task: *const ()) {
+        debug_assert!(!karch::local_irq_enabled());
+        debug_assert!(!next_task.is_null());
         if self.satp != next_ctx.satp {
             // SAFETY: `satp` value comes from `HwPageTableRoot` set via `set_page_table_root()`, guaranteed valid by the page table subsystem.
             unsafe { karch::write_user_page_table(next_ctx.satp) };
@@ -464,6 +479,9 @@ impl TaskContext {
             self.fp_state.switch_to(&next_ctx.fp_state);
         }
 
+        // SAFETY: the scheduler retains both tasks across publication and
+        // excludes migration; next_task belongs to the incoming context.
+        unsafe { super::set_current_task_ptr(next_task) };
         // SAFETY: Naked function that saves/restores callee-saved registers (ra, s0-s11, sp) and swaps stack pointers.
         unsafe { context_switch(self, next_ctx) }
     }
@@ -474,6 +492,8 @@ impl TaskContext {
 /// Floating-point access must be enabled on this CPU. Prevent task switches
 /// while saving so all registers belong to the same task; the destination
 /// state must remain exclusively borrowed for the assembly writes.
+// SAFETY: The FP-enabled caller passes a writable FpState in a0; the naked body only stores
+// floating registers and fcsr before returning.
 #[cfg(feature = "fp-simd")]
 #[unsafe(naked)]
 unsafe extern "C" fn save_fp_registers(fp_state: &mut FpState) {
@@ -492,6 +512,8 @@ unsafe extern "C" fn save_fp_registers(fp_state: &mut FpState) {
 /// Floating-point access must be enabled on this CPU, and the source must
 /// contain valid saved or initial FP state. Prevent task switches and ensure
 /// no live kernel FP values depend on the registers replaced by this call.
+// SAFETY: The FP-enabled caller passes a populated FpState in a0; the naked body only reloads
+// floating registers and fcsr before returning.
 #[cfg(feature = "fp-simd")]
 #[unsafe(naked)]
 unsafe extern "C" fn restore_fp_registers(fp_state: &FpState) {
@@ -510,6 +532,8 @@ unsafe extern "C" fn restore_fp_registers(fp_state: &FpState) {
 /// Floating-point access must be enabled on this hart. Prevent task
 /// switches, and save any previous task's live FP state before clearing
 /// registers. No live kernel FP values may depend on those registers.
+// SAFETY: The FP-enabled caller requires zeroed floating registers; the naked body only clears
+// them and returns without a Rust prologue.
 #[cfg(feature = "fp-simd")]
 #[unsafe(naked)]
 unsafe extern "C" fn clear_fp_registers() {
@@ -527,7 +551,9 @@ unsafe extern "C" fn clear_fp_registers() {
 /// context. The next context must contain a valid, aligned kernel stack and
 /// resume address established by `TaskContext::init` or an earlier switch.
 /// Keep both contexts and stacks live until their saved continuations finish;
-/// TLS, FP state and address-space state must already match the next task.
+/// FP state and address-space state must already match the next task.
+// SAFETY: The scheduler passes valid current and next TaskContext pointers in a0/a1; the naked
+// body only swaps the RISC-V callee-saved registers, ra, and sp.
 #[unsafe(naked)]
 unsafe extern "C" fn context_switch(_current_task: &mut TaskContext, _next_task: &TaskContext) {
     naked_asm!(

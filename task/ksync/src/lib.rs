@@ -7,17 +7,26 @@
 //! This crate provides blocking synchronization primitives for kernel tasks:
 //!
 //! - [`Mutex`]: Mutual exclusion lock with configurable spinning
+//! - [`RtMutex`]: Sleeping mutex with priority inheritance and deadlock detection
 //! - [`RwLock`]: Reader-writer lock (allows multiple readers or one writer)
 //! - [`Semaphore`]: Counting semaphore for resource management
 //! - [`spin`]: Re-export of `kspin` for spinlocks
+//!
+//! Mutex types and [`SpinConfig`] are re-exported from `kmutex`. Mutex guards
+//! cannot move to another task; their owning task may migrate between CPUs.
+//! The linked task runtime supplies `kiface_task_api::TaskExecutionIf` and
+//! `kiface_task_api::TaskLockDiagnosticsIf`; `kmutex` consumes those domain contracts.
 //!
 //! # Examples
 //!
 //! ## Mutex
 //! ```no_run
-//! use ksync::Mutex;
-//!
-//! static DATA: Mutex<Vec<u8>> = Mutex::new(Vec::new());
+//! # use ksync::{Mutex, static_lock};
+//! # #[cfg(feature = "stats")] use ksync::{linkme, LOCK_CLASSES, LockClassStats};
+//! # fn main() {}
+//! static_lock! {
+//!     static DATA: Mutex<Vec<u8>> = Mutex::new(Vec::new());
+//! }
 //!
 //! fn task() {
 //!     let mut data = DATA.lock();
@@ -26,7 +35,8 @@
 //! ```
 //!
 //! With `stats` enabled, heap locks bind a per-init-site class in [`Mutex::new`];
-//! static locks use [`static_lock`].
+//! static locks use [`static_lock`]. The feature also enables statistics for
+//! the re-exported `kspin` primitives.
 //!
 //! ## Mutex with Custom Spin Configuration
 //! ```no_run
@@ -43,9 +53,12 @@
 //!
 //! ## RwLock
 //! ```no_run
-//! use ksync::RwLock;
-//!
-//! static CONFIG: RwLock<u32> = RwLock::new(0);
+//! # use ksync::{RwLock, static_lock};
+//! # #[cfg(feature = "stats")] use ksync::{linkme, LOCK_CLASSES, LockClassStats};
+//! # fn main() {}
+//! static_lock! {
+//!     static CONFIG: RwLock<u32> = RwLock::new(0);
+//! }
 //!
 //! fn reader() {
 //!     let config = CONFIG.read();
@@ -82,10 +95,23 @@
 
 pub use kspin as spin;
 
+/// Priority-inheritance mutex bound to the kernel task scheduler.
+///
+/// Requires sleepable task context. `lock` returns errors for recursive locking
+/// or owner-chain cycles. Waits have no timeout and are not interruptible.
+pub type RtMutex<T> = krtmutex::RtMutex<ktask::TaskPiHost, T>;
+
+/// Task-bound guard returned by [`RtMutex`]; releases the lock on drop.
+pub type RtMutexGuard<'a, T> = krtmutex::RtMutexGuard<'a, ktask::TaskPiHost, T>;
+
+unittest::path_mod_test!(lib_unittest, "../ut-tests/lib_unittest.rs");
+unittest::path_mod_test!(
+    mutex_stress_unittest,
+    "../ut-tests/mutex_stress_unittest.rs"
+);
 mod mutex;
 mod rwlock;
 mod semaphore;
-mod tests;
 mod util;
 
 #[cfg(not(feature = "stats"))]

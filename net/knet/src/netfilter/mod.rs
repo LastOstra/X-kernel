@@ -2,12 +2,33 @@
 // Copyright 2025 KylinSoft Co., Ltd. <https://www.kylinos.cn/>
 // See LICENSES for license details.
 
-//! Internal network-filter policy representation.
+//! Internal network-filter policies and packet evaluation.
 
-#[expect(
-    dead_code,
-    reason = "CG-024-lint-exceptions: dead_code: the private filter subtree is staged as one unit \
-              with the follow-up rule model in IKIXDM; packet evaluation and legacy iptables \
-              consumers follow"
+#[cfg_attr(
+    not(unittest),
+    expect(
+        dead_code,
+        reason = "CG-024-lint-exceptions: dead_code: legacy iptables socket consumers follow in \
+                  IKIXDM"
+    )
+)]
+pub(crate) mod compat;
+
+#[cfg_attr(
+    not(unittest),
+    expect(
+        dead_code,
+        reason = "CG-024-lint-exceptions: dead_code: remaining filter hooks and management \
+                  adapters follow in IKIXDM"
+    )
 )]
 mod filter;
+
+pub(crate) use filter::config::{FilterConfig, global};
+#[cfg(unittest)]
+pub(crate) use filter::{
+    chain::{Chain, FilterHook},
+    matcher::{BaseMatch, InterfacePattern, Negated},
+    rule::{Rule, Target, Verdict},
+    table::FilterTable,
+};

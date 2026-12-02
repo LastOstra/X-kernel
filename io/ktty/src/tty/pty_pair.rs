@@ -4,14 +4,17 @@
 
 //! Original PTY identities, open-file ownership and allocated numbers.
 
-use alloc::{sync::Arc, vec::Vec};
+use alloc::{
+    sync::{Arc, Weak},
+    vec::Vec,
+};
 
 use intrusive_collections::{KeyAdapter, RBTree, RBTreeAtomicLink, intrusive_adapter};
 use kerrno::{KError, KResult};
 use kprocess::ControllingTerminal;
 use kspin::SpinNoPreempt;
 use ksync::Mutex;
-use kvfs::{DeviceFileOps, DeviceId, VfsFileBuilder, VfsInode, open_character_device};
+use kvfs::{DeviceFileOps, DeviceId, SimpleFs, VfsFileBuilder, VfsInode, open_character_device};
 
 use super::{PtyDriver, TtyKind, pty::create_endpoints};
 use crate::port::InputWork;
@@ -69,12 +72,23 @@ fn register_pty_ranges(master: DeviceId, slave: DeviceId) -> KResult<()> {
 /// holds only a weak pair reference. It runs without PTY locks held. Construction
 /// failure releases the reservation; later failure is covered by the builder's
 /// open-file use. The callback must not publish the inode independently.
+///
+/// `owner` is an identity key, not just a bookkeeping record: it is stored as
+/// a weak reference and later compared with [`Arc::ptr_eq`] by
+/// [`pty_slave_inode_for`]/[`pty_slave_numbers_for`], so every projection that
+/// must list this pair's slave has to pass that exact `Arc<SimpleFs>` — a
+/// different instance's filesystem sees an empty directory rather than an
+/// error.
+/// KERNEL callback allocation may enter reclaim: callers must hold no locks
+/// needed by reclaim, I/O or filesystem callbacks. NoMemory is returned before
+/// opening the master or publishing the slave.
 pub fn open_ptmx(
+    owner: &Arc<SimpleFs>,
     inode: &VfsInode,
     file: &mut VfsFileBuilder,
     create_slave_inode_fn: impl FnOnce(&Arc<PtyPair>) -> KResult<Arc<VfsInode>>,
 ) -> KResult<()> {
-    let pair = PtyPair::allocate()?;
+    let pair = PtyPair::allocate(owner)?;
     let slave_inode = create_slave_inode_fn(&pair)?;
     pair.open_master(inode, file)?;
     pair.publish_slave(slave_inode)
@@ -146,6 +160,11 @@ struct PairState {
 pub struct PtyPair {
     link: RBTreeAtomicLink,
     number: u32,
+    /// The filesystem whose `ptmx` allocated this pair (weak: the owner out
+    /// living the pair is fine, and the pair must not keep its filesystem
+    /// alive). Per-owner projection (devfs `/dev/pts` vs per-mount devpts
+    /// instances) keys on it, mirroring Linux's per-superblock devpts idr.
+    owner: Weak<SimpleFs>,
     state: Mutex<PairState>,
 }
 
@@ -153,38 +172,48 @@ impl PtyPair {
     /// Reserves a number and constructs connected endpoints, initially hidden.
     /// Dropping an unopened pair rolls back the reservation and endpoint work.
     /// Returns `ENOSPC` when all numbers are allocated; it never waits for space.
-    fn allocate() -> KResult<Arc<Self>> {
+    /// Callback allocation uses KERNEL after releasing the registry lock and
+    /// before publishing the pair. Preparation errors release the number.
+    fn allocate(owner: &Arc<SimpleFs>) -> KResult<Arc<Self>> {
+        Self::allocate_with(owner, create_endpoints)
+    }
+
+    fn allocate_with(
+        owner: &Arc<SimpleFs>,
+        prepare: impl FnOnce(Option<Weak<Self>>) -> KResult<(Arc<PtyDriver>, Arc<PtyDriver>)>,
+    ) -> KResult<Arc<Self>> {
         let number = PtyNumber::reserve()?;
-        Ok(Arc::new_cyclic(|weak| {
-            let (master, slave) = create_endpoints(Some(weak.clone()));
-            master.set_pty_number(number.0);
-            #[expect(
-                clippy::expect_used,
-                reason = "CG-021-no-panic-on-reachable-failure: create_endpoints builds the slave \
-                          with ProcessMode::Work, which always has input work"
-            )]
-            let input_work = slave
-                .input
-                .lock()
-                .input_work()
-                .expect("PTY uses input work");
-            Self {
-                link: RBTreeAtomicLink::new(),
-                number: number.0,
-                state: Mutex::new(PairState {
-                    is_published: false,
-                    has_master: false,
-                    slave_opens: 0,
-                    resources: Some(PtyResources {
-                        master,
-                        slave,
-                        input_work,
-                        slave_inode: None,
-                        _number: number,
-                    }),
-                }),
-            }
-        }))
+        let pair = Arc::new(Self {
+            link: RBTreeAtomicLink::new(),
+            number: number.0,
+            owner: Arc::downgrade(owner),
+            state: Mutex::new(PairState {
+                is_published: false,
+                has_master: false,
+                slave_opens: 0,
+                resources: None,
+            }),
+        });
+        let (master, slave) = prepare(Some(Arc::downgrade(&pair)))?;
+        master.set_pty_number(number.0);
+        #[expect(
+            clippy::expect_used,
+            reason = "CG-021-no-panic-on-reachable-failure: create_endpoints builds the slave \
+                      with ProcessMode::Work, which always has input work"
+        )]
+        let input_work = slave
+            .input
+            .lock()
+            .input_work()
+            .expect("PTY uses input work");
+        pair.state.lock().resources = Some(PtyResources {
+            master,
+            slave,
+            input_work,
+            slave_inode: None,
+            _number: number,
+        });
+        Ok(pair)
     }
 
     /// Returns the character-device identity to project into the slave inode.
@@ -239,18 +268,23 @@ impl PtyPair {
     }
 
     pub(super) fn acquire_open(self: &Arc<Self>, kind: TtyKind) -> KResult<PtyOpen> {
+        let kind = match kind {
+            TtyKind::PtyMaster => PtyEndpointKind::Master,
+            TtyKind::Terminal => PtyEndpointKind::Slave,
+            TtyKind::VirtualConsole => return Err(KError::NotATty),
+        };
         let mut state = self.state.lock();
         if state.resources.is_none() {
             return Err(KError::Io);
         }
         match kind {
-            TtyKind::PtyMaster => {
+            PtyEndpointKind::Master => {
                 if state.has_master || state.is_published {
                     return Err(KError::Io);
                 }
                 state.has_master = true;
             }
-            TtyKind::Terminal => {
+            PtyEndpointKind::Slave => {
                 if !state.has_master || !state.is_published {
                     return Err(KError::Io);
                 }
@@ -266,28 +300,40 @@ impl PtyPair {
         })
     }
 
-    fn release_open(&self, kind: TtyKind) {
-        let (resources, removed) = {
+    fn release_open(&self, kind: PtyEndpointKind) {
+        let (resources, removed, closed_input) = {
             let mut state = self.state.lock();
-            match kind {
-                TtyKind::PtyMaster => state.has_master = false,
-                TtyKind::Terminal => state.slave_opens -= 1,
-            }
-            if state.has_master || state.slave_opens != 0 {
-                return;
-            }
-            let removed = if state.is_published {
-                let mut registry = PTYS.lock();
-                let mut cursor = registry.pairs.find_mut(&self.number);
-                // The number remains reserved until the detached resources drop.
-                debug_assert!(cursor.get().is_some_and(|pair| core::ptr::eq(pair, self)));
-                cursor.remove()
+            let closed_input = if kind == PtyEndpointKind::Master {
+                state
+                    .resources
+                    .as_ref()
+                    .map(|resources| resources.master.ingress.clone())
             } else {
                 None
             };
-            state.is_published = false;
-            (state.resources.take(), removed)
+            match kind {
+                PtyEndpointKind::Master => state.has_master = false,
+                PtyEndpointKind::Slave => state.slave_opens -= 1,
+            }
+            if state.has_master || state.slave_opens != 0 {
+                (None, None, closed_input)
+            } else {
+                let removed = if state.is_published {
+                    let mut registry = PTYS.lock();
+                    let mut cursor = registry.pairs.find_mut(&self.number);
+                    // The number remains reserved until the detached resources drop.
+                    debug_assert!(cursor.get().is_some_and(|pair| core::ptr::eq(pair, self)));
+                    cursor.remove()
+                } else {
+                    None
+                };
+                state.is_published = false;
+                (state.resources.take(), removed, closed_input)
+            }
         };
+        if let Some(input) = closed_input {
+            input.close();
+        }
         if let Some(resources) = resources {
             resources.input_work.close();
             // A session snapshot is not an open use. Detach only this terminal,
@@ -308,6 +354,13 @@ impl PtyPair {
         drop(removed);
     }
 
+    /// Returns whether this pair was allocated through `owner`'s filesystem.
+    fn owned_by(&self, owner: &Arc<SimpleFs>) -> bool {
+        self.owner
+            .upgrade()
+            .is_some_and(|recorded| Arc::ptr_eq(&recorded, owner))
+    }
+
     fn visible_inode(&self) -> Option<Arc<VfsInode>> {
         let state = self.state.lock();
         if !state.has_master || !state.is_published {
@@ -317,11 +370,17 @@ impl PtyPair {
     }
 }
 
+#[derive(Clone, Copy, Eq, PartialEq)]
+enum PtyEndpointKind {
+    Master,
+    Slave,
+}
+
 /// One use per open file, not per descriptor. Builder rollback and final file
 /// destruction both release it; dup/fork share the containing VfsFile.
 pub(super) struct PtyOpen {
     pair: Arc<PtyPair>,
-    kind: TtyKind,
+    kind: PtyEndpointKind,
 }
 
 impl Drop for PtyOpen {
@@ -330,14 +389,54 @@ impl Drop for PtyOpen {
     }
 }
 
-/// Looks up the persistent inode of a currently visible slave in task context.
-pub fn pty_slave_inode(number: u32) -> Option<Arc<VfsInode>> {
+/// Looks up the persistent inode of a currently visible slave in task context,
+/// ignoring which filesystem owns the pair.
+#[cfg(unittest)]
+pub(crate) fn pty_slave_inode(number: u32) -> Option<Arc<VfsInode>> {
     let pair = PTYS.lock().pairs.find(&number).clone_pointer()?;
     pair.visible_inode()
 }
 
-/// Snapshots visible slave numbers; concurrent close may invalidate a result.
-pub fn pty_slave_numbers() -> Vec<u32> {
+/// Looks up a visible slave inode **owned by `owner`'s filesystem**.
+///
+/// Pair numbers are global, but each owner (the devfs `/dev/pts` view or a
+/// per-mount devpts instance) must only ever resolve its own pairs — a
+/// number recycled by another owner must not leak their slave inode.
+pub fn pty_slave_inode_for(owner: &Arc<SimpleFs>, number: u32) -> Option<Arc<VfsInode>> {
+    let pair = PTYS.lock().pairs.find(&number).clone_pointer()?;
+    (pair.owned_by(owner)).then(|| pair.visible_inode())?
+}
+
+/// Snapshots the visible slave numbers owned by `owner`'s filesystem.
+pub fn pty_slave_numbers_for(owner: &Arc<SimpleFs>) -> Vec<u32> {
+    // Two single-lock phases. Phase one collects the owner's candidate
+    // numbers under the registry lock; phase two re-validates each candidate
+    // with the owner-checked visibility lookup, which re-acquires the locks
+    // in the documented registry->pair order used by publish/release (the
+    // pair-state mutex is a blocking lock and must never be taken inside
+    // the PTYS spinlock scope). The answer is whatever phase two sees —
+    // nothing relies on the candidate set surviving the gap, so a number
+    // recycled to another instance in between is filtered out rather than
+    // misreported.
+    let candidates: Vec<u32> = {
+        let registry = PTYS.lock();
+        registry
+            .pairs
+            .iter()
+            .filter(|pair| pair.owned_by(owner))
+            .map(|pair| pair.number)
+            .collect()
+    };
+    candidates
+        .into_iter()
+        .filter(|&number| pty_slave_inode_for(owner, number).is_some())
+        .collect()
+}
+
+/// Snapshots visible slave numbers, ignoring which filesystem owns them;
+/// concurrent close may invalidate a result.
+#[cfg(unittest)]
+pub(crate) fn pty_slave_numbers() -> Vec<u32> {
     let mut numbers = Vec::with_capacity(PTY_CAPACITY as usize);
     {
         let registry = PTYS.lock();
@@ -347,6 +446,4 @@ pub fn pty_slave_numbers() -> Vec<u32> {
     numbers
 }
 
-#[cfg(unittest)]
-#[path = "../tests/pty_lifecycle.rs"]
-mod tests;
+unittest::path_mod_test!(tests, "../../ut-tests/pty_lifecycle.rs");

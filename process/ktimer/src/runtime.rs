@@ -11,21 +11,27 @@
 
 extern crate alloc;
 
-use alloc::{borrow::ToOwned, collections::binary_heap::BinaryHeap};
-use core::cmp::Ordering;
+use alloc::{borrow::ToOwned, collections::binary_heap::BinaryHeap, sync::Arc};
+use core::{
+    cmp::Ordering,
+    future::poll_fn,
+    sync::atomic::{AtomicBool, Ordering as AtomicOrdering},
+    task::{Context, Poll},
+};
 
-use event_listener::{Event, listener};
+use futures_util::{FutureExt, select_biased, task::AtomicWaker};
 use khal::time::monotonic_time;
 use klazy::Once;
 use ksync::{Mutex, static_lock};
-use ktask::future::{block_on, timeout_at};
+use ktask::future::timeout_at;
 use ktime_types::MonotonicInstant;
 
-use crate::Pid;
+use crate::{Pid, interval_timer::TimerInstant};
 
 struct Entry {
-    deadline: MonotonicInstant,
+    deadline: TimerInstant,
     pid: Pid,
+    ticket: Arc<AlarmTicket>,
 }
 
 impl PartialEq for Entry {
@@ -51,21 +57,123 @@ impl Ord for Entry {
     }
 }
 
-static_lock! {
-    static ALARM_LIST: Mutex<BinaryHeap<Entry>> = Mutex::new(BinaryHeap::new());
+#[derive(Default)]
+struct AlarmQueues {
+    monotonic: BinaryHeap<Entry>,
+    realtime: BinaryHeap<Entry>,
+    boottime: BinaryHeap<Entry>,
 }
+impl AlarmQueues {
+    fn queue(&mut self, deadline: TimerInstant) -> Option<&mut BinaryHeap<Entry>> {
+        match deadline {
+            TimerInstant::Monotonic(_) => Some(&mut self.monotonic),
+            TimerInstant::Realtime(_) => Some(&mut self.realtime),
+            TimerInstant::Boottime(_) => Some(&mut self.boottime),
+            TimerInstant::ProcessCpu(_) => None,
+        }
+    }
 
-static EVENT_NEW_TIMER: Event = Event::new();
+    fn earliest(&self) -> Option<(MonotonicInstant, TimerInstant)> {
+        self.earliest_with(|deadline| match deadline {
+            TimerInstant::Monotonic(deadline) => Some(deadline),
+            TimerInstant::Realtime(deadline) => {
+                Some(ktime::realtime_deadline_to_monotonic(deadline))
+            }
+            TimerInstant::Boottime(deadline) => {
+                Some(ktime::boottime_deadline_to_monotonic(deadline))
+            }
+            TimerInstant::ProcessCpu(_) => None,
+        })
+    }
+
+    fn earliest_with(
+        &self,
+        convert: impl Fn(TimerInstant) -> Option<MonotonicInstant>,
+    ) -> Option<(MonotonicInstant, TimerInstant)> {
+        [&self.monotonic, &self.realtime, &self.boottime]
+            .into_iter()
+            .filter_map(|queue| queue.peek())
+            .filter_map(|entry| convert(entry.deadline).map(|runtime| (runtime, entry.deadline)))
+            .min_by_key(|(runtime, _)| *runtime)
+    }
+}
+static_lock! {
+    static ALARM_LIST: Mutex<AlarmQueues> = Mutex::new(AlarmQueues {
+        monotonic: BinaryHeap::new(), realtime: BinaryHeap::new(), boottime: BinaryHeap::new(),
+    });
+}
+static ALARM_WAKE: AlarmWake = AlarmWake::new();
+static ALARM_TASK_INIT: Once<()> = Once::new();
 static EXPIRED_TASK_HANDLER: Once<fn(Pid)> = Once::new();
 
-pub(super) fn enqueue_alarm(deadline: MonotonicInstant, pid: Pid) {
+/// Coalesced rescan requests for the single alarm task, independent of wait lifetime.
+struct AlarmWake {
+    needs_rescan: AtomicBool,
+    waker: AtomicWaker,
+}
+
+impl AlarmWake {
+    const fn new() -> Self {
+        Self {
+            needs_rescan: AtomicBool::new(false),
+            waker: AtomicWaker::new(),
+        }
+    }
+
+    /// Publishes after the alarm queues are updated and unlocked.
+    ///
+    /// This stores no dynamically allocated listener. The sole consumer uses
+    /// block_on's task-bound waker; its clone/wake operations allocate no owner.
+    fn notify(&self) {
+        self.needs_rescan.store(true, AtomicOrdering::Release);
+        self.waker.wake();
+    }
+
+    fn poll_changed(&self, context: &mut Context<'_>) -> Poll<()> {
+        self.waker.register(context.waker());
+        if self.needs_rescan.swap(false, AtomicOrdering::AcqRel) {
+            Poll::Ready(())
+        } else {
+            Poll::Pending
+        }
+    }
+
+    /// Wait cancellation preserves requests; every poll renews wake registration.
+    async fn changed(&self) {
+        poll_fn(|context| self.poll_changed(context)).await
+    }
+}
+
+pub(crate) struct AlarmTicket(AtomicBool);
+impl AlarmTicket {
+    fn new() -> Self {
+        Self(AtomicBool::new(true))
+    }
+
+    pub(crate) fn is_queued(&self) -> bool {
+        self.0.load(AtomicOrdering::Acquire)
+    }
+
+    pub(crate) fn consume(&self) {
+        self.0.store(false, AtomicOrdering::Release);
+    }
+}
+
+pub(super) fn enqueue_alarm(deadline: TimerInstant, pid: Pid) -> Option<Arc<AlarmTicket>> {
     let mut guard = ALARM_LIST.lock();
-    let should_wake = guard.peek().is_none_or(|it| it.deadline > deadline);
-    guard.push(Entry { deadline, pid });
+    let queue = guard.queue(deadline)?;
+    let should_wake = queue.peek().is_none_or(|it| it.deadline > deadline);
+    let ticket = Arc::new(AlarmTicket::new());
+    queue.push(Entry {
+        deadline,
+        pid,
+        ticket: ticket.clone(),
+    });
     drop(guard);
     if should_wake {
-        EVENT_NEW_TIMER.notify(1);
+        ALARM_WAKE.notify();
     }
+    Some(ticket)
 }
 
 /// Registers the callback used to handle expired timer owners.
@@ -79,58 +187,69 @@ pub fn register_expired_task_handler(handler: fn(Pid)) {
 
 async fn alarm_task() {
     loop {
-        let next_deadline = {
-            let guard = ALARM_LIST.lock();
-            guard.peek().map(|entry| entry.deadline)
-        };
-
-        let Some(deadline) = next_deadline else {
-            listener!(EVENT_NEW_TIMER => listener);
-            if !ALARM_LIST.lock().is_empty() {
-                continue;
-            }
-            listener.await;
-            continue;
-        };
-
-        let now = monotonic_time();
-        if deadline <= now {
-            let expired_entry = {
-                let mut guard = ALARM_LIST.lock();
-                match guard.peek() {
-                    Some(entry) if entry.deadline <= now => guard.pop(),
-                    _ => None,
+        let record_progress = ksignal::process_one_ready_timer_record();
+        // Clock listeners precede snapshots; alarm rescan requests are persistent.
+        let new_timer = ALARM_WAKE.changed();
+        let realtime = ktime::clock_change_listener(ktime::ClockDomain::Realtime);
+        let boottime = ktime::clock_change_listener(ktime::ClockDomain::Boottime);
+        let (next, expired) = {
+            let mut queues = ALARM_LIST.lock();
+            let next = queues.earliest();
+            let expired = next.and_then(|(deadline, original)| {
+                if deadline <= monotonic_time() {
+                    queues.queue(original).and_then(BinaryHeap::pop)
+                } else {
+                    None
                 }
-            };
-
-            if let (Some(handler), Some(entry)) = (EXPIRED_TASK_HANDLER.get(), expired_entry) {
+            });
+            (next, expired)
+        };
+        if let Some(entry) = expired {
+            entry.ticket.consume();
+            if let Some(handler) = EXPIRED_TASK_HANDLER.get() {
                 handler(entry.pid);
             }
-        } else {
-            listener!(EVENT_NEW_TIMER => listener);
-            if ALARM_LIST
-                .lock()
-                .peek()
-                .is_none_or(|entry| entry.deadline != deadline)
-            {
-                continue;
-            }
-
-            // Notification and timeout both lead to rereading the alarm heap.
-            let _ = timeout_at(Some(deadline), listener).await;
+            continue;
+        }
+        if record_progress {
+            continue;
+        }
+        // Clock changes invalidate conversions, never original heap ordering.
+        // A registration failure falls back to a bounded retry, not a busy loop.
+        let failed = select_biased! {
+            _ = timeout_at(next.map(|(deadline, _)| deadline), new_timer).fuse() => false,
+            result = realtime.fuse() => result.is_err(),
+            result = boottime.fuse() => result.is_err(),
+        };
+        if failed {
+            ktask::future::sleep(ktime_types::TimeSpan::from_millis(1)).await;
         }
     }
 }
 
 /// Spawns the global alarm task that waits on the earliest queued
-/// `MonotonicInstant` deadline and invokes the expired-owner handler.
+/// deadline across the three wall-clock domains and invokes the owner handler.
 ///
-/// Called once during kernel/process subsystem bring-up; the task runs for
-/// the lifetime of the kernel.
+/// Repeated calls are idempotent: the wake registration has exactly one consumer.
+/// The first call runs during kernel/process bring-up; the task runs for the
+/// lifetime of the kernel. Task creation retains its existing allocation policy.
 pub fn spawn_alarm_task() {
-    ktask::spawn_raw(
-        || block_on(alarm_task()),
-        "alarm_task".to_owned(),
-        kbuild_config::TASK_STACK_SIZE,
-    );
+    ALARM_TASK_INIT.call_once(|| {
+        ksignal::register_timer_record_waker(|| ALARM_WAKE.notify());
+        ktask::spawn_raw(
+            || {
+                // Let the freezer wake the alarm worker even when no timer expires.
+                // alarm_task releases ALARM_LIST before Pending. Its
+                // retained listeners/timer wait own no device or recovery lock;
+                // thaw rescans persistent original clock-domain deadlines.
+                if let Err(error) = ktask::future::block_on_freezable(alarm_task()) {
+                    log::error!("alarm task freezer wait rejected: {error:?}");
+                }
+            },
+            "alarm_task".to_owned(),
+            kbuild_config::TASK_STACK_SIZE,
+        );
+    });
 }
+
+unittest::path_mod_test!(tests, "../ut-tests/runtime.rs");

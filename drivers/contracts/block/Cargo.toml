@@ -10,7 +10,7 @@ repository.workspace = true
 categories.workspace = true
 
 [package.metadata.cargo-shear]
-ignored-paths = ["src/ahci.rs", "src/bcm2835sdhci.rs", "src/sdmmc.rs"]
+ignored-paths = ["src/sdmmc.rs"]
 
 [features]
 # bcm2835-sdhci = ["dep:bcm2835-sdhci"]
@@ -20,6 +20,8 @@ ramdisk-static = []
 # ahci = ["dep:simple-ahci"]
 
 [dependencies]
+driver_os_api = { workspace = true }
+memaddr.workspace = true
 bitflags = { workspace = true }
 driver_base = { workspace = true }
 kdevice = { workspace = true }
@@ -29,6 +31,7 @@ ksync = { workspace = true }
 # bcm2835-sdhci = { git = "https://github.com/lhw2002426/bcm2835-sdhci.git", rev = "e974f16", optional = true }
 kspin = { workspace = true }
 log = { workspace = true }
+linux-raw-sys = { workspace = true, features = ["ioctl"] }
 # simple-sdmmc = { git = "https://github.com/Starry-OS/simple-sdmmc.git", rev = "9e6420c", optional = true }
 # simple-ahci = { git = "https://github.com/Starry-OS/simple-ahci.git", rev = "36d0979", optional = true }
 unittest = { workspace = true }

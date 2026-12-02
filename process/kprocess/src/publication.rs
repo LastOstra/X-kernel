@@ -7,6 +7,8 @@ use alloc::{
     sync::{Arc, Weak},
     vec::Vec,
 };
+#[cfg(unittest)]
+use core::sync::atomic::{AtomicUsize, Ordering};
 
 use kerrno::{KError, KResult};
 use kspin::SpinNoIrq;
@@ -14,9 +16,12 @@ use ksync::{RwLock, static_lock};
 use ktask::{KtaskRef, TaskInner, WeakKtaskRef, activate_task, current, prepare_task};
 
 use crate::{
-    AsThread, Pid, Process, ProcessGroup, ProcessGroupMemberSlot, Session, Tid,
+    AsThread, Pid, PidNamespace, Process, ProcessGroup, ProcessGroupMemberSlot, Session, Tid,
     current_user_process, process_domain,
 };
+
+#[cfg(unittest)]
+pub(crate) static NS_INDEX_HITS: AtomicUsize = AtomicUsize::new(0);
 
 /// A prepared user task that is not yet visible to process/task registry lookups.
 pub(crate) struct PreparedUserTask {
@@ -128,7 +133,7 @@ impl PublicationSlot<WeakKtaskRef> {
         let mut inner = self.inner.lock();
         match &*inner {
             PublicationSlotInner::Published(weak) => match weak.upgrade() {
-                Some(published) if Arc::ptr_eq(&published, task) => {
+                Some(published) if KtaskRef::ptr_eq(&published, task) => {
                     *inner = PublicationSlotInner::Retired;
                     true
                 }
@@ -143,6 +148,12 @@ impl PublicationSlot<WeakKtaskRef> {
 struct PublicationTables {
     task_table: BTreeMap<Tid, Arc<PublicationSlot<WeakKtaskRef>>>,
     process_table: BTreeMap<Pid, Arc<PublicationSlot<Arc<Process>>>>,
+    /// Secondary index for `/proc/<pid>` lookups made from a non-initial PID
+    /// namespace: `(namespace id, namespace-local pid) -> root pid`.
+    ///
+    /// A hit is verified against `Process::number_in_namespace`, so a stale
+    /// entry can only cost a fallback scan, never return the wrong process.
+    process_ns_table: BTreeMap<(u64, Pid), Pid>,
     process_group_table: BTreeMap<Pid, Arc<PublicationSlot<Weak<ProcessGroup>>>>,
     session_table: BTreeMap<Pid, Arc<PublicationSlot<Weak<Session>>>>,
 }
@@ -164,6 +175,7 @@ struct ThreadPublicationBinding {
     tid: Tid,
     task_slot: Arc<PublicationSlot<WeakKtaskRef>>,
     member_slot: Arc<crate::process::ThreadMemberSlot>,
+    identity_token: kidentity::TaskIdentityToken,
 }
 
 impl ThreadPublicationBinding {
@@ -171,28 +183,24 @@ impl ThreadPublicationBinding {
         tid: Tid,
         task_slot: Arc<PublicationSlot<WeakKtaskRef>>,
         member_slot: Arc<crate::process::ThreadMemberSlot>,
+        identity_token: kidentity::TaskIdentityToken,
     ) -> Self {
         task_slot.reserve_vacant_task_slot();
         Self {
             tid,
             task_slot,
             member_slot,
+            identity_token,
         }
     }
 
-    fn publish(
-        &self,
-        domain: &process_domain::ProcessDomainWriteGuard<'_>,
-        proc: &Process,
-        task: &KtaskRef,
-    ) {
-        proc.publish_thread_task_locked(domain, &self.member_slot, task);
-        self.task_slot.publish(Arc::downgrade(task));
+    fn publish_task_slot(&self, task: &KtaskRef) {
+        self.task_slot.publish(KtaskRef::downgrade(task));
     }
 
-    fn retire(&self) {
+    fn retire(&self, process: &Process, domain: &process_domain::ProcessDomainWriteGuard<'_>) {
         self.task_slot.retire();
-        self.member_slot.retire();
+        process.retire_thread_slot_locked(domain, &self.member_slot);
     }
 }
 
@@ -252,19 +260,31 @@ impl<T> PublicationSlotEffect<T> {
 /// Global publication owner for the process domain.
 pub(crate) struct ProcessPublication {
     tables: &'static RwLock<PublicationTables>,
+    /// Stable identity-token directory: token -> task. Registries that must not
+    /// be re-indexed when a numeric TID moves (cgroup membership reads) resolve
+    /// the token here and read the current number from the task on demand.
+    identities: &'static RwLock<BTreeMap<kidentity::TaskIdentityToken, WeakKtaskRef>>,
 }
 
 static_lock! {
     static PROCESS_PUBLICATION_TABLES: RwLock<PublicationTables> = RwLock::new(PublicationTables {
         task_table: BTreeMap::new(),
         process_table: BTreeMap::new(),
+        process_ns_table: BTreeMap::new(),
         process_group_table: BTreeMap::new(),
         session_table: BTreeMap::new(),
     });
 }
 
+static_lock! {
+    static PROCESS_PUBLICATION_IDENTITIES:
+        RwLock<BTreeMap<kidentity::TaskIdentityToken, WeakKtaskRef>> =
+        RwLock::new(BTreeMap::new());
+}
+
 static PROCESS_PUBLICATION: ProcessPublication = ProcessPublication {
     tables: &PROCESS_PUBLICATION_TABLES,
+    identities: &PROCESS_PUBLICATION_IDENTITIES,
 };
 
 /// Returns the global process-publication owner.
@@ -293,10 +313,18 @@ pub(crate) fn task_identity_matches_thread(task: &KtaskRef) -> bool {
     let Some(task_number) = task.task_number() else {
         return false;
     };
-    Arc::ptr_eq(task_number, thread.task_number())
+    Arc::ptr_eq(&task_number, &thread.task_number())
 }
 
 impl PreparedUserTask {
+    /// The task reference before it is inserted into the TID table.
+    ///
+    /// The caller still exclusively owns this task. Scheduler attribute
+    /// initialization that cannot take a run-queue lock belongs here.
+    pub(crate) fn task(&self) -> &KtaskRef {
+        &self.task
+    }
+
     /// Publishes the prepared user task to task/process registries.
     pub(crate) fn publish(self) -> KResult<PublishedUserTask> {
         let rollback = process_publication().publish_task(&self.task)?;
@@ -336,6 +364,12 @@ impl PublishedUserTask {
     }
 
     /// Activates the published task, making it runnable.
+    ///
+    /// The cgroup CPU weight was already stored while the task was still
+    /// unpublished (see [`ProcessPublication::publish_task`]). Re-applying it
+    /// here would race the locked sched-attr writers that reach the task
+    /// through its published TID and could clobber an attribute they just
+    /// set.
     pub fn activate(mut self) -> KtaskRef {
         self.rollback.take();
         activate_task(&self.task);
@@ -382,6 +416,9 @@ impl ProcessPublication {
     /// remains as a safety net for group/session weak entries and any retired
     /// slots left behind by unusual abort paths.
     pub(crate) fn cleanup(&self) {
+        self.identities
+            .write()
+            .retain(|_, weak_task| weak_task.upgrade().is_some());
         let mut tables = self.tables.write();
         tables.task_table.retain(|_, slot| {
             !slot.can_cleanup()
@@ -390,6 +427,15 @@ impl ProcessPublication {
                     .is_none_or(|weak_task| weak_task.upgrade().is_some())
         });
         tables.process_table.retain(|_, slot| !slot.can_cleanup());
+        let published: Vec<_> = tables
+            .process_table
+            .values()
+            .filter_map(|slot| slot.snapshot())
+            .collect();
+        tables.process_ns_table.clear();
+        for process in published {
+            Self::index_process_namespaces(&mut tables, &process);
+        }
         tables.process_group_table.retain(|_, slot| {
             !slot.can_cleanup()
                 && slot
@@ -443,6 +489,7 @@ impl ProcessPublication {
     }
 
     fn publish_process_identity_slots(
+        tables: &mut PublicationTables,
         domain: &process_domain::ProcessDomainWriteGuard<'_>,
         proc: &Arc<Process>,
         slots: &ProcessIdentitySlots,
@@ -451,6 +498,7 @@ impl ProcessPublication {
         if process_effect.inserted() {
             slots.process.publish(proc.clone());
             proc.install_pid_publication_slot_locked(domain, &slots.process);
+            Self::index_process_namespaces(tables, proc);
         }
 
         let pg = proc.group();
@@ -459,6 +507,28 @@ impl ProcessPublication {
 
         let session = pg.session();
         slots.session.publish(Arc::downgrade(&session));
+    }
+
+    /// Records every PID-namespace projection of `proc` in the secondary
+    /// lookup index.
+    fn index_process_namespaces(tables: &mut PublicationTables, proc: &Arc<Process>) {
+        let root_pid = proc.pid();
+        for (namespace_id, number) in proc.pid_projections() {
+            tables
+                .process_ns_table
+                .insert((namespace_id, number), root_pid);
+        }
+    }
+
+    /// Removes `proc`'s projections from the secondary lookup index.
+    fn unindex_process_namespaces(tables: &mut PublicationTables, proc: &Arc<Process>) {
+        let root_pid = proc.pid();
+        for (namespace_id, number) in proc.pid_projections() {
+            let key = (namespace_id, number);
+            if tables.process_ns_table.get(&key) == Some(&root_pid) {
+                tables.process_ns_table.remove(&key);
+            }
+        }
     }
 
     fn reserve_job_control_identity_locked(
@@ -522,7 +592,7 @@ impl ProcessPublication {
         let mut tables = self.tables.write();
         let (slots, process_effect) = Self::reserve_process_identity_locked(&mut tables, proc);
         let domain = process_domain::write_lock();
-        Self::publish_process_identity_slots(&domain, proc, &slots, process_effect);
+        Self::publish_process_identity_slots(&mut tables, &domain, proc, &slots, process_effect);
     }
 
     /// Publishes a process after forcing cleanup between reserve and commit.
@@ -533,8 +603,9 @@ impl ProcessPublication {
             Self::reserve_process_identity_locked(&mut tables, proc)
         };
         self.cleanup();
+        let mut tables = self.tables.write();
         let domain = process_domain::write_lock();
-        Self::publish_process_identity_slots(&domain, proc, &slots, process_effect);
+        Self::publish_process_identity_slots(&mut tables, &domain, proc, &slots, process_effect);
     }
 
     /// Publishes a task and its related process/group/session identities.
@@ -553,19 +624,37 @@ impl ProcessPublication {
         } else {
             *cgroup_target = Some(task_cgroup);
         }
+        // The task is still invisible to lookups here: no member slot, TID
+        // slot, or identity-registry entry exists yet, so the locked
+        // sched-attr writers (cgroup weight re-apply, sched_setattr) cannot
+        // reach it, and activation (the only enqueue path) has not run yet,
+        // so no run queue reads the entity either. Store the cgroup CPU
+        // weight through the unpublished path now, after the membership
+        // reconcile above so a migration racing this publication yields the
+        // destination weight. Writing after visibility would race those
+        // writers; writing after enqueue could clobber a nice the running
+        // task sets for itself.
+        ktask::set_task_weight_unpublished(task, task.cpu_weight());
         let mut tables = self.tables.write();
+        let domain = process_domain::write_lock();
+        let member_slot =
+            proc.publish_thread_task_locked(&domain, thread.identity_token(), task)?;
         let task_slot = tables
             .task_table
             .entry(tid)
             .or_insert_with(|| Arc::new(PublicationSlot::new()))
             .clone();
-        let member_slot = proc.reserve_thread_member_slot(tid);
+        let thread_binding =
+            ThreadPublicationBinding::reserve(tid, task_slot, member_slot, thread.identity_token());
         let (slots, process_effect) = Self::reserve_process_identity_locked(&mut tables, proc);
-        let thread_binding = ThreadPublicationBinding::reserve(tid, task_slot, member_slot);
-
-        let domain = process_domain::write_lock();
-        thread_binding.publish(&domain, proc, task);
-        Self::publish_process_identity_slots(&domain, proc, &slots, process_effect);
+        thread_binding.publish_task_slot(task);
+        Self::publish_process_identity_slots(&mut tables, &domain, proc, &slots, process_effect);
+        drop(domain);
+        // Register the stable identity so token-indexed registries (cgroup
+        // membership reads) can resolve a task without a numeric key.
+        self.identities
+            .write()
+            .insert(task.as_thread().identity_token(), KtaskRef::downgrade(task));
         Ok(PublicationRollback {
             process: proc.clone(),
             thread_binding,
@@ -577,6 +666,7 @@ impl ProcessPublication {
         let tid = rollback.thread_binding.tid;
         let task_slot = rollback.thread_binding.task_slot.clone();
         let process_slot = rollback.process.published_pid_slot();
+        let identity_token = rollback.thread_binding.identity_token;
         {
             let domain = process_domain::write_lock();
             // Only clear a process identity this transaction inserted, and only
@@ -589,12 +679,13 @@ impl ProcessPublication {
             if rollback.process_effect.inserted() && !rollback.process.is_exited_locked(&domain) {
                 rollback.process.clear_published_identity_locked(&domain);
             }
-            rollback.thread_binding.retire();
+            rollback.thread_binding.retire(&rollback.process, &domain);
             if rollback.process_effect.inserted() && !rollback.process.is_exited_locked(&domain) {
                 rollback.process.discard_unpublished_locked(&domain);
             }
         }
 
+        self.identities.write().remove(&identity_token);
         let mut tables = self.tables.write();
         Self::remove_slot_if_retired(&mut tables.task_table, tid, &task_slot);
         if rollback.process_effect.inserted()
@@ -605,6 +696,7 @@ impl ProcessPublication {
                 rollback.process.pid(),
                 &process_slot,
             );
+            Self::unindex_process_namespaces(&mut tables, &rollback.process);
         }
     }
 
@@ -612,7 +704,7 @@ impl ProcessPublication {
     /// deletes the map entry when still cleanable.
     ///
     /// Mirrors [`Self::unpublish_process_if_matches`]: retire is gated by
-    /// `Arc::ptr_eq` against the published task, so a reused TID that already
+    /// `KtaskRef::ptr_eq` against the published task, so a reused TID that already
     /// publishes a different live task is not flipped to `Retired`. Structural
     /// removal still requires the directory to point at the same slot object
     /// in a cleanable state.
@@ -623,13 +715,66 @@ impl ProcessPublication {
         let tid = thread.tid();
         let slot = self.tables.read().task_table.get(&tid).cloned();
         let Some(slot) = slot else {
+            // The TID directory entry was already swept (e.g. by a concurrent
+            // `cleanup()`). Drop the stable identity entry too so no
+            // token -> dead Weak residue survives until the next sweep.
+            self.identities.write().remove(&thread.identity_token());
             return false;
         };
         if !slot.retire_if_publishes(task) {
             return false;
         }
+        self.identities.write().remove(&thread.identity_token());
         let mut tables = self.tables.write();
         Self::remove_slot_if_retired(&mut tables.task_table, tid, &slot);
+        true
+    }
+
+    /// Resolves a task by its stable identity token.
+    ///
+    /// Returns the live task if it is still published; callers read the current
+    /// numeric TID from the task, never from a cached number.
+    pub(crate) fn task_by_identity_token(
+        &self,
+        token: kidentity::TaskIdentityToken,
+    ) -> Option<KtaskRef> {
+        self.identities
+            .read()
+            .get(&token)
+            .and_then(WeakKtaskRef::upgrade)
+    }
+
+    /// Moves `task`'s number directory entry from `from` to `to`.
+    ///
+    /// Used by the `exec` leader takeover: the surviving thread adopts the
+    /// thread-group number and the single number-indexed table follows in one
+    /// step. Membership and cgroup tables key on the stable identity and need
+    /// no change. Returns `false` when `from` no longer publishes `task`.
+    pub(crate) fn move_task_number(&self, task: &KtaskRef, from: Tid, to: Tid) -> bool {
+        if from == to {
+            return true;
+        }
+        let mut tables = self.tables.write();
+        let Some(from_slot) = tables.task_table.get(&from).cloned() else {
+            return false;
+        };
+        if !from_slot.retire_if_publishes(task) {
+            return false;
+        }
+        let to_slot = tables
+            .task_table
+            .entry(to)
+            .or_insert_with(|| Arc::new(PublicationSlot::new()))
+            .clone();
+        if to_slot.is_published() {
+            // The previous leader's slot is already dead when the survivor takes
+            // over; retire it so the directory entry can be republished. The
+            // caller guarantees the process has a single surviving thread.
+            to_slot.retire();
+        }
+        to_slot.reserve_vacant_task_slot();
+        to_slot.publish(KtaskRef::downgrade(task));
+        Self::remove_slot_if_retired(&mut tables.task_table, from, &from_slot);
         true
     }
 
@@ -690,6 +835,7 @@ impl ProcessPublication {
 
         let mut tables = self.tables.write();
         Self::remove_slot_if_retired(&mut tables.process_table, pid, &slot);
+        Self::unindex_process_namespaces(&mut tables, proc);
         true
     }
 
@@ -755,6 +901,50 @@ impl ProcessPublication {
             .ok_or(KError::NoSuchProcess)?;
         let _domain = process_domain::read_lock();
         slot.snapshot().ok_or(KError::NoSuchProcess)
+    }
+
+    /// Finds the published process whose number in `observer_ns` is `pid`.
+    ///
+    /// The common initial-namespace case stays a keyed `process_table` lookup.
+    /// For a child PID namespace the `(namespace id, local pid)` index avoids
+    /// cloning and scanning the whole process table; a miss falls back to a
+    /// scan so an index gap cannot hide a live process.
+    pub(crate) fn published_process_in_namespace(
+        &self,
+        pid: Pid,
+        observer_ns: &Arc<PidNamespace>,
+    ) -> KResult<Arc<Process>> {
+        if observer_ns.is_root() {
+            return self.published_process(pid);
+        }
+
+        let tables = self.tables.read();
+        if let Some(root_pid) = tables
+            .process_ns_table
+            .get(&(observer_ns.id(), pid))
+            .copied()
+            && let Some(slot) = tables.process_table.get(&root_pid)
+            && let Some(process) = slot.snapshot()
+        {
+            let _domain = process_domain::read_lock();
+            if process.number_in_namespace(observer_ns) == Some(pid) {
+                #[cfg(unittest)]
+                NS_INDEX_HITS.fetch_add(1, Ordering::Relaxed);
+                return Ok(process);
+            }
+        }
+
+        let found = tables.process_table.values().find_map(|slot| {
+            let process = slot.snapshot()?;
+            (process.number_in_namespace(observer_ns) == Some(pid)).then_some(process)
+        });
+        drop(tables);
+        if let Some(process) = found {
+            let mut tables = self.tables.write();
+            Self::index_process_namespaces(&mut tables, &process);
+            return Ok(process);
+        }
+        Err(KError::NoSuchProcess)
     }
 
     /// Finds the published process identity with the given PID and ensures it

@@ -17,6 +17,7 @@ use console_driver::runtime::stdout_console_id;
 use driver_base::DriverError;
 use kclass::{CharDevice, CharDeviceImpl, ClassDevice, char_devices};
 use kerrno::KError;
+use kpoll::IoEvents;
 use kvfs::{
     DeviceFileOps, DeviceId, DirMapping, NodeFlags, SimpleDir, SimpleFs, VfsFile, VfsFileBuilder,
     VfsInode, VfsResult,
@@ -24,8 +25,13 @@ use kvfs::{
 
 use crate::{DeviceFile, add_device_entry};
 
-/// Linux TTY major; the minor identifies one auxiliary UART.
+/// Linux TTY major; auxiliary UART minors start at ttyS0's Linux ABI number.
 const SERIAL_MAJOR: u32 = 4;
+const SERIAL_MINOR_BASE: u32 = 64;
+
+fn serial_device_id(index: u32) -> DeviceId {
+    DeviceId::new(SERIAL_MAJOR, SERIAL_MINOR_BASE + index)
+}
 
 /// `/dev/serialN` backing for one per-instance UART. Wraps the driver-model
 /// `ClassDevice<CharDeviceImpl>` and adapts its offset-less `CharDevice` API
@@ -66,6 +72,37 @@ impl DeviceFileOps for SerialDev {
         CharDevice::write(&self.device, buf).map_err(map_err)
     }
 
+    /// Implements `tty_poll` for this node.
+    ///
+    /// The node is what user space sees for a UART, and Linux gives a UART
+    /// `tty_fops`, whose `poll` is what makes `epoll_ctl` accept it; a file
+    /// operation set without one would answer `EPERM`, which no Linux UART
+    /// does. The UART id here is the Linux ttyS major/minor for the same
+    /// reason.
+    ///
+    /// Readiness is reported as `IN | OUT` because that is what a read and a
+    /// write on this node actually do: [`Self::write`] accepts whenever the
+    /// port is up, and [`Self::read`] completes without blocking — draining
+    /// whatever the UART holds, which for an empty receiver is a zero-length
+    /// read, i.e. end of stream. `IN` therefore says "a read returns now", not
+    /// "a byte is waiting", and the zero-length answer belongs to the read
+    /// contract rather than being a contradiction poll introduces.
+    ///
+    /// Making `IN` mean "a byte is waiting" — as `n_tty_poll` does with
+    /// `input_available_p` — needs three things this node does not have: a
+    /// non-destructive receiver query (the raw [`CharDevice`] contract exposes
+    /// read/write/flush only, and it consumes), buffered input, and a wake
+    /// source. Only the console port has the last two (`prepare_irq_input`
+    /// runs for the stdout port alone, and `attach_input_waker` is used by the
+    /// console N_TTY), so with the query alone a blocking poll would wait for
+    /// input it could never be woken for. Withholding `IN` instead is not the
+    /// safer interim: it turns today's immediate zero-length read into a wait
+    /// with no wake, where a reader hangs rather than observes the end of
+    /// stream the read path already reports.
+    fn poll(&self, _file: &VfsFile) -> Option<IoEvents> {
+        Some(IoEvents::IN | IoEvents::OUT)
+    }
+
     fn flags(&self) -> NodeFlags {
         NodeFlags::NON_CACHEABLE
     }
@@ -95,12 +132,12 @@ pub(crate) fn serial_devices(fs: Arc<SimpleFs>) -> DirMapping {
         }
         // The stdout UART is already exposed via `/dev/console`; skip it so
         // the same hardware is not published twice.
-        if Some(device.id()) == stdout_id {
+        if Some(device.publication_id()) == stdout_id {
             continue;
         }
         let dev = DeviceFile::new_character(
             fs.clone(),
-            DeviceId::new(SERIAL_MAJOR, idx),
+            serial_device_id(idx),
             Arc::new(SerialDev::new(device)),
         );
         add_device_entry(&mut serials, format!("serial{idx}"), dev);
@@ -115,3 +152,5 @@ pub(crate) fn add_root_entries(root: &mut DirMapping, fs: Arc<SimpleFs>) {
         SimpleDir::new_maker(fs.clone(), Arc::new(serial_devices(fs.clone()))),
     );
 }
+
+unittest::path_mod_test!(tests, "../../ut-tests/serial.rs");

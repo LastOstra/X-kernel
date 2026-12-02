@@ -16,9 +16,8 @@
 mod emergency;
 mod input;
 
-/// Isolated byte-oriented ports for cross-crate unit tests.
-#[cfg(unittest)]
-pub mod test_support;
+// Isolated byte-oriented ports for cross-crate unit tests.
+unittest::path_mod_test!(pub mod test_support, "../ut-tests/serial_test_support.rs");
 
 use alloc::{collections::TryReserveError, sync::Arc};
 use core::task::Waker;
@@ -31,7 +30,9 @@ use input::SerialInput;
 use khal::mem::PhysAddr;
 #[cfg(any(feature = "pl011", feature = "ns16550-mmio"))]
 use khal::mem::VirtAddr;
-use kirq::{IrqDesc, IrqEvent};
+#[cfg(any(all(feature = "ns16550-ioport", target_arch = "x86_64"), unittest))]
+use kirq::IrqDesc;
+use kirq::IrqEvent;
 use kspin::SpinNoIrq;
 use lazyinit::LazyInit;
 #[cfg(all(feature = "ns16550-ioport", target_arch = "x86_64"))]
@@ -44,7 +45,7 @@ use crate::ns16550_mmio::{Port as Ns16550MmioPort, SerialRegWidth};
 ///
 /// Used to match an early-boot stdout instance against a device-model node so
 /// the runtime serial driver can adopt the same hardware without remapping it.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum SerialIdent {
     /// Memory-mapped register window.
     Mmio { paddr: PhysAddr, size: usize },
@@ -53,7 +54,7 @@ pub enum SerialIdent {
 }
 
 /// Functional role of a port within the system.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum SerialRole {
     /// The kernel stdout console (early printk target).
     Stdout,
@@ -65,6 +66,17 @@ pub enum SerialRole {
 /// may be compiled in so a single image can carry several UART families.
 enum Backend {
     #[cfg(unittest)]
+    #[expect(
+        clippy::allow_attributes,
+        reason = "CG-024-lint-exceptions: Dylint lint is unknown to ordinary Clippy"
+    )]
+    #[allow(
+        unknown_lints,
+        std_box_in_kernel_tests,
+        reason = "CG-049-no-std-box-in-kernel-tests: portable serial fixture needs heap-owned \
+                  backend storage to keep the production UART enum compact; adding a kernel \
+                  allocator dependency would violate its boundary"
+    )]
     Test(alloc::boxed::Box<test_support::TestBackend>),
     #[cfg(feature = "pl011")]
     Pl011(Pl011Uart),
@@ -75,6 +87,19 @@ enum Backend {
 }
 
 impl Backend {
+    fn enable_receive_interrupt(&mut self) {
+        match self {
+            #[cfg(unittest)]
+            Backend::Test(port) => port.receive_enable_count += 1,
+            #[cfg(feature = "pl011")]
+            Backend::Pl011(uart) => uart.set_receive_interrupt(true),
+            #[cfg(feature = "ns16550-mmio")]
+            Backend::Ns16550Mmio(uart) => uart.enable_receive_interrupt(),
+            #[cfg(all(feature = "ns16550-ioport", target_arch = "x86_64"))]
+            Backend::Ns16550IoPort(uart) => uart.set_receive_interrupt(true),
+        }
+    }
+
     /// Send one byte, applying the per-backend line discipline. PL011 and the
     /// NS16550 MMIO backend translate `\n` to `\r\n`; the NS16550 ioport backend
     /// preserves its historical raw behavior.
@@ -107,7 +132,7 @@ impl Backend {
     fn ack_interrupt(&mut self) -> bool {
         match self {
             #[cfg(unittest)]
-            Backend::Test(_) => false,
+            Backend::Test(port) => port.ack_interrupt(),
             #[cfg(feature = "pl011")]
             Backend::Pl011(uart) => {
                 if uart.is_receive_interrupt() {
@@ -116,11 +141,15 @@ impl Backend {
                 }
                 false
             }
-            // The NS16550 backends have no explicit ack in the existing code.
+            // A 16550 deasserts its line by having its source serviced; the
+            // backend decodes `IIR` and reads the register that clears it.
+            // Without an ack the backend can only ever report "handled" by
+            // reading a byte, so a source that carries none — a latched
+            // receiver error, or a DesignWare busy detect — stays asserted.
             #[cfg(feature = "ns16550-mmio")]
-            Backend::Ns16550Mmio(_) => false,
+            Backend::Ns16550Mmio(uart) => uart.ack_interrupt(),
             #[cfg(all(feature = "ns16550-ioport", target_arch = "x86_64"))]
-            Backend::Ns16550IoPort(_) => false,
+            Backend::Ns16550IoPort(uart) => uart.ack_interrupt(),
         }
     }
 }
@@ -163,13 +192,61 @@ pub struct SerialPort {
 struct SerialIo {
     backend: Backend,
     input: Option<SerialInput>,
+    #[cfg(all(feature = "ns16550-ioport", target_arch = "x86_64"))]
+    saved_receive_interrupt: Option<bool>,
 }
 
 impl SerialPort {
+    /// Masks receive delivery on the retained x86 ISA console for system sleep.
+    /// Polled transmit remains available to the PM owner until platform entry.
+    /// # Errors
+    /// Returns BadState if already suspended, or Unsupported for other UARTs.
+    #[cfg(all(feature = "ns16550-ioport", target_arch = "x86_64"))]
+    pub fn suspend_ioport(&self) -> Result<(), DriverError> {
+        let mut io = self.io.lock();
+        if io.saved_receive_interrupt.is_some() {
+            return Err(DriverError::BadState);
+        }
+        let receive = match &mut io.backend {
+            Backend::Ns16550IoPort(uart) => {
+                let receive = uart.receive_interrupt_enabled();
+                uart.set_receive_interrupt(false);
+                receive
+            }
+            #[cfg(any(unittest, feature = "pl011", feature = "ns16550-mmio"))]
+            _ => return Err(DriverError::Unsupported),
+        };
+        io.saved_receive_interrupt = Some(receive);
+        Ok(())
+    }
+
+    /// Reconstructs the ISA console's original fixed line setup after S3.
+    /// Retains buffered input and restores the hardware RX-enable snapshot;
+    /// allocated input storage alone does not imply an installed IRQ action.
+    /// # Errors
+    /// Returns BadState without a paired suspend, or Unsupported for other UARTs.
+    #[cfg(all(feature = "ns16550-ioport", target_arch = "x86_64"))]
+    pub fn resume_ioport(&self) -> Result<(), DriverError> {
+        let mut io = self.io.lock();
+        let receive = io.saved_receive_interrupt.ok_or(DriverError::BadState)?;
+        match &mut io.backend {
+            Backend::Ns16550IoPort(uart) => {
+                uart.init_masked();
+                uart.set_receive_interrupt(receive);
+            }
+            #[cfg(any(unittest, feature = "pl011", feature = "ns16550-mmio"))]
+            _ => return Err(DriverError::Unsupported),
+        }
+        io.saved_receive_interrupt = None;
+        Ok(())
+    }
+
     /// Build a PL011 port over an already-mapped MMIO window.
     ///
     /// `role` records whether this port is the kernel stdout console or an
     /// auxiliary char device; it is later read back through [`Self::role`].
+    /// RX/TX polling is available immediately; UART interrupts stay masked
+    /// until the console owner installs buffered input and its IRQ action.
     ///
     /// # Safety
     ///
@@ -184,7 +261,7 @@ impl SerialPort {
         role: SerialRole,
     ) -> Self {
         let mut uart = Pl011Uart::new(uart_base.as_mut_ptr());
-        uart.init();
+        uart.init_masked();
         Self::new(
             Backend::Pl011(uart),
             EmergencyTx::Pl011 {
@@ -200,14 +277,20 @@ impl SerialPort {
     /// `reg_shift` is the device-tree `reg-shift` value; each register is
     /// `1 << reg_shift` bytes apart (RK3588's DesignWare UART uses 2). The baud
     /// divisor is left untouched — firmware already programmed it.
+    /// UART interrupts remain masked; polled reads and writes remain available.
     ///
     /// `reg_width` is the device-tree `reg-io-width` value decoded as a typed
     /// MMIO access width. Rockchip DesignWare UARTs use 32-bit accesses.
     ///
+    /// `designware` says whether the device is a `snps,dw-apb-uart`, whose
+    /// busy-detect interrupt is cleared only by reading its `USR` register.
+    /// `size` is the length of the mapped window and bounds that fixed-offset
+    /// read.
+    ///
     /// # Safety
     ///
     /// `uart_base` must name a valid, exclusively-mapped NS16550 MMIO register
-    /// window for the lifetime of this port.
+    /// window of `size` bytes for the lifetime of this port.
     #[cfg(feature = "ns16550-mmio")]
     pub unsafe fn new_mmio_ns16550(
         uart_base: VirtAddr,
@@ -216,12 +299,18 @@ impl SerialPort {
         role: SerialRole,
         reg_shift: u32,
         reg_width: SerialRegWidth,
+        designware: bool,
     ) -> Self {
         let stride = 1usize << reg_shift;
         // SAFETY: caller guarantees `uart_base` is an exclusive NS16550 MMIO
-        // map. The decoded DT layout supplies the register stride and access
-        // width used for all volatile register operations.
-        let uart = unsafe { Ns16550MmioPort::new(uart_base.as_usize(), stride, reg_width) };
+        // map of `size` bytes. The decoded DT layout supplies the register
+        // stride and access width. `designware` comes from the same node's
+        // `snps,dw-apb-uart` compatible, so it matches whether this hardware
+        // decodes the fixed-offset `USR` register that `init_preserve_baud`
+        // and `ack_interrupt` read only when the flag is set.
+        let uart = unsafe {
+            Ns16550MmioPort::new(uart_base.as_usize(), stride, reg_width, size, designware)
+        };
         // SAFETY: the port was constructed from the same exclusive MMIO window;
         // line/FIFO/interrupt setup is programmed without touching the baud
         // divisor configured by firmware.
@@ -232,13 +321,14 @@ impl SerialPort {
                 base: uart_base.as_usize(),
                 stride,
                 reg_width,
+                size,
             },
             SerialIdent::Mmio { paddr, size },
             role,
         )
     }
 
-    /// Build an NS16550 I/O-port port.
+    /// Build an NS16550 I/O-port port with UART interrupts masked.
     ///
     /// # Safety
     ///
@@ -247,7 +337,7 @@ impl SerialPort {
     pub unsafe fn new_ioport_ns16550(port: u16, role: SerialRole) -> Self {
         // SAFETY: caller guarantees `port` is a valid NS16550 I/O-port base.
         let mut uart = unsafe { SerialPort16550::new(port) };
-        uart.init();
+        uart.init_masked();
         Self::new(
             Backend::Ns16550IoPort(uart),
             EmergencyTx::Ns16550IoPort { base: port },
@@ -266,6 +356,8 @@ impl SerialPort {
             io: SpinNoIrq::new(SerialIo {
                 backend,
                 input: None,
+                #[cfg(all(feature = "ns16550-ioport", target_arch = "x86_64"))]
+                saved_receive_interrupt: None,
             }),
             emergency_tx,
             ident,
@@ -306,7 +398,7 @@ impl SerialPort {
     /// bytes first, then sample at most one hardware receive budget. Not NMI-safe.
     pub fn read_data(&self, bytes: &mut [u8]) -> usize {
         let mut io = self.io.lock();
-        let SerialIo { backend, input } = &mut *io;
+        let SerialIo { backend, input, .. } = &mut *io;
         if let Some(input) = input {
             return input.read(bytes, || backend.try_receive());
         }
@@ -354,6 +446,12 @@ impl SerialPort {
         Ok(())
     }
 
+    /// Unmask RX only after storage and the port's IRQ action are installed.
+    /// The console setup owner serializes this call; it does not flush input.
+    pub(crate) fn enable_receive_interrupt(&self) {
+        self.io.lock().backend.enable_receive_interrupt();
+    }
+
     /// Collects a bounded hardware batch without allocating or waking tasks.
     ///
     /// Returns the number read from hardware, including overflow losses.
@@ -361,7 +459,7 @@ impl SerialPort {
     #[cfg(all(unittest, feature = "pl011"))]
     pub(crate) fn collect_input(&self) -> usize {
         let mut io = self.io.lock();
-        let SerialIo { backend, input } = &mut *io;
+        let SerialIo { backend, input, .. } = &mut *io;
         input
             .as_mut()
             .map_or(0, |input| input.collect(|| backend.try_receive()))
@@ -374,11 +472,15 @@ impl SerialPort {
     pub(crate) fn handle_input_irq(&self) -> IrqEvent {
         let (has_input_event, waker) = {
             let mut io = self.io.lock();
-            let SerialIo { backend, input } = &mut *io;
-            let Some(input) = input else {
-                return IrqEvent::NOT_HANDLED;
-            };
+            let SerialIo { backend, input, .. } = &mut *io;
             let is_receive_pending = backend.ack_interrupt();
+            let Some(input) = input else {
+                return if is_receive_pending {
+                    IrqEvent::HANDLED
+                } else {
+                    IrqEvent::NOT_HANDLED
+                };
+            };
             let received = input.collect(|| backend.try_receive());
             (is_receive_pending || received > 0, input.waker.clone())
         };
@@ -444,17 +546,34 @@ impl SerialPort {
     }
 }
 
+/// How the early console's interrupt source was described.
+///
+/// Device-tree consoles retain the firmware declaration (exact controller node
+/// plus binding cells) and let the IRQ core translate it. Platforms without an
+/// IRQ domain for their controller, such as the x86 I/O-port console, retain a
+/// pre-decoded descriptor as an explicit legacy description.
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum EarlyIrq {
+    /// Firmware declaration, mapped through the controller's registered domain.
+    #[cfg(any(feature = "pl011", feature = "ns16550-mmio"))]
+    Firmware(fwnode::FwIrqSpec<'static>),
+    /// Legacy pre-decoded descriptor.
+    #[cfg(any(all(feature = "ns16550-ioport", target_arch = "x86_64"), unittest))]
+    Legacy(IrqDesc),
+}
+
 struct EarlyStdout {
     port: Arc<SerialPort>,
-    irq: Option<IrqDesc>,
+    irq: Option<EarlyIrq>,
 }
 
 static STDOUT: LazyInit<EarlyStdout> = LazyInit::new();
 
-/// Record the early-boot stdout UART (and its interrupt descriptor) so printk
+/// Record the early-boot stdout UART (and its interrupt description) so printk
 /// and the runtime serial driver share the same instance. Called once from
-/// platform `early_driver_init`.
-pub fn register_early_stdout(port: Arc<SerialPort>, irq: Option<IrqDesc>) {
+/// platform `early_driver_init`. This maps nothing: early console output keeps
+/// polling until `prepare_input` runs.
+pub(crate) fn register_early_stdout(port: Arc<SerialPort>, irq: Option<EarlyIrq>) {
     STDOUT.init_once(EarlyStdout { port, irq });
 }
 
@@ -463,8 +582,9 @@ pub fn stdout_port() -> Option<Arc<SerialPort>> {
     STDOUT.get().map(|stdout| stdout.port.clone())
 }
 
-/// The interrupt descriptor of the stdout port, if registered.
-pub fn stdout_irq() -> Option<IrqDesc> {
+/// Firmware/platform interrupt description, not input IRQ readiness.
+/// Mapping and action installation happen later through `kiface_console_api::ConsoleInputSetupIf::prepare_input`.
+pub(crate) fn stdout_irq() -> Option<EarlyIrq> {
     STDOUT.get().and_then(|stdout| stdout.irq)
 }
 
@@ -479,366 +599,4 @@ pub fn take_early_port(ident: &SerialIdent) -> Option<Arc<SerialPort>> {
     (stdout.port.ident() == *ident).then(|| stdout.port.clone())
 }
 
-#[unittest::mod_test]
-mod tests {
-    use khal::mem::PhysAddr;
-    use unittest::{assert, assert_eq, def_test};
-
-    use super::*;
-
-    #[cfg(feature = "pl011")]
-    #[def_test]
-    fn input_irq_binding_initial_pass_duplicate_and_stop() {
-        use alloc::{sync::Weak, task::Wake};
-        use core::{
-            sync::atomic::{AtomicUsize, Ordering},
-            task::{RawWaker, RawWakerVTable},
-        };
-
-        struct InputObserver {
-            port: Weak<SerialPort>,
-            passes: AtomicUsize,
-        }
-        impl Wake for InputObserver {
-            fn wake(self: Arc<Self>) {
-                self.wake_by_ref();
-            }
-
-            fn wake_by_ref(self: &Arc<Self>) {
-                // A consumer may access the port while delivering notification.
-                core::assert!(self.port.upgrade().unwrap().io.try_lock().is_some());
-                self.passes.fetch_add(1, Ordering::Release);
-            }
-        }
-
-        /// # Safety
-        /// `data` must come from `Arc::into_raw` for a live `InputObserver`.
-        /// The caller retains its strong reference; the result owns a new one.
-        /// Invoke outside the observed port lock; the callback checks reentry.
-        unsafe fn clone_observer(data: *const ()) -> RawWaker {
-            // SAFETY: each live RawWaker owns one strong InputObserver reference.
-            let observer = unsafe { &*data.cast::<InputObserver>() };
-            core::assert!(observer.port.upgrade().unwrap().io.try_lock().is_some());
-            // SAFETY: retain a new strong reference for the returned RawWaker.
-            unsafe { Arc::increment_strong_count(data.cast::<InputObserver>()) };
-            RawWaker::new(data, &OBSERVER_VTABLE)
-        }
-
-        /// # Safety
-        /// `data` must own one `Arc::into_raw` reference to `InputObserver`.
-        /// This call consumes it exactly once. Invoke outside the port lock.
-        unsafe fn wake_observer(data: *const ()) {
-            // SAFETY: wake consumes the RawWaker's single owned strong reference.
-            let observer = unsafe { Arc::from_raw(data.cast::<InputObserver>()) };
-            observer.wake();
-        }
-
-        /// # Safety
-        /// `data` must point to a live `InputObserver` from `Arc::into_raw`;
-        /// its owned reference must remain live and is not consumed here.
-        /// Invoke outside the observed port lock.
-        unsafe fn wake_observer_by_ref(data: *const ()) {
-            // SAFETY: borrow the RawWaker's reference without consuming it.
-            let observer = core::mem::ManuallyDrop::new(unsafe {
-                Arc::from_raw(data.cast::<InputObserver>())
-            });
-            observer.wake_by_ref();
-        }
-
-        /// # Safety
-        /// `data` must own one `Arc::into_raw` reference to `InputObserver`.
-        /// This call consumes it exactly once. Invoke outside the port lock.
-        unsafe fn drop_observer(data: *const ()) {
-            // SAFETY: drop consumes the RawWaker's single owned strong reference.
-            let observer = unsafe { Arc::from_raw(data.cast::<InputObserver>()) };
-            core::assert!(observer.port.upgrade().unwrap().io.try_lock().is_some());
-            drop(observer);
-        }
-
-        static OBSERVER_VTABLE: RawWakerVTable = RawWakerVTable::new(
-            clone_observer,
-            wake_observer,
-            wake_observer_by_ref,
-            drop_observer,
-        );
-
-        let mut registers = [0u32; 18];
-        registers[6] = 1 << 4;
-        // SAFETY: the aligned window covers PL011 registers and outlives the
-        // port and waker. Only this test accesses registers; the waker
-        // tests the lock but does not access hardware.
-        let port = Arc::new(unsafe {
-            SerialPort::new_mmio_pl011(
-                VirtAddr::from_usize(registers.as_mut_ptr() as usize),
-                PhysAddr::from_usize(0),
-                size_of_val(&registers),
-                SerialRole::Auxiliary,
-            )
-        });
-        let observer = Arc::new(InputObserver {
-            port: Arc::downgrade(&port),
-            passes: AtomicUsize::new(0),
-        });
-        // SAFETY: the vtable balances Arc ownership; all observer operations
-        // are thread-safe and the test keeps the port alive until Waker drop.
-        let waker = unsafe {
-            Waker::from_raw(RawWaker::new(
-                Arc::into_raw(observer.clone()).cast(),
-                &OBSERVER_VTABLE,
-            ))
-        };
-        let passes = &observer.passes;
-        assert_eq!(
-            port.attach_input_waker(waker.clone()),
-            Err(DriverError::BadState)
-        );
-        assert_eq!(port.handle_input_irq(), IrqEvent::NOT_HANDLED);
-        port.prepare_irq_input().unwrap();
-        assert_eq!(port.take_input_dropped_bytes(), 0);
-        port.io.lock().input.as_mut().unwrap().dropped_bytes = 7;
-        assert_eq!(port.take_input_dropped_bytes(), 7);
-        assert_eq!(port.take_input_dropped_bytes(), 0);
-        registers[0] = 7;
-        registers[6] = 0;
-        // The emulated register window does not implement FIFO popping.
-        // One IRQ therefore collects precisely its maximum batch.
-        assert_eq!(port.handle_input_irq(), IrqEvent::HANDLED);
-        registers[6] = 1 << 4;
-        assert_eq!(passes.load(Ordering::Acquire), 0);
-        port.attach_input_waker(waker.clone()).unwrap();
-        assert_eq!(passes.load(Ordering::Acquire), 1);
-        assert_eq!(
-            port.attach_input_waker(waker.clone()),
-            Err(DriverError::AlreadyExists)
-        );
-        assert_eq!(port.handle_input_irq(), IrqEvent::NOT_HANDLED);
-        assert_eq!(passes.load(Ordering::Acquire), 1);
-        let mut bytes = [0; input::RECEIVE_BUDGET_BYTES];
-        assert_eq!(port.read_data(&mut bytes), bytes.len());
-        assert!(bytes.iter().all(|byte| *byte == 7));
-
-        // A receive status can require ack even if task-side sampling emptied
-        // the FIFO first. That is still this port's event on a shared IRQ.
-        registers[16] = 1 << 4;
-        assert_eq!(port.handle_input_irq(), IrqEvent::HANDLED);
-        assert_eq!(passes.load(Ordering::Acquire), 2);
-        let stale = port.detach_input_waker().unwrap();
-        assert!(port.detach_input_waker().is_none());
-        assert_eq!(port.handle_input_irq(), IrqEvent::HANDLED);
-        assert_eq!(passes.load(Ordering::Acquire), 2);
-        assert_eq!(registers[17], 0x7ff);
-        // Detach stops future lookups, not notification clones already issued.
-        stale.wake();
-        assert_eq!(passes.load(Ordering::Acquire), 3);
-    }
-
-    #[def_test]
-    fn stdout_port_registered_at_boot() {
-        // The platform `early_driver_init` registers the stdout UART before
-        // unit tests run, so the registry must be populated.
-        assert!(stdout_port().is_some());
-    }
-
-    #[cfg(feature = "pl011")]
-    #[def_test]
-    fn buffered_port_preparation_preserves_shared_input_and_hardware_tail() {
-        let mut registers = [0u32; 18];
-        registers[6] = 1 << 4;
-        let base = VirtAddr::from_usize(registers.as_mut_ptr() as usize);
-        // SAFETY: this aligned register window covers PL011 accesses and
-        // outlives both local port handles; no other CPU accesses it.
-        let boot = Arc::new(unsafe {
-            SerialPort::new_mmio_pl011(
-                base,
-                PhysAddr::from_usize(0),
-                size_of_val(&registers),
-                SerialRole::Stdout,
-            )
-        });
-        let runtime = boot.clone();
-        assert_eq!(boot.collect_input(), 0);
-        assert_eq!(boot.getchar(), None);
-        boot.prepare_irq_input().unwrap();
-        {
-            let mut io = boot.io.lock();
-            let mut bytes = [1, 2, 3].into_iter();
-            io.input.as_mut().unwrap().collect(|| bytes.next());
-        }
-        runtime.prepare_irq_input().unwrap();
-        assert_eq!(runtime.getchar(), Some(1));
-        let mut output = [0; 2];
-        assert_eq!(boot.read_data(&mut output), 2);
-        assert_eq!(output, [2, 3]);
-
-        registers[0] = 7;
-        registers[6] = 0;
-        assert_eq!(boot.collect_input(), input::RECEIVE_BUDGET_BYTES);
-        registers[6] = 1 << 4;
-        let mut output = [0; input::RECEIVE_BUDGET_BYTES + 1];
-        assert_eq!(runtime.read_data(&mut output), input::RECEIVE_BUDGET_BYTES);
-        assert_eq!(runtime.getchar(), None);
-        assert!(
-            output[..input::RECEIVE_BUDGET_BYTES]
-                .iter()
-                .all(|b| *b == 7)
-        );
-        let dropped = boot.io.lock().input.as_ref().unwrap().dropped_bytes;
-        assert_eq!(dropped, 0);
-        assert_eq!(registers[6], 1 << 4);
-    }
-
-    #[def_test]
-    fn atomic_console_write_does_not_take_normal_locks() {
-        let port = stdout_port().expect("boot registered a stdout");
-        let _io_guard = khal::console::IO_LOCK.lock();
-        let _port_guard = port.io.lock();
-        // Empty output exercises both adapters without depending on UART
-        // timing or modifying the permanently registered boot console.
-        khal::console::write_data_atomic(b"");
-        khal::kprint_atomic!("");
-    }
-
-    #[cfg(feature = "pl011")]
-    #[def_test]
-    fn atomic_pl011_write_bypasses_lock_without_reinitializing() {
-        let mut registers = [0u32; 18];
-        let base = VirtAddr::from_usize(registers.as_mut_ptr() as usize);
-        // SAFETY: this aligned, initialized test register window covers all
-        // PL011 accesses and outlives the port; no other CPU accesses it.
-        let port = unsafe {
-            SerialPort::new_mmio_pl011(
-                base,
-                PhysAddr::from_usize(0),
-                size_of_val(&registers),
-                SerialRole::Auxiliary,
-            )
-        };
-        // Distinguish reinitialization from transmission, including interrupt
-        // and control registers that the normal constructor programmed.
-        registers[12..].fill(0x1234_5678);
-        let before = registers;
-        {
-            let _guard = port.io.lock();
-            port.write_data_atomic(b"atomic");
-        }
-        assert_eq!(registers[0], u32::from(b'c'));
-        assert_eq!(&registers[1..], &before[1..]);
-    }
-
-    #[cfg(feature = "pl011")]
-    #[def_test]
-    fn atomic_pl011_write_stops_when_fifo_stays_full() {
-        let mut registers = [0u32; 18];
-        registers[0] = 0x1234_5678;
-        registers[6] = 1 << 5;
-        let base = VirtAddr::from_usize(registers.as_mut_ptr() as usize);
-        // SAFETY: this aligned, initialized test register window covers all
-        // PL011 accesses and outlives the port; no other CPU accesses it.
-        let port = unsafe {
-            SerialPort::new_mmio_pl011(
-                base,
-                PhysAddr::from_usize(0),
-                size_of_val(&registers),
-                SerialRole::Auxiliary,
-            )
-        };
-        let before = registers;
-        port.write_data_atomic(b"not sent");
-        assert_eq!(registers, before);
-    }
-
-    #[cfg(feature = "ns16550-mmio")]
-    #[def_test]
-    fn atomic_ns16550_write_preserves_layout_and_configuration() {
-        for width in [SerialRegWidth::U8, SerialRegWidth::U16, SerialRegWidth::U32] {
-            let mut registers = [0xA5A5_A5A5u32; 8];
-            let base = VirtAddr::from_usize(registers.as_mut_ptr() as usize);
-            // SAFETY: the initialized test window is aligned for all tested
-            // widths, uses a four-byte stride, and outlives the local port.
-            let port = unsafe {
-                SerialPort::new_mmio_ns16550(
-                    base,
-                    PhysAddr::from_usize(0),
-                    size_of_val(&registers),
-                    SerialRole::Auxiliary,
-                    2,
-                    width,
-                )
-            };
-            let before = registers;
-            {
-                let _guard = port.io.lock();
-                port.write_data_atomic(b"atomic");
-            }
-            let preserved_bits = match width {
-                SerialRegWidth::U8 => before[0] & !0xff,
-                SerialRegWidth::U16 => before[0] & !0xffff,
-                SerialRegWidth::U32 => 0,
-            };
-            assert_eq!(registers[0], preserved_bits | u32::from(b'c'));
-            assert_eq!(&registers[1..], &before[1..]);
-        }
-    }
-
-    #[cfg(feature = "ns16550-mmio")]
-    #[def_test]
-    fn atomic_ns16550_write_stops_when_transmitter_stays_busy() {
-        let mut registers = [0u32; 8];
-        registers[0] = 0x1234_5678;
-        let base = VirtAddr::from_usize(registers.as_mut_ptr() as usize);
-        // SAFETY: this aligned test window covers the 32-bit registers with
-        // four-byte stride and outlives the port; no other CPU accesses it.
-        let port = unsafe {
-            SerialPort::new_mmio_ns16550(
-                base,
-                PhysAddr::from_usize(0),
-                size_of_val(&registers),
-                SerialRole::Auxiliary,
-                2,
-                SerialRegWidth::U32,
-            )
-        };
-        let before = registers;
-        port.write_data_atomic(b"not sent");
-        assert_eq!(registers, before);
-    }
-
-    /// The adoption guard: `take_early_port` must match only the real stdout's
-    /// identity and reject any other. This is what prevents the runtime serial
-    /// driver from adopting the wrong UART (e.g. an auxiliary "safe serial").
-    #[def_test]
-    fn take_early_port_discriminates_by_ident() {
-        let port = stdout_port().expect("boot registered a stdout");
-        let ident = port.ident();
-        // The stdout's own identity matches.
-        assert!(take_early_port(&ident).is_some());
-        // A different identity must not match.
-        let wrong = match ident {
-            SerialIdent::Mmio { .. } => SerialIdent::IoPort { port: 0xffff },
-            SerialIdent::IoPort { .. } => SerialIdent::Mmio {
-                paddr: PhysAddr::from_usize(0xdead_beef),
-                size: 0x1000,
-            },
-        };
-        assert!(take_early_port(&wrong).is_none());
-    }
-
-    #[def_test]
-    fn serial_ident_equality() {
-        let a = SerialIdent::Mmio {
-            paddr: PhysAddr::from_usize(0x9000000),
-            size: 0x1000,
-        };
-        let eq = SerialIdent::Mmio {
-            paddr: PhysAddr::from_usize(0x9000000),
-            size: 0x1000,
-        };
-        assert_eq!(a, eq);
-        let other_mmio = SerialIdent::Mmio {
-            paddr: PhysAddr::from_usize(0x9040000),
-            size: 0x1000,
-        };
-        assert!(a != other_mmio);
-        assert!(a != SerialIdent::IoPort { port: 0x3f8 });
-    }
-}
+unittest::path_mod_test!(serial_unittest, "../ut-tests/serial_unittest.rs");

@@ -97,7 +97,7 @@ RAII guards that manage critical sections:
 - `NoPreemptIrqSave`: Disables both preemption and IRQs
 
 Guards also implement the `kcpu_slot` execution-context contracts:
-`IrqSave`, `NoPreemptIrqSave` (and `NoPreempt` with the `preempt` feature)
+`IrqSave`, `NoPreemptIrqSave` and `NoPreempt` (without the `preempt` feature this relies on a cooperative scheduler)
 implement `CpuPin`, and `NoPreemptIrqSave` additionally implements
 `CpuLocalGuard`, which is what makes `kcpu_slot`'s safe slot accessors
 available. Guards learn the current logical CPU through the
@@ -142,18 +142,20 @@ fn irq_handler() {
 }
 ```
 
-### Implementing KernelGuardIf
-To use the `preempt` feature, implement the `KernelGuardIf` trait:
+### Implementing TaskPreemptionIf
+To use the `preempt` feature, implement the `TaskPreemptionIf` trait:
 
 ```rust
-use kspin::KernelGuardIf;
-
-struct MyKernelGuard;
+use kiface_task_api::TaskPreemptionIf;
 
 #[kiface::provide]
-impl KernelGuardIf for MyKernelGuard {
+impl TaskPreemptionIf {
     fn enable_preempt() {
         // Your implementation
+    }
+
+    fn enable_preempt_without_check() {
+        // Restore one credit without checking pending work.
     }
 
     fn disable_preempt() {

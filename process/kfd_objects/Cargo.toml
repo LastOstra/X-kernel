@@ -10,6 +10,8 @@ repository.workspace = true
 documentation.workspace = true
 
 [dependencies]
+kalloc-types.workspace = true
+iov_iter.workspace = true
 anon_inodefs.workspace = true
 bitflags.workspace = true
 hashbrown.workspace = true
@@ -18,10 +20,12 @@ kcred.workspace = true
 khal.workspace = true
 ktime_types.workspace = true
 ktime.workspace = true
+kworkng.workspace = true
 kio.workspace = true
 klogger.workspace = true
 kpoll.workspace = true
 kvfs.workspace = true
+klazy.workspace = true
 ksignal.workspace = true
 kspin.workspace = true
 ksync.workspace = true

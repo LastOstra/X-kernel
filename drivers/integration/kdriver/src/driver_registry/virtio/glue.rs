@@ -3,12 +3,23 @@
 // See LICENSES for license details.
 
 //! VirtIO device probing and HAL integration.
+#[cfg(any(
+    feature = "virtio-net",
+    feature = "virtio-socket",
+    feature = "virtio-9p"
+))]
 use alloc::boxed::Box;
+// The shared HAL implementation (all feature configs) maps DMA and MMIO.
 use core::ptr::NonNull;
 
 use cfg_if::cfg_if;
-use device_res::{DmaAllocation, DmaDirection, DmaMapping, DmaOp, DmaSpec, MmioOp, MmioRegion};
+#[cfg(any(
+    feature = "virtio-net",
+    feature = "virtio-socket",
+    feature = "virtio-9p"
+))]
 use driver_base::DriverResult;
+use driver_os_api::{DmaAllocation, DmaDirection, DmaMapping, DmaOp, DmaSpec, MmioOp, MmioRegion};
 use virtio::{BufferDirection, PhysAddr, VirtIoHal};
 
 cfg_if! {
@@ -16,32 +27,83 @@ cfg_if! {
         pub(super) struct VirtIoNet;
 
         impl VirtIoNet {
-            pub(super) fn try_new<T: virtio::Transport + 'static>(
+            pub(super) fn try_new<T: virtio::Transport + Send + 'static>(
                 transport: T,
-                irq: Option<usize>,
+                irq: Option<driver_os_api::IrqResource>,
+                dma_view: Option<driver_os_api::DmaInfo>,
             ) -> DriverResult<kclass::prelude::NetDeviceImpl> {
-                Ok(Box::new(virtio::VirtIoNetDev::<VirtIoHalImpl, T, 64>::try_new(
+                Self::try_new_with_config_irq(
                     transport,
                     irq,
-                    Some(crate::resource::resource_provider()),
-                )?))
+                    None,
+                    dma_view,
+                    virtio::ops_shell::InterruptDelivery::SharedIsrFanout,
+                )
             }
-        }
-    }
-}
 
-cfg_if! {
-    if #[cfg(feature = "virtio-gpu")] {
-        pub(super) struct VirtIoGpu;
-
-        impl VirtIoGpu {
-            pub(super) fn try_new<T: virtio::Transport + 'static>(
+            /// Creates a network device with an optional dedicated
+            /// configuration IRQ (PCI MSI-X vector; the QUEUE interrupt is
+            /// registered by the shell inside find_vqs since c4).
+            ///
+            /// Call in sleepable task context without device locks. The
+            /// installed configuration callback runs in hard-IRQ context
+            /// and acquires the device state's SpinNoIrq lock.
+            pub(super) fn try_new_with_config_irq<T: virtio::Transport + Send + 'static>(
                 transport: T,
-                _irq: Option<usize>,
-            ) -> DriverResult<kclass::prelude::DisplayDeviceImpl> {
-                Ok(Box::new(virtio::VirtIoGpuDev::<VirtIoHalImpl, T>::try_new(
-                    transport,
-                )?))
+                irq: Option<driver_os_api::IrqResource>,
+                config_irq: Option<driver_os_api::IrqResource>,
+                dma_view: Option<driver_os_api::DmaInfo>,
+                delivery: virtio::ops_shell::InterruptDelivery,
+            ) -> DriverResult<kclass::prelude::NetDeviceImpl> {
+                let provider = crate::resource::resource_provider();
+                // register_config_irq is a concrete-method step: run it
+                // inside each arm before erasing into the trait object.
+                macro_rules! finish {
+                    ($device:expr) => {{
+                        let mut device = $device;
+                        if let Some(irq) = config_irq {
+                            device.register_config_irq(irq, provider)?;
+                        }
+                        Box::new(device) as kclass::prelude::NetDeviceImpl
+                    }};
+                }
+                let device = match super::device_ops::dma_backend_from_view(dma_view) {
+                    Ok(backend) => {
+                        let ops = virtio::ops_shell::OpsShell::<
+                            T,
+                            VirtIoHalImpl,
+                            virtio::DeviceDmaBackend,
+                            { super::device_ops::NET_QUEUE_DEPTH },
+                        >::new(transport, irq, backend, provider)
+                            .with_interrupt_delivery(delivery);
+                        finish!(virtio::VirtIoNetDev::<
+                            _,
+                            { super::device_ops::NET_QUEUE_DEPTH },
+                        >::try_new(ops)?)
+                    }
+                    Err(_) => {
+                        // No firmware DMA view (today: PCI, deferred until
+                        // the M4 confluence): legacy static-HAL behavior,
+                        // equivalence-pinned (rng/blk arm shape).
+                        let ops = virtio::ops_shell::OpsShell::<
+                            T,
+                            VirtIoHalImpl,
+                            virtio::StaticHal<VirtIoHalImpl>,
+                            { super::device_ops::NET_QUEUE_DEPTH },
+                        >::new(
+                            transport,
+                            irq,
+                            virtio::StaticHal::default(),
+                            provider,
+                        )
+                        .with_interrupt_delivery(delivery);
+                        finish!(virtio::VirtIoNetDev::<
+                            _,
+                            { super::device_ops::NET_QUEUE_DEPTH },
+                        >::try_new(ops)?)
+                    }
+                };
+                Ok(device)
             }
         }
     }
@@ -52,12 +114,39 @@ cfg_if! {
         pub(super) struct VirtIoSocket;
 
         impl VirtIoSocket {
+            #[cfg(not(unittest))]
             pub(super) fn try_new<T: virtio::Transport + 'static>(
                 transport: T,
-                _irq: Option<usize>,
+                _irq: Option<driver_os_api::IrqResource>,
             ) -> DriverResult<kclass::prelude::VsockDeviceImpl> {
                 Ok(Box::new(virtio::VirtIoVsockDev::<
                     VirtIoHalImpl,
+                    T,
+                >::try_new(transport)?))
+            }
+
+            /// Constructs a socket through the test counting HAL.
+            ///
+            /// Everything else, including the production HAL, the RX buffer
+            /// size and the provider/bounce-pool paths, is identical to the
+            /// production constructor. Unit-test dispatch always routes VSOCK
+            /// here so the fixture scenarios can attribute these counts.
+            #[cfg(unittest)]
+            #[expect(
+                clippy::allow_attributes,
+                reason = "CG-024-lint-exceptions: Dylint lint is unknown to ordinary Clippy"
+            )]
+            #[allow(
+                unknown_lints,
+                std_box_in_kernel_tests,
+                reason = "CG-049-no-std-box-in-kernel-tests: the counting-HAL fixture returns the production boxed VsockDeviceImpl required by kclass publication"
+            )]
+            pub(super) fn try_new_counting<T: virtio::Transport + 'static>(
+                transport: T,
+                _irq: Option<driver_os_api::IrqResource>,
+            ) -> DriverResult<kclass::prelude::VsockDeviceImpl> {
+                Ok(Box::new(virtio::VirtIoVsockDev::<
+                    super::virtio_mmio_support::CountingVirtIoHal,
                     T,
                 >::try_new(transport)?))
             }
@@ -70,35 +159,32 @@ cfg_if! {
         pub(super) struct VirtIo9p;
 
         impl VirtIo9p {
-            pub(super) fn try_new<T: virtio::Transport + 'static>(
-                transport: T,
-                _irq: Option<usize>,
-            ) -> DriverResult<kclass::prelude::Virtio9pDeviceImpl> {
-                Ok(Box::new(virtio::VirtIo9pDev::<VirtIoHalImpl, T>::try_new(
-                    transport,
-                )?))
-            }
-        }
-    }
-}
-
-cfg_if! {
-    if #[cfg(feature = "virtio-rng")] {
-        pub(super) struct VirtIoRng;
-
-        impl VirtIoRng {
             pub(super) fn try_new<T: virtio::Transport + Send + 'static>(
                 transport: T,
-                irq: Option<usize>,
-            ) -> DriverResult<kclass::prelude::HwrngDeviceImpl> {
-                let irq = irq.ok_or(driver_base::DriverError::InvalidInput)?;
-                let device = virtio::VirtIoRngDev::<VirtIoHalImpl, T>::try_new_irq(
-                    transport,
-                    crate::rng_completion::new_rng_completion(),
-                    crate::resource::resource_provider(),
-                    device_res::IrqResource::new(irq, device_res::IrqTrigger::Unknown(0)),
-                )?;
-                Ok(device)
+                _irq: Option<driver_os_api::IrqResource>,
+                dma_view: Option<driver_os_api::DmaInfo>,
+            ) -> DriverResult<kclass::prelude::Virtio9pDeviceImpl> {
+                // Polled device: the shell is built with NO interrupt
+                // resource (find_vqs Polled registers nothing regardless,
+                // the None resource keeps that intent visible here).
+                let provider = crate::resource::resource_provider();
+                if let Ok(backend) = super::device_ops::dma_backend_from_view(dma_view) {
+                    let ops = virtio::ops_shell::OpsShell::<
+                        T,
+                        VirtIoHalImpl,
+                        virtio::DeviceDmaBackend,
+                        { virtio::P9_QUEUE_DEPTH },
+                    >::new(transport, None, backend, provider);
+                    Ok(Box::new(virtio::VirtIo9pDev::<_>::try_new(ops)?))
+                } else {
+                    let ops = virtio::ops_shell::OpsShell::<
+                        T,
+                        VirtIoHalImpl,
+                        virtio::StaticHal<VirtIoHalImpl>,
+                        { virtio::P9_QUEUE_DEPTH },
+                    >::new(transport, None, virtio::StaticHal::default(), provider);
+                    Ok(Box::new(virtio::VirtIo9pDev::<_>::try_new(ops)?))
+                }
             }
         }
     }
@@ -114,7 +200,7 @@ pub(super) struct VirtIoHalImpl;
 // device views of a buffer coherent.
 //
 // This implementation upholds those invariants by routing every operation
-// through the `device_res` provider rather than x-kernel APIs directly:
+// through the `driver_os_api` provider rather than x-kernel APIs directly:
 // * `dma_alloc` / `dma_dealloc` use `alloc_coherent` / `free_coherent`, which
 //   return a paired (`cpu_addr`, `bus_addr`) for the same region and free it
 //   in one call;
@@ -132,7 +218,7 @@ const fn hal_direction(direction: BufferDirection) -> DmaDirection {
     }
 }
 
-// SAFETY: every method routes hardware access through the `device_res`
+// SAFETY: every method routes hardware access through the `driver_os_api`
 // provider, so the HAL holds no x-kernel state; DMA / MMIO ownership
 // invariants are delegated to the installed provider.
 unsafe impl VirtIoHal for VirtIoHalImpl {
@@ -152,7 +238,7 @@ unsafe impl VirtIoHal for VirtIoHalImpl {
                 unsafe { core::ptr::write_bytes(cpu_ptr, 0, size) };
                 // Ownership of the allocation is handed to the virtio transport
                 // and returned via `dma_dealloc`. We deliberately do NOT wrap it
-                // in `DmaCoherent` (whose Drop would free it on return).
+                // in `CoherentMem` (whose Drop would free it on return).
                 let paddr = alloc.bus_addr as PhysAddr;
                 #[expect(
                     clippy::expect_used,
@@ -264,23 +350,7 @@ unsafe impl VirtIoHal for VirtIoHalImpl {
     }
 }
 
-#[unittest::mod_test]
-mod tests {
-    use core::ptr::NonNull;
-
-    use unittest::def_test;
-    use virtio::{BufferDirection, VirtIoHal};
-
-    use super::VirtIoHalImpl;
-    #[def_test(serial)]
-    fn unshare_ignores_zero_streaming_dma_mapping() {
-        let mut byte = 0u8;
-        let buffer = NonNull::slice_from_raw_parts(NonNull::from(&mut byte), 1);
-
-        // SAFETY: this mirrors the virtio-drivers cleanup path after a prior
-        // share failure returned the legacy zero sentinel.
-        unsafe {
-            VirtIoHalImpl::unshare(0, buffer, BufferDirection::DeviceToDriver, false);
-        }
-    }
-}
+unittest::path_mod_test!(
+    virtio_glue_unittest,
+    "../../../ut-tests/virtio_glue_unittest.rs"
+);

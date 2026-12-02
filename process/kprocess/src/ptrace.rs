@@ -6,7 +6,7 @@
 
 use alloc::sync::Arc;
 
-use kcred::Cred;
+use kcred::{CAP_SYS_PTRACE, Cred, PtraceAccessMode};
 use kerrno::{KError, KResult};
 
 use crate::Thread;
@@ -16,63 +16,97 @@ use crate::Thread;
 ///
 /// Threads in the same thread group may inspect each other. For a different
 /// thread group, the caller's real UID/GID must match all of the target's
-/// real, effective, and saved IDs. Until capability sets are modeled, an
-/// effective UID of 0 stands in for `CAP_SYS_PTRACE`.
+/// real, effective, and saved IDs, and the target's permitted capability set
+/// must be a subset of the caller's permitted set. Effective `CAP_SYS_PTRACE`
+/// overrides both checks for a different thread group.
 ///
 /// # Errors
 ///
-/// Returns [`KError::OperationNotPermitted`] when neither the identity match
-/// nor the privileged override permits access.
+/// Returns [`KError::OperationNotPermitted`] when neither the identity and
+/// capability check nor the privileged override permits access.
 pub fn check_read_real_creds_access(caller: &Thread, target: &Thread) -> KResult<()> {
     if Arc::ptr_eq(caller.process(), target.process()) {
         return Ok(());
     }
 
-    let caller_cred = caller.real_cred();
-    let target_cred = target.real_cred();
-    check_cross_process_read_real_creds_access(&caller_cred, &target_cred)
+    check_cross_process_access(caller, target, PtraceAccessMode::RealCreds)
 }
 
-fn check_cross_process_read_real_creds_access(caller: &Cred, target: &Cred) -> KResult<()> {
-    if caller.is_privileged() || target.matches_real_credential_ids(caller) {
+/// `PTRACE_MODE_READ_FSCREDS` semantics -- what Linux's `/proc/<pid>/fdinfo`
+/// permission hook uses. Threads in the same thread group may inspect each
+/// other; for a different thread group the caller's filesystem UID/GID must
+/// match all of the target's real, effective, and saved IDs, and the target's
+/// permitted capability set must be a subset of the caller's effective set.
+/// Effective `CAP_SYS_PTRACE` overrides both checks for a different thread
+/// group.
+///
+/// # Errors
+///
+/// Returns [`KError::OperationNotPermitted`] when neither the identity and
+/// capability check nor the privileged override permits access.
+pub fn check_read_fs_creds_access(caller: &Thread, target: &Thread) -> KResult<()> {
+    if Arc::ptr_eq(caller.process(), target.process()) {
+        return Ok(());
+    }
+
+    check_cross_process_access(caller, target, PtraceAccessMode::FsCreds)
+}
+
+/// Checks Linux `PTRACE_MODE_ATTACH_REALCREDS` semantics for attaching to
+/// another process, as `pidfd_getfd(2)` requires.
+///
+/// In addition to the identity and capability check, a target that is not
+/// dumpable (`PR_SET_DUMPABLE, 0`, a secure exec, or a credential transition)
+/// requires `CAP_SYS_PTRACE` in its user namespace, as in Linux
+/// `ptrace_may_access()`.
+///
+/// # Errors
+///
+/// Returns [`KError::OperationNotPermitted`] when neither the identity and
+/// capability check nor the privileged override permits access.
+pub fn check_attach_real_creds_access(caller: &Thread, target: &Thread) -> KResult<()> {
+    if Arc::ptr_eq(caller.process(), target.process()) {
+        return Ok(());
+    }
+
+    check_cross_process_access(caller, target, PtraceAccessMode::Attach)
+}
+
+/// Applies the cross-thread-group access protocol shared by every ptrace mode.
+///
+/// Linux `ptrace_may_access()` tests dumpability before the identity and
+/// capability subset rules, so a non-dumpable target is only reachable with
+/// `CAP_SYS_PTRACE` over its user namespace.
+fn check_cross_process_access(
+    caller: &Thread,
+    target: &Thread,
+    mode: PtraceAccessMode,
+) -> KResult<()> {
+    let caller_cred = caller.real_cred();
+    let target_cred = target.real_cred();
+    if target
+        .process()
+        .dumpable()
+        .unwrap_or(crate::DUMPABLE_DISABLED)
+        != crate::DUMPABLE_USER
+        && !caller_cred.has_cap_in(target_cred.user_ns(), CAP_SYS_PTRACE)
+    {
+        return Err(KError::OperationNotPermitted);
+    }
+    check_cross_process_read_access(&caller_cred, &target_cred, mode)
+}
+
+/// Identity and capability-subset layer of the access protocol.
+fn check_cross_process_read_access(
+    caller: &Cred,
+    target: &Cred,
+    mode: PtraceAccessMode,
+) -> KResult<()> {
+    if caller.can_read_ptrace(target, mode) {
         Ok(())
     } else {
         Err(KError::OperationNotPermitted)
     }
 }
 
-#[unittest::mod_test]
-mod tests {
-    use kcred::Cred;
-    use kerrno::KError;
-    use unittest::{assert, assert_eq, def_test};
-
-    use super::check_cross_process_read_real_creds_access;
-
-    #[def_test]
-    fn matching_real_credentials_allow_cross_process_read() {
-        let caller = Cred::new(1000, 100);
-        let target = Cred::new(1000, 100);
-
-        assert!(check_cross_process_read_real_creds_access(&caller, &target).is_ok());
-    }
-
-    #[def_test]
-    fn mismatched_real_credentials_deny_cross_process_read() {
-        let caller = Cred::new(1000, 100);
-        let target = Cred::new(2000, 200);
-
-        assert_eq!(
-            check_cross_process_read_real_creds_access(&caller, &target),
-            Err(KError::OperationNotPermitted)
-        );
-    }
-
-    #[def_test]
-    fn privileged_credentials_allow_cross_process_read() {
-        assert!(
-            check_cross_process_read_real_creds_access(&Cred::root(), &Cred::new(1000, 100))
-                .is_ok()
-        );
-    }
-}
+unittest::path_mod_test!(tests, "../ut-tests/ptrace.rs");

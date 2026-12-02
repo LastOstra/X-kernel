@@ -67,14 +67,12 @@ pub(super) fn sys_tee_scn_get_time(cat: u64, teetime: *mut TeeTime) -> TeeResult
             .write_vm(time_value)
             .map_err(map_user_mem_error),
         Err(e) if e == TEE_ERROR_OVERFLOW => {
-            // Copy data even on overflow
-            let time_value = tee_time_get_sys_time();
-            let fallback_time = TeeTime {
-                seconds: time_value.unix_seconds() as u32,
-                millis: time_value.subsec_nanos() / 1_000_000,
-            };
+            // GP 允许在 `TEE_ERROR_OVERFLOW` 时回填时间；调用方（如
+            // `optee_test` 的 `test_time()`）会校验回填值是否为 32 位回绕后的
+            // 低 32 位，因此这里写回截断后的 TA 时间而不是 REE 时间。
+            let (wrapped_time, _) = tee_time_compute_ta_time(&uuid)?;
             UserPtr::<TeeTime>::from(teetime)
-                .write_vm(fallback_time)
+                .write_vm(wrapped_time)
                 .map_err(map_user_mem_error)?;
             Err(TEE_ERROR_OVERFLOW)
         }
@@ -177,8 +175,12 @@ fn tee_time_ta_set_offs(uuid: &TEE_UUID, offs: &TeeTime, positive: bool) -> TeeR
     Ok(())
 }
 
-// Get TA time
-pub(super) fn tee_time_get_ta_time(uuid: &TEE_UUID) -> TeeResult<TeeTime> {
+/// Compute the TA persistent time.
+///
+/// Returns the time together with an overflow flag: when the seconds value
+/// does not fit in `u32`, the returned time holds the wrapped low 32 bits and
+/// the flag is `true`.
+fn tee_time_compute_ta_time(uuid: &TEE_UUID) -> TeeResult<(TeeTime, bool)> {
     let (offs, positive) = tee_time_ta_get_offs(uuid)?;
     let t = tee_time_get_sys_time();
 
@@ -189,12 +191,29 @@ pub(super) fn tee_time_get_ta_time(uuid: &TEE_UUID) -> TeeResult<TeeTime> {
         t.checked_sub(offset)
     }
     .ok_or(TEE_ERROR_OVERFLOW)?;
-    let seconds = u32::try_from(t2.unix_seconds()).map_err(|_| TEE_ERROR_OVERFLOW)?;
+    let unix_seconds = t2.unix_seconds();
+    let millis = t2.subsec_nanos() / 1_000_000;
 
-    Ok(TeeTime {
-        seconds,
-        millis: t2.subsec_nanos() / 1_000_000,
-    })
+    match u32::try_from(unix_seconds) {
+        Ok(seconds) => Ok((TeeTime { seconds, millis }, false)),
+        Err(_) => Ok((
+            TeeTime {
+                seconds: unix_seconds as u32,
+                millis,
+            },
+            true,
+        )),
+    }
+}
+
+// Get TA time
+pub(super) fn tee_time_get_ta_time(uuid: &TEE_UUID) -> TeeResult<TeeTime> {
+    let (time, is_overflow) = tee_time_compute_ta_time(uuid)?;
+    if is_overflow {
+        Err(TEE_ERROR_OVERFLOW)
+    } else {
+        Ok(time)
+    }
 }
 
 // Set TA time
@@ -228,22 +247,18 @@ pub(super) fn tee_time_set_ta_time(uuid: &TEE_UUID, time: &TeeTime) -> TeeResult
     tee_time_ta_set_offs(uuid, &offs, positive)
 }
 
-// Busy wait function
-pub(super) fn tee_time_busy_wait(milliseconds_delay: u32) -> TeeResult {
-    let start_time = monotonic_time();
-    let delay = TimeSpan::from_millis(milliseconds_delay as u64);
-    let end_time = start_time.checked_add(delay).ok_or(TEE_ERROR_OVERFLOW)?;
-
+/// Sleep until the delay completes or this thread observes unmasked cancellation.
+/// No session state borrow remains live across the scheduler sleep.
+pub(super) fn sys_tee_scn_wait(delay_ms: u32) -> TeeResult {
+    let end = monotonic_time()
+        .checked_add(TimeSpan::from_millis(delay_ms as u64))
+        .ok_or(TEE_ERROR_OVERFLOW)?;
     loop {
-        if monotonic_time() >= end_time {
-            break Ok(());
+        let cancellation = super::tee_cancel::cancellation_wait_deadline()?;
+        if monotonic_time() >= end {
+            return Ok(());
         }
-        // Can add brief CPU yield here to avoid excessive CPU usage
-        core::hint::spin_loop();
+        let wake = cancellation.map_or(end, |deadline| deadline.min(end));
+        ktask::sleep_until(wake);
     }
-}
-
-/// Wait for a specified number of milliseconds
-pub(super) fn sys_tee_scn_wait(milliseconds_delay: u32) -> TeeResult {
-    tee_time_busy_wait(milliseconds_delay)
 }

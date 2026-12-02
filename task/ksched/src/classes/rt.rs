@@ -8,21 +8,20 @@
 //! the highest occupied level in O(1). Same priority is list order. RR adds
 //! a leftover quantum. Period advancement uses the absolute [`RqClock`].
 
-use alloc::sync::Arc;
-
 use crate::{
     DEFAULT_RR_SLICE_NS, DEFAULT_RT_PERIOD_NS, DEFAULT_RT_RUNTIME_NS,
     class::{ClassOps, EnqueueKind, LeaveReason},
     clock::RqClock,
     config::{MAX_RT_PRIORITY, MIN_RT_PRIORITY, RT_PRIO_LEVELS},
     entity::{QueueSeat, RqLocked, SchedTask},
+    owner::SharedOwner,
     policy::{SchedAttr, SchedClass, SchedError, SchedPolicy},
     ready_list::ReadyList,
 };
 
 /// Per-CPU RT ready queue shared by FIFO and RR.
-pub(crate) struct RtClass<T> {
-    queues: [ReadyList<SchedTask<T>>; RT_PRIO_LEVELS],
+pub(crate) struct RtClass<T, Owner: SharedOwner<SchedTask<T>>> {
+    queues: [ReadyList<SchedTask<T>, Owner>; RT_PRIO_LEVELS],
     occupied: u128,
     queued: usize,
     used_ns: u64,
@@ -33,7 +32,7 @@ pub(crate) struct RtClass<T> {
     rt_period_ns: u64,
 }
 
-impl<T> RtClass<T> {
+impl<T, Owner: SharedOwner<SchedTask<T>>> RtClass<T, Owner> {
     pub(crate) const fn new() -> Self {
         Self {
             queues: [const { ReadyList::new() }; RT_PRIO_LEVELS],
@@ -46,6 +45,27 @@ impl<T> RtClass<T> {
             rt_runtime_ns: DEFAULT_RT_RUNTIME_NS,
             rt_period_ns: DEFAULT_RT_PERIOD_NS,
         }
+    }
+
+    /// Bandwidth for this period is spent. `pick_next` returns nothing until
+    /// `advance` clears the flag, including a task placed while it is set.
+    pub(crate) fn is_throttled(&self) -> bool {
+        // The method and the flag share this name. This reads the field.
+        self.is_throttled
+    }
+
+    /// Throttle as of `now`, using the same boundary as [`ClassOps::advance`].
+    ///
+    /// The stored flag stays set until a local `advance`. Placement still
+    /// treats the period as open once `now` has reached
+    /// `period_start_ns + rt_period_ns`, so a rank publish in that hold does
+    /// not wait for the flag to be cleared.
+    pub(crate) fn is_throttled_at(&self, now: u64) -> bool {
+        if !self.is_throttled() {
+            return false;
+        }
+        let period_ns = self.rt_period_ns.max(1);
+        now < self.period_start_ns.saturating_add(period_ns)
     }
 
     fn idx(priority: u8) -> usize {
@@ -82,7 +102,7 @@ impl<T> RtClass<T> {
         (MIN_RT_PRIORITY..=MAX_RT_PRIORITY).contains(&priority) && self.is_occupied(priority)
     }
 
-    fn enqueue_ready(&mut self, task: Arc<SchedTask<T>>, front: bool, tok: RqLocked) {
+    fn enqueue_ready(&mut self, task: Owner, front: bool, tok: RqLocked) {
         let priority = task.rt_priority(tok).get();
         task.set_seat(QueueSeat::Rt, tok);
         let linked = if front {
@@ -97,20 +117,15 @@ impl<T> RtClass<T> {
         self.mark_occupied(priority);
     }
 
-    fn enqueue_tail(&mut self, task: Arc<SchedTask<T>>, tok: RqLocked) {
+    fn enqueue_tail(&mut self, task: Owner, tok: RqLocked) {
         self.enqueue_ready(task, false, tok);
     }
 
-    fn enqueue_head(&mut self, task: Arc<SchedTask<T>>, tok: RqLocked) {
+    fn enqueue_head(&mut self, task: Owner, tok: RqLocked) {
         self.enqueue_ready(task, true, tok);
     }
 
-    fn dequeue_addr(
-        &mut self,
-        priority: u8,
-        task: &SchedTask<T>,
-        tok: RqLocked,
-    ) -> Option<Arc<SchedTask<T>>> {
+    fn dequeue_addr(&mut self, priority: u8, task: &Owner, tok: RqLocked) -> Option<Owner> {
         if !(MIN_RT_PRIORITY..=MAX_RT_PRIORITY).contains(&priority) || !self.is_occupied(priority) {
             return None;
         }
@@ -127,7 +142,7 @@ impl<T> RtClass<T> {
     }
 }
 
-impl<T> ClassOps<T> for RtClass<T> {
+impl<T, Owner: SharedOwner<SchedTask<T>>> ClassOps<T, Owner> for RtClass<T, Owner> {
     fn class(&self) -> SchedClass {
         SchedClass::Rt
     }
@@ -137,7 +152,7 @@ impl<T> ClassOps<T> for RtClass<T> {
     }
 
     fn has_runnable(&self) -> bool {
-        self.occupied != 0 && !self.is_throttled
+        self.occupied != 0 && !self.is_throttled()
     }
 
     fn advance(&mut self, clk: &RqClock, _tok: RqLocked) {
@@ -145,12 +160,12 @@ impl<T> ClassOps<T> for RtClass<T> {
         if self.period_start_ns == 0 {
             self.period_start_ns = now;
         }
-        let period = self.rt_period_ns.max(1);
-        if now >= self.period_start_ns.saturating_add(period) {
-            let steps = now.saturating_sub(self.period_start_ns) / period;
+        let period_ns = self.rt_period_ns.max(1);
+        if now >= self.period_start_ns.saturating_add(period_ns) {
+            let steps = now.saturating_sub(self.period_start_ns) / period_ns;
             self.period_start_ns = self
                 .period_start_ns
-                .saturating_add(steps.saturating_mul(period));
+                .saturating_add(steps.saturating_mul(period_ns));
             self.used_ns = 0;
             self.is_throttled = false;
         }
@@ -158,7 +173,7 @@ impl<T> ClassOps<T> for RtClass<T> {
 
     fn enqueue(
         &mut self,
-        task: Arc<SchedTask<T>>,
+        task: Owner,
         kind: EnqueueKind,
         _curr: Option<&SchedTask<T>>,
         _clk: &RqClock,
@@ -172,11 +187,11 @@ impl<T> ClassOps<T> for RtClass<T> {
 
     fn dequeue(
         &mut self,
-        task: &SchedTask<T>,
+        task: &Owner,
         _curr: Option<&SchedTask<T>>,
         _clk: &RqClock,
         tok: RqLocked,
-    ) -> Option<Arc<SchedTask<T>>> {
+    ) -> Option<Owner> {
         if task.seat(tok) != QueueSeat::Rt {
             return None;
         }
@@ -189,7 +204,7 @@ impl<T> ClassOps<T> for RtClass<T> {
         _curr: Option<&SchedTask<T>>,
         _clk: &RqClock,
         tok: RqLocked,
-    ) -> Option<Arc<SchedTask<T>>> {
+    ) -> Option<Owner> {
         // Throttle blocks `pick_next` on this RQ only. Bandwidth is per RQ,
         // so idle-pull may move a waiter onto a CPU that still has runtime.
         // The destination charges its own `used_ns` after the task runs there.
@@ -210,8 +225,8 @@ impl<T> ClassOps<T> for RtClass<T> {
         None
     }
 
-    fn pick_next(&mut self, _clk: &RqClock, tok: RqLocked) -> Option<Arc<SchedTask<T>>> {
-        if self.is_throttled {
+    fn pick_next(&mut self, _clk: &RqClock, tok: RqLocked) -> Option<Owner> {
+        if self.is_throttled() {
             return None;
         }
         let prio = self.highest_ready_prio()?;
@@ -229,7 +244,7 @@ impl<T> ClassOps<T> for RtClass<T> {
 
     fn put_prev(
         &mut self,
-        prev: Arc<SchedTask<T>>,
+        prev: Owner,
         reason: LeaveReason,
         _clk: &RqClock,
         tok: RqLocked,
@@ -291,7 +306,7 @@ impl<T> ClassOps<T> for RtClass<T> {
                 // rotation or drop the reschedule.
             }
         }
-        expired || self.is_throttled
+        expired || self.is_throttled()
     }
 
     fn tick_preempts(&mut self, curr: &SchedTask<T>, clk: &RqClock, tok: RqLocked) -> bool {
@@ -305,7 +320,7 @@ impl<T> ClassOps<T> for RtClass<T> {
         if curr.rt().rr_rotate.get(tok) {
             return true;
         }
-        if self.is_throttled {
+        if self.is_throttled() {
             return false;
         }
         match self.highest_ready_prio() {
@@ -315,7 +330,7 @@ impl<T> ClassOps<T> for RtClass<T> {
     }
 
     fn curr_timer_ns(&self, curr: &SchedTask<T>, _clk: &RqClock, tok: RqLocked) -> Option<u64> {
-        if self.is_throttled {
+        if self.is_throttled() {
             return None;
         }
         let mut next = self.ns_until_throttle();
@@ -328,11 +343,12 @@ impl<T> ClassOps<T> for RtClass<T> {
     }
 
     fn class_timer_ns(&self, clk: &RqClock, _tok: RqLocked) -> Option<u64> {
-        // `is_throttled` lasts until the period boundary. Block, migrate,
-        // exit, and steal can empty the queue first. An empty queue has no
-        // one to wake, so a quiet idle CPU must disarm. A later enqueue
-        // recomputes `next_event_ns` and arms the boundary again.
-        if self.queued == 0 || !self.is_throttled {
+        // The flag is cleared only in `advance`. Block, migrate, exit, and
+        // steal can empty the queue before the boundary, and an idle CPU
+        // then has no tick and no `pick_next`. Dropping this event would
+        // leave the flag and the published rank at 255 after the period.
+        // Keep the boundary armed until `advance` clears the flag.
+        if !self.is_throttled() {
             return None;
         }
         Some(
@@ -344,25 +360,24 @@ impl<T> ClassOps<T> for RtClass<T> {
 
     fn attr_changed(
         &mut self,
-        task: &Arc<SchedTask<T>>,
+        task: &Owner,
         old: SchedAttr,
         is_curr: bool,
         _clk: &RqClock,
         tok: RqLocked,
     ) {
         let new_prio = task.rt_priority(tok).get();
-        let entered_rr = old.policy != SchedPolicy::Rr && task.policy(tok) == SchedPolicy::Rr;
-        if entered_rr {
+        if old.policy != SchedPolicy::Rr && task.policy(tok) == SchedPolicy::Rr {
             task.rt().rr_left_ns.set(self.rr_slice_ns, tok);
-        }
-        if task.policy(tok) != SchedPolicy::Rr {
+            task.rt().rr_rotate.set(false, tok);
+        } else if task.policy(tok) != SchedPolicy::Rr {
             task.rt().rr_rotate.set(false, tok);
         }
         if is_curr {
             return;
         }
         if old.rt_priority.get() != new_prio
-            && let Some(removed) = self.dequeue_addr(old.rt_priority.get(), task.as_ref(), tok)
+            && let Some(removed) = self.dequeue_addr(old.rt_priority.get(), task, tok)
         {
             // A lowered priority goes to the head of its new level so tasks
             // already waiting there do not run ahead of it.
@@ -384,11 +399,9 @@ impl<T> ClassOps<T> for RtClass<T> {
         // `1..=99`, no Deadline. This class has no bandwidth cap.
         //
         // Privilege is not decided here. `ksched` never sees credentials.
-        // The only party that may call `Scheduler::set_attr` with an RT
-        // policy is responsible for `CAP_SYS_NICE` (here, `euid == 0`)
-        // first. Today's `sys_sched_setscheduler` does not call `set_attr`;
-        // wiring it without that check lets an unprivileged FIFO 99 task
-        // starve every Fair task.
+        // `sys_sched_setscheduler` and `sys_sched_setattr` must reject an
+        // unprivileged FIFO/RR change before calling `Scheduler::set_attr`.
+        // An unprivileged FIFO 99 task would starve every Fair task.
         Ok(())
     }
 
@@ -403,8 +416,11 @@ impl<T> ClassOps<T> for RtClass<T> {
     }
 
     fn switched_to(&mut self, task: &SchedTask<T>, _is_curr: bool, _clk: &RqClock, tok: RqLocked) {
-        if task.policy(tok) == SchedPolicy::Rr && task.rt().rr_left_ns.get(tok) == 0 {
+        // A class change skips `attr_changed`. A previous RR run can leave a
+        // partial slice; the new quantum starts full.
+        if task.policy(tok) == SchedPolicy::Rr {
             task.rt().rr_left_ns.set(self.rr_slice_ns, tok);
+            task.rt().rr_rotate.set(false, tok);
         }
     }
 }

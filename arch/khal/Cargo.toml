@@ -10,12 +10,15 @@ documentation.workspace = true
 description = "Hardware abstraction layer, provides unified APIs for platform-specific operations"
 
 [package.metadata.cargo-shear]
-ignored = ["linkme"]
+# linkme is kept for feature-gated registration wiring that cargo-shear does
+# not see as a direct code reference in every configuration. kalloc-types is
+# consumed by cfg(unittest) firmware fixtures outside src/.
+ignored = ["linkme", "kalloc-types"]
 ignored-paths = ["src/dummy.rs"]
 
 [features]
 default = []
-smp = ["kplat/smp",]
+smp = []
 fp-simd = ["kcpu/fp-simd",]
 vmm = ["kernel_boot/vmm", "kcpu/vmm"]
 rtc = []
@@ -24,11 +27,14 @@ nmi_pseudo = ["kcpu/nmi-pseudo"]
 nmi_hardware = ["kcpu/nmi-hardware"]
 nmi_pmu = ["nmi", "pmu"]
 pmu = ["kplat/pmu"]
-tls = ["kcpu/tls"]
 
 irq = []
 
 [dependencies]
+kalloc-types.workspace = true
+kiface-console-api.workspace = true
+kiface-task-api.workspace = true
+kiface-time-api.workspace = true
 kalloc = { workspace = true }
 boot_info = { workspace = true }
 firmware_handoff = { workspace = true }
@@ -47,10 +53,11 @@ log.workspace = true
 memaddr.workspace = true
 kaddr_layout.workspace = true
 page_table = { workspace = true }
-kcpu_slot.workspace = true
+pci_base.workspace = true
 kiface.workspace = true
 acpi = { workspace = true }
-of = { workspace = true }
+fwnode = { workspace = true }
+rs_fdtree = { workspace = true, features = ["fwnode", "boot"] }
 unittest.workspace = true
 bitflags = { workspace = true }
 

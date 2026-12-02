@@ -21,6 +21,7 @@ bitflags::bitflags! {
         const TIMER_REPROGRAM = 1 << 2;
         const BOTTOM_HALF = 1 << 3;
         const HIGHPRI_BOTTOM_HALF = 1 << 4;
+        const RCU = 1 << 5;
     }
 }
 
@@ -43,6 +44,13 @@ impl PendingWord {
             .fetch_or(NotificationFlags::ENABLED.bits(), Ordering::AcqRel);
     }
 
+    fn is_enabled(&self) -> bool {
+        // Acquire observes enable's AcqRel publication (also carried through
+        // request's RMWs), so completed-call senders see the destination's
+        // initialized services and local IPI admission before queueing work.
+        self.0.load(Ordering::Acquire) & NotificationFlags::ENABLED.bits() != 0
+    }
+
     fn take(&self) -> NotificationFlags {
         // An unrelated early IPI must not consume requests before boot drain.
         if !NotificationFlags::from_bits_retain(self.0.load(Ordering::Acquire))
@@ -61,28 +69,10 @@ impl PendingWord {
 static PENDING: [PendingWord; kbuild_config::NR_CPUS] =
     [const { PendingWord::new() }; kbuild_config::NR_CPUS];
 
-/// Statically linked scheduler endpoint supplied by the task subsystem.
-#[cfg(feature = "reschedule")]
-#[kiface::interface]
-pub trait RescheduleIpiIf {
-    /// Marks a local reschedule request, or does nothing without preemption.
-    ///
-    /// Called with local IRQs disabled after scheduler initialization, either
-    /// during boot drain or from the IPI handler. Must not allocate or sleep.
-    fn on_reschedule();
-}
-
-/// Statically linked local hardware-timer arbitration endpoint.
-#[cfg(feature = "timer-reprogram")]
-#[kiface::interface]
-pub trait TimerReprogramIpiIf {
-    /// Re-reads local deadline sources and refreshes the hardware timer.
-    ///
-    /// Runs with local IRQs disabled, after per-CPU timer state is initialized,
-    /// during boot drain or IPI handling. Must not allocate, sleep, invoke timer
-    /// callbacks or acquire a run-queue lock. The endpoint must synchronize
-    /// deadline reads through the hardware write, not program a stale snapshot.
-    fn on_timer_reprogram();
+pub(crate) fn is_delivery_enabled(cpu: LogicalCpuId) -> bool {
+    PENDING
+        .get(cpu.as_usize())
+        .is_some_and(PendingWord::is_enabled)
 }
 
 /// Requests a scheduler CPU kick without allocating or queueing a callback.
@@ -148,6 +138,21 @@ pub fn notify_highpri_bottom_half(cpu_id: LogicalCpuId) -> Result<()> {
     notify(cpu_id, NotificationFlags::HIGHPRI_BOTTOM_HALF)
 }
 
+/// Requests deferred RCU processing on an initialized destination CPU.
+///
+/// Publish RCU demand first and install the Rcu softirq action before calling.
+/// The receiver only marks that vector pending; it never directly wakes the GP
+/// task or executes callbacks. Requests coalesce and survive the boot handshake.
+/// After enablement every request sends an IPI, including requests to self.
+/// Does not allocate or sleep. IRQ-off scheduler paths may use this transport;
+/// release their locks before reenabling IRQs. NMI and CPU hotplug are unsupported.
+///
+/// # Errors
+/// Returns [`KipiError::InvalidCpuId`] for an out-of-range or absent CPU.
+pub fn notify_rcu(cpu_id: LogicalCpuId) -> Result<()> {
+    notify(cpu_id, NotificationFlags::RCU)
+}
+
 fn notify(cpu_id: LogicalCpuId, reason: NotificationFlags) -> Result<()> {
     let pending = PENDING
         .get(cpu_id.as_usize())
@@ -196,11 +201,11 @@ pub(crate) fn handle_pending() {
     let reasons = PENDING[this_cpu_id().as_usize()].take();
     #[cfg(feature = "timer-reprogram")]
     if reasons.contains(NotificationFlags::TIMER_REPROGRAM) {
-        TimerReprogramIpiIf::on_timer_reprogram();
+        kiface_time_api::LocalTimerReprogramIf::on_timer_reprogram();
     }
     #[cfg(feature = "reschedule")]
     if reasons.contains(NotificationFlags::RESCHEDULE) {
-        RescheduleIpiIf::on_reschedule();
+        kiface_task_api::TaskRescheduleRequestIf::on_reschedule();
     }
     handle_bottom_half(reasons);
 }
@@ -214,129 +219,26 @@ fn handle_bottom_half(reasons: NotificationFlags) {
     if reasons.contains(NotificationFlags::BOTTOM_HALF) {
         raise_softirq_irqoff(SoftirqVec::Tasklet);
     }
+    if reasons.contains(NotificationFlags::RCU) {
+        raise_softirq_irqoff(SoftirqVec::Rcu);
+        #[cfg(unittest)]
+        rcu_unittest::record_delivery();
+    }
 }
 
-#[cfg(unittest)]
-mod bottom_half_tests;
+unittest::path_mod_test!(bottom_half_unittest, "../ut-tests/bottom_half_unittest.rs");
 
-#[unittest::mod_test]
-mod tests {
-    use unittest::{assert, assert_eq, def_test};
+unittest::path_mod_test!(rcu_unittest, "../ut-tests/rcu_unittest.rs");
 
-    use super::{NotificationFlags, PendingWord};
+unittest::path_mod_test!(
+    notification_unittest,
+    "../ut-tests/notification_unittest.rs"
+);
 
-    #[def_test]
-    fn fixed_early_request_survives_unrelated_ipi() {
-        let pending = PendingWord::new();
-        assert!(!pending.request(NotificationFlags::RESCHEDULE));
-        assert!(pending.take().is_empty());
-        pending.enable();
-        assert_eq!(pending.take(), NotificationFlags::RESCHEDULE);
-        assert!(pending.take().is_empty());
-    }
-
-    #[def_test]
-    fn fixed_request_between_enable_and_drain() {
-        let pending = PendingWord::new();
-        pending.enable();
-        assert!(pending.request(NotificationFlags::RESCHEDULE));
-        assert_eq!(pending.take(), NotificationFlags::RESCHEDULE);
-        assert!(pending.take().is_empty());
-    }
-
-    #[def_test]
-    fn fixed_requests_coalesce_without_losing_later_request() {
-        let pending = PendingWord::new();
-        pending.enable();
-        assert!(pending.take().is_empty());
-        assert!(pending.request(NotificationFlags::RESCHEDULE));
-        assert!(pending.request(NotificationFlags::RESCHEDULE));
-        assert_eq!(pending.take(), NotificationFlags::RESCHEDULE);
-        assert!(pending.request(NotificationFlags::RESCHEDULE));
-        assert_eq!(pending.take(), NotificationFlags::RESCHEDULE);
-        assert!(pending.take().is_empty());
-    }
-
-    #[def_test]
-    fn timer_and_reschedule_survive_boot_drain_together() {
-        let pending = PendingWord::new();
-        assert!(!pending.request(NotificationFlags::TIMER_REPROGRAM));
-        assert!(!pending.request(NotificationFlags::RESCHEDULE));
-        assert!(pending.take().is_empty());
-        pending.enable();
-        assert_eq!(
-            pending.take(),
-            NotificationFlags::TIMER_REPROGRAM | NotificationFlags::RESCHEDULE
-        );
-        assert!(pending.take().is_empty());
-    }
-
-    #[def_test]
-    fn timer_requests_coalesce_and_preserve_requests_during_service() {
-        let pending = PendingWord::new();
-        pending.enable();
-        assert!(pending.request(NotificationFlags::TIMER_REPROGRAM));
-        assert!(pending.request(NotificationFlags::TIMER_REPROGRAM));
-        assert_eq!(pending.take(), NotificationFlags::TIMER_REPROGRAM);
-        // A sender after the drain must leave work for the next IPI, including
-        // when the receiver is still programming hardware for the old request.
-        assert!(pending.request(NotificationFlags::TIMER_REPROGRAM));
-        assert!(pending.request(NotificationFlags::RESCHEDULE));
-        assert_eq!(
-            pending.take(),
-            NotificationFlags::TIMER_REPROGRAM | NotificationFlags::RESCHEDULE
-        );
-        assert!(pending.take().is_empty());
-    }
-
-    #[cfg(feature = "timer-reprogram")]
-    #[def_test]
-    fn timer_notification_rejects_out_of_range_cpu() {
-        assert_eq!(
-            super::notify_timer_reprogram(kbuild_config::NR_CPUS.into()),
-            Err(crate::KipiError::InvalidCpuId)
-        );
-    }
-
-    /// All fixed reasons survive boot enablement without overwriting each other.
-    ///
-    /// # Panics
-    /// Panics if enablement drops a reason or returns the readiness bit as work.
-    #[def_test]
-    fn bottom_half_and_existing_reasons_survive_boot_drain() {
-        let pending = PendingWord::new();
-        let reasons = NotificationFlags::BOTTOM_HALF
-            | NotificationFlags::HIGHPRI_BOTTOM_HALF
-            | NotificationFlags::TIMER_REPROGRAM
-            | NotificationFlags::RESCHEDULE;
-        for reason in reasons.iter() {
-            assert!(!pending.request(reason));
-        }
-        assert!(pending.take().is_empty());
-        pending.enable();
-        assert_eq!(pending.take(), reasons);
-        assert!(pending.take().is_empty());
-    }
-
-    /// Requests racing an earlier BH drain remain independent and observable.
-    ///
-    /// # Panics
-    /// Panics if a coalesced or post-drain category is lost.
-    #[def_test]
-    fn bottom_half_coalesces_without_losing_requests_during_service() {
-        let pending = PendingWord::new();
-        pending.enable();
-        for reason in [
-            NotificationFlags::BOTTOM_HALF,
-            NotificationFlags::HIGHPRI_BOTTOM_HALF,
-        ] {
-            assert!(pending.request(reason));
-            assert!(pending.request(reason));
-            assert_eq!(pending.take(), reason);
-            assert!(pending.request(reason));
-            assert!(pending.request(NotificationFlags::TIMER_REPROGRAM));
-            assert_eq!(pending.take(), reason | NotificationFlags::TIMER_REPROGRAM);
-            assert!(pending.take().is_empty());
-        }
+#[cfg(feature = "reschedule")]
+#[kiface::provide]
+impl kiface_cpu_api::CpuRescheduleNotifyIf {
+    fn notify_reschedule(cpu: LogicalCpuId) -> kerrno::KResult<()> {
+        notify_reschedule(cpu).map_err(|_| kerrno::KError::BadState)
     }
 }

@@ -21,11 +21,6 @@ use posix_types::{
     TimeSpanLike, UserConstPtr, UserPtr, k_sigaction, k_sigaltstack, k_siginfo, k_sigset,
 };
 
-/// Converts a numeric signal number to [`Signo`].
-fn parse_signo(signo: u32) -> KResult<Signo> {
-    Signo::from_repr(signo as u8).ok_or(KError::InvalidInput)
-}
-
 /// Manipulates the signal mask for the current thread.
 ///
 /// See <https://man7.org/linux/man-pages/man2/rt_sigprocmask.2.html>.
@@ -72,7 +67,7 @@ pub(crate) fn sys_rt_sigaction(
 ) -> KResult<isize> {
     posix_types::check_sigset_size(sigsetsize)?;
 
-    let signo = parse_signo(signo)?;
+    let signo = Signo::from_raw(signo).ok_or(KError::InvalidInput)?;
     if matches!(signo, Signo::SIGKILL | Signo::SIGSTOP) {
         return Err(KError::InvalidInput);
     }
@@ -113,12 +108,34 @@ fn make_siginfo(signo: u32, code: i32) -> KResult<Option<SignalInfo>> {
     if signo == 0 {
         return Ok(None);
     }
-    let signo = parse_signo(signo)?;
+    let signo = Signo::from_raw(signo).ok_or(KError::InvalidInput)?;
     Ok(Some(SignalInfo::new_user(
         signo,
         code,
         kprocess::current_user_thread().pid(),
     )))
+}
+
+/// Translates a caller-supplied process PID into the root number the process
+/// table is keyed on.
+///
+/// PID arguments are written in the caller's active PID namespace — the same
+/// view `getpid(2)`/`getppid(2)` and the `clone`/`fork` return value use — so
+/// a `CLONE_NEWPID` child passing its own `getpid()` (1) must resolve to
+/// itself, not to whatever holds the root number 1. A number no published
+/// process carries in the caller's namespace is `ESRCH`, matching Linux
+/// where a namespace-invisible PID does not exist; callers in the root
+/// namespace skip the work entirely. Root numbers leak through root-keyed
+/// surfaces such as the /proc listing until per-namespace procfs lands; the
+/// boundary deliberately does NOT paper over that leak by falling back,
+/// because doing so would let a namespace-internal caller reach outside it.
+fn translate_caller_pid(pid: Pid) -> KResult<Pid> {
+    let current = kprocess::current_user_thread();
+    let observer = current.process().active_pid_namespace();
+    if observer.is_root() {
+        return Ok(pid);
+    }
+    kprocess::Process::resolve_pid_in_namespace(pid, &observer).ok_or(KError::NoSuchProcess)
 }
 
 /// Sends a signal to a process or process group.
@@ -128,38 +145,23 @@ pub(crate) fn sys_kill(pid: i32, signo: u32) -> KResult<isize> {
     debug!("sys_kill: pid = {pid}, signo = {signo}");
     let sig = make_siginfo(signo, SI_USER as _)?;
 
+    let signo = sig.as_ref().map(SignalInfo::signo);
     match pid {
-        1.. => kprocess::process_signals::send_to_process(pid as _, sig)?,
+        1.. => {
+            let pid = translate_caller_pid(pid as _)?;
+            kprocess::process_signals::check_process_signal(pid, signo)?;
+            kprocess::process_signals::send_to_process(pid, sig)?
+        }
         0 => {
             let pgid = kprocess::current_user_thread().process().group().pgid();
-            kprocess::process_signals::send_to_process_group(pgid, sig)?;
+            kprocess::process_signals::send_to_process_group_checked(pgid, sig)?;
         }
         -1 => {
-            let current_pid = kprocess::current_user_thread().pid();
-            let mut first_error = None;
-            let targets = kprocess::process_signals::broadcast_process_targets(current_pid);
-
-            for proc in &targets {
-                if let Err(err) =
-                    kprocess::process_signals::send_to_process(proc.pid(), sig.clone())
-                {
-                    debug!("sys_kill(-1) failed for pid {}: {err:?}", proc.pid());
-                    if err != KError::OperationNotPermitted && first_error.is_none() {
-                        first_error = Some(err);
-                    }
-                }
-            }
-
-            if targets.is_empty() {
-                return Err(KError::NoSuchProcess);
-            }
-            if let Some(err) = first_error {
-                return Err(err);
-            }
+            kprocess::process_signals::send_to_all_processes_checked(sig)?;
         }
         ..-1 => {
             let pgid = pid.checked_neg().ok_or(KError::InvalidInput)? as Pid;
-            kprocess::process_signals::send_to_process_group(pgid, sig)?;
+            kprocess::process_signals::send_to_process_group_checked(pgid, sig)?;
         }
     }
     Ok(0)
@@ -170,6 +172,8 @@ pub(crate) fn sys_kill(pid: i32, signo: u32) -> KResult<isize> {
 /// See <https://man7.org/linux/man-pages/man2/tkill.2.html>.
 pub(crate) fn sys_tkill(tid: Pid, signo: u32) -> KResult<isize> {
     let sig = make_siginfo(signo, SI_TKILL)?;
+    let signo = sig.as_ref().map(SignalInfo::signo);
+    kprocess::process_signals::check_thread_signal(None, tid, signo)?;
     kprocess::process_signals::send_to_thread(None, tid, sig)?;
     Ok(0)
 }
@@ -179,13 +183,38 @@ pub(crate) fn sys_tkill(tid: Pid, signo: u32) -> KResult<isize> {
 /// See <https://man7.org/linux/man-pages/man2/tgkill.2.html>.
 pub(crate) fn sys_tgkill(tgid: Pid, tid: Pid, signo: u32) -> KResult<isize> {
     let sig = make_siginfo(signo, SI_TKILL)?;
+    let tgid = translate_caller_pid(tgid)?;
+    let signo = sig.as_ref().map(SignalInfo::signo);
+    kprocess::process_signals::check_thread_signal(Some(tgid), tid, signo)?;
     kprocess::process_signals::send_to_thread(Some(tgid), tid, sig)?;
     Ok(0)
 }
 
+/// Rejects a user-supplied `siginfo` record unless its sender claim is one a
+/// plain caller may make.
+///
+/// Linux only lets a thread send a kernel-originated (`si_code >= 0`) or
+/// `SI_TKILL` record to itself; anything else would forge another sender.
+/// `target_id` is the identity that syscall compares with the caller's TID:
+/// the `rt_sigqueueinfo(2)` target, the `rt_tgsigqueueinfo(2)` thread, or the
+/// thread-group ID a pidfd names.
+fn check_queued_siginfo_authority(target_id: Pid, sig: &SignalInfo) -> KResult<()> {
+    if kprocess::current_user_thread().tid() != target_id
+        && (sig.code() >= 0 || sig.code() == SI_TKILL)
+    {
+        return Err(KError::OperationNotPermitted);
+    }
+    Ok(())
+}
+
 /// Builds a queued signal payload for `rt_sigqueueinfo`-style syscalls.
+///
+/// `target_id` is the identity the calling syscall compares with the caller's
+/// TID and must use the same numbering as `current_user_thread()`. For
+/// `rt_sigqueueinfo(2)` that is the translated pid argument; for
+/// `rt_tgsigqueueinfo(2)` it is the target thread.
 pub(crate) fn make_queue_signal_info(
-    tgid: Pid,
+    target_id: Pid,
     signo: u32,
     sig: UserConstPtr<k_siginfo>,
 ) -> KResult<Option<SignalInfo>> {
@@ -193,41 +222,93 @@ pub(crate) fn make_queue_signal_info(
         return Ok(None);
     }
 
-    let signo = parse_signo(signo)?;
+    let signo = Signo::from_raw(signo).ok_or(KError::InvalidInput)?;
     let mut sig: SignalInfo = sig.read_vm()?.into();
     sig.set_signo(signo);
-    if kprocess::current_user_thread().pid() != tgid && (sig.code() >= 0 || sig.code() == SI_TKILL)
-    {
-        return Err(KError::OperationNotPermitted);
-    }
+    check_queued_siginfo_authority(target_id, &sig)?;
     Ok(Some(sig))
 }
 
+/// Builds the signal payload for `pidfd_send_signal(2)`.
+///
+/// Unlike `rt_sigqueueinfo(2)`, Linux accepts a NULL `siginfo` here and
+/// synthesizes the `kill(2)`-style `SI_USER` record itself
+/// (`prepare_kill_siginfo`), so a pidfd-directed `SIGKILL` is valid on its
+/// own. systemd depends on that form for every pidfd kill, including the
+/// frozen user-namespace helper it must terminate while setting up a unit.
+///
+/// A supplied record must name the same signal as the syscall argument
+/// (`EINVAL`), and a kernel or `SI_TKILL` code is only accepted when the
+/// caller targets itself (`EPERM`). Signal zero still copies and validates a
+/// supplied record, including the sender rule, before it becomes a no-op
+/// probe.
+pub(crate) fn make_pidfd_signal_info(
+    tgid: Pid,
+    signo: u32,
+    sig: UserConstPtr<k_siginfo>,
+) -> KResult<Option<SignalInfo>> {
+    if signo == 0 {
+        // Linux copies the record and runs both checks before
+        // `kill_pid_info()` turns signal zero into a permission-only probe.
+        let Some(sig) = sig.check_non_null() else {
+            return Ok(None);
+        };
+        let info: SignalInfo = sig.read_vm()?.into();
+        if info.raw_signo() != 0 {
+            return Err(KError::InvalidInput);
+        }
+        check_queued_siginfo_authority(tgid, &info)?;
+        return Ok(None);
+    }
+
+    let signo = Signo::from_raw(signo).ok_or(KError::InvalidInput)?;
+    let Some(sig) = sig.check_non_null() else {
+        let current = kprocess::current_user_thread();
+        let mut info = SignalInfo::new_user(signo, SI_USER as _, current.pid());
+        // `prepare_kill_siginfo()` reports the sender's real UID as well.
+        info.set_sender_uid(kprocess::current_cred().ruid());
+        return Ok(Some(info));
+    };
+
+    let info: SignalInfo = sig.read_vm()?.into();
+    if info.raw_signo() != signo as i32 {
+        return Err(KError::InvalidInput);
+    }
+    check_queued_siginfo_authority(tgid, &info)?;
+    Ok(Some(info))
+}
+
 /// Queues a real-time signal with additional information to a process.
+///
+/// Linux's ABI is `(pid, signo, siginfo *)`, without a signal-set size.
 pub(crate) fn sys_rt_sigqueueinfo(
     tgid: Pid,
     signo: u32,
     sig: UserConstPtr<k_siginfo>,
-    sigsetsize: usize,
 ) -> KResult<isize> {
-    posix_types::check_sigset_size(sigsetsize)?;
-
+    let tgid = translate_caller_pid(tgid)?;
     let sig = make_queue_signal_info(tgid, signo, sig)?;
+    let signo = sig.as_ref().map(SignalInfo::signo);
+    kprocess::process_signals::check_process_signal(tgid, signo)?;
     kprocess::process_signals::send_to_process(tgid, sig)?;
     Ok(0)
 }
 
 /// Queues a real-time signal with additional information to a specific thread.
+///
+/// Linux's ABI is `(tgid, tid, signo, siginfo *)`, without a signal-set size.
 pub(crate) fn sys_rt_tgsigqueueinfo(
     tgid: Pid,
     tid: Pid,
     signo: u32,
     sig: UserConstPtr<k_siginfo>,
-    sigsetsize: usize,
 ) -> KResult<isize> {
-    posix_types::check_sigset_size(sigsetsize)?;
-
-    let sig = make_queue_signal_info(tgid, signo, sig)?;
+    let tgid = translate_caller_pid(tgid)?;
+    // Linux compares the sender's TID with the target *thread*, not with the
+    // thread group, so any thread may queue a kernel-code record to itself.
+    let sig = make_queue_signal_info(tid, signo, sig)?;
+    let signo = sig.as_ref().map(SignalInfo::signo);
+    kprocess::process_signals::check_thread_signal(Some(tgid), tid, signo)?;
     kprocess::process_signals::send_to_thread(Some(tgid), tid, sig)?;
     Ok(0)
 }
@@ -236,10 +317,50 @@ pub(crate) fn sys_rt_tgsigqueueinfo(
 ///
 /// See <https://man7.org/linux/man-pages/man2/sigreturn.2.html>.
 pub(crate) fn sys_rt_sigreturn(uctx: &mut UserContext) -> KResult<isize> {
+    #[cfg(target_arch = "x86_64")]
+    {
+        if let Err(error) = restore_x86_signal(uctx) {
+            // Like Linux's badframe path, malformed user state raises SIGSEGV
+            // instead of reaching XRSTOR/IRET with unchecked hardware operands.
+            posix_process::raise_current_thread_fault(SignalInfo::new_kernel(Signo::SIGSEGV))?;
+            return Err(error);
+        }
+    }
+    #[cfg(not(target_arch = "x86_64"))]
     kprocess::current_user_thread()
         .signal_manager()
         .restore(uctx);
     Ok(uctx.retval() as isize)
+}
+
+#[cfg(target_arch = "x86_64")]
+fn restore_x86_signal(uctx: &mut UserContext) -> KResult<()> {
+    let uc = UserConstPtr::<ksignal::arch::UContext>::from(uctx.sp()).read_vm()?;
+    uc.mcontext.validate()?;
+    let fp_addr = uc.mcontext.fpregs;
+    let fp = if fp_addr == 0 {
+        kcpu::ExtendedState::default()
+    } else {
+        let mut bytes = [0u8; kcpu::SIGNAL_FP_BYTES];
+        let prefix = UserConstPtr::<[u8; 512]>::from(fp_addr).read_vm()?;
+        bytes[..512].copy_from_slice(&prefix);
+        let length = kcpu::signal_fp_length(&prefix)?;
+        if length > 512 {
+            // The length was bounded by kcpu before copying any extension.
+            use kio::Read;
+            let address = fp_addr.checked_add(512).ok_or(KError::BadAddress)?;
+            osvm::VmBytes::new(address as *const u8, length - 512)
+                .read_exact(&mut bytes[512..length])?;
+        }
+        kcpu::ExtendedState::from_signal_bytes(&bytes[..length])?
+    };
+    // Publish only fully copied and validated state; no user references survive.
+    uc.mcontext.restore(uctx);
+    kprocess::current_user_thread()
+        .signal_manager()
+        .set_blocked(uc.sigmask);
+    kcpu::userspace::restore_fp_state(&fp);
+    Ok(())
 }
 
 /// Waits for a signal from a specified set with an optional timeout.
@@ -454,11 +575,11 @@ pub(crate) fn sys_signalfd4(
 ) -> KResult<isize> {
     posix_types::check_sigset_size(sigsetsize)?;
 
+    // Unknown flag bits are rejected, but on the update path the remaining
+    // flags are ignored: Linux only consults them when it allocates a new
+    // descriptor (`get_unused_fd_flags`), and callers such as sd-event pass
+    // `SFD_CLOEXEC` again when they widen an existing signalfd's mask.
     let flags = SignalfdFlags::from_bits(flags).ok_or(KError::InvalidInput)?;
-
-    if fd != -1 && flags.contains(SignalfdFlags::CLOEXEC) {
-        return Err(KError::InvalidInput);
-    }
 
     let mut mask: SignalSet = mask.read_vm()?.into();
     // SIGKILL and SIGSTOP cannot be caught, so they are silently removed
@@ -467,7 +588,7 @@ pub(crate) fn sys_signalfd4(
     mask.remove(Signo::SIGSTOP);
 
     if fd != -1 {
-        let file = kprocess::current_resources().get_file(fd)?;
+        let file = kprocess::current_files().get_file(fd)?;
         let signalfd = Signalfd::from_file(&file)?;
         let thread = kprocess::current_user_thread();
         signalfd.update_mask(mask, thread.signal_manager())?;
@@ -480,7 +601,9 @@ pub(crate) fn sys_signalfd4(
         kprocess::current_cred(),
     )?;
 
-    kprocess::current_resources()
+    kprocess::current_files()
         .add_file(file, flags.contains(SignalfdFlags::CLOEXEC))
         .map(|fd| fd as _)
 }
+
+unittest::path_mod_test!(tests_signal_number, "../../ut-tests/task/signal_number.rs");

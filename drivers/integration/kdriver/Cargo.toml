@@ -10,18 +10,44 @@ repository.workspace = true
 documentation.workspace = true
 
 [package.metadata.cargo-shear]
-ignored = ["display", "input", "kalloc", "vsock"]
+# These optional driver contracts are selected through feature wiring and are
+# consumed only by the corresponding concrete driver configuration, or by the
+# `cfg(unittest)` regressions under `ut-tests/` that the workspace excludes
+# from cargo-shear (`ignored-paths` in the root manifest). `kcpu_id_map` is the
+# second shape: `--cfg unittest` builds call `kcpu_id_map::nr_cpus()` from the
+# block ut-tests mounted with `path_mod_test!`. `kdma` is a third shape: the
+# crate only forwards `dma-trace` to the DMA core's own feature, and cargo-shear
+# still reports it after the forwarding was made explicit with `dep:kdma`,
+# because a feature reference is not a use. (The DMA core stays in the graph
+# regardless: `driver_os_api_xkernel` depends on it unconditionally.)
+# `rs_fdtree` is used only by the firmware_dma ut-tests, which feed a real
+# device-tree backend into the platform-policy composition; `khal` already
+# depends on it unconditionally, so this adds no crate to the build.
+# `kalloc-types` backs the leaked `'static` fixtures in those ut-tests and is
+# likewise already present in the kernel graph.
+ignored = [
+    "display",
+    "kalloc",
+    "kalloc-types",
+    "vsock",
+    "kcpu_id_map",
+    "kdma",
+    "rs_fdtree",
+]
 
 [features]
 pci-non-ecam = []
 net = ["dep:net", "kclass/net"]
-block = ["dep:block", "kclass/block", "dep:ktask", "dep:kpoll", "dep:kirq", "dep:linked_list_r4l", "dep:kcpu_id_map", "dep:ksync"]
-hwrng = ["dep:hwrng", "kclass/hwrng", "dep:ktask", "dep:kpoll"]
+block = ["dep:block", "kclass/block", "dep:ktask", "dep:kcompletion", "dep:kirq", "dep:intrusive-collections", "dep:kcpu_id_map"]
+hwrng = ["dep:hwrng", "kclass/hwrng", "dep:ktask", "dep:kcompletion"]
 char = ["dep:char_driver", "kclass/char"]
 display = ["dep:display", "kclass/display"]
 input = ["dep:input", "kclass/input"]
 vsock = ["dep:vsock", "kclass/vsock"]
-dma-trace = ["kdma/dma-trace"]
+dma-trace = ["dep:kdma", "kdma/dma-trace"]
+# Dedicated test-only feature for the descriptor binding cross-thread
+# regressions. It must not ride on a concrete driver feature such as `block`.
+unittest-threads = ["dep:ktask", "dep:kcpu_id_map", "dep:kcompletion"]
 
 # Concrete driver selection now gates directly on Cargo features; there is no
 # build.rs-generated cfg translation layer anymore.
@@ -37,7 +63,7 @@ virtio = ["dep:virtio", "dep:kalloc"]
 
 virtio-blk = ["block", "virtio", "virtio/block"]
 virtio-net = ["net", "virtio", "virtio/net"]
-virtio-gpu = ["display", "virtio", "virtio/gpu"]
+virtio-gpu = ["dep:ktask", "display", "virtio", "virtio/gpu", "dep:kdevice_uevent"]
 virtio-input = ["input", "virtio", "virtio/input"]
 virtio-socket = ["vsock", "virtio", "virtio/socket"]
 virtio-9p = ["virtio", "virtio/virtio-9p", "kclass/virtio-9p"]
@@ -69,35 +95,45 @@ fxmac = ["any_firmware_driver", "net"]
 ahci = ["any_firmware_driver", "block"]
 bcm2835-sdhci = ["any_firmware_driver", "block"]
 sdmmc = ["any_firmware_driver", "block"]
+# RK3588 NPU: a platform driver plus the DRM-shaped card substrate it attaches.
+rknpu = ["dep:rknpu-drm", "dep:ktask", "any_firmware_driver"]
 
 default = []
 
 [dependencies]
 kalloc = { workspace = true, optional = true }
-kdma.workspace = true
-device_res = { workspace = true }
-device_res_xkernel = { workspace = true }
+kalloc-types = { workspace = true }
+kdma = { workspace = true, optional = true }
+driver_os_api = { workspace = true }
+driver_os_api_xkernel = { workspace = true }
 driver_base = { workspace = true }
 karch = { workspace = true }
 kclass = { workspace = true }
 kdevice = { workspace = true }
+kdevice_uevent = { workspace = true, optional = true }
+kworkng.workspace = true
 block = { workspace = true, optional = true }
 hwrng = { workspace = true, optional = true }
 ktask = { workspace = true, optional = true }
-kpoll = { workspace = true, optional = true }
-ksync = { workspace = true, optional = true }
+kcompletion = { workspace = true, optional = true }
+ksync.workspace = true
+tock-registers.workspace = true
 kirq = { workspace = true, optional = true }
 kcpu_id_map = { workspace = true, optional = true }
-linked_list_r4l = { workspace = true, optional = true }
+intrusive-collections = { workspace = true, optional = true }
 char_driver = { workspace = true, optional = true }
 console_driver = { workspace = true, optional = true }
 display = { workspace = true, optional = true }
 input = { workspace = true, optional = true }
 net = { workspace = true, optional = true }
 pci = { workspace = true }
+pci_base.workspace = true
 vsock = { workspace = true, optional = true }
 virtio = { workspace = true, optional = true }
+zerocopy.workspace = true
 khal = { workspace = true }
+rs_fdtree = { workspace = true, features = ["fwnode"] }
+rknpu-drm = { workspace = true, optional = true }
 ktime_types = { workspace = true }
 memspace = { workspace = true }
 kspin.workspace = true
@@ -110,6 +146,15 @@ smallvec = { version = "1.15", features = ["const_generics", "union"] }
 unittest.workspace = true
 
 kbuild_config = { workspace = true }
+
+[target.'cfg(target_arch = "x86_64")'.dependencies]
+acpi = { workspace = true }
+
+[target.'cfg(target_arch = "riscv64")'.dependencies]
+irq_driver = { workspace = true }
+
+[target.'cfg(target_arch = "aarch64")'.dependencies]
+irq_driver = { workspace = true }
 
 [lints]
 workspace = true

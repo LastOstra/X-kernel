@@ -10,9 +10,10 @@ repository.workspace = true
 
 [dependencies]
 kerrno.workspace = true
+fwnode.workspace = true
 khal.workspace = true
 memaddr.workspace = true
-of.workspace = true
+unittest.workspace = true
 xdice = { workspace = true, features = ["nostd"] }
 
 [lints]

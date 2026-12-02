@@ -2,43 +2,63 @@
 // Copyright 2025 KylinSoft Co., Ltd. <https://www.kylinos.cn/>
 // See LICENSES for license details.
 
-//! Descriptor-lifetime accounting for unclaimed action fanout.
+//! Unclaimed-event sampling and consecutive-unclaimed storm protection.
 
-/// Event-count sampling state, serialized by the descriptor's owner.
+/// Consecutive unclaimed interrupts tolerated on one line before it is masked.
 ///
-/// Handled dispatches and action changes do not reset this state. Recreating
-/// the descriptor starts a new lifetime; no clock or hardware policy is used.
+/// Successful service breaks the streak so isolated unclaimed events cannot
+/// mask a line that is still making progress.
+pub(super) const UNCLAIMED_LIMIT: u64 = 100_000;
+
+/// Diagnostic and protection counters serialized by the descriptor's owner.
+///
+/// Handled dispatches reset only the consecutive count. Sampling spans the
+/// descriptor's lifetime so alternating handled and unhandled dispatches do
+/// not restart the initial report burst.
 pub(super) struct UnhandledIrqState {
     count: u64,
+    consecutive: u64,
     suppressed: u64,
 }
 
 /// An owned summary that can be logged after releasing the IRQ state lock.
 pub(super) struct UnhandledIrqReport {
     pub(super) count: u64,
+    pub(super) consecutive: u64,
     pub(super) suppressed: u64,
+    /// The streak reached another [`UNCLAIMED_LIMIT`] boundary.
+    pub(super) mask: bool,
 }
 
 impl UnhandledIrqState {
     pub(super) const fn new() -> Self {
         Self {
             count: 0,
+            consecutive: 0,
             suppressed: 0,
         }
     }
 
     /// Records one fully unclaimed dispatch and optionally schedules a report.
     ///
-    /// Report at counts 1, 2, 4, ... and once when the count saturates. At most
-    /// 65 reports are scheduled per descriptor lifetime. Counts at `u64::MAX`
-    /// are lower bounds; saturation never restarts the initial report burst.
+    /// Reports occur at lifetime counts 1, 2, 4, ..., once at saturation, and
+    /// whenever the consecutive streak requests masking. Saturated counts are
+    /// lower bounds and never restart the initial report burst.
     pub(super) fn record(&mut self) -> Option<UnhandledIrqReport> {
         let previous = self.count;
         self.count = self.count.saturating_add(1);
-        if self.count != previous && (self.count.is_power_of_two() || self.count == u64::MAX) {
+        let previous_consecutive = self.consecutive;
+        self.consecutive = self.consecutive.saturating_add(1);
+        let mask = self.consecutive != previous_consecutive
+            && self.consecutive.is_multiple_of(UNCLAIMED_LIMIT);
+        if mask
+            || (self.count != previous && (self.count.is_power_of_two() || self.count == u64::MAX))
+        {
             let report = UnhandledIrqReport {
                 count: self.count,
+                consecutive: self.consecutive,
                 suppressed: self.suppressed,
+                mask,
             };
             self.suppressed = 0;
             Some(report)
@@ -47,78 +67,43 @@ impl UnhandledIrqState {
             None
         }
     }
-}
 
-#[cfg(any(test, unittest))]
-#[cfg_attr(unittest, unittest::mod_test)]
-mod tests {
-    use super::UnhandledIrqState;
-
-    #[cfg_attr(test, test)]
-    #[cfg_attr(unittest, unittest::def_test)]
-    fn first_and_power_of_two_reports_account_for_every_event() {
-        let mut state = UnhandledIrqState::new();
-        let mut observed = 0;
-        for count in 1u64..=1024 {
-            match state.record() {
-                Some(report) => {
-                    assert!(count.is_power_of_two());
-                    assert_eq!(report.count, count);
-                    observed += report.suppressed + 1;
-                    assert_eq!(observed, count);
-                }
-                None => assert!(!count.is_power_of_two()),
-            }
-        }
+    /// Clears storm protection after successful service, retaining log sampling.
+    pub(super) fn reset_streak(&mut self) {
+        self.consecutive = 0;
     }
 
-    #[cfg_attr(test, test)]
-    #[cfg_attr(unittest, unittest::def_test)]
-    fn suppressed_tail_is_retained_until_the_next_report() {
-        let mut state = UnhandledIrqState::new();
-        for _ in 0..7 {
-            let _ = state.record();
-        }
-        assert_eq!(state.count, 7);
-        assert_eq!(state.suppressed, 3);
-        let report = state.record().expect("eighth unhandled dispatch reports");
-        assert_eq!(report.count, 8);
-        assert_eq!(report.suppressed, 3);
-        assert_eq!(state.suppressed, 0);
+    /// Copies the lifetime unhandled total and current consecutive streak.
+    ///
+    /// This is only the diagnostic subset, not a full state snapshot; keeping
+    /// the narrow name avoids implying ownership of `UnhandledIrqState`.
+    pub(super) const fn diagnostic_counts(&self) -> (u64, u64) {
+        (self.count, self.consecutive)
     }
 
-    #[cfg_attr(test, test)]
-    #[cfg_attr(unittest, unittest::def_test)]
-    fn every_power_of_two_is_a_single_report_boundary() {
-        for bit in 1..64 {
-            let boundary = 1u64 << bit;
-            let mut state = UnhandledIrqState {
-                count: boundary - 1,
-                suppressed: boundary / 2 - 1,
-            };
-            let report = state.record().expect("power-of-two boundary reports");
-            assert_eq!(report.count, boundary);
-            assert_eq!(report.suppressed, boundary / 2 - 1);
-            assert!(state.record().is_none());
-        }
+    #[cfg(unittest)]
+    pub(super) const fn counts_for_tests(&self) -> (u64, u64, u64) {
+        (self.count, self.consecutive, self.suppressed)
     }
 
-    #[cfg_attr(test, test)]
-    #[cfg_attr(unittest, unittest::def_test)]
-    fn saturation_reports_once_and_never_wraps() {
-        let mut state = UnhandledIrqState {
-            count: u64::MAX - 1,
-            suppressed: u64::MAX - (1u64 << 63) - 1,
-        };
-        let report = state.record().expect("first saturation reports");
-        assert_eq!(report.count, u64::MAX);
-        assert_eq!(report.suppressed, u64::MAX - (1u64 << 63) - 1);
-        for _ in 0..16 {
-            assert!(state.record().is_none());
-        }
-        assert_eq!(state.count, u64::MAX);
-        state.suppressed = u64::MAX;
-        assert!(state.record().is_none());
-        assert_eq!(state.suppressed, u64::MAX);
+    #[cfg(unittest)]
+    pub(super) fn seed_for_tests(&mut self, count: u64, suppressed: u64) {
+        self.count = count;
+        self.consecutive = count;
+        self.suppressed = suppressed;
+    }
+
+    #[cfg(unittest)]
+    pub(super) fn seed_spurious_for_tests(&mut self, unhandled: u64, streak: u64) {
+        self.count = unhandled;
+        self.consecutive = streak;
+        self.suppressed = 0;
     }
 }
+
+#[cfg(all(test, not(unittest)))]
+#[path = "../../tests/host/unhandled.rs"]
+mod unhandled_unittest;
+
+#[cfg(unittest)]
+unittest::path_mod_test!(unhandled_unittest, "../../ut-tests/unhandled_unittest.rs");

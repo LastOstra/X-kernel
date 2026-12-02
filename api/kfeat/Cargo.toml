@@ -10,18 +10,46 @@ documentation.workspace = true
 description = "Top-level feature selection for x-kernel"
 
 [package.metadata.cargo-shear]
-ignored = ["alloc-engine", "entropy", "fbdevice", "inputdev", "kalloc", "kbpf", "kipi", "kirq", "knet", "kspin", "ksync", "ktask", "ktracing", "memspace", "procfs", "tee_kernel", "tee_task_iface", "backtrace", "devfs", "kdriver", "kexec", "khal", "kprocess", "kruntime", "ksyscall", "linux_sysno"]
+# kfeat owns top-level feature forwarding. These optional crates are selected
+# through feature edges rather than direct code references. The `smp` and `vmm`
+# edges are load-bearing: crates such as karch, kplat and page_table gate code
+# on `feature = "smp"`, so removing the edge would silently drop that code.
+ignored = ["apploader_service", "alloc-engine", "entropy", "fbdevice", "inputdev", "kalloc", "karch", "kbpf", "kipi", "kirq", "knet", "kplat", "krcu", "kspin", "ksync", "ktask", "ktimer_core", "ktracing", "memspace", "fs_boot", "page_table", "timer_driver", "procfs", "tee_kernel", "tee_task_iface", "backtrace", "devfs", "kdriver", "kexec", "khal", "kvmm", "kvmm-api", "kprocess", "kruntime", "ksyscall", "linux_sysno", "pagecache"]
 
 [features]
 default = []
 
-# Multicore
+# Selected by the unittest entry, not ordinary kernel configurations.
+kernel-tests = [
+    "dep:krcu-list",
+    "dep:krcu-list-kernel-tests",
+    "dep:kxarray",
+    "dep:kxarray-kernel-tests",
+    "kdriver/unittest-threads",
+    "kvmm?/kernel-tests",
+    "kvmm-api?/kernel-tests",
+]
+
+# Multicore: only this assembly forwards SMP features between kernel crates.
 smp = [
     "ipi",
+    "karch/smp",
+    "kplat/smp",
+    "kipi/smp",
+    "ktimer_core/smp",
+    "page_table/smp",
     "khal/smp",
     "kruntime/smp",
+    "krcu/smp",
+    "kxarray-kernel-tests?/smp",
+    "krcu-list-kernel-tests?/smp",
+    "memspace/smp",
+    "fs_boot?/smp",
+    "procfs?/smp",
     "ktracing?/smp",
-    "ktask?/smp",
+    "ktask/smp",
+    "kvmm?/smp",
+    "kvmm-api?/smp",
     "kspin/smp",
     "kplat-aarch64?/smp",
     "kplat-loongarch64?/smp",
@@ -34,6 +62,8 @@ fp-simd = ["khal/fp-simd"]
 
 # Virtualization (VMM)
 vmm = [
+    "dep:kvmm",
+    "dep:kvmm-api",
     "devfs/vmm",
     "khal/vmm",
     "kplat-aarch64?/vmm",
@@ -43,7 +73,7 @@ vmm = [
 
 
 # Interrupts
-ipi = ["dep:kipi", "kruntime/ipi", "ktask?/ipi"]
+ipi = ["kipi/reschedule", "kipi/timer-reprogram", "kruntime/ipi", "ktask/ipi", "krcu/ipi", "kplat-aarch64?/ipi"]
 dma-trace = ["kdriver/dma-trace"]
 dev_log = ["devfs/dev-log"]
 dice = [
@@ -55,9 +85,10 @@ kvm_guest_mem_share = ["kplat-aarch64?/kvm-guest-mem-share"]
 kvm_mmio_guard = ["kplat-aarch64?/kvm-mmio-guard"]
 arm_timer_resume_fixup = [
     "kruntime/arm-timer-resume-fixup",
-    "ktask?/arm-timer-resume-fixup",
+    "ktask/arm-timer-resume-fixup",
+    "timer_driver/arm-timer-resume-fixup",
 ]
-rootfs_secondary_block = ["kruntime/rootfs-secondary-block"]
+rootfs_secondary_block = ["dep:fs_boot", "kruntime/rootfs-secondary-block"]
 pci_non_ecam = ["kdriver/pci-non-ecam"]
 
 # Platform wiring
@@ -80,17 +111,19 @@ sched_stat = ["ktask/sched_stat", "dep:procfs", "procfs/sched_stat"]
 #
 # `KFEAT_FS` is a Kconfig-only dependency gate. Cargo features link concrete
 # filesystem implementations while kruntime only owns the generic fs stage.
-fs_ext4 = ["dep:kext4", "kruntime/fs"]
-fs_fat = ["dep:fat", "kruntime/fs"]
-fs_9p = ["kruntime/fs9p"]
-fs_cgroup2 = ["kruntime/fs_cgroup2"]
+fs_ext4 = ["dep:kext4", "dep:fs_boot", "kruntime/fs"]
+fs_fat = ["dep:fat", "dep:fs_boot", "kruntime/fs"]
+fs_9p = ["dep:fs_boot", "kruntime/fs9p"]
+fs_cgroup2 = ["dep:fs_boot", "kruntime/fs_cgroup2", "ksyscall/cgroup2"]
+fs_devpts = ["dep:devpts"]
 fs_times = ["fs_ext4", "kext4/times"]
 
 # Networking
 #
 # Subsystem-only. The NIC / vsock transport driver is selected separately via
 # the `driver_*` features below.
-net = ["dep:knet", "kruntime/net"]
+net = ["dep:knet", "kruntime/net", "procfs?/net"]
+procfs_net = ["dep:procfs", "procfs/net"]
 vsock = ["net", "kruntime/vsock", "knet/vsock", "ksyscall/vsock"]
 
 # Display (subsystem only; pick a driver via `driver_*`).
@@ -101,6 +134,10 @@ input = ["dep:inputdev", "kruntime/input", "devfs/input"]
 
 # Character device class infrastructure.
 char = ["kruntime/char", "devfs/serial"]
+
+# DMA buffer sharing (/dev/dma_heap); the NPU driver's runtime allocates
+# through it.
+dma_heap = ["devfs/dma-heap"]
 
 # Real Time Clock (RTC) Driver.
 rtc = ["kruntime/rtc"]
@@ -132,6 +169,7 @@ driver_bcm2835_sdhci = ["kdriver/bcm2835-sdhci"]
 driver_sdmmc = ["kdriver/sdmmc"]
 driver_console_pl011 = ["kdriver/console-pl011"]
 driver_console_ns16550_mmio = ["kdriver/console-ns16550-mmio"]
+driver_rknpu = ["kdriver/rknpu", "devfs/rknpu"]
 driver_console_ns16550_ioport = ["kdriver/console-ns16550-ioport"]
 driver_serial_pl011 = ["kdriver/serial-pl011"]
 driver_serial_ns16550_mmio = ["kdriver/serial-ns16550-mmio"]
@@ -151,10 +189,14 @@ sysrq = ["dep:procfs", "procfs/sysrq"]
 watchdog = ["kruntime/watchdog", "ksync/watchdog"]
 kwork_stall_check = ["watchdog", "dep:kworkng", "kworkng/stall-check"]
 workqueue_bench = ["kruntime/workqueue-bench"]
+rcu_torture = ["kruntime/rcu-torture"]
+rcu_bench = ["kruntime/rcu-bench"]
 watchdog_hardlockup = ["kruntime/watchdog_hardlockup"]
 irq_context_debug = ["irq_stat", "dep:kirq", "kirq/irq_context_debug"]
 irq_stat = ["dep:kirq", "kirq/irq_stat"]
 lock_stat = [
+    "dep:pagecache",
+    "pagecache/stats",
     "dep:procfs",
     "procfs/lock_stat",
     "dep:ksync",
@@ -177,12 +219,17 @@ ta_verify_with_root = ["tee_ta_sign", "tee_task_iface/ta_verify_with_root"]
 # Trusty IPC
 tipc = ["ksyscall/tipc", "kprocess/tipc", "linux_sysno/tipc"]
 vsock_tipc_bridge = ["knet/vsock_tipc_bridge", "kruntime/vsock_tipc_bridge"]
+dynamic_apploader = [
+    "ksyscall/dynamic_apploader",
+    "dep:apploader_service",
+    "apploader_service/dynamic_apploader",
+]
 
 # Pmu
-pmu = ["kruntime/pmu", "kplat-aarch64?/pmu"]
+pmu = ["kruntime/pmu", "khal/pmu", "kplat-aarch64?/pmu"]
 
 # NMI
-nmi = ["khal/nmi", "kplat-aarch64?/nmi"]
+nmi = ["khal/nmi", "kruntime/nmi", "kplat-aarch64?/nmi"]
 nmi_pmu = ["khal/nmi_pmu", "kplat-aarch64?/nmi-pmu"]
 nmi_mode_pseudo = ["khal/nmi_pseudo", "kplat-aarch64?/nmi-pseudo"]
 nmi_mode_hardware = ["khal/nmi_hardware", "kplat-aarch64?/nmi-hardware"]
@@ -191,9 +238,16 @@ nmi_mode_hardware = ["khal/nmi_hardware", "kplat-aarch64?/nmi-hardware"]
 tracepoint = ["ktracing/tracepoint"]
 
 # eBPF
-ebpf = ["dep:kbpf", "ksyscall/ebpf", "kruntime/fs_ebpf"]
+ebpf = ["dep:kbpf", "ksyscall/ebpf", "dep:fs_boot", "kruntime/fs_ebpf"]
 
 [dependencies]
+pagecache = { workspace = true, optional = true }
+kvmm = { workspace = true, optional = true }
+kvmm-api = { workspace = true, optional = true }
+karch = { workspace = true, optional = true }
+kplat = { workspace = true, optional = true }
+ktimer_core = { workspace = true, optional = true }
+page_table = { workspace = true, optional = true }
 kworkng = { workspace = true, optional = true }
 alloc-engine = { workspace = true, optional = true }
 memspace = { workspace = true, optional = true }
@@ -222,12 +276,21 @@ kplat-loongarch64 = { workspace = true, optional = true, features = [
 ] }
 kexec = { workspace = true }
 devfs = { workspace = true }
+devpts = { workspace = true, optional = true }
 entropy = { workspace = true, optional = true }
 khal.workspace = true
 inputdev = { workspace = true, optional = true }
 kipi = { workspace = true, optional = true }
 knet = { workspace = true, optional = true }
+apploader_service = { workspace = true, optional = true }
 kruntime.workspace = true
+krcu.workspace = true
+kxarray = { workspace = true, optional = true }
+kxarray-kernel-tests = { workspace = true, optional = true }
+krcu-list = { workspace = true, optional = true }
+krcu-list-kernel-tests = { workspace = true, optional = true }
+fs_boot = { workspace = true, optional = true }
+timer_driver = { workspace = true, optional = true }
 kext4 = { workspace = true, optional = true }
 ksync = { workspace = true, optional = true }
 ktask = { workspace = true, optional = true }

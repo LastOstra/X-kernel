@@ -4,7 +4,7 @@
 
 //! Network service with budgeted data-plane progression.
 
-use alloc::{sync::Arc, vec::Vec};
+use alloc::{sync::Arc, vec, vec::Vec};
 #[cfg(unittest)]
 use core::sync::atomic::AtomicUsize;
 use core::{
@@ -18,31 +18,39 @@ use kpoll::{PollContext, PollRegisterError, PollSet};
 use ksync::Mutex;
 use ktime_types::{MonotonicInstant, TimeSpan};
 use smoltcp::{
-    iface::{Interface, PollIngressSingleResult, PollResult, SocketSet},
+    iface::{Interface, PollIngressSingleResult, PollResult},
     time::Instant as SmoltcpInstant,
     wire::{HardwareAddress, IpAddress as SmoltcpIpAddress, IpCidr as SmoltcpIpCidr},
 };
 
 use crate::{
     LISTEN_TABLE, SOCKET_SET,
-    buf::PacketBuf,
-    device::{LinkConfigUpdate, LinkSendSnapshot, LinkSnapshot, NeighborUpdate},
-    ip::{self, IpAddress},
-    network::router::Rule,
+    device::{
+        LINK_FLAG_UP, LinkConfigUpdate, LinkSendSnapshot, LinkSnapshot, NeighborEvent,
+        NeighborSnapshot, NeighborState, NeighborUpdate, NetDeviceId, RxDeviceSelection,
+        net_rx::RxPacket,
+    },
+    ip::{self, IpAddress, Ipv4Address},
+    network::{
+        event::{NetworkEvent, RouteProvenance},
+        interface_address::Ipv4AddrSnapshot,
+        router::Rule,
+    },
     poller::{PollBudget, PollProgress},
-    router::{NeighborUpdatePolicy, Router},
+    router::{Ipv4OutputRoute, NeighborUpdatePolicy, Router},
     stack::{
-        ingress::{IngressProcessor, prepare_smoltcp_ingress},
+        device::StackDevice,
+        ingress::{IngressBatch, IngressProcessor, prepare_smoltcp_ingress},
+        socket_set::SocketSetState,
         time::{earliest_poll_deadline, has_immediate_timer_work, now, to_smoltcp_instant},
     },
 };
 
-const IPV4_HEADER_LEN: usize = 20;
 const RX_INGRESS_BATCH_PACKETS: usize = 64;
 const POLL_ROUND_TIME_LIMIT: TimeSpan = TimeSpan::from_millis(1);
-const POLL_TIME_CHECK_INTERVAL_WORK_ITEMS: usize = 32;
+const WORK_ITEMS_PER_POLL_TIME_CHECK: usize = 32;
 const IPV4_REASSEMBLY_TIMER_PENDING: u64 = 1;
-const IPV4_REASSEMBLY_DEADLINE_OFFSET: u64 = 2;
+const IPV4_REASSEMBLY_DEADLINE_OFFSET_US: u64 = 2;
 
 #[derive(Default)]
 struct SmoltcpIngressProgress {
@@ -53,6 +61,7 @@ struct SmoltcpIngressProgress {
 
 #[derive(Default)]
 struct DeviceRxProgress {
+    /// Consumed frames, including handled or dropped frames without an IP packet.
     packets: usize,
     has_reached_time_limit: bool,
     has_lock_contention: bool,
@@ -79,7 +88,7 @@ fn ipv4_reassembly_timer_state(next: Option<MonotonicInstant>) -> u64 {
     }
     u64::try_from(next.span_since_origin().as_micros())
         .unwrap_or(u64::MAX)
-        .saturating_add(IPV4_REASSEMBLY_DEADLINE_OFFSET)
+        .saturating_add(IPV4_REASSEMBLY_DEADLINE_OFFSET_US)
 }
 
 struct NetworkTimer;
@@ -87,26 +96,13 @@ struct NetworkTimer;
 #[cfg(unittest)]
 static SAMPLE_COUNT: AtomicUsize = AtomicUsize::new(0);
 
-#[unittest::mod_test]
-mod timer_irq_tests {
-    //! Runtime integration probe using the permanent boot-created service.
-    //! This only observes IRQ progress; the timeout is a hang bound, not a
-    //! latency requirement. No global registration is installed by the test.
+#[cfg(unittest)]
+static NEIGHBOR_TIMER_SCHEDULES: AtomicUsize = AtomicUsize::new(0);
 
-    use unittest::{assert, def_test};
-
-    use super::*;
-
-    #[def_test(serial)]
-    fn network_sampling_repeats_from_real_timer_irq() {
-        let before = SAMPLE_COUNT.load(Ordering::Acquire);
-        let limit = monotonic_time() + TimeSpan::from_secs(2);
-        while SAMPLE_COUNT.load(Ordering::Acquire) < before + 3 {
-            assert!(monotonic_time() < limit);
-            ktask::sleep(TimeSpan::from_millis(10));
-        }
-    }
-}
+unittest::path_mod_test!(
+    timer_irq_tests,
+    "../../ut-tests/runtime/service/timer_irq_tests.rs"
+);
 
 impl ktask::TimerHandler for NetworkTimer {
     fn on_expiration(&self, timer: ktask::TimerControl<'_>, _: ktask::Expiration) {
@@ -125,9 +121,8 @@ pub(crate) struct Service {
     pub(crate) iface: Mutex<Interface>,
     router: Mutex<Router>,
     ingress: Mutex<IngressProcessor>,
-    rx_batch: Mutex<Vec<PacketBuf>>,
-    accepted_batch: Mutex<Vec<PacketBuf>>,
-    control_batch: Mutex<Vec<Vec<u8>>>,
+    rx_batch: Mutex<Vec<RxPacket>>,
+    ingress_batch: Mutex<IngressBatch>,
     timeout_deadline_micros: AtomicU64,
     ipv4_reassembly_deadline_micros: AtomicU64,
     timeout_poll: Arc<PollSet>,
@@ -136,9 +131,21 @@ pub(crate) struct Service {
 }
 
 impl Service {
+    pub(crate) fn ipv4_forwarding(&self) -> i32 {
+        self.router.lock().ipv4_forwarding()
+    }
+
+    pub(crate) fn set_ipv4_forwarding(&self, value: i32) {
+        self.router.lock().set_ipv4_forwarding(value);
+    }
+
     pub(crate) fn new(mut router: Router) -> Self {
         let config = smoltcp::iface::Config::new(HardwareAddress::Ip);
-        let iface = Interface::new(config, &mut router, to_smoltcp_instant(monotonic_time()));
+        let iface = Interface::new(
+            config,
+            &mut router.stack_device(),
+            to_smoltcp_instant(monotonic_time()),
+        );
 
         let service = Self {
             timer: ktask::Timer::new(NetworkTimer),
@@ -146,8 +153,7 @@ impl Service {
             router: Mutex::new(router),
             ingress: Mutex::new(IngressProcessor::new()),
             rx_batch: Mutex::new(Vec::with_capacity(RX_INGRESS_BATCH_PACKETS)),
-            accepted_batch: Mutex::new(Vec::with_capacity(RX_INGRESS_BATCH_PACKETS)),
-            control_batch: Mutex::new(Vec::new()),
+            ingress_batch: Mutex::new(IngressBatch::new(RX_INGRESS_BATCH_PACKETS)),
             timeout_deadline_micros: AtomicU64::new(0),
             ipv4_reassembly_deadline_micros: AtomicU64::new(0),
             timeout_poll: Arc::new(PollSet::new()),
@@ -189,20 +195,26 @@ impl Service {
     pub(crate) fn poll_budgeted(&self, budget: PollBudget) -> PollProgress {
         let round_started_at = monotonic_time();
         let device_timestamp = round_started_at;
-        let mut control_packets = self.control_batch.lock();
         let mut rx_batch = self.rx_batch.lock();
-        let mut accepted_packets = self.accepted_batch.lock();
+        let mut batch = self.ingress_batch.lock();
 
         let ipv4_expiration = self.try_expire_ipv4_fragments(
             device_timestamp,
             budget.timer_events,
-            &mut control_packets,
+            &mut batch.control,
         );
         let mut timer_events = ipv4_expiration.timer_events;
-        if !self.try_flush_ingress_batches(&mut accepted_packets, &mut control_packets) {
+        if !self.try_flush_ingress_batches(&mut batch) {
             return deferred_poll_progress(0, 0, timer_events);
         }
 
+        // Neighbor transitions are committed in Router but published after
+        // its lock is dropped.  Serialize the take/publish pair with the
+        // control plane so a data-plane `NeighborAdded` cannot be observed
+        // after the control plane has removed the same entry.
+        let Some(network_config_guard) = crate::control::try_network_config_lock() else {
+            return deferred_poll_progress(0, 0, timer_events);
+        };
         let Some(mut router) = self.router.try_lock() else {
             return deferred_poll_progress(0, 0, timer_events);
         };
@@ -216,8 +228,11 @@ impl Service {
             budget.tx_packets,
             round_started_at,
         );
+        let neighbor_events = router.take_neighbor_events();
         drop(router);
         wake_tx_capacity_waiters(capacity_poll);
+        self.publish_neighbor_events(neighbor_events);
+        drop(network_config_guard);
         let mut tx_remaining = budget.tx_packets.saturating_sub(tx_packets);
 
         let rx_progress = self.poll_device_rx_budgeted(
@@ -229,8 +244,7 @@ impl Service {
                 budget.rx_packets
             },
             &mut rx_batch,
-            &mut accepted_packets,
-            &mut control_packets,
+            &mut batch,
         );
         let mut rx_packets = rx_progress.packets;
         has_reached_time_limit |= rx_progress.has_reached_time_limit;
@@ -258,7 +272,7 @@ impl Service {
             poll_smoltcp_ingress_budgeted(
                 &mut iface,
                 current,
-                &mut router,
+                &mut router.stack_device(),
                 &mut sockets,
                 budget.rx_packets,
                 round_started_at,
@@ -270,7 +284,7 @@ impl Service {
         let mut stack_tx_passes = 0;
         let stack_tx_pass_limit = budget.tx_packets.max(1);
         loop {
-            let result = iface.poll_egress(current, &mut *router, &mut sockets);
+            let result = iface.poll_egress(current, &mut router.stack_device(), &mut sockets);
             if result == PollResult::None {
                 break;
             }
@@ -279,7 +293,7 @@ impl Service {
             if stack_tx_passes >= stack_tx_pass_limit || has_reached_time_limit {
                 break;
             }
-            if stack_tx_passes.is_multiple_of(POLL_TIME_CHECK_INTERVAL_WORK_ITEMS)
+            if stack_tx_passes.is_multiple_of(WORK_ITEMS_PER_POLL_TIME_CHECK)
                 && has_reached_poll_round_time_limit(round_started_at, monotonic_time())
             {
                 has_reached_time_limit = true;
@@ -299,10 +313,20 @@ impl Service {
         LISTEN_TABLE.refresh_acceptors(&mut sockets);
         drop(sockets);
         timer_events += usize::from(timer_events < budget.timer_events && has_socket_state_change);
+        // The ingress phase above holds Router for smoltcp.  Release it before
+        // taking the configuration lock so the data plane always follows the
+        // control plane's `configuration -> Router` lock order.
+        drop(router);
 
         if has_reached_time_limit {
             tx_remaining = 0;
         }
+        let Some(network_config_guard) = crate::control::try_network_config_lock() else {
+            return deferred_poll_progress(rx_packets, tx_packets, timer_events);
+        };
+        let Some(mut router) = self.router.try_lock() else {
+            return deferred_poll_progress(rx_packets, tx_packets, timer_events);
+        };
         let TxDispatchProgress {
             packet_count: dispatched,
             has_reached_time_limit: tx_time_limit,
@@ -315,8 +339,11 @@ impl Service {
         );
         tx_packets += dispatched;
         has_reached_time_limit |= tx_time_limit;
+        let neighbor_events = router.take_neighbor_events();
         drop(router);
         wake_tx_capacity_waiters(capacity_poll);
+        self.publish_neighbor_events(neighbor_events);
+        drop(network_config_guard);
 
         let rx_remaining = budget.rx_packets.saturating_sub(rx_packets);
         if !has_reached_time_limit && rx_remaining > 0 {
@@ -325,8 +352,7 @@ impl Service {
                 round_started_at,
                 rx_remaining,
                 &mut rx_batch,
-                &mut accepted_packets,
-                &mut control_packets,
+                &mut batch,
             );
             rx_packets += tail_progress.packets;
             if tail_progress.has_lock_contention {
@@ -334,17 +360,20 @@ impl Service {
             }
         }
 
-        let next_poll = earliest_poll_deadline(protocol_deadline, deferred_close_deadline);
-        let timer_current = now();
-        let timer_has_more = has_immediate_timer_work(timer_current, next_poll);
-        self.update_poll_timeout(timer_current, next_poll);
-
         let Some(mut router) = self.router.try_lock() else {
             return deferred_poll_progress(rx_packets, tx_packets, timer_events);
         };
         let ingress_has_more = router.has_pending_ingress();
         let rx_has_more = router.has_immediate_rx_work();
         let (_, tx_has_more) = router.dispatch_budgeted(device_timestamp, 0);
+        let next_poll = earliest_poll_deadline(
+            protocol_deadline,
+            deferred_close_deadline,
+            router.next_neighbor_deadline().map(to_smoltcp_instant),
+        );
+        let timer_current = now();
+        let timer_has_more = has_immediate_timer_work(timer_current, next_poll);
+        self.update_poll_timeout(timer_current, next_poll);
         PollProgress {
             rx_packets,
             tx_packets,
@@ -358,31 +387,52 @@ impl Service {
         }
     }
 
+    /// Publishes asynchronous neighbor transitions after the Router and
+    /// device locks have been released.
+    ///
+    /// Only poller work reaches this method. The `knet-poller` normal queue
+    /// runs callbacks in worker task context, never inline or in BH context,
+    /// so taking netlink's sleepable `PORTS` lock while publishing is valid.
+    fn publish_neighbor_events(&self, events: Vec<NeighborEvent>) {
+        if events.is_empty() {
+            return;
+        }
+        let events = events
+            .into_iter()
+            .map(|event| match event {
+                NeighborEvent::Added(neighbor) => NetworkEvent::NeighborAdded {
+                    neighbor: NeighborUpdate {
+                        dev: neighbor.dev,
+                        dst: neighbor.dst,
+                        state: neighbor.state,
+                    },
+                },
+                NeighborEvent::Removed(neighbor) => NetworkEvent::NeighborRemoved { neighbor },
+            })
+            .collect();
+        crate::netlink::publish_network_events(events);
+    }
+
     fn poll_device_rx_budgeted(
         &self,
         device_timestamp: MonotonicInstant,
         round_started_at: MonotonicInstant,
         budget: usize,
-        rx_batch: &mut Vec<PacketBuf>,
-        accepted_packets: &mut Vec<PacketBuf>,
-        control_packets: &mut Vec<Vec<u8>>,
+        rx_batch: &mut Vec<RxPacket>,
+        batch: &mut IngressBatch,
     ) -> DeviceRxProgress {
         let mut progress = DeviceRxProgress::default();
         let mut packets_since_time_check = 0;
 
-        if !self.try_process_rx_batch(
-            device_timestamp,
-            rx_batch,
-            accepted_packets,
-            control_packets,
-        ) || !self.try_flush_ingress_batches(accepted_packets, control_packets)
+        if !self.try_process_rx_batch(device_timestamp, rx_batch, batch)
+            || !self.try_flush_ingress_batches(batch)
         {
             progress.has_lock_contention = true;
             return progress;
         }
 
         while progress.packets < budget {
-            if packets_since_time_check >= POLL_TIME_CHECK_INTERVAL_WORK_ITEMS {
+            if packets_since_time_check >= WORK_ITEMS_PER_POLL_TIME_CHECK {
                 packets_since_time_check = 0;
                 if has_reached_poll_round_time_limit(round_started_at, monotonic_time()) {
                     progress.has_reached_time_limit = true;
@@ -390,6 +440,16 @@ impl Service {
                 }
             }
 
+            // Keep the configuration guard through ingress dispatch so a
+            // data-plane neighbor transition cannot be published after the
+            // control plane has removed the same entry.  Processing holds
+            // config -> ingress and releases ingress before the flush takes
+            // SOCKET_SET -> Router; no socket dispatch callback acquires the
+            // configuration lock, so that order has no inverse path.
+            let Some(_network_config_guard) = crate::control::try_network_config_lock() else {
+                progress.has_lock_contention = true;
+                break;
+            };
             let Some(mut router) = self.router.try_lock() else {
                 progress.has_lock_contention = true;
                 break;
@@ -397,25 +457,26 @@ impl Service {
             let batch_budget = budget
                 .saturating_sub(progress.packets)
                 .min(RX_INGRESS_BATCH_PACKETS)
-                .min(POLL_TIME_CHECK_INTERVAL_WORK_ITEMS)
+                .min(WORK_ITEMS_PER_POLL_TIME_CHECK)
                 .min(router.ingress_capacity());
             if batch_budget == 0 {
+                let neighbor_events = router.take_neighbor_events();
+                drop(router);
+                self.publish_neighbor_events(neighbor_events);
                 break;
             }
             let drain = router.drain_rx_budgeted_into(device_timestamp, batch_budget, rx_batch);
+            let neighbor_events = router.take_neighbor_events();
             drop(router);
+            self.publish_neighbor_events(neighbor_events);
             if let Some((ifindex, error)) = &drain.error {
                 warn!("network RX poll failed on ifindex {ifindex}: {error:?}");
             }
             progress.packets += drain.work_done;
             packets_since_time_check = packets_since_time_check.saturating_add(drain.work_done);
 
-            if !self.try_process_rx_batch(
-                device_timestamp,
-                rx_batch,
-                accepted_packets,
-                control_packets,
-            ) || !self.try_flush_ingress_batches(accepted_packets, control_packets)
+            if !self.try_process_rx_batch(device_timestamp, rx_batch, batch)
+                || !self.try_flush_ingress_batches(batch)
             {
                 progress.has_lock_contention = true;
                 break;
@@ -467,9 +528,8 @@ impl Service {
     fn try_process_rx_batch(
         &self,
         device_timestamp: MonotonicInstant,
-        rx_batch: &mut Vec<PacketBuf>,
-        accepted_packets: &mut Vec<PacketBuf>,
-        control_packets: &mut Vec<Vec<u8>>,
+        rx_batch: &mut Vec<RxPacket>,
+        batch: &mut IngressBatch,
     ) -> bool {
         if rx_batch.is_empty() {
             return true;
@@ -480,9 +540,9 @@ impl Service {
         };
         ingress.handle_rx_packets(
             device_timestamp,
+            crate::netfilter::global(),
             rx_batch,
-            accepted_packets,
-            control_packets,
+            batch,
         );
         let next_deadline = ingress.ipv4_reassembly_deadline();
         self.update_ipv4_reassembly_timeout(next_deadline);
@@ -490,16 +550,12 @@ impl Service {
         true
     }
 
-    fn try_flush_ingress_batches(
-        &self,
-        accepted_packets: &mut Vec<PacketBuf>,
-        control_packets: &mut Vec<Vec<u8>>,
-    ) -> bool {
-        if accepted_packets.is_empty() && control_packets.is_empty() {
+    fn try_flush_ingress_batches(&self, batch: &mut IngressBatch) -> bool {
+        if batch.is_empty() {
             return true;
         }
 
-        let mut sockets = if accepted_packets.is_empty() {
+        let mut sockets = if batch.local.is_empty() {
             None
         } else {
             let Some(sockets) = SOCKET_SET.inner.try_lock() else {
@@ -514,10 +570,11 @@ impl Service {
             // Acquire both destinations before listener preparation mutates the
             // socket set. A failed nonblocking acquisition leaves the complete
             // batch available for an identical retry in a later poll round.
-            prepare_smoltcp_ingress(accepted_packets, sockets);
-            router.enqueue_ingress_packets(accepted_packets);
+            prepare_smoltcp_ingress(&batch.local, sockets);
+            router.enqueue_ingress_packets(&mut batch.local);
         }
-        for packet in control_packets.drain(..) {
+        router.enqueue_forward_packets(&mut batch.forward);
+        for packet in batch.control.drain(..) {
             if let Err(err) = router.queue_control_ipv4_packet(packet) {
                 warn!("Dropping network control packet: {}", err);
             }
@@ -536,8 +593,54 @@ impl Service {
             .map(ip::to_smoltcp_ip_address)
     }
 
+    #[cfg(unittest)]
     pub(crate) fn get_source_address(&self, dst_addr: &IpAddress) -> KResult<IpAddress> {
         self.router.lock().output_route_source(dst_addr, 0)
+    }
+
+    /// Resolves the source and effective destination before transport state or
+    /// packet checksums are committed. Non-IPv4 traffic retains its source lookup.
+    pub(crate) fn resolve_ip_output(
+        &self,
+        dst: IpAddress,
+        src: Option<IpAddress>,
+        oif: i32,
+    ) -> KResult<(IpAddress, IpAddress)> {
+        let router = self.router.lock();
+        match dst {
+            IpAddress::Ipv4(dst) => {
+                let src = match src {
+                    Some(IpAddress::Ipv4(src)) => Some(src),
+                    Some(_) => return Err(LinuxError::EAFNOSUPPORT.into()),
+                    None => None,
+                };
+                let route = router.lookup_ipv4_output(
+                    dst,
+                    src,
+                    NetDeviceId::from_optional_ifindex(oif)?,
+                )?;
+                Ok((
+                    IpAddress::Ipv4(route.source.ok_or(LinuxError::ENETUNREACH)?),
+                    IpAddress::Ipv4(route.destination),
+                ))
+            }
+            _ => {
+                let source = match src {
+                    Some(source) => source,
+                    None => router.output_route_source(&dst, oif)?,
+                };
+                Ok((source, dst))
+            }
+        }
+    }
+
+    pub(crate) fn lookup_ipv4_output(
+        &self,
+        dst: Ipv4Address,
+        src: Option<Ipv4Address>,
+        oif: Option<NetDeviceId>,
+    ) -> Result<Ipv4OutputRoute, LinuxError> {
+        Ok(self.router.lock().lookup_ipv4_output(dst, src, oif)?)
     }
 
     #[cfg(unittest)]
@@ -556,32 +659,38 @@ impl Service {
         oif: i32,
         allow_broadcast: bool,
         packet: &mut Option<Vec<u8>>,
-        prepare: impl FnOnce(&mut [u8], IpAddress, Option<usize>) -> KResult,
+        prepare: impl FnOnce(&mut [u8], IpAddress, IpAddress, Option<usize>) -> KResult,
     ) -> KResult {
         let mut router = self.router.lock();
+        let IpAddress::Ipv4(destination) = *dst_addr else {
+            return Err(LinuxError::EAFNOSUPPORT.into());
+        };
+        let source = match bound_src {
+            Some(IpAddress::Ipv4(source)) => Some(source),
+            Some(_) => return Err(LinuxError::EAFNOSUPPORT.into()),
+            None => None,
+        };
+        let route = router.lookup_ipv4_output(
+            destination,
+            source,
+            NetDeviceId::from_optional_ifindex(oif)?,
+        )?;
+        let dst_addr = &IpAddress::Ipv4(route.destination);
         if router.ipv4_dest_requires_broadcast(dst_addr) && !allow_broadcast {
             return Err(KError::from(LinuxError::EACCES));
         }
-        let packet_len = packet.as_ref().ok_or(KError::InvalidInput)?.len();
-        let route_source = router.output_route_source(dst_addr, oif)?;
-        let source_addr = bound_src.unwrap_or(route_source);
+        let source_addr = IpAddress::Ipv4(route.source.ok_or(LinuxError::ENETUNREACH)?);
         let is_loopback = router.is_loopback_destination(dst_addr);
 
-        if !is_loopback {
-            if !router.can_enqueue_tx_packet() {
-                return Err(KError::WouldBlock);
-            }
-
-            let packet_count = output_ipv4_packet_count(&router, dst_addr, packet_len)?;
-            if !router.can_enqueue_tx_packets(packet_count) {
-                return Err(KError::WouldBlock);
-            }
+        if !is_loopback && !router.can_enqueue_tx_packet() {
+            return Err(KError::WouldBlock);
         }
 
         let route_mtu = router.route_mtu(dst_addr);
         prepare(
             packet.as_deref_mut().ok_or(KError::InvalidInput)?,
             source_addr,
+            *dst_addr,
             route_mtu,
         )?;
         let packet = packet.take().ok_or(KError::InvalidInput)?;
@@ -594,7 +703,7 @@ impl Service {
 
     pub(crate) fn register_rx_waker(
         &self,
-        mask: u32,
+        selection: RxDeviceSelection,
         context: &mut PollContext<'_>,
     ) -> Result<Waker, PollRegisterError> {
         context.register(self.timeout_poll.as_ref())?;
@@ -602,21 +711,32 @@ impl Service {
 
         let current = now();
         let sockets = SOCKET_SET.inner.lock();
-        let next = earliest_poll_deadline(
-            self.iface.lock().poll_at(current, &sockets),
-            sockets.deferred_tcp_close_deadline(),
-        );
+        let protocol_deadline = self.iface.lock().poll_at(current, &sockets);
+        let deferred_close_deadline = sockets.deferred_tcp_close_deadline();
         drop(sockets);
-        self.update_poll_timeout(current, next);
+        let next = {
+            let router = self.router.lock();
+            let next = earliest_poll_deadline(
+                protocol_deadline,
+                deferred_close_deadline,
+                router.next_neighbor_deadline().map(to_smoltcp_instant),
+            );
 
-        for (index, device) in self.router.lock().devices.iter().enumerate() {
-            if mask & (1 << index) != 0 {
-                // Ethernet devices that support interrupt-driven RX register
-                // on their NetRx softirq-backed poll source. Loopback and
-                // poll-only devices keep the timeout_poll-backed source waker.
-                device.register_rx_waker(&source_waker, context)?;
+            for (slot, device) in router.devices.iter().enumerate() {
+                let id = router.devices.id_at(slot);
+                if selection.includes(id) {
+                    // Ethernet devices that support interrupt-driven RX register
+                    // on their NetRx softirq-backed poll source. Loopback and
+                    // poll-only devices keep the timeout_poll-backed source waker.
+                    device.register_rx_waker(&source_waker, context)?;
+                }
             }
-        }
+            next
+        };
+        // Publish the timer wake after releasing Router: waking the poller
+        // takes the poller state lock, which must not nest inside the data
+        // plane's routing lock.
+        self.update_poll_timeout(current, next);
         Ok(source_waker)
     }
 
@@ -627,7 +747,7 @@ impl Service {
         &self,
         context: &mut PollContext<'_>,
     ) -> Result<Waker, PollRegisterError> {
-        let source_waker = self.register_rx_waker(u32::MAX, context)?;
+        let source_waker = self.register_rx_waker(RxDeviceSelection::All, context)?;
         self.router.lock().register_tx_waker(context)?;
         Ok(source_waker)
     }
@@ -644,11 +764,11 @@ impl Service {
             return;
         }
 
-        let deadline = u64::try_from(next.total_micros())
+        let deadline_us = u64::try_from(next.total_micros())
             .unwrap_or(u64::MAX)
             .saturating_add(1);
         self.timeout_deadline_micros
-            .store(deadline, Ordering::Release);
+            .store(deadline_us, Ordering::Release);
     }
 
     fn update_ipv4_reassembly_timeout(&self, next: Option<MonotonicInstant>) {
@@ -689,22 +809,22 @@ impl Service {
 
     pub(crate) fn handle_timer_tick(&self) {
         let current_micros = u64::try_from(now().total_micros()).unwrap_or(0);
-        let protocol_deadline = self.timeout_deadline_micros.load(Ordering::Acquire);
-        let has_protocol_expired = protocol_deadline != 0
-            && current_micros.saturating_add(1) >= protocol_deadline
+        let protocol_deadline_us = self.timeout_deadline_micros.load(Ordering::Acquire);
+        let has_protocol_expired = protocol_deadline_us != 0
+            && current_micros.saturating_add(1) >= protocol_deadline_us
             && self
                 .timeout_deadline_micros
-                .compare_exchange(protocol_deadline, 0, Ordering::AcqRel, Ordering::Acquire)
+                .compare_exchange(protocol_deadline_us, 0, Ordering::AcqRel, Ordering::Acquire)
                 .is_ok();
 
-        let reassembly_deadline = self.ipv4_reassembly_deadline_micros.load(Ordering::Acquire);
-        let has_reassembly_expired = reassembly_deadline > IPV4_REASSEMBLY_TIMER_PENDING
-            && current_micros.saturating_add(IPV4_REASSEMBLY_DEADLINE_OFFSET)
-                >= reassembly_deadline
+        let reassembly_deadline_us = self.ipv4_reassembly_deadline_micros.load(Ordering::Acquire);
+        let has_reassembly_expired = reassembly_deadline_us > IPV4_REASSEMBLY_TIMER_PENDING
+            && current_micros.saturating_add(IPV4_REASSEMBLY_DEADLINE_OFFSET_US)
+                >= reassembly_deadline_us
             && self
                 .ipv4_reassembly_deadline_micros
                 .compare_exchange(
-                    reassembly_deadline,
+                    reassembly_deadline_us,
                     IPV4_REASSEMBLY_TIMER_PENDING,
                     Ordering::AcqRel,
                     Ordering::Acquire,
@@ -722,8 +842,20 @@ impl Service {
     }
 
     fn sync_local_ipv4_views(&self) {
-        let local_ipv4_addrs = self.router.lock().local_ipv4_addrs();
+        let router = self.router.lock();
+        self.sync_ingress_device_names(&router);
+        let local_ipv4_addrs = router.local_ipv4_addrs();
+        drop(router);
         self.replace_local_ipv4_views(&local_ipv4_addrs);
+    }
+
+    fn sync_ingress_device_names(&self, router: &Router) {
+        self.ingress.lock().update_device_names(
+            router
+                .devices
+                .iter_with_ids()
+                .map(|(id, device)| (id.ifindex(), device.name())),
+        );
     }
 
     fn replace_local_ipv4_views(&self, addrs: &[crate::ip::Ipv4Cidr]) {
@@ -736,14 +868,18 @@ impl Service {
                         addr.address().into(),
                         addr.prefix_len(),
                     )))
-                    .expect("Router validates the smoltcp address capacity");
+                    .expect("DeviceRegistry enforces the shared smoltcp address capacity");
             }
         });
     }
 
     fn rebuild_interface(&self, router: &mut Router, iface: &mut Interface) {
         let config = smoltcp::iface::Config::new(HardwareAddress::Ip);
-        let mut new_iface = Interface::new(config, router, to_smoltcp_instant(monotonic_time()));
+        let mut new_iface = Interface::new(
+            config,
+            &mut router.stack_device(),
+            to_smoltcp_instant(monotonic_time()),
+        );
         let current_addrs = iface.ip_addrs().to_vec();
         new_iface.update_ip_addrs(|ip_addrs| {
             for addr in current_addrs {
@@ -760,32 +896,50 @@ impl Service {
     }
 
     pub(crate) fn link_snapshots(&self) -> Vec<LinkSnapshot> {
-        self.router.lock().link_snapshots()
+        self.router.lock().devices.link_snapshots()
     }
 
     pub(crate) fn link_snapshot_for_ifindex(&self, ifindex: i32) -> Option<LinkSnapshot> {
-        self.router.lock().link_snapshot_for_ifindex(ifindex)
+        self.router
+            .lock()
+            .devices
+            .link_snapshot_for_ifindex(ifindex)
     }
 
     pub(crate) fn has_device(&self, ifindex: i32) -> bool {
-        self.router.lock().has_device(ifindex)
+        self.router.lock().devices.has_device(ifindex)
     }
 
-    pub(crate) fn device_index_by_name(&self, name: &str) -> Option<usize> {
-        self.router.lock().device_index_by_name(name)
+    pub(crate) fn device_id_by_name(&self, name: &str) -> Option<NetDeviceId> {
+        self.router.lock().devices.device_id_by_name(name)
     }
 
     pub(crate) fn link_send_snapshot_for_ifindex(&self, ifindex: i32) -> Option<LinkSendSnapshot> {
-        self.router.lock().link_send_snapshot_for_ifindex(ifindex)
+        self.router
+            .lock()
+            .devices
+            .link_send_snapshot_for_ifindex(ifindex)
     }
 
-    pub(crate) fn ipv4_addr_snapshots(&self) -> Vec<crate::router::Ipv4AddrSnapshot> {
+    pub(crate) fn ipv4_addr_snapshots(
+        &self,
+    ) -> Vec<crate::network::interface_address::Ipv4AddrSnapshot> {
         self.router.lock().ipv4_addr_snapshots()
     }
 
     #[cfg(unittest)]
-    pub(crate) fn ipv4_addr_entries(&self) -> Vec<crate::router::Ipv4AddrEntry> {
-        self.router.lock().ipv4_addr_entries().to_vec()
+    pub(crate) fn ipv4_addr_entries(
+        &self,
+    ) -> Vec<(
+        NetDeviceId,
+        crate::network::interface_address::Ipv4AddrEntry,
+    )> {
+        self.router
+            .lock()
+            .ipv4_addr_snapshots()
+            .into_iter()
+            .map(|snapshot| (snapshot.dev, snapshot.entry))
+            .collect()
     }
 
     pub(crate) fn interface_ipv4_addr(
@@ -797,114 +951,265 @@ impl Service {
 
     pub(crate) fn add_ipv4_addr(
         &self,
-        entry: crate::router::Ipv4AddrEntry,
+        dev: NetDeviceId,
+        entry: crate::network::interface_address::Ipv4AddrEntry,
         existing_action: ExistingIpv4AddrAction,
-    ) -> Result<(), LinuxError> {
+    ) -> Result<Vec<NetworkEvent>, LinuxError> {
         let mut router = self.router.lock();
-        let is_existing = router
-            .ipv4_addr_entries()
-            .iter()
-            .any(|existing| existing.dev == entry.dev && existing.addr == entry.addr);
-        if is_existing {
+        if let Some(addr) = router.ipv4_addr_snapshot(dev, entry.addr) {
             return match existing_action {
-                ExistingIpv4AddrAction::Keep => Ok(()),
+                // A matching address with NLM_F_REPLACE keeps its attributes,
+                // but Linux still sends RTM_NEWADDR for the existing entry.
+                ExistingIpv4AddrAction::Keep => Ok(vec![NetworkEvent::AddrAdded { addr }]),
                 ExistingIpv4AddrAction::Reject => Err(LinuxError::EEXIST),
             };
         }
-        router.add_ipv4_addr(entry)?;
+        let before = ipv4_snapshots_for_device(&router, dev);
+        let routes_before = router.table.snapshot();
+        router.add_ipv4_addr(dev, entry)?;
+        let after = ipv4_snapshots_for_device(&router, dev);
+        let routes_after = router.table.snapshot();
         let local_ipv4_addrs = router.local_ipv4_addrs();
         self.replace_local_ipv4_views(&local_ipv4_addrs);
-        Ok(())
+        Ok(ipv4_transition_events(
+            before,
+            after,
+            &[],
+            routes_before,
+            &routes_after,
+        ))
     }
 
     pub(crate) fn remove_ipv4_addr(
         &self,
-        entry: crate::router::Ipv4AddrEntry,
-    ) -> Result<bool, LinuxError> {
+        dev: NetDeviceId,
+        addr: crate::ip::Ipv4Cidr,
+    ) -> Result<Vec<NetworkEvent>, LinuxError> {
         let mut router = self.router.lock();
-        if !router.remove_ipv4_addr(entry) {
+        let before = ipv4_snapshots_for_device(&router, dev);
+        let routes_before = router.table.snapshot();
+        if !router
+            .ipv4_addr_snapshots()
+            .iter()
+            .any(|snapshot| snapshot.dev == dev && snapshot.entry.addr == addr)
+        {
             return Err(LinuxError::EADDRNOTAVAIL);
         }
-        let is_last_owner = !router.has_ipv4_address(entry.addr.address());
+        let removed_sources = router.remove_ipv4_addr(dev, addr);
+        if removed_sources.is_empty() {
+            return Err(LinuxError::EADDRNOTAVAIL);
+        }
+        let after = ipv4_snapshots_for_device(&router, dev);
+        let routes_after = router.table.snapshot();
         let local_ipv4_addrs = router.local_ipv4_addrs();
         self.replace_local_ipv4_views(&local_ipv4_addrs);
-        Ok(is_last_owner)
+        Ok(ipv4_transition_events(
+            before,
+            after,
+            &removed_sources,
+            routes_before,
+            &routes_after,
+        ))
     }
 
     pub(crate) fn set_primary_ipv4_addr(
         &self,
-        dev: usize,
+        dev: NetDeviceId,
         addr: crate::ip::Ipv4Cidr,
-    ) -> Result<(), LinuxError> {
+    ) -> Result<Vec<NetworkEvent>, LinuxError> {
         let mut router = self.router.lock();
+        let before = ipv4_snapshots_for_device(&router, dev);
+        let routes_before = router.table.snapshot();
         router.set_primary_ipv4_addr(dev, addr)?;
+        let after = ipv4_snapshots_for_device(&router, dev);
+        let routes_after = router.table.snapshot();
         let local_ipv4_addrs = router.local_ipv4_addrs();
         self.replace_local_ipv4_views(&local_ipv4_addrs);
-        Ok(())
+        Ok(ipv4_transition_events(
+            before,
+            after,
+            &[],
+            routes_before,
+            &routes_after,
+        ))
     }
 
-    pub(crate) fn remove_primary_ipv4_addr(&self, dev: usize) -> Result<(), LinuxError> {
+    pub(crate) fn remove_primary_ipv4_addr(
+        &self,
+        dev: NetDeviceId,
+    ) -> Result<Vec<NetworkEvent>, LinuxError> {
         let mut router = self.router.lock();
-        router.remove_primary_ipv4_addr(dev)?;
+        let before = ipv4_snapshots_for_device(&router, dev);
+        let routes_before = router.table.snapshot();
+        let removed_sources = router.remove_primary_ipv4_addr(dev)?;
+        let after = ipv4_snapshots_for_device(&router, dev);
+        let routes_after = router.table.snapshot();
         let local_ipv4_addrs = router.local_ipv4_addrs();
         self.replace_local_ipv4_views(&local_ipv4_addrs);
-        Ok(())
+        Ok(ipv4_transition_events(
+            before,
+            after,
+            &removed_sources,
+            routes_before,
+            &routes_after,
+        ))
     }
 
     pub(crate) fn route_snapshot(&self) -> Vec<Rule> {
-        self.router.lock().route_snapshot()
+        self.router.lock().table.snapshot()
     }
 
-    pub(crate) fn add_route_rule(&self, rule: Rule) -> Result<(), LinuxError> {
-        self.router.lock().add_route_rule(rule)
+    pub(crate) fn add_route_rule(&self, rule: Rule) -> Result<Vec<NetworkEvent>, LinuxError> {
+        let mut router = self.router.lock();
+        router.add_route_rule(rule)?;
+        Ok(vec![NetworkEvent::RouteAdded {
+            route: rule,
+            provenance: RouteProvenance::Request,
+        }])
     }
 
     pub(crate) fn replace_route_rule(
         &self,
         existing: Rule,
         replacement: Rule,
-    ) -> Result<(), LinuxError> {
-        self.router.lock().replace_route_rule(existing, replacement)
+    ) -> Result<Vec<NetworkEvent>, LinuxError> {
+        let mut router = self.router.lock();
+        router.replace_route_rule(existing, replacement)?;
+        // Linux `fib_table_insert` replaces an existing route in place and
+        // emits only RTM_NEWROUTE; there is no removal notification.
+        Ok(vec![NetworkEvent::RouteAdded {
+            route: replacement,
+            provenance: RouteProvenance::Request,
+        }])
     }
 
-    pub(crate) fn remove_route_rule(&self, route: Rule) {
-        self.router.lock().remove_exact_route_rule(route);
+    pub(crate) fn remove_route_rule(&self, route: Rule) -> Vec<NetworkEvent> {
+        self.router
+            .lock()
+            .table
+            .take_exact_rule(route)
+            .map(|route| NetworkEvent::RouteRemoved {
+                route,
+                provenance: RouteProvenance::Request,
+            })
+            .into_iter()
+            .collect()
     }
 
     pub(crate) fn set_ipv4_broadcast(
         &self,
-        dev: usize,
+        dev: NetDeviceId,
         broadcast: crate::ip::Ipv4Address,
-    ) -> Result<(), LinuxError> {
-        self.router.lock().set_ipv4_broadcast(dev, broadcast)
-    }
-
-    pub(crate) fn set_ipv4_netmask(&self, dev: usize, prefix_len: u8) -> Result<(), LinuxError> {
+    ) -> Result<Vec<NetworkEvent>, LinuxError> {
         let mut router = self.router.lock();
-        router.set_ipv4_netmask(dev, prefix_len)?;
+        let before = ipv4_snapshots_for_device(&router, dev);
+        let routes_before = router.table.snapshot();
+        router.set_ipv4_broadcast(dev, broadcast)?;
+        let after = ipv4_snapshots_for_device(&router, dev);
+        let routes_after = router.table.snapshot();
         let local_ipv4_addrs = router.local_ipv4_addrs();
         self.replace_local_ipv4_views(&local_ipv4_addrs);
-        Ok(())
+        Ok(ipv4_transition_events(
+            before,
+            after,
+            &[],
+            routes_before,
+            &routes_after,
+        ))
+    }
+
+    pub(crate) fn set_ipv4_netmask(
+        &self,
+        dev: NetDeviceId,
+        prefix_len: u8,
+    ) -> Result<Vec<NetworkEvent>, LinuxError> {
+        let mut router = self.router.lock();
+        let before = ipv4_snapshots_for_device(&router, dev);
+        let routes_before = router.table.snapshot();
+        router.set_ipv4_netmask(dev, prefix_len)?;
+        let after = ipv4_snapshots_for_device(&router, dev);
+        let routes_after = router.table.snapshot();
+        let local_ipv4_addrs = router.local_ipv4_addrs();
+        self.replace_local_ipv4_views(&local_ipv4_addrs);
+        Ok(ipv4_transition_events(
+            before,
+            after,
+            &[],
+            routes_before,
+            &routes_after,
+        ))
     }
 
     pub(crate) fn update_device_link(
         &self,
         ifindex: i32,
         update: LinkConfigUpdate,
-    ) -> Result<(), LinuxError> {
+    ) -> Result<Vec<NetworkEvent>, LinuxError> {
         let mut router = self.router.lock();
-        let is_effective_mtu_changed = router.update_device_link(ifindex, update)?;
+        let before = router.devices.link_snapshot_for_ifindex(ifindex);
+        let routes_before = router.table.snapshot();
+        let is_effective_mtu_changed = router.devices.update_device_link(ifindex, update)?;
+        self.sync_ingress_device_names(&router);
         if is_effective_mtu_changed {
             let mut iface = self.iface.lock();
             self.rebuild_interface(&mut router, &mut iface);
         }
-        Ok(())
+        router.sync_ipv4_address_routes();
+        let routes_after = router.table.snapshot();
+        let Some(before) = before else {
+            return Ok(Vec::new());
+        };
+        let Some(after) = router.devices.link_snapshot_for_ifindex(ifindex) else {
+            return Ok(Vec::new());
+        };
+        let link_became_up = before.flags & LINK_FLAG_UP == 0 && after.flags & LINK_FLAG_UP != 0;
+        if before == after && routes_before == routes_after {
+            return Ok(Vec::new());
+        }
+        // Linux publishes the link transition from `__dev_notify_flags()`
+        // before running the `NETDEV_UP`/`NETDEV_DOWN` notifier chain that
+        // resynchronizes addresses and derived routes.  Route additions from
+        // `fib_add_ifaddr()` are real RTM_NEWROUTE notifications.  On the way
+        // down, `fib_table_flush()` only calls the internal FIB notifier for
+        // dead routes; it calls `rtmsg_fib(RTM_DELROUTE, ...)` solely when the
+        // preferred source was removed, which a link transition does not do.
+        // The routes disappear from the table without a userspace deletion
+        // notification.
+        let mut route_events =
+            ipv4_transition_events(Vec::new(), Vec::new(), &[], routes_before, &routes_after);
+        route_events.retain(|event| !matches!(event, NetworkEvent::RouteRemoved { .. }));
+        // A derived-route change with an unchanged link is not a link event.
+        // `__dev_notify_flags()` only calls `rtmsg_ifinfo()` when the link
+        // flags or the device state actually changed; emitting a LinkChanged
+        // with `changed_flags == 0` here would be a synthetic notification.
+        let mut events = Vec::new();
+        if before != after {
+            events.push(NetworkEvent::LinkChanged {
+                changed_flags: before.flags ^ after.flags,
+                link: after,
+            });
+        }
+        events.extend(route_events);
+        drop(router);
+        // Neighbor deadlines are frozen, not retired, while the link is down
+        // (`next_neighbor_deadline` reports no work so a down device cannot
+        // spin the timer). Bringing the link back up makes those deadlines
+        // serviceable again, so the poller must recompute and arm the Service
+        // timer even when the link transition changes no routes.
+        if link_became_up {
+            self.schedule_neighbor_timer();
+        }
+        Ok(events)
     }
 
     #[cfg(unittest)]
     pub(crate) fn replace_router_for_tests(&self, mut router: Router) {
         let config = smoltcp::iface::Config::new(HardwareAddress::Ip);
-        let iface = Interface::new(config, &mut router, to_smoltcp_instant(monotonic_time()));
+        let iface = Interface::new(
+            config,
+            &mut router.stack_device(),
+            to_smoltcp_instant(monotonic_time()),
+        );
         *self.router.lock() = router;
         *self.iface.lock() = iface;
         self.sync_local_ipv4_views();
@@ -917,35 +1222,122 @@ impl Service {
         self.rebuild_count.load(Ordering::Relaxed)
     }
 
+    #[cfg(unittest)]
+    pub(crate) fn neighbor_timer_schedule_count(&self) -> usize {
+        NEIGHBOR_TIMER_SCHEDULES.load(Ordering::Relaxed)
+    }
+
     /// Removes a device and refreshes every address-derived data-plane view.
     ///
     /// Callers must hold [`crate::control::network_config_lock`] so device
     /// removal cannot interleave with other control-plane mutations.
-    pub(crate) fn remove_device_by_model_id(&self, id: kdevice::DeviceId) -> Option<()> {
+    #[cfg(unittest)]
+    pub(crate) fn remove_device_by_model_id_for_test(
+        &self,
+        id: kdevice::DeviceId,
+    ) -> Option<Vec<NetworkEvent>> {
         let mut router = self.router.lock();
-        let effective_mtu = router.effective_mtu();
-        router.remove_device_by_model_id(id)?;
-        if router.effective_mtu() != effective_mtu {
+        let effective_mtu = router.devices.effective_mtu();
+        let removed = router.remove_device_by_model_id(id)?;
+        self.sync_ingress_device_names(&router);
+        if router.devices.effective_mtu() != effective_mtu {
             let mut iface = self.iface.lock();
             self.rebuild_interface(&mut router, &mut iface);
         }
         let local_ipv4_addrs = router.local_ipv4_addrs();
         self.replace_local_ipv4_views(&local_ipv4_addrs);
-        Some(())
+        Some(removed)
     }
 
+    pub(crate) fn remove_device_by_publication(
+        &self,
+        publication: kdevice::PublicationId,
+    ) -> Option<Vec<NetworkEvent>> {
+        let mut router = self.router.lock();
+        let effective_mtu = router.devices.effective_mtu();
+        let removed = router.remove_device_by_publication(publication)?;
+        self.sync_ingress_device_names(&router);
+        if router.devices.effective_mtu() != effective_mtu {
+            let mut iface = self.iface.lock();
+            self.rebuild_interface(&mut router, &mut iface);
+        }
+        let local_ipv4_addrs = router.local_ipv4_addrs();
+        self.replace_local_ipv4_views(&local_ipv4_addrs);
+        Some(removed)
+    }
+
+    #[cfg(unittest)]
     pub(crate) fn apply_neighbor_update(
         &self,
         update: NeighborUpdate,
         policy: NeighborUpdatePolicy,
-    ) -> Result<(), LinuxError> {
-        self.router.lock().apply_neighbor_update(update, policy)?;
+    ) -> Result<Option<NetworkEvent>, LinuxError> {
+        let event = self.router.lock().apply_neighbor_update(update, policy)?;
+        self.schedule_neighbor_timer();
+        Ok(event)
+    }
+
+    pub(crate) fn apply_neighbor_admin_update<F>(
+        &self,
+        dev: NetDeviceId,
+        dst: IpAddress,
+        policy: NeighborUpdatePolicy,
+        build: F,
+    ) -> Result<Option<NetworkEvent>, LinuxError>
+    where
+        F: FnOnce(Option<NeighborState>) -> Result<NeighborUpdate, LinuxError>,
+    {
+        let event = self
+            .router
+            .lock()
+            .apply_neighbor_admin_update(dev, dst, policy, build)?;
+        self.schedule_neighbor_timer();
+        Ok(event)
+    }
+
+    /// Wakes timer waiters and schedules a poll round after a neighbor change.
+    ///
+    /// A neighbor mutation can install an immediately due probe or a future
+    /// TTL. The last poll round may have recorded no aggregate deadline on an
+    /// idle link, and `timeout_poll` only wakes poll waiters; the sampling
+    /// timer therefore needs an explicit poller notification to recompute and
+    /// arm the neighbor deadline.
+    fn schedule_neighbor_timer(&self) {
         self.timeout_poll.wake();
-        Ok(())
+        crate::poller::network_poller().notify(crate::poller::PollReason::Timer);
+        #[cfg(unittest)]
+        NEIGHBOR_TIMER_SCHEDULES.fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub(crate) fn remove_neighbor(
+        &self,
+        dev: NetDeviceId,
+        dst: IpAddress,
+    ) -> Result<NeighborSnapshot, LinuxError> {
+        let snapshot = self.router.lock().remove_neighbor(dev, dst)?;
+        self.timeout_poll.wake();
+        Ok(snapshot)
+    }
+
+    pub(crate) fn neighbor_snapshot(
+        &self,
+        dev: NetDeviceId,
+        dst: IpAddress,
+    ) -> Option<NeighborSnapshot> {
+        self.router
+            .lock()
+            .devices
+            .get_by_id(dev)?
+            .neighbor_state(dst)
+            .map(|state| NeighborSnapshot { dev, dst, state })
+    }
+
+    pub(crate) fn neighbor_snapshots(&self) -> Vec<NeighborSnapshot> {
+        self.router.lock().neighbor_snapshots()
     }
 
     #[cfg(unittest)]
-    pub(crate) fn has_neighbor(&self, dev: usize, dst: IpAddress) -> bool {
+    pub(crate) fn has_neighbor(&self, dev: NetDeviceId, dst: IpAddress) -> bool {
         self.router.lock().has_neighbor(dev, dst)
     }
 
@@ -957,8 +1349,8 @@ impl Service {
 fn poll_smoltcp_ingress_budgeted(
     iface: &mut Interface,
     current: SmoltcpInstant,
-    router: &mut Router,
-    sockets: &mut SocketSet<'_>,
+    device: &mut StackDevice<'_>,
+    sockets: &mut SocketSetState<'_>,
     budget_packets: usize,
     round_started_at: MonotonicInstant,
 ) -> SmoltcpIngressProgress {
@@ -966,7 +1358,7 @@ fn poll_smoltcp_ingress_budgeted(
     while progress.packets < budget_packets {
         if progress
             .packets
-            .is_multiple_of(POLL_TIME_CHECK_INTERVAL_WORK_ITEMS)
+            .is_multiple_of(WORK_ITEMS_PER_POLL_TIME_CHECK)
             && progress.packets > 0
             && has_reached_poll_round_time_limit(round_started_at, monotonic_time())
         {
@@ -974,7 +1366,7 @@ fn poll_smoltcp_ingress_budgeted(
             break;
         }
 
-        match iface.poll_ingress_single(current, router, sockets) {
+        match sockets.poll_ingress_single(iface, current, device) {
             PollIngressSingleResult::None => break,
             PollIngressSingleResult::PacketProcessed => {}
             PollIngressSingleResult::SocketStateChanged => {
@@ -998,6 +1390,11 @@ fn has_reached_poll_round_time_limit(
     current.saturating_duration_since(round_started_at) >= POLL_ROUND_TIME_LIMIT
 }
 
+/// Reports deferred work as immediately runnable.
+///
+/// `try_*` contention preserves all pending state.  Returning `has_more`
+/// makes the poller run another bounded round and then requeue itself, so a
+/// temporarily held configuration lock delays rather than loses the work.
 fn deferred_poll_progress(
     rx_packets: usize,
     tx_packets: usize,
@@ -1030,7 +1427,7 @@ fn dispatch_tx_budgeted(
     let mut has_reached_time_limit = false;
 
     while remaining > 0 {
-        let chunk = remaining.min(POLL_TIME_CHECK_INTERVAL_WORK_ITEMS);
+        let chunk = remaining.min(WORK_ITEMS_PER_POLL_TIME_CHECK);
         let (dispatched, _) = router.dispatch_budgeted(timestamp, chunk);
         work_done += dispatched;
         remaining = remaining.saturating_sub(dispatched);
@@ -1058,259 +1455,143 @@ fn wake_tx_capacity_waiters(capacity_poll: Option<PollSet>) {
     }
 }
 
-fn output_ipv4_packet_count(
-    router: &Router,
-    dst_addr: &IpAddress,
-    packet_len: usize,
-) -> KResult<usize> {
-    if packet_len > u16::MAX as usize {
-        return Err(LinuxError::EMSGSIZE.into());
-    }
-
-    let Some(mtu) = router.route_mtu(dst_addr) else {
-        return Ok(1);
-    };
-    if packet_len <= mtu {
-        return Ok(1);
-    }
-
-    let payload_len = packet_len
-        .checked_sub(IPV4_HEADER_LEN)
-        .ok_or_else(|| KError::from(LinuxError::EMSGSIZE))?;
-    let max_fragment_payload_len = mtu
-        .checked_sub(IPV4_HEADER_LEN)
-        .map(|len| len / 8 * 8)
-        .filter(|len| *len > 0)
-        .ok_or_else(|| KError::from(LinuxError::EMSGSIZE))?;
-    Ok(payload_len
-        .checked_add(max_fragment_payload_len - 1)
-        .ok_or_else(|| KError::from(LinuxError::EMSGSIZE))?
-        / max_fragment_payload_len)
+fn ipv4_snapshots_for_device(router: &Router, dev: NetDeviceId) -> Vec<Ipv4AddrSnapshot> {
+    router
+        .ipv4_addr_snapshots()
+        .into_iter()
+        .filter(|snapshot| snapshot.dev == dev)
+        .collect()
 }
 
-#[unittest::mod_test]
-mod tests {
-    use alloc::{boxed::Box, sync::Weak, task::Wake, vec, vec::Vec};
-    use core::{sync::atomic::AtomicBool, task::Context};
-
-    use kpoll::PollRegistrations;
-    use smoltcp::iface::SocketSet;
-    use unittest::{assert, def_test};
-
-    use super::*;
-    use crate::{
-        buf::PacketOwner,
-        device::LoopbackDevice,
-        ip::{Ipv4Address, Ipv4Cidr},
-        ipv4,
-        network::router::ROUTE_SCOPE_HOST,
-        router::Ipv4AddrEntry,
-    };
-
-    const TEST_POLL_BUDGET: PollBudget = PollBudget {
-        rx_packets: 1,
-        tx_packets: 1,
-        timer_events: 1,
-    };
-
-    struct TxCapacityWakeProbe {
-        service: Weak<Service>,
-        wake_count: AtomicUsize,
-        was_router_unlocked: AtomicBool,
+/// Interleaves an address transition with the routes derived from it.
+///
+/// Linux sends the address notification first, then the FIB notifier removes
+/// prefix routes for a deleted address and adds them for a new address.  A
+/// replacement therefore removes the old address and its routes before adding
+/// the new address and its routes.
+fn ipv4_transition_events(
+    before_addrs: Vec<Ipv4AddrSnapshot>,
+    after_addrs: Vec<Ipv4AddrSnapshot>,
+    removed_sources: &[Ipv4Address],
+    routes_before: Vec<Rule>,
+    routes_after: &[Rule],
+) -> Vec<NetworkEvent> {
+    // Each surviving route consumes the first still-unmatched equal entry, so
+    // duplicates cancel one-for-one and the remaining order is preserved.
+    let mut is_unchanged = vec![false; routes_after.len()];
+    let mut removed_routes = Vec::new();
+    for route in routes_before {
+        if let Some(index) = routes_after
+            .iter()
+            .zip(&is_unchanged)
+            .position(|(candidate, &is_matched)| !is_matched && *candidate == route)
+        {
+            is_unchanged[index] = true;
+        } else {
+            removed_routes.push(route);
+        }
     }
+    let mut added_routes: Vec<Rule> = routes_after
+        .iter()
+        .zip(&is_unchanged)
+        .filter(|&(_, &is_matched)| !is_matched)
+        .map(|(route, _)| *route)
+        .collect();
 
-    impl Wake for TxCapacityWakeProbe {
-        fn wake(self: Arc<Self>) {
-            let was_unlocked = self
-                .service
-                .upgrade()
-                .is_some_and(|service| service.router.try_lock().is_some());
-            self.was_router_unlocked
-                .store(was_unlocked, Ordering::Relaxed);
-            self.wake_count.fetch_add(1, Ordering::Relaxed);
+    // Preserve the cascade order reported by the address set: explicitly
+    // removed sources first, in their removal order, followed by any other
+    // address that disappeared.
+    let mut removed = Vec::new();
+    for source in removed_sources {
+        if let Some(snapshot) = before_addrs.iter().find(|snapshot| {
+            snapshot.entry.addr.address() == *source && !after_addrs.contains(snapshot)
+        }) && !removed
+            .iter()
+            .any(|existing: &Ipv4AddrSnapshot| existing.entry.addr == snapshot.entry.addr)
+        {
+            removed.push(snapshot.clone());
+        }
+    }
+    for snapshot in &before_addrs {
+        if !after_addrs.contains(snapshot)
+            && !removed
+                .iter()
+                .any(|removed: &Ipv4AddrSnapshot| removed.entry.addr == snapshot.entry.addr)
+        {
+            removed.push(snapshot.clone());
         }
     }
 
-    #[def_test(serial)]
-    fn tx_capacity_wakes_after_router_unlock_before_deferred_return() {
-        let mut router = Router::new();
-        let token =
-            smoltcp::phy::Device::transmit(&mut router, SmoltcpInstant::from_millis(0)).unwrap();
-        smoltcp::phy::TxToken::consume(token, 20, |bytes| bytes.fill(0));
-        let service = Arc::new(Service::new(router));
-        let probe = Arc::new(TxCapacityWakeProbe {
-            service: Arc::downgrade(&service),
-            wake_count: AtomicUsize::new(0),
-            was_router_unlocked: AtomicBool::new(false),
+    let take_routes = |routes: &mut Vec<Rule>, snapshot: &Ipv4AddrSnapshot, deleting: bool| {
+        let mut owned: Vec<Rule> = routes
+            .extract_if(.., |route| {
+                route.is_derived_from_address(snapshot.dev, snapshot.entry)
+            })
+            .collect();
+        // The snapshot's storage order is a lookup concern, not an
+        // announcement order.  Linux installs and removes the same set of
+        // derived routes in different sequences; apply the matching one.
+        owned.sort_by_key(|route| {
+            route
+                .address_route_transition_rank(snapshot.entry, deleting)
+                .unwrap_or(u8::MAX)
         });
-        let waker = Waker::from(probe.clone());
-        let context = Context::from_waker(&waker);
-        let mut registrations = PollRegistrations::new();
-        service
-            .register_tx_waker(&mut registrations.context(&context))
-            .unwrap();
+        owned
+    };
 
-        // Force the round to return before protocol processing, after TX.
-        let _iface = service.iface.lock();
-        let progress = service.poll_budgeted(TEST_POLL_BUDGET);
-
-        assert_eq!(progress.tx_packets, 1);
-        assert!(progress.has_more);
-        assert_eq!(probe.wake_count.load(Ordering::Relaxed), 1);
-        assert!(probe.was_router_unlocked.load(Ordering::Relaxed));
-    }
-
-    #[def_test]
-    fn protocol_deadline_update_preserves_ipv4_reassembly_timer_source() {
-        let service = Service::new(Router::new());
-        let reassembly_deadline = monotonic_time() + TimeSpan::from_secs(30);
-        service.update_ipv4_reassembly_timeout(Some(reassembly_deadline));
-        let reassembly_state = service
-            .ipv4_reassembly_deadline_micros
-            .load(Ordering::Acquire);
-
-        service.update_poll_timeout(now(), None);
-
-        assert_eq!(
-            service
-                .ipv4_reassembly_deadline_micros
-                .load(Ordering::Acquire),
-            reassembly_state
+    // Linux sends the address notification first, then the FIB notifier
+    // removes or adds the routes derived from that exact address before the
+    // next address is processed.  Do not batch all address events ahead of
+    // the route events: listeners observe a per-address transition.
+    let mut events = Vec::new();
+    for snapshot in removed {
+        events.push(NetworkEvent::AddrRemoved {
+            addr: snapshot.clone(),
+        });
+        events.extend(
+            take_routes(&mut removed_routes, &snapshot, true)
+                .into_iter()
+                .map(|route| NetworkEvent::RouteRemoved {
+                    route,
+                    provenance: RouteProvenance::Kernel,
+                }),
         );
     }
-
-    #[def_test]
-    fn unrelated_ingress_lock_contention_is_not_ipv4_timer_work() {
-        let service = Service::new(Router::new());
-        let _ingress = service.ingress.lock();
-        let mut control_packets = Vec::new();
-
-        let progress = service.try_expire_ipv4_fragments(
-            monotonic_time(),
-            TEST_POLL_BUDGET.timer_events,
-            &mut control_packets,
+    for snapshot in after_addrs
+        .into_iter()
+        .filter(|snapshot| !before_addrs.contains(snapshot))
+    {
+        events.push(NetworkEvent::AddrAdded {
+            addr: snapshot.clone(),
+        });
+        events.extend(
+            take_routes(&mut added_routes, &snapshot, false)
+                .into_iter()
+                .map(|route| NetworkEvent::RouteAdded {
+                    route,
+                    provenance: RouteProvenance::Kernel,
+                }),
         );
-
-        assert_eq!(progress.timer_events, 0);
-        assert!(!progress.has_more);
     }
-
-    #[def_test]
-    fn poll_round_time_limit_starts_at_one_millisecond() {
-        let start = MonotonicInstant::from_span_since_origin(TimeSpan::from_millis(10));
-        let before_limit = MonotonicInstant::from_span_since_origin(TimeSpan::from_micros(10_999));
-        let at_limit = MonotonicInstant::from_span_since_origin(TimeSpan::from_millis(11));
-
-        assert!(!has_reached_poll_round_time_limit(start, before_limit));
-        assert!(has_reached_poll_round_time_limit(start, at_limit));
-    }
-
-    #[def_test]
-    fn smoltcp_ingress_keeps_packets_after_reaching_budget() {
-        let current = SmoltcpInstant::from_millis(10);
-        let mut router = Router::new();
-        let config = smoltcp::iface::Config::new(HardwareAddress::Ip);
-        let mut iface = Interface::new(config, &mut router, current);
-        let mut packets = Vec::from([
-            PacketBuf::from_ip_packet_vec(1, vec![0x45, 0, 0, 20], PacketOwner::DeviceRx),
-            PacketBuf::from_ip_packet_vec(1, vec![0x45, 0, 0, 20], PacketOwner::DeviceRx),
-        ]);
-        router.enqueue_ingress_packets(&mut packets);
-        let mut sockets = SocketSet::new(vec![]);
-
-        let progress = poll_smoltcp_ingress_budgeted(
-            &mut iface,
-            current,
-            &mut router,
-            &mut sockets,
-            1,
-            monotonic_time(),
-        );
-
-        assert_eq!(progress.packets, 1);
-        assert!(router.has_pending_ingress());
-    }
-
-    /// Regression test for <https://gitee.com/openkylin/x-kernel/issues/IK97G7>.
-    #[def_test]
-    fn poll_round_defers_router_lock_contention() {
-        let service = Service::new(Router::new());
-        let _router = service.router.lock();
-
-        let progress = service.poll_budgeted(TEST_POLL_BUDGET);
-
-        assert_eq!(progress.rx_packets, 0);
-        assert_eq!(progress.tx_packets, 0);
-        assert!(progress.has_more);
-    }
-
-    #[def_test(serial)]
-    fn poll_round_dispatches_tx_when_due_ipv4_expiration_lock_is_contended() {
-        let loopback_addr = Ipv4Address::new(127, 0, 0, 1);
-        let mut router = Router::new();
-        let loopback = router.add_device(Box::new(LoopbackDevice::new()));
-        router
-            .add_ipv4_addr(Ipv4AddrEntry {
-                dev: loopback,
-                addr: Ipv4Cidr::new(loopback_addr, 8).unwrap(),
-                scope: ROUTE_SCOPE_HOST,
-                broadcast: None,
-            })
-            .unwrap();
-        let packet =
-            ipv4::build_ipv4_packet(loopback_addr, loopback_addr, ipv4::PROTOCOL_ICMP, 64, &[])
-                .unwrap();
-        router
-            .queue_ipv4_packet(packet, loopback as i32 + 1)
-            .unwrap();
-        let service = Service::new(router);
-        service
-            .ipv4_reassembly_deadline_micros
-            .store(IPV4_REASSEMBLY_TIMER_PENDING, Ordering::Release);
-        let _ingress = service.ingress.lock();
-
-        let progress = service.poll_budgeted(TEST_POLL_BUDGET);
-
-        assert_eq!(progress.tx_packets, 1);
-        assert!(progress.has_more);
-    }
-
-    #[def_test(serial)]
-    fn tx_dispatch_exposes_loopback_rx_in_the_same_round() {
-        let loopback_addr = Ipv4Address::new(127, 0, 0, 1);
-        let mut router = Router::new();
-        let loopback = router.add_device(Box::new(LoopbackDevice::new()));
-        router
-            .add_ipv4_addr(Ipv4AddrEntry {
-                dev: loopback,
-                addr: Ipv4Cidr::new(loopback_addr, 8).unwrap(),
-                scope: ROUTE_SCOPE_HOST,
-                broadcast: None,
-            })
-            .unwrap();
-        let packet =
-            ipv4::build_ipv4_packet(loopback_addr, loopback_addr, ipv4::PROTOCOL_ICMP, 64, &[])
-                .unwrap();
-        router
-            .queue_ipv4_packet(packet, loopback as i32 + 1)
-            .unwrap();
-        let round_started_at = monotonic_time();
-
-        let tx_progress = dispatch_tx_budgeted(
-            &mut router,
-            round_started_at,
-            TEST_POLL_BUDGET.tx_packets,
-            round_started_at,
-        );
-        let mut packets = Vec::new();
-        let rx_progress = router.drain_rx_budgeted_into(
-            round_started_at,
-            TEST_POLL_BUDGET.rx_packets,
-            &mut packets,
-        );
-
-        assert_eq!(tx_progress.packet_count, 1);
-        assert!(tx_progress.capacity_poll.is_some());
-        assert_eq!(rx_progress.work_done, 1);
-    }
+    // Defensive fallback for route-only changes that cannot be attributed to
+    // an address transition (for example a link-state-driven FIB update).
+    events.extend(
+        removed_routes
+            .into_iter()
+            .map(|route| NetworkEvent::RouteRemoved {
+                route,
+                provenance: RouteProvenance::Kernel,
+            }),
+    );
+    events.extend(
+        added_routes
+            .into_iter()
+            .map(|route| NetworkEvent::RouteAdded {
+                route,
+                provenance: RouteProvenance::Kernel,
+            }),
+    );
+    events
 }
+
+unittest::path_mod_test!(tests, "../../ut-tests/runtime/service/tests.rs");

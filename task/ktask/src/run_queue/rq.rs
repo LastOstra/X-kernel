@@ -4,32 +4,39 @@
 
 //! Leave, pick, switch, resched kick, and run-queue operations.
 
-use alloc::sync::Arc;
+#[cfg(unittest)]
+unittest::path_mod_test!(tests_rcu_switch, "../../ut-tests/tests/rcu_switch.rs");
+#[cfg(unittest)]
+unittest::path_mod_test!(tests_rcu_progress, "../../ut-tests/tests/rcu_progress.rs");
+unittest::path_mod_test!(
+    tests_schedule_observer,
+    "../../ut-tests/schedule_observer.rs"
+);
+
 #[cfg(feature = "smp")]
-use core::sync::atomic::AtomicUsize;
+use core::sync::atomic::{AtomicU8, AtomicUsize};
 use core::sync::atomic::{AtomicU64, Ordering};
 
 use kcpu_id_map::LogicalCpuId;
 use khal::percpu::this_cpu_id;
-use ksched::{Decision, EnqueueKind, Nice, RtPrio, SchedAttr, SchedPolicy, UpdateKind};
-use kspin::{BaseGuard, SpinNoIrqGuard, SpinRaw};
+use ksched::{Decision, EnqueueKind, Nice, UpdateKind};
+use kspin::{BaseGuard, SpinRaw};
 
+#[cfg(feature = "smp")]
+use super::get_run_queue;
 #[cfg(feature = "smp")]
 use super::migrate::spawn_affinity_migration_task;
 #[cfg(feature = "smp")]
 use super::stats::record_remote_resched;
 #[cfg(feature = "sched_stat")]
 use super::stats::{sched_stat_cpu, sched_stat_inc};
-use super::{
-    CurrentRunQueueRef, KRunQueueRef, RunQueue, WakeEnqueue, current_wait_for_exit, gc,
-    with_exited_tasks,
-};
-#[cfg(feature = "smp")]
-use super::{PREV_TASK, get_run_queue};
+use super::{CurrentRunQueueRef, KRunQueueRef, PREV_TASK, RunQueue, WakeEnqueue};
 use crate::{
     KtaskRef, Scheduler, TaskInner,
-    api::{current, program_sched_deadline, program_sched_deadline_for, rearm_local_timer},
-    current_may_uninit,
+    api::{
+        current, program_sched_deadline, program_sched_deadline_for, rearm_local_timer,
+        refresh_periodic_tick,
+    },
     task::{CurrentTask, TaskState},
     tracing_hooks::{fire_context_switch, fire_task_wakeup},
 };
@@ -41,13 +48,13 @@ pub(super) fn request_resched_on(rq: &RunQueue) {
         sched_stat_inc(&sched_stat_cpu(cpu_id).local_resched);
         current().set_preempt_pending(true);
         // A newly runnable peer may need an earlier deadline than the lone
-        // runner, whose schedule timer may currently be disarmed.
+        // runner, whose schedule timer may currently be disarmed. The class
+        // view is taken even for an idle runner: a class can have a pending
+        // event without a runnable task (a throttled deadline task waiting for
+        // its next period), and an idle CPU gets no other timer IRQ to re-arm
+        // it. The idle class reports no runner event of its own.
         let now_ns = khal::time::monotonic_time_nanos();
-        let next_rel = if current().is_idle() {
-            None
-        } else {
-            rq.scheduler.lock().next_event_ns()
-        };
+        let next_rel = rq.with_sched(|s| s.next_event_ns());
         program_sched_deadline(now_ns, next_rel);
         rearm_local_timer();
     } else {
@@ -75,9 +82,9 @@ pub(super) fn request_remote_resched(cpu_id: LogicalCpuId) -> kipi::Result<()> {
 
 /// Kicks a running task off user mode or into a preempt check.
 ///
-/// Blocked waiters are handled by [`TaskInner::interrupt`]'s `PollSet` wake.
-/// A task that is `on_cpu` has no waiter, so NOHZ can leave it in user mode
-/// until the next syscall or timer IRQ. Signal delivery therefore needs a CPU
+/// Blocked waiters are handled by their event source or a state-selected signal wake.
+/// An `on_cpu` task may run in user mode without any wait registration, so NOHZ
+/// can leave it there until the next syscall or timer IRQ. Signal delivery needs a CPU
 /// kick: local `need_resched`, or a reschedule IPI.
 ///
 /// Matches Linux `kick_process`: sample `on_cpu` / `cpu_id` once. A userspace
@@ -145,28 +152,38 @@ impl<G: BaseGuard> KRunQueueRef<'_, G> {
         #[cfg(feature = "sched_stat")]
         sched_stat_inc(&sched_stat_cpu(self.inner.cpu_id).add_task);
         let now_ns = khal::time::monotonic_time_nanos();
-        let decision = self.inner.publish_task(task, EnqueueKind::New, now_ns);
-        self.inner.kick(decision);
+        if let Some(decision) = self
+            .inner
+            .publish_or_migrate(task, EnqueueKind::New, now_ns)
+        {
+            self.inner.kick(decision);
+        }
     }
 
     /// Unblock one task by inserting it into the run queue.
     ///
-    /// This function does nothing if the task is not in [`TaskState::Blocked`],
-    /// which means the task is already unblocked by other cores.
-    pub(crate) fn unblock_task(&mut self, task: KtaskRef, resched: bool) {
+    /// The task must still be in the sleeping state selected by the wake source.
+    pub(super) fn unblock_task(
+        &mut self,
+        task: KtaskRef,
+        state: TaskState,
+        resched: bool,
+        is_wake_sync: bool,
+    ) {
         // Wakeups can originate in IRQ context; never allocate a task-name string.
         let task_id = task.trace_id();
-        // Try to change the state of the task from `Blocked` to `Ready`,
+        // Try to change the selected sleeping state to `Ready`,
         // if successful, the task will be put into this run queue,
         // otherwise, the task is already unblocked by other cores.
         // Note:
         // target task can not be insert into the run queue until it finishes its scheduling process.
         // Account + PLACE + WF_SYNC share one scheduler lock so a remote CPU
         // cannot leave/pick between flush and nominate (HEAD had no flush).
-        let is_wake_sync = current_may_uninit().is_some_and(|c| c.is_wake_sync());
+        // Only `WakeRunQueueRef` calls this, so `is_wake_sync` is the hint
+        // that chose this queue.
         let (wake_enqueue, decision) =
             self.inner
-                .put_task_with_state(task, TaskState::Blocked, is_wake_sync, resched);
+                .put_task_with_state(task, state, is_wake_sync, resched);
         if wake_enqueue != WakeEnqueue::Rejected {
             // Since now, the task to be unblocked is in the `Ready` state.
             let cpu_id = self.inner.cpu_id;
@@ -217,10 +234,19 @@ impl<G: BaseGuard> CurrentRunQueueRef<'_, G> {
         };
         let (elapsed, should_preempt) = {
             let elapsed = RunQueue::advance_account_epoch(&self.inner.last_accounted_ns, now_ns);
-            let should_preempt = self.inner.with_sched(|s| s.update(now_ns, kind)).resched;
+            let should_preempt = self
+                .inner
+                .with_sched_rank(|s| s.update(now_ns, kind))
+                .resched;
             (elapsed, should_preempt)
         };
-        self.apply_runtime_account_side_effects(elapsed, is_idle, should_preempt);
+        let cgroup_throttled =
+            super::bandwidth::account_current(&self.current_task, elapsed, now_ns, is_idle);
+        self.apply_runtime_account_side_effects(
+            elapsed,
+            is_idle,
+            should_preempt || cgroup_throttled,
+        );
     }
 
     fn apply_runtime_account_side_effects(
@@ -230,6 +256,16 @@ impl<G: BaseGuard> CurrentRunQueueRef<'_, G> {
         should_preempt: bool,
     ) {
         if !is_idle {
+            // Mirror Linux `account_group_exec_runtime`: hand this task's
+            // committed runtime delta to per-group CPU-timer accounting. The
+            // runtime callback is lock-free and gates on the armed flag itself,
+            // so an idle or non-timer process pays one atomic load. This is an
+            // observation feed only — it never changes pick or vruntime state.
+            if elapsed > 0
+                && let Some(runtime) = self.current_task.user_runtime()
+            {
+                runtime.account_group_runtime(elapsed);
+            }
             #[cfg(feature = "sched_stat")]
             if should_preempt && elapsed > 0 {
                 sched_stat_inc(&sched_stat_cpu(self.inner.cpu_id).tick_preempt);
@@ -242,13 +278,15 @@ impl<G: BaseGuard> CurrentRunQueueRef<'_, G> {
         }
     }
 
-    /// Recomputes the per-CPU schedule deadline for the running task.
+    /// Recomputes the per-CPU schedule deadline.
+    ///
+    /// Takes the class view even when the runner is idle: a class can still
+    /// have a pending event with no runnable task, and dropping it would
+    /// strand that event because an idle CPU gets no further timer IRQ. The
+    /// idle class itself reports no runner event, so this only keeps events
+    /// that some class genuinely asked for.
     pub(crate) fn refresh_sched_deadline(&mut self, now_ns: u64) {
-        let next_rel = if self.current_task.is_idle() {
-            None
-        } else {
-            self.inner.with_sched(|s| s.next_event_ns())
-        };
+        let next_rel = self.inner.with_sched(|s| s.next_event_ns());
         program_sched_deadline(now_ns, next_rel);
     }
 
@@ -297,13 +335,15 @@ impl<G: BaseGuard> CurrentRunQueueRef<'_, G> {
         // Migration helper already owns a strong ref (spawned with curr.clone()).
         // Deactivate on the source RQ before departure; destination `enqueue_task`
         // then applies PLACE_LAG via `needs_place`.
-        self.inner.with_sched(|s| s.migrate_current(now_ns));
+        self.inner.with_sched_rank(|s| s.migrate_current(now_ns));
 
         // Mark current task's state as `Ready`,
         // but, do not put current task to the scheduler of this run queue.
         curr.set_state(TaskState::Ready);
 
-        // Migration helper is switched to without enqueue; attach ownership first.
+        // Migration helper is switched to without enqueue. Ownership moves
+        // inside `switch_to_local`, under this RQ's scheduler lock and the
+        // entity lock.
         self.inner
             .switch_to_local(current(), migration_task, TaskState::Ready);
     }
@@ -361,18 +401,32 @@ impl<G: BaseGuard> CurrentRunQueueRef<'_, G> {
                     RunQueue::advance_account_epoch(&self.inner.last_accounted_ns, now_ns);
                 let decision = self
                     .inner
-                    .with_sched(|s| s.update(now_ns, UpdateKind::WakeProbe));
+                    .with_sched_rank(|s| s.update(now_ns, UpdateKind::WakeProbe));
                 (elapsed, decision)
             };
             self.apply_runtime_account_side_effects(elapsed, is_idle, decision.resched);
             if !decision.resched {
-                self.current_task.set_preempt_pending(false);
-                let rel = if is_idle {
-                    None
-                } else {
-                    decision.next_event_ns
+                // An RCU progress kick need not select another task. Consume
+                // its observation before clearing the request, enrolling any
+                // active reader just as the switch path does.
+                // SAFETY: can_preempt excludes outer preemption protection;
+                // the caller admitted a task/finished-IRQ-tail checkpoint.
+                // The RQ guard pins this retained current task and excludes
+                // IRQs/preemption in watched non-NMI context. The scheduler
+                // rank lock is released and no RCU lock is held. Task exit
+                // cleanup retains storage through removal of enrolled readers.
+                let observation = unsafe {
+                    krcu_core::SchedulerObservation::new(
+                        &self.current_task.rcu_reader,
+                        self.inner.cpu_id.as_usize(),
+                    )
                 };
-                program_sched_deadline(now_ns, rel);
+                krcu_core::RcuContextIf::note_context_switch(observation);
+                self.current_task.set_preempt_pending(false);
+                // Keep every class event even when the runner is idle: a
+                // class can have a pending event with nothing runnable, and
+                // an idle CPU has no other timer IRQ to re-arm it.
+                program_sched_deadline(now_ns, decision.next_event_ns);
                 rearm_local_timer();
                 return;
             }
@@ -409,26 +463,17 @@ impl<G: BaseGuard> CurrentRunQueueRef<'_, G> {
         assert!(curr.is_running(), "task is not running: {:?}", curr.state());
         assert!(!curr.is_idle());
         if curr.is_init() {
-            // SAFETY: `exit_current` runs under
-            // `current_run_queue::<NoPreemptIrqSave>()`, so IRQs and
-            // preemption are disabled while touching the current CPU's percpu
-            // exited-task list.
-            with_exited_tasks(|tasks| tasks.clear());
             khal::power::power_off();
         } else {
             curr.notify_exit(exit_code);
             #[cfg(feature = "smp")]
             self.inner.discharge_home(curr);
 
-            // SAFETY: `exit_current` runs under
-            // `current_run_queue::<NoPreemptIrqSave>()`, so IRQs and
-            // preemption are disabled while touching this CPU's exited list
-            // and waking GC. The Arc returned by `exit_current` is the one
-            // that goes on `EXITED_TASKS` (`refactor_ksched`); do not also
-            // clone `curr` onto that list.
             let (exited, pull_if_empty) = self.inner.leave_and_publish(|s| s.exit_current(now_ns));
-            with_exited_tasks(|tasks| tasks.push_back(exited));
-            current_wait_for_exit().wake();
+            // The owning CPU current pointer still retains this active stack.
+            // Release the scheduler owner before the non-returning switch;
+            // PREV_TASK transfers the current owner to incoming-stack cleanup.
+            drop(exited);
 
             self.inner.resched(pull_if_empty, TaskState::Exited);
         }
@@ -448,7 +493,9 @@ impl<G: BaseGuard> CurrentRunQueueRef<'_, G> {
     ///
     /// # Caller obligations
     ///
-    /// 1. The caller must hold the wait-queue / waker lock represented by `woke`.
+    /// 1. The caller owns the wake latch (`latch`) and must have consumed it
+    ///    before publishing `Blocked`; the latch is a lock-free atomic, so no
+    ///    wait-queue / waker lock is held across this call.
     /// 2. The current task must be running and must not be idle.
     /// 3. The caller must keep an **extra** [`KtaskRef`] to the current task across
     ///    the context switch. The into_raw current slot, `Scheduler.curr`, and
@@ -457,29 +504,40 @@ impl<G: BaseGuard> CurrentRunQueueRef<'_, G> {
     ///    requeue, so that clone keeps the task alive until the wait queue
     ///    takes over. Do not drop the clone thinking the current slot counts
     ///    as the extra ref.
-    /// 4. The wait-queue lock is released inside this function before rescheduling.
+    /// 4. The wake latch is consumed again inside this function before the
+    ///    reschedule, and a wake recorded in that window self-unblocks the task;
+    ///    no wait-queue lock is taken or released here.
+    /// 5. `stop` runs after Blocked publication. It must not sleep, allocate,
+    ///    panic, or acquire scheduler/wake-latch locks. Its state writers release
+    ///    their predicate lock before task wakeup.
     ///
     /// # Panics
     ///
-    /// Panics if `Arc::strong_count(current) <= 2` (missing caller-owned ref).
+    /// Panics if `KtaskRef::strong_count(current) <= 2` (missing caller-owned ref).
     /// This is a hard scheduler invariant: there is no recovery path. New
     /// wait-queue / timer callers must clone current before entry — see the
     /// `blocked_resched_survives_with_caller_owned_ref` unittest for a
     /// `block_on`-free template. `#[track_caller]` points the panic at the
     /// call site.
     #[track_caller]
-    pub(crate) fn blocked_resched(&mut self, mut woke: SpinNoIrqGuard<'_, bool>) {
+    pub(crate) fn blocked_resched(
+        &mut self,
+        latch: &crate::park::ParkLatch,
+        state: TaskState,
+        stop: impl FnOnce() -> bool,
+    ) {
         let now_ns = khal::time::monotonic_time_nanos();
         self.account_current_runtime(now_ns);
         let curr = &self.current_task;
         assert!(curr.is_running());
         assert!(!curr.is_idle());
-        // we must not block current task with preemption disabled.
-        // Current expected preempt count is 2 for `NoPreemptIrqSave` because we also hold
-        // the `woke` SpinNoIrqGuard lock here.
-        assert!(curr.can_preempt(2));
+        // We must not block current task with preemption or IRQs disabled.
+        // Only the caller's `NoPreemptIrqSave` guard is held: the wake latch is
+        // a lock-free atomic and never contributes a preempt count.
+        assert!(curr.can_preempt(1));
+        assert!(!curr.rcu_reader.is_reading(), "blocking in RCU read scope");
         // CurrentTask slot + Scheduler.curr + caller clone (e.g. block_on).
-        let strong = Arc::strong_count(curr);
+        let strong = KtaskRef::strong_count(curr);
         assert!(
             strong > 2,
             "blocked_resched: strong_count={strong} (need > 2); into_raw current slot and \
@@ -491,18 +549,36 @@ impl<G: BaseGuard> CurrentRunQueueRef<'_, G> {
         // can requeue us. Fair schedulers snapshot lag for later enqueue PLACE_LAG.
         let (_, pull_if_empty) = self.inner.leave_and_publish(|s| s.block_current(now_ns));
 
-        // Mark the task as blocked, this has to be done before adding it to the wait queue
-        // while holding the lock of the wait queue.
-        curr.set_state(TaskState::Blocked);
-        *woke = false;
-        drop(woke);
+        // Mark the task as blocked before publishing it to any wait queue: the
+        // wake latch is consumed again below, so a wake that raced with this
+        // publication self-unblocks instead of being lost.
+        debug_assert!(state.is_blocked());
+        curr.set_state(state);
+        // Pending-signal inspection serializes with the signal-state writer,
+        // which releases that lock before signal_task(). Once sleep is visible,
+        // either that wake succeeds or this recheck supplies the wake. The
+        // existing on_cpu protocol defers enqueue until switch-out completes.
+        // A waker that sampled `Running` before this state publication gave up
+        // on enqueueing, but it recorded the wake first; consuming the latch
+        // here turns that wake into a self-unblock instead of losing it. This
+        // replaces holding the latch as a lock across the block, which let a
+        // parker wait for a lock held by a waker waiting for that latch.
+        if stop() || latch.take() {
+            // Placement can select a remote idle CPU, so deferred enqueue
+            // must retain the reschedule request as well as the wake itself.
+            super::select_wake_run_queue::<kspin::NoPreemptIrqSave>(curr).unblock_task_in_state(
+                curr.clone(),
+                state,
+                true,
+            );
+        }
 
         // Current task's state has been changed to `Blocked` and added to the wait queue.
         // Note that the state may have been set as `Ready` in `unblock_task()`,
         // see `unblock_task()` for details.
 
-        debug!("task block: {}", curr.id_name());
-        self.inner.resched(pull_if_empty, TaskState::Blocked);
+        debug!("task block: trace_id={}", curr.trace_id());
+        self.inner.resched(pull_if_empty, state);
     }
 
     pub(crate) fn set_current_priority(&mut self, prio: isize) -> bool {
@@ -515,26 +591,12 @@ impl<G: BaseGuard> CurrentRunQueueRef<'_, G> {
     }
 }
 
-impl<G: BaseGuard> KRunQueueRef<'_, G> {
-    pub(crate) fn set_task_priority(&mut self, task: &KtaskRef, prio: isize) -> bool {
-        let now_ns = khal::time::monotonic_time_nanos();
-        let Some(decision) = self.inner.set_fair_nice(task, prio, now_ns) else {
-            return false;
-        };
-        self.inner.kick(decision);
-        true
-    }
-}
-
 impl RunQueue {
     /// Create a new run queue for the specified CPU.
-    /// The run queue is initialized with a per-CPU gc task in its scheduler.
     pub(super) fn new(cpu_id: LogicalCpuId, idle: KtaskRef) -> Self {
-        let gc_task = gc::spawn_gc_task(cpu_id);
-
         let now_ns = khal::time::monotonic_time_nanos();
         let scheduler = Scheduler::new(idle, now_ns);
-        let rq = Self {
+        Self {
             cpu_id,
             scheduler: SpinRaw::new(scheduler),
             last_accounted_ns: AtomicU64::new(now_ns),
@@ -542,18 +604,62 @@ impl RunQueue {
             nr_running: AtomicUsize::new(0),
             #[cfg(feature = "smp")]
             nr_home: AtomicUsize::new(0),
-        };
-        // Publish through the ownership-aware entry so secondary-CPU gc tasks
-        // do not keep the default `cpu_id == 0`.
-        rq.publish_task(gc_task, EnqueueKind::New, now_ns);
-        rq
+            #[cfg(feature = "smp")]
+            rt_preempt_rank: AtomicU8::new(0),
+            #[cfg(feature = "smp")]
+            balance: super::fair_balance::BalanceState::new(),
+        }
     }
 
+    /// Run `f` under this CPU's scheduler lock and publish `nr_running`.
+    ///
+    /// Does not publish `rt_preempt_rank`. Read-only queries (`next_event_ns`)
+    /// stay here. A call that can change the runner or the RT throttle uses
+    /// [`Self::with_sched_rank`].
+    ///
+    /// The caller must already have IRQs and preemption disabled, for example
+    /// through `current_run_queue::<NoPreemptIrqSave>()`.
     pub(crate) fn with_sched<R>(&self, f: impl FnOnce(&mut Scheduler) -> R) -> R {
+        self.with_sched_inner(f, false)
+    }
+
+    /// [`Self::with_sched`] plus the RT preempt-rank snapshot.
+    ///
+    /// The caller must already have IRQs and preemption disabled, same as
+    /// [`Self::with_sched`]. Boot does not hold `NoPreemptIrqSave`:
+    /// `run_queue::init` and `init_secondary` disable local IRQs before the
+    /// first `publish_task` / `install_running` and leave them disabled until
+    /// `kruntime` calls `enable_local_irq`.
+    ///
+    /// The byte changes when `charge` / `advance` flips the RT throttle, when
+    /// `curr` is replaced, or when `set_attr` changes the runner. Publishing
+    /// it from every scheduler-lock exit also ran on kick and post-switch
+    /// `next_event_ns`, which do not change the byte.
+    pub(crate) fn with_sched_rank<R>(&self, f: impl FnOnce(&mut Scheduler) -> R) -> R {
+        self.with_sched_inner(f, true)
+    }
+
+    fn with_sched_inner<R>(&self, f: impl FnOnce(&mut Scheduler) -> R, publish_rank: bool) -> R {
+        // `scheduler` is `SpinRaw`. With IRQs on, this CPU's timer IRQ can
+        // spin on the same lock, or the holder can be preempted, and every
+        // later publish onto this queue spins with IRQs off.
+        debug_assert!(
+            !karch::local_irq_enabled(),
+            "run-queue scheduler lock taken with IRQs enabled"
+        );
         let mut sched = self.scheduler.lock();
         let r = f(&mut sched);
         #[cfg(feature = "smp")]
-        self.store_load(Self::load_count(&sched));
+        {
+            self.store_load(Self::load_count(&sched));
+            if publish_rank {
+                self.rt_preempt_rank
+                    .store(sched.rt_preempt_rank(), Ordering::Relaxed);
+                self.balance.publish(sched.fair_balance_stats());
+            }
+        }
+        #[cfg(not(feature = "smp"))]
+        let _ = publish_rank;
         r
     }
 
@@ -570,7 +676,7 @@ impl RunQueue {
 
     /// Leave the runner and report whether the ready tree is empty in the same hold.
     fn leave_and_publish<R>(&self, leave: impl FnOnce(&mut Scheduler) -> R) -> (R, bool) {
-        self.with_sched(|s| {
+        self.with_sched_rank(|s| {
             let r = leave(s);
             (r, s.nr_queued() == 0)
         })
@@ -590,25 +696,27 @@ impl RunQueue {
     /// or the affinity migration helper).
     pub(super) fn install_running(&self, task: &KtaskRef) {
         let now_ns = khal::time::monotonic_time_nanos();
-        self.with_sched(|s| s.install_current(task.clone(), now_ns));
+        self.with_sched_rank(|s| {
+            let _entity = task.lock_sched_entity();
+            s.install_current(task.clone(), now_ns);
+        });
         self.last_accounted_ns.store(now_ns, Ordering::Relaxed);
     }
 
     /// Store a Fair nice value. `None` when `prio` is out of range or the
     /// task is the Idle class.
+    ///
+    /// Reads the current attributes and replaces only `nice`, so this path
+    /// never rewrites `policy`, the RT priority or the deadline parameters. A
+    /// non-Fair task therefore keeps its class and its reservation; the new
+    /// nice value takes effect the next time it returns to Fair.
     pub(super) fn set_fair_nice(
         &self,
         task: &KtaskRef,
         prio: isize,
         now_ns: u64,
     ) -> Option<Decision> {
-        let nice = Nice::new(prio as i32).ok()?;
-        let attr = SchedAttr {
-            policy: SchedPolicy::Normal,
-            nice,
-            rt_priority: RtPrio::NONE,
-        };
-        self.with_sched(|s| s.set_attr(task, attr, now_ns)).ok()
+        self.with_sched_rank(|s| apply_fair_nice(s, task, prio, now_ns))
     }
 
     /// Advances the account epoch and returns elapsed wall time.
@@ -632,9 +740,10 @@ impl RunQueue {
     /// NOHZ may leave a lone task without timer IRQs for a long time. Wakes and
     /// new publishes must flush that elapsed time into EEVDF `curr` before
     /// computing system V / PLACE_LAG.
+    #[cfg(feature = "smp")]
     pub(super) fn flush_running_runtime(&self, now_ns: u64) {
         let _elapsed = Self::advance_account_epoch(&self.last_accounted_ns, now_ns);
-        let _ = self.with_sched(|s| s.update(now_ns, UpdateKind::Account));
+        let _ = self.with_sched_rank(|s| s.update(now_ns, UpdateKind::Account));
     }
 
     /// Place `task` onto this queue's policy and take ownership.
@@ -642,29 +751,93 @@ impl RunQueue {
     /// Spawn, wake, idle-pull, and affinity migrate-in all go through here so
     /// `cpu_id` / `nr_home` move with the enqueue. Callers must not
     /// `Scheduler::enqueue` a published task without this.
-    pub(super) fn publish_task(&self, task: KtaskRef, kind: EnqueueKind, now_ns: u64) -> Decision {
+    ///
+    /// `Err` returns the task unqueued when this CPU is outside its cpumask.
+    /// `cpu_id` and `nr_home` stay with the previous owner: this queue does
+    /// not take over a task it rejects. `set_task_affinity` is mask-only for
+    /// a task on no run queue, so the CPU picked by `select_run_queue` may
+    /// already be forbidden here.
+    pub(super) fn publish_task(
+        &self,
+        task: KtaskRef,
+        kind: EnqueueKind,
+        now_ns: u64,
+    ) -> Result<Decision, KtaskRef> {
+        // Blocked histories stay on their old queue until wake placement.
+        // Remove them before taking the destination lock, preserving RQ order.
         #[cfg(feature = "smp")]
-        self.attach_owner(&task);
-        #[cfg(feature = "smp")]
-        self.charge_home(&task);
+        if matches!(kind, EnqueueKind::Wake { .. }) && task.cpu_id() != self.cpu_id {
+            with_owner_sched(&task, |sched| sched.detach_blocked_pelt(&task, now_ns));
+        }
         let _elapsed = Self::advance_account_epoch(&self.last_accounted_ns, now_ns);
-        self.with_sched(|s| s.enqueue(task, kind, now_ns))
+        self.with_sched_rank(|s| {
+            // Entity lock after the RQ lock. `cpu_id` changes here, still
+            // under this lock, so a remote nice update that already observed
+            // the old id retries instead of editing the task on the wrong RQ.
+            // The guard ends before `task` moves into `enqueue`.
+            {
+                let entity = task.lock_sched_entity();
+                // `set_task_affinity` stores the mask before it takes this
+                // lock. Reject before ownership so `task_rq_lock` still
+                // follows the previous owner.
+                #[cfg(feature = "smp")]
+                let is_cpu_allowed = task.cpumask().get(self.cpu_id.as_usize());
+                #[cfg(feature = "smp")]
+                if is_cpu_allowed {
+                    self.attach_owner(&task);
+                    self.charge_home(&task);
+                }
+                drop(entity);
+                #[cfg(feature = "smp")]
+                if !is_cpu_allowed {
+                    return Err(task);
+                }
+            }
+            Ok(s.enqueue(task, kind, now_ns))
+        })
+    }
+
+    /// [`Self::publish_task`], moving a forbidden task to an allowed CPU.
+    ///
+    /// `None` means `migrate_entry` already published and kicked elsewhere;
+    /// the caller must not kick this run queue. That publish uses the same
+    /// `kind`: a wake still throttles a spent Deadline budget, and a first
+    /// publish still places the entity.
+    fn publish_or_migrate(
+        &self,
+        task: KtaskRef,
+        kind: EnqueueKind,
+        now_ns: u64,
+    ) -> Option<Decision> {
+        match self.publish_task(task, kind, now_ns) {
+            Ok(decision) => Some(decision),
+            #[cfg(feature = "smp")]
+            Err(rejected) => {
+                super::migrate::migrate_entry(rejected, kind);
+                None
+            }
+            #[cfg(not(feature = "smp"))]
+            Err(_) => unreachable!("UP publish never rejects a placement"),
+        }
     }
 
     /// Enqueue a non-current ready task onto this run queue (migrate-in).
     ///
     /// Running tasks leave through yield / preempt / block / migrate / exit.
+    /// `Err` is the same rejection as [`Self::publish_task`].
     #[cfg(feature = "smp")]
-    pub(super) fn enqueue_task(&self, task: KtaskRef) -> Decision {
+    pub(super) fn enqueue_task(&self, task: KtaskRef) -> Result<Decision, KtaskRef> {
         let now_ns = khal::time::monotonic_time_nanos();
         self.publish_task(task, EnqueueKind::MigrateIn, now_ns)
     }
 
     /// Enqueue a ready task, optionally arming WF_SYNC in the same lock as
     /// NEXT_BUDDY nomination (Linux `ttwu` / `check_preempt_wakeup`).
-    fn enqueue_ready_task(&self, task: KtaskRef, is_wake_sync: bool) -> Decision {
+    ///
+    /// `None` as in [`Self::publish_or_migrate`].
+    fn enqueue_ready_task(&self, task: KtaskRef, is_wake_sync: bool) -> Option<Decision> {
         let now_ns = khal::time::monotonic_time_nanos();
-        self.publish_task(task, EnqueueKind::Wake { sync: is_wake_sync }, now_ns)
+        self.publish_or_migrate(task, EnqueueKind::Wake { sync: is_wake_sync }, now_ns)
     }
 
     /// Attach a local helper task and switch to it without enqueueing.
@@ -676,9 +849,13 @@ impl RunQueue {
     /// do not infer it from mutable task state or assume all helpers migrate.
     #[cfg(feature = "smp")]
     fn switch_to_local(&self, prev_task: CurrentTask, next_task: KtaskRef, prev_state: TaskState) {
-        #[cfg(feature = "smp")]
-        self.attach_owner(&next_task);
-        self.with_sched(|s| {
+        self.with_sched_rank(|s| {
+            // Same hold as `publish_task`. `cpu_id` moves only after this RQ's
+            // scheduler lock and the entity lock, so `task_rq_lock` cannot pass
+            // its recheck on the old owner and then edit the entity under the
+            // other run queue's lock.
+            let _entity = next_task.lock_sched_entity();
+            self.attach_owner(&next_task);
             s.install_current(next_task.clone(), khal::time::monotonic_time_nanos());
         });
         self.switch_to(prev_task, next_task, prev_state);
@@ -690,8 +867,9 @@ impl RunQueue {
     /// Used for non-current tasks (unblock). Running tasks use `leave_current`.
     /// `is_wake_sync` arms EEVDF WF_SYNC in the same scheduler lock as enqueue.
     ///
-    /// Returns whether the transition was rejected, enqueued immediately, or
-    /// handed to the CPU completing the task's switch-out.
+    /// Returns whether the transition was rejected, enqueued, or handed to the
+    /// CPU completing the task's switch-out. `Enqueued` with no decision means
+    /// the task was migrated to another CPU and this queue must not be kicked.
     pub(super) fn put_task_with_state(
         &self,
         task: KtaskRef,
@@ -711,7 +889,9 @@ impl RunQueue {
                 // `on_cpu=false` then swaps the flags. SeqCst atomics plus the
                 // store→load fence in `arm_wake_enqueue` / below; SeqCst
                 // store then SeqCst load of another location is not enough.
-                self.attach_owner(&task);
+                // Destination stays in `wake_cpu` until enqueue. `cpu_id` keeps
+                // naming the scheduler that still owns the entity.
+                task.set_wake_cpu(self.cpu_id);
                 task.arm_wake_enqueue(is_wake_sync, resched);
                 if task.on_cpu() {
                     return (WakeEnqueue::Deferred, None);
@@ -719,9 +899,10 @@ impl RunQueue {
                 if task.take_wake_enqueue().is_none() {
                     return (WakeEnqueue::Deferred, None);
                 }
+                let _ = task.take_wake_cpu();
             }
             let decision = self.enqueue_ready_task(task, is_wake_sync);
-            (WakeEnqueue::Enqueued, Some(decision))
+            (WakeEnqueue::Enqueued, decision)
         } else {
             (WakeEnqueue::Rejected, None)
         }
@@ -743,7 +924,7 @@ impl RunQueue {
         }
         #[cfg(not(feature = "smp"))]
         let _ = pull_if_empty;
-        let next = self.with_sched(|s| s.pick_next(now_ns));
+        let next = self.with_sched_rank(|s| s.pick_next(now_ns));
         #[cfg(feature = "sched_stat")]
         if next.is_idle() {
             sched_stat_inc(&sched_stat_cpu(self.cpu_id).pick_idle);
@@ -773,9 +954,9 @@ impl RunQueue {
             self.cpu_id.as_usize()
         );
         trace!(
-            "context switch: {} -> {}",
-            prev_task.id_name(),
-            next_task.id_name()
+            "context switch: trace_id={} -> trace_id={}",
+            prev_task.trace_id(),
+            next_task.trace_id()
         );
 
         let now_ns = khal::time::monotonic_time_nanos();
@@ -784,16 +965,25 @@ impl RunQueue {
         next_task.set_state(TaskState::Running);
         let program_next_deadline = |rq: &Self, next: &KtaskRef, now: u64| {
             rq.last_accounted_ns.store(now, Ordering::Relaxed);
-            let next_rel = if next.is_idle() {
-                None
-            } else {
-                rq.with_sched(|s| s.next_event_ns())
-            };
+            // The incoming idle runner reports no class event of its own, but
+            // another class may still have one pending (see
+            // `refresh_sched_deadline`), so the class view is taken
+            // unconditionally.
+            let next_rel = rq.with_sched(|s| s.next_event_ns());
+            refresh_periodic_tick(!next.is_idle(), now);
             // Immediate requests must arm pending on the *incoming* task: at
             // this point `current()` is still the outgoing task.
             program_sched_deadline_for(Some(next), now, next_rel);
             rearm_local_timer();
         };
+
+        // SAFETY: IRQs/preemption are excluded and prev_task is this CPU's
+        // KtaskRef-owned current task. Post-switch cleanup unlinks exited readers
+        // before releasing the outgoing owner.
+        let observation = unsafe {
+            krcu_core::SchedulerObservation::new(&prev_task.rcu_reader, self.cpu_id.as_usize())
+        };
+        krcu_core::RcuContextIf::note_context_switch(observation);
 
         if prev_task.ptr_eq(&next_task) {
             #[cfg(feature = "sched_stat")]
@@ -819,6 +1009,10 @@ impl RunQueue {
         {
             next_task.set_on_cpu(true);
             next_task.set_on_cpu_mask_bit(this_cpu_id());
+            crate::lock_owner::note_cpu_running_task(
+                cpu_id,
+                crate::lock_owner::holder_key(&next_task),
+            );
         }
 
         if let Some(runtime) = next_task.user_runtime() {
@@ -835,6 +1029,7 @@ impl RunQueue {
                 runtime.on_leave()
             }
         }
+        prev_task.notify_schedule_out(prev_state);
 
         // Program the schedule timer for the incoming task before switching.
         program_next_deadline(self, &next_task, now_ns);
@@ -852,65 +1047,99 @@ impl RunQueue {
             unsafe { (*next_ctx_ptr).set_page_table_root(root) };
         }
 
-        // Store the weak pointer of **prev_task** in percpu variable `PREV_TASK`.
-        #[cfg(feature = "smp")]
-        {
-            *PREV_TASK.shared_current().lock() = Arc::downgrade(&prev_task);
-        }
-
-        // The strong reference count of `prev_task` will be decremented by 1,
-        // but won't be dropped until `gc_entry()` is called.
-        assert!(Arc::strong_count(&prev_task) > 1);
-        assert!(Arc::strong_count(&next_task) >= 1);
+        // Current may be the outgoing task's only owner after exit. PREV_TASK
+        // retains that same count until cleanup on the incoming stack.
+        assert!(KtaskRef::strong_count(&prev_task) >= 1);
+        assert!(KtaskRef::strong_count(&next_task) >= 1);
 
         let suspended_exception = khal::context::suspend_active_exception_context();
         // SAFETY: IRQs and migration are disabled, prev_task is current, and
         // the scheduler owns the next task and transfers its retained reference.
-        unsafe { CurrentTask::set_current(prev_task, next_task) };
+        let (prev_owner, next_task_ptr) = unsafe { prev_task.prepare_switch(next_task) };
+        {
+            let mut previous = PREV_TASK.shared_current().lock();
+            debug_assert!(previous.is_none());
+            *previous = Some(prev_owner);
+        }
 
         // SAFETY: Scheduling owns the outgoing context exclusively; its task
-        // remains retained after set_current and cannot be reclaimed here.
+        // remains retained in PREV_TASK and cannot be reclaimed here.
         let prev_ctx = unsafe { &mut *prev_ctx_ptr };
         // SAFETY: next_task's retained context is initialized and distinct from
         // prev_ctx; scheduler ownership excludes concurrent context mutation.
         let next_ctx = unsafe { &*next_ctx_ptr };
-        prev_ctx.switch_to(next_ctx);
+        // SAFETY: IRQs/migration are excluded and the contexts are distinct.
+        // PREV_TASK retains the outgoing task through the stack switch;
+        // next_task_ptr transfers its owning reference to architecture current.
+        unsafe { prev_ctx.switch_to(next_ctx, next_task_ptr) };
         khal::context::resume_active_exception_context(suspended_exception);
         if let Some(runtime) = current().user_runtime() {
             runtime.on_enter();
         }
 
-        // Current it's **next_task** running on this CPU, clear the `prev_task`'s `on_cpu` field
-        // to indicate that it has finished its scheduling process and no longer running on this
-        // CPU.
-        #[cfg(feature = "smp")]
-        // SAFETY: The switch finished on this run queue with IRQs/migration
-        // disabled; PREV_TASK still retains the task whose old stack is inactive.
-        unsafe {
-            clear_prev_task_on_cpu(self)
-        };
+        // SAFETY: the incoming task is now running with IRQs disabled. Use
+        // this CPU's handoff, not `self`: this continuation may have migrated.
+        unsafe { finish_task_switch() };
+        current().notify_schedule_in();
     }
 }
 
-/// Clear the `on_cpu` field of previous task running on this CPU.
+/// CPU a deferred wake should enqueue onto.
+///
+/// The waker records `wake_cpu` while the task is still `on_cpu`. The
+/// switch-out side claims that CPU and clears it. If no wake was recorded,
+/// the task stays on its owner `cpu_id`.
+#[cfg(feature = "smp")]
+pub(super) fn claim_wake_cpu(task: &KtaskRef) -> LogicalCpuId {
+    task.take_wake_cpu().unwrap_or_else(|| task.cpu_id())
+}
+
+/// Completes the outgoing task's handoff on the incoming task's stack.
 ///
 /// # Safety
 ///
-/// Call on the CPU owning `current_rq`, with IRQs and migration disabled,
-/// after switching away from the task recorded in `PREV_TASK` and before
-/// replacing that record. That task must remain alive and must no longer
-/// execute on its old stack, since clearing `on_cpu` permits remote enqueue.
-#[cfg(feature = "smp")]
-pub(crate) unsafe fn clear_prev_task_on_cpu(current_rq: &RunQueue) {
-    // SAFETY: this is called on the CPU that owns `PREV_TASK`, after the
-    // context switch completed and before another previous-task record is
-    // installed.
+/// Call exactly once after an actual switch, on its destination CPU with
+/// IRQs and migration disabled, before another handoff replaces `PREV_TASK`.
+/// The outgoing stack must be inactive: clearing `on_cpu` permits remote
+/// enqueue, and releasing the old current reference permits reclamation.
+pub(crate) unsafe fn finish_task_switch() {
     let prev_task = PREV_TASK
         .shared_current()
         .lock()
-        .clone()
-        .upgrade()
-        .expect("Invalid prev_task pointer or prev_task has been dropped");
+        .take()
+        .expect("context switch must supply the outgoing task owner");
+    if prev_task.state() == TaskState::Exited {
+        #[cfg(feature = "snapshot")]
+        prev_task.diagnostic_registration.retire();
+        // SAFETY: this task cannot resume, its stack is inactive and current
+        // already names the incoming task. IRQs/migration remain excluded;
+        // PREV_TASK's transferred KtaskRef retains its storage through unlinking.
+        // The inactive outgoing task cannot be observed by incoming IRQ/NMI scopes.
+        let outcome = unsafe { prev_task.rcu_reader.finish_task_exit() };
+        if outcome.needs_progress {
+            krcu_core::RcuContextIf::request_completion_pass();
+        }
+        if outcome.had_participation {
+            warn!(
+                "task {} exited with an active RCU read scope",
+                prev_task.id_name()
+            );
+        }
+    }
+    let completion = crate::freezer::SwitchCompletion::prepare(&prev_task);
+    #[cfg(feature = "smp")]
+    {
+        // The caller excludes migration and runs on the destination
+        // CPU. Its run queue may differ from the suspended caller's queue.
+        let current_rq = super::current_run_queue_ref();
+        clear_prev_task_on_cpu(current_rq, &prev_task);
+    }
+    completion.complete(&prev_task);
+}
+
+/// Releases the on-CPU marker and completes any deferred wake enqueue.
+#[cfg(feature = "smp")]
+fn clear_prev_task_on_cpu(current_rq: &RunQueue, prev_task: &KtaskRef) {
     prev_task.set_on_cpu(false);
     // Matching Dekker store-load fence; see `TaskInner::arm_wake_enqueue`.
     core::sync::atomic::fence(Ordering::SeqCst);
@@ -929,15 +1158,190 @@ pub(crate) unsafe fn clear_prev_task_on_cpu(current_rq: &RunQueue) {
         prev_task.state()
     );
 
-    let target_cpu = prev_task.cpu_id();
+    let target_cpu = claim_wake_cpu(prev_task);
     let is_local = target_cpu == current_rq.cpu_id;
     let target_rq = if is_local {
         current_rq
     } else {
         get_run_queue(target_cpu.as_usize())
     };
-    let decision = target_rq.enqueue_ready_task(prev_task, is_wake_sync);
-    if resched {
+    if let Some(decision) = target_rq.enqueue_ready_task(prev_task.clone(), is_wake_sync)
+        && resched
+    {
         target_rq.kick(decision);
+    }
+}
+
+/// Store a Fair nice value on the run queue that owns `task`.
+///
+/// Takes that queue's scheduler lock, then the task entity lock, and
+/// retries if `cpu_id` moves. Only `nice` is replaced.
+pub(crate) fn set_task_nice(task: &KtaskRef, prio: isize) -> bool {
+    let now_ns = khal::time::monotonic_time_nanos();
+    let mut locked = task_rq_lock::<kspin::NoPreemptIrqSave>(task);
+    let Some(decision) = apply_fair_nice(locked.scheduler(), task, prio, now_ns) else {
+        return false;
+    };
+    locked.kick(decision);
+    true
+}
+
+/// Apply a boost on the task's owner RQ and report a changed donation level.
+///
+/// Call without PI graph or scheduler locks. The owner-RQ guard retries
+/// concurrent migration and publishes the new dispatch before it is dropped.
+pub(crate) fn set_task_pi_boost(task: &KtaskRef, prio: ksched::RtPrio) -> bool {
+    let now_ns = khal::time::monotonic_time_nanos();
+    let mut locked = task_rq_lock::<kspin::NoPreemptIrqSave>(task);
+    let before = task.pi_donor_priority_snapshot();
+    let decision = locked.scheduler().set_pi_boost(task, prio, now_ns);
+    let is_changed = before != task.pi_donor_priority_snapshot();
+    locked.kick(decision);
+    is_changed
+}
+
+/// Read `task`'s attributes under the run queue that owns it.
+pub(crate) fn sched_getattr(task: &KtaskRef) -> ksched::SchedAttr {
+    let mut locked = task_rq_lock::<kspin::NoPreemptIrqSave>(task);
+    locked.scheduler().attr(task)
+}
+
+/// Read, update, and store `task`'s attributes under one run-queue lock.
+///
+/// `update` must not sleep, copy user memory, or take a run-queue or
+/// credential lock. Its [`Err`] leaves the live attribute unchanged.
+pub(crate) fn sched_update_attr<E>(
+    task: &KtaskRef,
+    update: impl FnOnce(&mut ksched::SchedAttr) -> Result<(), E>,
+) -> Result<ksched::SchedAttr, crate::api::SchedAttrUpdateError<E>> {
+    // Keep a committed policy change and its PI-chain refresh in the same
+    // non-preemptible operation, while releasing RQ locks before graph entry.
+    let _preempt = kspin::NoPreempt::new();
+    let now_ns = khal::time::monotonic_time_nanos();
+    let mut locked = task_rq_lock::<kspin::NoPreemptIrqSave>(task);
+    let mut attr = locked.scheduler().attr(task);
+    update(&mut attr).map_err(crate::api::SchedAttrUpdateError::Rejected)?;
+    commit_sched_attr(locked, task, attr, now_ns)
+        .map_err(crate::api::SchedAttrUpdateError::Sched)?;
+    // commit consumes the RQ guard; PI may now enter the graph and submit
+    // boosts to other owners without nesting graph and run-queue locks.
+    krtmutex::adjust_waiter_priority::<crate::pi::TaskPiHost>(task);
+    Ok(attr)
+}
+
+fn commit_sched_attr<G: BaseGuard>(
+    mut locked: TaskRqLock<'_, G>,
+    task: &KtaskRef,
+    attr: ksched::SchedAttr,
+    now_ns: u64,
+) -> Result<(), ksched::SchedError> {
+    let decision = locked.scheduler().set_attr(task, attr, now_ns)?;
+    locked.kick(decision);
+    Ok(())
+}
+
+/// Replace only `nice` on `task` and submit the whole attribute.
+///
+/// `None` when `prio` is outside the Linux nice range, or when `task` is the
+/// Idle class. Policy, RT priority, and deadline parameters stay as they are,
+/// so a non-Fair task keeps its class; the new nice value takes effect the
+/// next time it returns to Fair.
+fn apply_fair_nice(
+    sched: &mut Scheduler,
+    task: &KtaskRef,
+    prio: isize,
+    now_ns: u64,
+) -> Option<Decision> {
+    let nice = Nice::new(prio as i32).ok()?;
+    let mut attr = sched.attr(task);
+    attr.nice = nice;
+    sched.set_attr(task, attr, now_ns).ok()
+}
+
+/// Run `f` under the scheduler lock of the run queue that owns `task`.
+///
+/// `cpu_id` is rechecked after the scheduler lock and the entity lock. A
+/// concurrent idle-pull that moves the task retries on the new owner.
+#[cfg(feature = "smp")]
+pub(super) fn with_owner_sched<R>(task: &KtaskRef, f: impl FnOnce(&mut Scheduler) -> R) -> R {
+    let mut locked = task_rq_lock::<kspin::NoPreemptIrqSave>(task);
+    f(locked.scheduler())
+}
+
+/// Run-queue lock for `task`, retried if `cpu_id` moves.
+///
+/// Acquires the IRQ/preempt guard, locks that CPU's scheduler, then the task
+/// entity lock, and rechecks `cpu_id`. Lock order is scheduler lock, then
+/// entity lock. On SMP, an unregistered `cpu_id` panics: that slot is not a
+/// wait, and spinning here would turn the old lookup panic into a hang.
+fn task_rq_lock<G: BaseGuard>(task: &KtaskRef) -> TaskRqLock<'_, G> {
+    loop {
+        let state = G::acquire();
+        #[cfg(not(feature = "smp"))]
+        let rq = super::current_run_queue_ref();
+        // `get` panics when this CPU has not registered a run queue. A task
+        // that syscalls can already name is published only after that
+        // registration, so `None` does not clear up if we spin. A `cpu_id`
+        // change between the lookup and the recheck drops both locks and the
+        // IRQ guard, then retries; the CPU moving the task can finish.
+        #[cfg(feature = "smp")]
+        let rq = super::RUN_QUEUES.get(task.cpu_id().as_usize());
+        let sched = rq.scheduler.lock();
+        let entity = task.lock_sched_entity();
+        if task.cpu_id() == rq.cpu_id {
+            return TaskRqLock {
+                rq,
+                sched: Some(sched),
+                entity: Some(entity),
+                state: Some(state),
+            };
+        }
+        drop(entity);
+        drop(sched);
+        G::release(state);
+    }
+}
+
+struct TaskRqLock<'a, G: BaseGuard> {
+    rq: &'static super::RunQueue,
+    sched: Option<kspin::SpinRawGuard<'static, Scheduler>>,
+    entity: Option<kspin::SpinRawGuard<'a, ()>>,
+    state: Option<G::State>,
+}
+
+impl<'a, G: BaseGuard> TaskRqLock<'a, G> {
+    fn scheduler(&mut self) -> &mut Scheduler {
+        self.sched.as_mut().expect("scheduler lock already dropped")
+    }
+
+    fn publish_load(&mut self) {
+        #[cfg(feature = "smp")]
+        if let Some(sched) = self.sched.as_ref() {
+            let n = super::RunQueue::load_count(sched);
+            self.rq.store_load(n);
+            // `set_attr` / `dequeue` charge under this lock, not `with_sched_rank`.
+            self.rq
+                .rt_preempt_rank
+                .store(sched.rt_preempt_rank(), Ordering::Relaxed);
+        }
+    }
+
+    fn kick(mut self, decision: Decision) {
+        let rq = self.rq;
+        self.publish_load();
+        self.entity.take();
+        self.sched.take();
+        rq.kick(decision);
+    }
+}
+
+impl<G: BaseGuard> Drop for TaskRqLock<'_, G> {
+    fn drop(&mut self) {
+        self.publish_load();
+        self.entity.take();
+        self.sched.take();
+        if let Some(state) = self.state.take() {
+            G::release(state);
+        }
     }
 }

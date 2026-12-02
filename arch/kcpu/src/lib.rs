@@ -5,14 +5,6 @@
 #![cfg_attr(not(test), no_std)]
 #![cfg_attr(docsrs, feature(doc_cfg))]
 #![doc = include_str!("../README.md")]
-#![cfg_attr(
-    target_arch = "x86_64",
-    expect(
-        clippy::new_without_default,
-        reason = "CG-024-lint-exceptions: clippy::new_without_default: x86_64 TaskContext::new() \
-                  reads the live CR3, so it must not be Default"
-    )
-)]
 #![allow(
     clippy::panic,
     reason = "CG-021-no-panic-on-reachable-failure: case (b): 15 legacy trap-path panics \
@@ -52,11 +44,20 @@ mod active_exception_context;
 
 pub use active_exception_context::{
     ExceptionContextGuard, SuspendedExceptionContext, active_exception_context,
-    in_exception_context, resume_active_exception_context, suspend_active_exception_context,
+    active_exception_user_mode, in_exception_context, in_exception_context_irqoff,
+    resume_active_exception_context, suspend_active_exception_context,
     with_active_exception_context,
 };
 
+mod cpuinfo;
 mod userspace_common;
+#[cfg(all(target_arch = "aarch64", unittest))]
+pub(crate) use cpuinfo::intersect_hwcap;
+#[cfg(target_arch = "aarch64")]
+pub use cpuinfo::system_hwcap;
+pub use cpuinfo::{cpu_info, current_cpu_info, for_each_cpu_info};
+
+unittest::path_mod_test!(tests_current_task, "../ut-tests/lib.rs");
 
 cfg_if::cfg_if! {
     if #[cfg(target_arch = "x86_64")] {

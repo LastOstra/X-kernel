@@ -1,0 +1,17 @@
+[package]
+name = "pci-base"
+description = "Neutral PCI host-bridge facts and registry for x-kernel"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+homepage.workspace = true
+repository.workspace = true
+documentation.workspace = true
+
+[dependencies]
+fwnode.workspace = true
+irq_types.workspace = true
+
+[lints]
+workspace = true

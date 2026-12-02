@@ -2,9 +2,15 @@
 // Copyright 2025 KylinSoft Co., Ltd. <https://www.kylinos.cn/>
 // See LICENSES for license details.
 
-use alloc::{sync::Arc, vec, vec::Vec};
+use alloc::{
+    collections::BTreeMap,
+    sync::{Arc, Weak},
+    vec,
+    vec::Vec,
+};
 use core::num::NonZeroU32;
 
+#[cfg(unittest)]
 use block::BlockDeviceOperations;
 use ksync::{Mutex, MutexGuard};
 use ktime_types::TimestampLimits;
@@ -30,7 +36,8 @@ use crate::{
     journal::MountedJournal,
     mballoc::BlockGroupFreeExtentCache,
     orphan::OrphanInfo,
-    types::{BlockGroupNumber, FilesystemBlock, InodeNumber, LogicalBlock},
+    prealloc_space::{GroupPreallocKey, GroupPreallocSpace},
+    types::{BlockCount, BlockGroupNumber, FilesystemBlock, InodeNumber, LogicalBlock},
 };
 
 /// Immutable geometry derived from a validated ext4 superblock.
@@ -344,6 +351,20 @@ impl JournalBlockMapper for InternalJournal {
 }
 
 impl InternalJournal {
+    /// Visits the physical journal mapping without allocating a snapshot.
+    pub(crate) fn for_each_physical_extent(
+        &self,
+        mut visit_fn: impl FnMut(FilesystemBlock, BlockCount) -> Ext4Result<()>,
+    ) -> Ext4Result<()> {
+        for extent in &self.extents {
+            visit_fn(
+                FilesystemBlock::new(extent.physical_start),
+                BlockCount::new(extent.len),
+            )?;
+        }
+        Ok(())
+    }
+
     pub(crate) fn validate_physical_bounds(&self, filesystem_block_count: u64) -> Ext4Result<()> {
         let mut next_logical = 0u32;
         for extent in &self.extents {
@@ -435,14 +456,40 @@ pub(crate) struct AllocatorState {
     pub(crate) has_orphan_present: bool,
     pub(crate) groups: Vec<GroupMutableState>,
     pub(crate) block_free_extent_caches: Vec<Option<BlockGroupFreeExtentCache>>,
+    /// Group-side index of the live speculative writeback prealloc spaces,
+    /// keyed by `(group, first physical block)` - the physical twin of the
+    /// per-inode maps (`Ext4Inode::prealloc_map`). A space's blocks are *not*
+    /// marked in the bitmap until a writeback run consumes it; group scans
+    /// exclude these ranges from this index (the role Linux's in-core buddy
+    /// marks play) and the ENOSPC discard enumerates it group-locally (the
+    /// role of `bb_prealloc_list`). Each twin carries a strong owner
+    /// reference (the `pa_inode` analog) so a group-driven discard removes
+    /// the inode-side entry in the same allocator-mutex section; the
+    /// close/evict hooks guarantee a twin dies before its owner, so a missed
+    /// hook leaks memory instead of dangling.
+    ///
+    /// Both sides mutate only together, under the allocator mutex (lock
+    /// order: prealloc-space module). The free aggregate never deducts
+    /// spaces (Linux parity: statfs shows an unconsumed surplus as free);
+    /// crash or unmount drops them with zero disk residue.
+    pub(crate) preallocs_by_group: BTreeMap<GroupPreallocKey, GroupPreallocSpace>,
+    /// Sum of the live spaces' lengths (Linux `s_mb_preallocated`). The
+    /// conservation invariant (`== Σ preallocs_by_group[].phys_len`) is
+    /// debug-asserted after every mutation.
+    pub(crate) preallocated_blocks: u64,
+    /// Physical reuse protection, independent of reclaimable bitmap caches.
+    pub(crate) direct_write_pins: alloc::collections::BTreeSet<FilesystemBlock>,
+    pub(crate) pending_frees: crate::balloc::pending_free::PendingBlockFrees,
 }
 
 /// A validated ext4 filesystem mount core.
 ///
 /// KVFS owns resident inode identity. This object owns ext4 superblock state,
 /// including the mount-wide delayed-allocation reservation aggregate.
-pub(crate) struct Ext4SbInfo {
-    pub(crate) allocator: Mutex<AllocatorState>,
+pub(crate) struct Ext4MountState {
+    pub(crate) storage: Arc<Ext4Storage>,
+    /// Back-reference to the VFS owner of quota state and resident identities.
+    pub(crate) vfs_superblock: Weak<kvfs::SuperBlock>,
     /// Mount-wide delayed-allocation reservation total.
     ///
     /// A dedicated lock keeps the reserve/release/truncate/eviction paths
@@ -459,6 +506,28 @@ pub(crate) struct Ext4SbInfo {
     /// `ORPHAN_PRESENT` live in [`AllocatorState`] and are read through
     /// dedicated accessors.
     pub(crate) superblock: Ext4DiskSuperblock,
+    statfs_mode: Ext4StatFsMode,
+    /// Quota mount policy: one enforcement/request bit per quota class.
+    pub(crate) quota_mount_options: u8,
+    /// Maximum byte size supported by legacy indirect-block inodes.
+    pub(crate) bitmap_maxbytes: u64,
+    // Linux `ext4_sb_info::s_hash_unsigned`: zero for signed algorithms and
+    // three for the corresponding unsigned HTree algorithms.
+    pub(crate) hash_unsigned: u8,
+    pub(crate) orphan_info: Option<OrphanInfo>,
+    // Read-only system zones scanned from the on-disk bitmap at mount time.
+    // Zones are never removed and the release path rejects every system-zone
+    // block unconditionally, matching Linux where a system zone is never
+    // freed. The owner exception is limited to block-reference validation:
+    // `is_inode_physical_block_valid` lets the journal inode map blocks inside
+    // its own protected zone, but such blocks can never be released.
+    system_zones: Vec<SystemZone>,
+}
+
+/// Device, journal, cache and allocator identity shared by persistence and mount operations.
+/// Geometry and device mapping are fixed before the VFS mount is published.
+pub(crate) struct Ext4Storage {
+    pub(crate) allocator: Mutex<AllocatorState>,
     /// Per-group geometry (block/inode bitmap and inode-table addresses)
     /// frozen at mount.
     ///
@@ -474,28 +543,98 @@ pub(crate) struct Ext4SbInfo {
     /// counters and flags stay in [`AllocatorState`] under the allocator
     /// lock.
     group_geometry: Vec<GroupGeometry>,
-    statfs_mode: Ext4StatFsMode,
-    /// Maximum byte size supported by legacy indirect-block inodes.
-    pub(crate) bitmap_maxbytes: u64,
-    // Linux `ext4_sb_info::s_hash_unsigned`: zero for signed algorithms and
-    // three for the corresponding unsigned HTree algorithms.
-    pub(crate) hash_unsigned: u8,
     pub(crate) device: Arc<FilesystemDevice>,
     pub(crate) metadata_io: Ext4MetadataIo,
     pub(crate) journal: Option<Arc<MountedJournal>>,
-    pub(crate) orphan_info: Option<OrphanInfo>,
     pub(crate) layout: FilesystemLayout,
-    // Read-only system zones scanned from the on-disk bitmap at mount time.
-    // Zones are never removed and the release path rejects every system-zone
-    // block unconditionally, matching Linux where a system zone is never
-    // freed. The owner exception is limited to block-reference validation:
-    // `is_inode_physical_block_valid` lets the journal inode map blocks inside
-    // its own protected zone, but such blocks can never be released.
-    system_zones: Vec<SystemZone>,
 }
 
-pub(crate) struct Ext4Recovery {
-    pub(crate) filesystem: Ext4SbInfo,
+impl core::ops::Deref for Ext4MountState {
+    type Target = Ext4Storage;
+
+    fn deref(&self) -> &Self::Target {
+        &self.storage
+    }
+}
+
+/// Access to one mount. A mounted mutation can yield its state lock only while
+/// no reference into the state is live. The logical operation still owns its
+/// admission across compound metadata updates.
+pub(crate) enum Ext4SbInfo<'a> {
+    Owned(kalloc_types::KBox<Ext4MountState>),
+    Mounted {
+        state: crate::sync::RwLockWriteGuard<'a, Ext4SbInfo<'static>>,
+        writeback_admission: Option<WritebackAdmission<'a>>,
+    },
+}
+
+impl core::ops::Deref for Ext4SbInfo<'_> {
+    type Target = Ext4MountState;
+
+    fn deref(&self) -> &Self::Target {
+        match self {
+            Self::Owned(state) => state,
+            Self::Mounted { state, .. } => state,
+        }
+    }
+}
+
+impl core::ops::DerefMut for Ext4SbInfo<'_> {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        match self {
+            Self::Owned(state) => state,
+            Self::Mounted { state, .. } => state,
+        }
+    }
+}
+
+/// A writeback operation is stabilized by its inode submission/drain protocol.
+pub(crate) struct WritebackAdmission<'a> {
+    pub(crate) lock: &'a crate::sync::RwLock<()>,
+    pub(crate) guard: Option<crate::sync::RwLockWriteGuard<'a, ()>>,
+}
+
+impl Ext4SbInfo<'_> {
+    /// Drop mount access for persistence. Writeback can additionally yield mutation
+    /// admission once the old metadata images and journal space are fixed.
+    pub(crate) fn with_journal_io<R>(
+        &mut self,
+        io: impl FnOnce(&Ext4Storage, &mut dyn FnMut()) -> R,
+    ) -> R {
+        match self {
+            Self::Owned(state) => io(&state.storage, &mut || {}),
+            Self::Mounted {
+                state,
+                writeback_admission,
+            } => {
+                let storage = state.storage.clone();
+                crate::sync::RwLockWriteGuard::unlocked(state, || {
+                    let result = io(&storage, &mut || {
+                        if let Some(admission) = writeback_admission {
+                            drop(admission.guard.take());
+                        }
+                    });
+                    if let Some(admission) = writeback_admission
+                        && admission.guard.is_none()
+                    {
+                        admission.guard = Some(admission.lock.write());
+                    }
+                    result
+                })
+            }
+        }
+    }
+}
+
+impl Ext4SbInfo<'_> {
+    pub(crate) fn from_state(state: Ext4MountState) -> Ext4Result<Self> {
+        Ok(Self::Owned(kalloc_types::KBox::new(state)?))
+    }
+
+    /// Geometry and storage identities can only be replaced before publication.
+    pub(crate) fn unpublished_storage(&mut self) -> Ext4Result<&mut Ext4Storage> {
+        Arc::get_mut(&mut self.storage).ok_or(Ext4Error::InvalidJournalTransaction)
+    }
 }
 
 pub(crate) struct JournalMarkedEmpty {
@@ -512,7 +651,7 @@ impl Ext4RecoveryCleared {
     }
 }
 
-impl Ext4SbInfo {
+impl Ext4SbInfo<'_> {
     /// Builds test mount state and commits writable mount-finalization metadata.
     ///
     /// # Errors
@@ -522,20 +661,50 @@ impl Ext4SbInfo {
     /// it does not publish a filesystem whose legacy indirect block maps can
     /// only be read but not safely allocated, truncated, or freed.
     #[cfg(unittest)]
-    pub(crate) fn mount(device: Arc<dyn BlockDeviceOperations>) -> Ext4Result<Self> {
+    pub(crate) fn mount(device: Arc<block::BlockDevice>) -> Ext4Result<Self> {
         let mut filesystem = Self::prepare_mount_with_statfs_mode(device, Ext4StatFsMode::Bsd)?;
         filesystem.persist_directory_hash_policy()?;
         Ok(filesystem)
     }
 
     /// Prepares ext4 mount state without committing mount-success metadata.
+    #[cfg(unittest)]
     pub(crate) fn prepare_mount_with_statfs_mode(
-        device: Arc<dyn BlockDeviceOperations>,
+        device: Arc<block::BlockDevice>,
         statfs_mode: Ext4StatFsMode,
     ) -> Ext4Result<Self> {
         let mut filesystem = Self::open(device, false)?;
+        filesystem.ensure_writable()?;
         filesystem.statfs_mode = statfs_mode;
         Ok(filesystem)
+    }
+
+    /// Refreshes the mount-time mirror after recovery has stabilized storage.
+    pub(crate) fn refresh_recovered_superblock(&mut self) -> Ext4Result<()> {
+        self.metadata_io.invalidate_all();
+        let superblock = self.read_primary_superblock()?;
+        // The loaded journal mapping remains tied to its backing identity.
+        if self.journal.is_some()
+            && select_journal_location(
+                superblock.features().has_journal(),
+                superblock.journal().inode(),
+                superblock.journal().device(),
+                superblock.journal().uuid(),
+            )? != self.journal_location()?
+        {
+            return Err(Ext4Error::Corrupt(CorruptKind::InvalidJournal));
+        }
+        let hash_unsigned = Self::resolve_directory_hash_unsigned(
+            superblock.default_hash_version(),
+            superblock.features().has_dir_index(),
+            superblock.flags(),
+        )?;
+        self.reload_mutable_metadata_state_from(&superblock)?;
+        self.superblock = superblock;
+        self.hash_unsigned = hash_unsigned;
+        self.bitmap_maxbytes = self.legacy_max_file_size()?;
+        self.system_zones = self.build_system_zones()?;
+        Ok(())
     }
 
     pub(crate) fn set_statfs_mode(&mut self, statfs_mode: Ext4StatFsMode) {
@@ -570,19 +739,17 @@ impl Ext4SbInfo {
     /// Returns [`Ext4Error::Unsupported`] before replay when the filesystem
     /// lacks extent-based block mapping, because recovery may need the same
     /// mutation and block-release support as a normal writable mount.
+    #[cfg(unittest)]
     pub(crate) fn recover(
-        device: Arc<dyn BlockDeviceOperations>,
+        device: Arc<block::BlockDevice>,
     ) -> Ext4Result<Option<Ext4RecoveryReport>> {
-        Ext4Recovery::open(device)?.replay()
+        Self::open(device, true)?.recover_in_place()
     }
 
-    pub(crate) fn open(
-        device: Arc<dyn BlockDeviceOperations>,
-        allow_recovery: bool,
-    ) -> Ext4Result<Self> {
+    pub(crate) fn open(device: Arc<block::BlockDevice>, allow_recovery: bool) -> Ext4Result<Self> {
         let mut superblock_bytes = [0; superblock::SUPERBLOCK_SIZE];
         FilesystemDevice::read_bytes(
-            device.as_ref(),
+            &device,
             superblock::SUPERBLOCK_OFFSET,
             &mut superblock_bytes,
         )?;
@@ -678,40 +845,49 @@ impl Ext4SbInfo {
             total.saturating_add(state.used_directories_count())
         });
         let block_free_extent_caches = vec![None; group_states.len()];
-        let mut filesystem = Self {
-            allocator: Mutex::new(AllocatorState {
-                free_blocks_count: superblock.on_disk_free_blocks_count(),
-                free_inodes_count: superblock.on_disk_free_inodes_count(),
-                used_directories_count,
-                last_orphan: superblock.last_orphan(),
-                needs_recovery: superblock.features().needs_recovery(),
-                has_orphan_present: superblock.features().has_orphan_present(),
-                groups: group_states,
-                block_free_extent_caches,
+        let state = Ext4MountState {
+            storage: Arc::new(Ext4Storage {
+                allocator: Mutex::new(AllocatorState {
+                    free_blocks_count: superblock.on_disk_free_blocks_count(),
+                    free_inodes_count: superblock.on_disk_free_inodes_count(),
+                    used_directories_count,
+                    last_orphan: superblock.last_orphan(),
+                    needs_recovery: superblock.features().needs_recovery(),
+                    has_orphan_present: superblock.features().has_orphan_present(),
+                    groups: group_states,
+                    block_free_extent_caches,
+                    preallocs_by_group: BTreeMap::new(),
+                    preallocated_blocks: 0,
+                    pending_frees: Default::default(),
+                    direct_write_pins: Default::default(),
+                }),
+                group_geometry,
+                device: filesystem_device,
+                metadata_io,
+                journal: None,
+                layout,
             }),
             delalloc_reserved_blocks: Mutex::new(0),
             superblock,
-            group_geometry,
             statfs_mode: Ext4StatFsMode::Bsd,
+            quota_mount_options: 0,
             bitmap_maxbytes: 0,
             hash_unsigned: 0,
-            device: filesystem_device,
-            metadata_io,
-            journal: None,
+            vfs_superblock: Weak::new(),
             orphan_info: None,
-            layout,
             system_zones: Vec::new(),
         };
+        let mut filesystem = Self::from_state(state)?;
         filesystem.initialize_directory_hash_policy()?;
-        let mut system_zones = filesystem.build_system_zones()?;
+        filesystem.system_zones = filesystem.build_system_zones()?;
         let journal_location = filesystem.journal_location()?;
         if filesystem.needs_recovery() && !allow_recovery {
             return Err(Ext4Error::NeedsRecovery);
         }
-        filesystem.journal = match journal_location {
+        filesystem.unpublished_storage()?.journal = match journal_location {
             JournalLocation::None => None,
             JournalLocation::Internal { inode } => Some(MountedJournal::new(
-                filesystem.load_internal_journal(inode, &mut system_zones)?,
+                filesystem.load_internal_journal(inode)?,
                 filesystem.layout().block_count,
             )?),
             JournalLocation::External { .. } => {
@@ -719,6 +895,9 @@ impl Ext4SbInfo {
             }
         };
         filesystem.bitmap_maxbytes = filesystem.legacy_max_file_size()?;
+        // Preserve the metadata index used to validate the backing inode.
+        let mut system_zones = core::mem::take(&mut filesystem.system_zones);
+        filesystem.add_journal_system_zones(&mut system_zones)?;
         filesystem.system_zones = system_zones;
         if !filesystem.needs_recovery() {
             filesystem.initialize_orphan_info()?;
@@ -734,7 +913,7 @@ impl Ext4SbInfo {
     }
 
     /// Returns the ext4-private legacy indirect-block file-size limit.
-    pub(crate) const fn bitmap_max_file_size(&self) -> u64 {
+    pub(crate) fn bitmap_max_file_size(&self) -> u64 {
         self.bitmap_maxbytes
     }
 
@@ -802,7 +981,7 @@ impl Ext4SbInfo {
     /// with the allocator; use [`Self::free_blocks_count`],
     /// [`Self::free_inodes_count`], [`Self::needs_recovery`], and
     /// [`Self::has_orphan_present`] instead of their on-disk snapshots here.
-    pub(crate) const fn superblock(&self) -> &Ext4DiskSuperblock {
+    pub(crate) fn superblock(&self) -> &Ext4DiskSuperblock {
         &self.superblock
     }
 
@@ -815,7 +994,9 @@ impl Ext4SbInfo {
     pub(crate) fn free_inodes_count(&self) -> u32 {
         lock(&self.allocator).free_inodes_count
     }
+}
 
+impl Ext4Storage {
     /// Returns whether the filesystem currently carries the recovery flag.
     pub(crate) fn needs_recovery(&self) -> bool {
         lock(&self.allocator).needs_recovery
@@ -830,9 +1011,11 @@ impl Ext4SbInfo {
     pub(crate) const fn layout(&self) -> FilesystemLayout {
         self.layout
     }
+}
 
+impl Ext4SbInfo<'_> {
     /// Returns the timestamp limits implied by this filesystem's inode size.
-    pub(crate) const fn timestamp_limits(&self) -> TimestampLimits {
+    pub(crate) fn timestamp_limits(&self) -> TimestampLimits {
         timestamp_limits_for_inode_size(self.superblock.inode_size())
     }
 
@@ -880,7 +1063,8 @@ impl Ext4SbInfo {
             .saturating_sub(self.superblock.reserved_blocks_count())
     }
 
-    /// Returns the physical block for one internal journal block.
+    /// Returns the physical block for inspecting journal images in tests.
+    #[cfg(unittest)]
     pub(crate) fn map_journal_block(&self, block: JournalBlock) -> Ext4Result<FilesystemBlock> {
         JournalBlockMapper::map_journal_block(self, block)
     }
@@ -975,7 +1159,9 @@ impl Ext4SbInfo {
         self.device
             .write_contiguous_blocks(start, block_count, input)
     }
+}
 
+impl Ext4Storage {
     pub(crate) fn flush_device(&self) -> Ext4Result<()> {
         self.device.flush()
     }
@@ -983,26 +1169,40 @@ impl Ext4SbInfo {
     pub(crate) fn read_metadata_block(&self, block: FilesystemBlock) -> Ext4Result<MetadataBuffer> {
         self.metadata_io.read_block(block)
     }
+}
 
+impl Ext4SbInfo<'_> {
     /// Warms the metadata cache for `blocks` before the caller takes the
     /// allocator lock, so a cold-cache device read runs while other
     /// allocators can still proceed instead of serializing every one of
-    /// them behind the mutex (Linux reads the bitmap buffer before
-    /// `ext4_lock_group` for the same reason). Cache slots stay resident,
-    /// so the authoritative in-lock re-reads hit memory; an error here
-    /// fails the caller before it ever takes the lock. The prefetched
+    /// them behind the mutex. Retain the returned pins until the allocator
+    /// guard is released: reclaim cannot remove a pinned slot, even if a
+    /// publication replaces its immutable bytes. Authoritative in-lock
+    /// re-reads therefore hit memory without relying on mount exclusion.
+    /// An error here fails before the caller takes its allocator lock. The prefetched
     /// bytes are a latency pre-warm only — never an authoritative
     /// snapshot; safety relies on the `MetadataBlockCache` publish-then-
     /// read contract (every publish replaces the slot bytes) that makes
     /// the in-lock re-read observe the latest committed content.
-    pub(crate) fn prefetch_metadata_blocks(&self, blocks: &[FilesystemBlock]) -> Ext4Result<()> {
-        for block in blocks {
-            let _ = self.read_metadata_block(*block)?;
-        }
-        Ok(())
+    pub(crate) fn prefetch_metadata_blocks(
+        &self,
+        blocks: &[FilesystemBlock],
+    ) -> Ext4Result<Vec<MetadataBuffer>> {
+        blocks
+            .iter()
+            .map(|block| self.read_metadata_block(*block))
+            .collect()
+    }
+}
+
+impl Ext4Storage {
+    /// Reloads allocator state while preserving the mount's static policy.
+    pub(crate) fn reload_mutable_metadata_state(&self) -> Ext4Result<()> {
+        let superblock = self.read_primary_superblock()?;
+        self.reload_mutable_metadata_state_from(&superblock)
     }
 
-    pub(crate) fn reload_mutable_metadata_state(&mut self) -> Ext4Result<()> {
+    fn read_primary_superblock(&self) -> Ext4Result<Ext4DiskSuperblock> {
         let (superblock_block, superblock_offset, superblock_len) =
             self.primary_superblock_location()?;
         let superblock_buffer = self.read_metadata_block(superblock_block)?;
@@ -1012,12 +1212,18 @@ impl Ext4SbInfo {
             .ok_or(Ext4Error::OutOfBounds)?;
         let superblock = Ext4DiskSuperblock::decode(superblock_bytes)?;
         superblock.features().validate_mount()?;
-        let layout = FilesystemLayout::derive(&superblock)?;
+        Ok(superblock)
+    }
+
+    fn reload_mutable_metadata_state_from(
+        &self,
+        superblock: &Ext4DiskSuperblock,
+    ) -> Ext4Result<()> {
+        let layout = FilesystemLayout::derive(superblock)?;
         if layout != self.layout {
             return Err(Ext4Error::Corrupt(CorruptKind::InvalidBlockGroupGeometry));
         }
-        let groups = self.decode_group_descriptors(&superblock, layout)?;
-        self.initialize_directory_hash_policy()?;
+        let groups = self.decode_group_descriptors(superblock, layout)?;
 
         // The frozen geometry table is the mount's single address source.
         // No KExt4-supported operation journals address changes, so a
@@ -1117,7 +1323,9 @@ impl Ext4SbInfo {
         }
         Ok(groups)
     }
+}
 
+impl Ext4SbInfo<'_> {
     pub(crate) fn is_inode_physical_block_valid(
         &self,
         inode: InodeNumber,
@@ -1171,7 +1379,26 @@ impl Ext4SbInfo {
             )?;
         }
 
+        self.add_journal_system_zones(&mut zones)?;
         Ok(zones)
+    }
+
+    fn add_journal_system_zones(&self, zones: &mut Vec<SystemZone>) -> Ext4Result<()> {
+        let Some(journal) = &self.journal else {
+            return Ok(());
+        };
+        let JournalLocation::Internal { inode } = self.journal_location()? else {
+            return Err(Ext4Error::Corrupt(CorruptKind::InvalidJournal));
+        };
+        journal.for_each_physical_extent(|start, count| {
+            add_system_zone_to(
+                zones,
+                start.get(),
+                u64::from(count.get()),
+                Some(inode),
+                self.layout.block_count,
+            )
+        })
     }
 
     fn journal_location(&self) -> Ext4Result<JournalLocation> {
@@ -1180,11 +1407,7 @@ impl Ext4SbInfo {
         select_journal_location(has_journal, fields.inode(), fields.device(), fields.uuid())
     }
 
-    fn load_internal_journal(
-        &mut self,
-        inode_number: InodeNumber,
-        system_zones: &mut Vec<SystemZone>,
-    ) -> Ext4Result<InternalJournal> {
+    fn load_internal_journal(&self, inode_number: InodeNumber) -> Ext4Result<InternalJournal> {
         let journal_inode = self.internal_iget(inode_number)?;
         if journal_inode.kind() != InodeKind::RegularFile {
             return Err(Ext4Error::Corrupt(CorruptKind::InvalidJournal));
@@ -1202,16 +1425,6 @@ impl Ext4SbInfo {
         let extents = collect_journal_extents(journal_blocks, |logical| {
             self.map_blocks(&journal_inode, LogicalBlock::new(u64::from(logical)))
         })?;
-        for extent in &extents {
-            add_system_zone_to(
-                system_zones,
-                extent.physical_start,
-                u64::from(extent.len),
-                Some(inode_number),
-                self.layout.block_count,
-            )?;
-        }
-
         let superblock = JournalSuperblock::decode(
             self.read_metadata_block(FilesystemBlock::new(extents[0].physical_start))?
                 .as_ref(),
@@ -1672,7 +1885,9 @@ impl Ext4SbInfo {
             usize::from(self.layout.descriptor_size),
         ))
     }
+}
 
+impl Ext4Storage {
     pub(crate) fn primary_superblock_location(
         &self,
     ) -> Ext4Result<(FilesystemBlock, usize, usize)> {
@@ -1687,7 +1902,9 @@ impl Ext4SbInfo {
             superblock::SUPERBLOCK_SIZE,
         ))
     }
+}
 
+impl Ext4SbInfo<'_> {
     pub(crate) fn is_system_zone_block(&self, block: FilesystemBlock) -> bool {
         let block = block.get();
         let zones = &self.system_zones;
@@ -1748,7 +1965,7 @@ fn add_system_zone_to(
     Ok(())
 }
 
-impl Ext4SbInfo {
+impl Ext4SbInfo<'_> {
     fn statfs_overhead_blocks(&self) -> Ext4Result<u64> {
         let zones = self.system_zones.iter().try_fold(0u64, |blocks, zone| {
             blocks
@@ -1792,7 +2009,7 @@ pub(crate) fn replace_metadata_access_bytes(
     access: &MetadataWriteAccess,
     bytes: Vec<u8>,
 ) -> Ext4Result<()> {
-    access.replace_bytes(Arc::from(bytes.into_boxed_slice()))
+    access.replace_bytes(Arc::from(bytes))
 }
 
 pub(crate) fn bitmap_bit_capacity(bitmap: &[u8]) -> Ext4Result<u32> {
@@ -1829,10 +2046,45 @@ pub(crate) fn validate_ext4_bitmap_range_set(
     if end_bit > bitmap_bit_capacity(bitmap)? {
         return Err(Ext4Error::Corrupt(CorruptKind::Truncated));
     }
-    for bit in start_bit..end_bit {
-        if !is_ext4_bitmap_bit_set(bitmap, bit)? {
+    if start_bit == end_bit {
+        return Ok(());
+    }
+    // Check whole bytes instead of one bit at a time: allocators run this over
+    // the inode bitmap's tail (and the block bitmap's tail) on every
+    // allocation, and the per-bit form made that validation the single largest
+    // cost of a create.
+    let first_byte = usize::try_from(start_bit / 8).map_err(|_| Ext4Error::Overflow)?;
+    let last_byte = usize::try_from((end_bit - 1) / 8).map_err(|_| Ext4Error::Overflow)?;
+    let first_mask = !0u8 << (start_bit % 8);
+    let trailing_bits = end_bit % 8;
+    let last_mask = if trailing_bits == 0 {
+        !0u8
+    } else {
+        (1u8 << trailing_bits) - 1
+    };
+    let byte = |index: usize| {
+        bitmap
+            .get(index)
+            .copied()
+            .ok_or(Ext4Error::Corrupt(CorruptKind::Truncated))
+    };
+    if first_byte == last_byte {
+        let mask = first_mask & last_mask;
+        if byte(first_byte)? & mask != mask {
             return Err(Ext4Error::Corrupt(corrupt_kind));
         }
+        return Ok(());
+    }
+    if byte(first_byte)? & first_mask != first_mask {
+        return Err(Ext4Error::Corrupt(corrupt_kind));
+    }
+    for index in first_byte + 1..last_byte {
+        if byte(index)? != !0u8 {
+            return Err(Ext4Error::Corrupt(corrupt_kind));
+        }
+    }
+    if byte(last_byte)? & last_mask != last_mask {
+        return Err(Ext4Error::Corrupt(corrupt_kind));
     }
     Ok(())
 }
@@ -1983,77 +2235,12 @@ fn is_inode_physical_block_valid(
     true
 }
 
-#[unittest::mod_test]
-mod unittests {
-    use unittest::{assert_eq, def_test};
-
-    use super::*;
-
-    #[def_test]
-    fn mount_hash_policy_matches_linux_signedness_order() {
-        assert_eq!(
-            Ext4SbInfo::resolve_directory_hash_unsigned(0, false, 0),
-            Ok(0)
-        );
-        assert_eq!(
-            Ext4SbInfo::resolve_directory_hash_unsigned(0, false, EXT2_FLAGS_SIGNED_HASH),
-            Ok(0)
-        );
-        assert_eq!(
-            Ext4SbInfo::resolve_directory_hash_unsigned(0, false, EXT2_FLAGS_UNSIGNED_HASH),
-            Ok(0)
-        );
-        assert_eq!(
-            Ext4SbInfo::resolve_directory_hash_unsigned(
-                0,
-                false,
-                EXT2_FLAGS_SIGNED_HASH | EXT2_FLAGS_UNSIGNED_HASH,
-            ),
-            Ok(0)
-        );
-        assert_eq!(
-            Ext4SbInfo::resolve_directory_hash_unsigned(0, true, 0),
-            Ok(DX_HASH_UNSIGNED_OFFSET)
-        );
-        assert_eq!(
-            Ext4SbInfo::resolve_directory_hash_unsigned(0, true, EXT2_FLAGS_SIGNED_HASH),
-            Ok(0)
-        );
-        assert_eq!(
-            Ext4SbInfo::resolve_directory_hash_unsigned(0, true, EXT2_FLAGS_UNSIGNED_HASH),
-            Ok(DX_HASH_UNSIGNED_OFFSET)
-        );
-        assert_eq!(
-            Ext4SbInfo::resolve_directory_hash_unsigned(
-                0,
-                true,
-                EXT2_FLAGS_SIGNED_HASH | EXT2_FLAGS_UNSIGNED_HASH,
-            ),
-            Ok(DX_HASH_UNSIGNED_OFFSET)
-        );
-    }
-
-    #[def_test]
-    fn mount_hash_policy_rejects_invalid_default_hash() {
-        assert_eq!(
-            Ext4SbInfo::resolve_directory_hash_unsigned(5, false, 0),
-            Ok(0)
-        );
-        assert_eq!(
-            Ext4SbInfo::resolve_directory_hash_unsigned(DX_HASH_SIPHASH, false, 0),
-            Err(Ext4Error::Corrupt(CorruptKind::InvalidDirectoryHash))
-        );
-        assert_eq!(
-            Ext4SbInfo::resolve_directory_hash_unsigned(u8::MAX, true, 0),
-            Err(Ext4Error::Corrupt(CorruptKind::InvalidDirectoryHash))
-        );
-    }
-}
+unittest::path_mod_test!(unittests, "../ut-tests/superblock/unittests.rs");
 
 #[cfg(unittest)]
-pub(crate) mod test_fixtures;
+unittest::path_mod_test!(pub(crate) mod test_fixtures, "../ut-tests/superblock/test_fixtures.rs");
 #[cfg(unittest)]
-mod tests;
+unittest::path_mod_test!(tests, "../ut-tests/superblock/tests.rs");
 
 fn validate_group(
     superblock: &Ext4DiskSuperblock,
@@ -2118,4 +2305,4 @@ fn validate_group(
 }
 
 #[cfg(unittest)]
-pub(crate) mod fault_device;
+unittest::path_mod_test!(pub(crate) mod fault_device, "../ut-tests/superblock/fault_device.rs");

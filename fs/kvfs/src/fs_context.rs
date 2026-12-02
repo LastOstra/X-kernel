@@ -4,11 +4,14 @@
 
 //! Filesystem construction context.
 
-use alloc::{boxed::Box, sync::Arc};
+use alloc::sync::Arc;
 use core::any::Any;
+
+use kalloc_types::KBox;
 
 use crate::{
     FileSystemType, FsContextOperations, Path, SuperBlock, SuperBlockFlags, VfsError, VfsResult,
+    super_block::{SuperBlockFlagUpdate, validate_block_device_flags},
 };
 
 /// Purpose of one filesystem-context transaction.
@@ -39,12 +42,19 @@ pub struct FsContext<'a> {
     cred: &'a kcred::Cred,
     target_super_block: Option<&'a SuperBlock>,
     operations: Option<&'static FsContextOperations>,
-    fs_private: Option<Box<dyn Any + Send + Sync>>,
-    proposed_super_private: Option<Box<dyn Any + Send + Sync>>,
+    fs_private: Option<KBox<dyn Any + Send + Sync>>,
+    proposed_super_private: Option<KBox<dyn Any + Send + Sync>>,
+    reconfigure_update: Option<SuperBlockFlagUpdate<'a>>,
+    has_reconfigured: bool,
 }
 
 impl<'a> FsContext<'a> {
     /// Creates a filesystem context from a validated mount request.
+    ///
+    /// # Execution context
+    /// Requires sleepable task context. Initializers may allocate private
+    /// state with the default KBox policy (including reclaim IO and FS entry).
+    /// Do not hold locks needed by reclaim; initialize before mount publication.
     ///
     /// # Errors
     ///
@@ -68,10 +78,16 @@ impl<'a> FsContext<'a> {
             operations: None,
             fs_private: None,
             proposed_super_private: None,
+            reconfigure_update: None,
+            has_reconfigured: false,
         })
     }
 
     /// Creates a transaction that proposes changes to an existing superblock.
+    ///
+    /// # Execution context
+    /// Same constraints as [`Self::new`]. Initialize before taking the
+    /// superblock reconfiguration or namespace mutation locks.
     ///
     /// # Errors
     ///
@@ -96,6 +112,8 @@ impl<'a> FsContext<'a> {
             operations: None,
             fs_private: None,
             proposed_super_private: None,
+            reconfigure_update: None,
+            has_reconfigured: false,
         })
     }
 
@@ -152,6 +170,20 @@ impl<'a> FsContext<'a> {
     }
 
     /// Returns the superblock flags changed by this transaction.
+    /// Overrides the superblock flags a reconfigure will apply (within the
+    /// caller's mask). Filesystems whose mount data carries sb-level tokens
+    /// (`ro`/`rw`, Linux `vfs_parse_sb_flag`) call this from their
+    /// reconfigure callback, before `commit_reconfigure` validates the final
+    /// proposal and invokes the filesystem application.
+    pub fn set_sb_flags(&mut self, flags: SuperBlockFlags) {
+        self.sb_flags = flags;
+    }
+
+    /// Extends the mask of superblock flags a reconfigure will apply.
+    pub fn set_sb_flags_mask(&mut self, mask: SuperBlockFlags) {
+        self.sb_flags_mask = mask;
+    }
+
     pub const fn sb_flags_mask(&self) -> SuperBlockFlags {
         self.sb_flags_mask
     }
@@ -172,6 +204,43 @@ impl<'a> FsContext<'a> {
         self.target_super_block.ok_or(VfsError::InvalidInput)
     }
 
+    /// Flushes the target filesystem from its reconfigure callback.
+    ///
+    /// The callback already runs under the superblock's umount exclusion;
+    /// this entry avoids reacquiring that lock through `SuperBlock::sync_fs`.
+    /// Requires sleepable task context. Mount-purpose contexts return InvalidInput.
+    pub fn sync_filesystem(&self) -> VfsResult<()> {
+        self.super_block()?.sync_fs_locked()
+    }
+
+    /// Accepts and applies a reconfiguration under the filesystem's own locks.
+    ///
+    /// Reconfigure callbacks call this as their final operation. Complete all
+    /// fallible preparation first; `apply` must leave configuration unchanged on
+    /// error. Keep configuration and mutation exclusion until this returns.
+    /// A read-only notification before acceptance rejects a writable proposal
+    /// without calling `apply`. A later notification still prohibits writes,
+    /// but does not reject an already accepted and successfully applied proposal.
+    ///
+    /// # Errors
+    /// Returns InvalidInput outside an active reconfigure callback, propagates
+    /// device-policy or application errors, and returns EROFS if a read-only
+    /// notification revoked the writable proposal before acceptance.
+    pub fn commit_reconfigure(&mut self, apply: impl FnOnce() -> VfsResult<()>) -> VfsResult<()> {
+        let update = self
+            .reconfigure_update
+            .take()
+            .ok_or(VfsError::InvalidInput)?;
+        let owner = self.super_block()?;
+        let flags = (owner.flags() & !self.sb_flags_mask) | (self.sb_flags & self.sb_flags_mask);
+        if let Some(device) = owner.block_device() {
+            validate_block_device_flags(device, flags)?;
+        }
+        update.commit(flags, apply)?;
+        self.has_reconfigured = true;
+        Ok(())
+    }
+
     /// Installs the immutable operation table selected by the filesystem type.
     ///
     /// This is the object-oriented equivalent of
@@ -181,11 +250,22 @@ impl<'a> FsContext<'a> {
     }
 
     /// Installs parsed filesystem-private transaction state.
-    pub fn set_private<T>(&mut self, private: T)
+    ///
+    /// # Execution context
+    /// Uses the default KBox policy: the caller must permit sleeping reclaim,
+    /// IO and filesystem callbacks, without locks needed by those paths.
+    /// Construction and destruction of private state have their own context
+    /// requirements; allocation flags do not constrain them.
+    ///
+    /// # Errors
+    /// Returns [`VfsError::NoMemory`] on allocation failure, dropping the new
+    /// value and leaving the installed state unchanged.
+    pub fn set_private<T>(&mut self, private: T) -> VfsResult<()>
     where
         T: Any + Send + Sync,
     {
-        self.fs_private = Some(Box::new(private));
+        self.fs_private = Some(KBox::new(private)?);
+        Ok(())
     }
 
     /// Borrows parsed filesystem-private transaction state.
@@ -208,11 +288,19 @@ impl<'a> FsContext<'a> {
     ///
     /// This corresponds to Linux `fs_context::s_fs_info`, independently of
     /// parsed option state in `fs_private`.
-    pub fn set_super_private<T>(&mut self, private: T)
+    ///
+    /// # Execution context
+    /// Same allocation and destruction constraints as [`Self::set_private`].
+    ///
+    /// # Errors
+    /// Returns [`VfsError::NoMemory`] on allocation failure, dropping the new
+    /// value and leaving the proposed state unchanged.
+    pub fn set_super_private<T>(&mut self, private: T) -> VfsResult<()>
     where
         T: Any + Send + Sync,
     {
-        self.proposed_super_private = Some(Box::new(private));
+        self.proposed_super_private = Some(KBox::new(private)?);
+        Ok(())
     }
 
     /// Borrows the proposed superblock-private state.
@@ -232,8 +320,16 @@ impl<'a> FsContext<'a> {
     }
 
     /// Validates and applies this transaction to an existing superblock.
-    pub(crate) fn reconfigure(&mut self) -> VfsResult<()> {
-        self.operations()?.reconfigure(self)
+    pub(crate) fn reconfigure(&mut self, update: SuperBlockFlagUpdate<'a>) -> VfsResult<()> {
+        let operations = self.operations()?;
+        self.reconfigure_update = Some(update);
+        self.has_reconfigured = false;
+        let result = operations.reconfigure(self);
+        self.reconfigure_update = None;
+        if result.is_ok() && !self.has_reconfigured {
+            return Err(VfsError::InvalidInput);
+        }
+        result
     }
 
     fn operations(&self) -> VfsResult<&'static FsContextOperations> {

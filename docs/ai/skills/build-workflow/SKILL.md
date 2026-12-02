@@ -27,7 +27,7 @@ Do not use a bare `cargo check -p <crate>` as the main kernel validation path.
 
 - the Rust toolchain and targets from `rust-toolchain.toml`;
 - `cargo-binutils` and `rust-objcopy`;
-- the target architecture's musl cross toolchain (`<arch>-linux-musl-gcc`) for
+- the target architecture's GNU cross toolchain (`<arch>-linux-gnu-gcc`) for
   user apps, TEE tests and harness guest cases; the kernel build itself does
   not compile C;
 - the matching QEMU system emulator for `make run`;
@@ -65,8 +65,18 @@ repository Dylint lints (see `docs/code-guidelines/`). Lints only see code
 that the configuration compiles; CI scans the aarch64 and x86_64
 `qemu_defconfig` configurations. `make dylint_test`
 runs the lint's UI tests. The first run builds the Dylint driver and can take
-a few minutes; later runs are incremental. Install the pinned tools with
+a few minutes; later runs are incremental. The lint library is built
+without the kernel configuration's rustflags, so scanning another
+configuration (`UNITTEST=y`, lock statistics) does not rebuild it or
+re-check every crate. `make dylint FACTS_OUT=<dir>` also
+exports the compiler's code facts (call graph, items, unsafe and atomic sites)
+for the review code index and packs them into `<dir>`; see
+`tools/lints/README.md`. Install the pinned tools with
 `make install-tools` after adding the nightly components and target above.
+`make dylint XKMAKE_ARGS=--fix` applies machine suggestions across local
+packages in the configured application's compilation graph, including
+dependencies of `entry`. It checks that selecting those packages for fixes
+does not change their resolved features.
 
 ## Configuration
 
@@ -103,6 +113,7 @@ The canonical output is a bundle:
 target/xkmake/<platform>/<profile>/
 ├── bundle.toml
 ├── kernel.elf
+├── kernel.debug.elf
 └── kernel.bin
 ```
 
@@ -117,6 +128,7 @@ Successful builds also refresh compatibility copies in the repository root:
 
 ```text
 xkernel_<platform>.elf
+xkernel_<platform>.debug.elf
 xkernel_<platform>.bin
 xkernel_<platform>.bzimg      # x86_64 only
 xkernel_<platform>.uefi.img   # x86_64 only
@@ -125,8 +137,15 @@ xkernel_<platform>.uefi.img   # x86_64 only
 The bundle remains the canonical output; Jenkins and existing repository tools
 use the root-level names for artifact handoff compatibility.
 
-Each bundle ELF contains an allocated `.note.xkernel.build-info` note and a
-SHA-256 `.note.gnu.build-id`. Inspect them with:
+`kernel.elf` is the compact boot ELF. It retains loadable data, including
+runtime coverage counters and explicitly enabled runtime debug information;
+x86 also retains the two loader symbols `rust_entry` and `boot_stack_top`.
+LinuxBoot and UEFI consume this ELF. `kernel.debug.elf` is the complete Cargo
+ELF used for host symbolication, GDB, disassembly and LLVM coverage reports;
+keep it with the matching profile data when archiving test artifacts.
+
+The boot ELF contains the finalized allocated `.note.xkernel.build-info` note
+and SHA-256 `.note.gnu.build-id`. Inspect them with:
 
 ```bash
 readelf -n target/xkmake/<platform>/<profile>/kernel.elf
@@ -233,6 +252,52 @@ mirrored to `bundle/qemu.log` (alongside the live terminal output), and when
 the run ends with backtrace frames the addresses are resolved right away.
 Disable with `XKMAKE_ARGS='--no-symbolize'`.
 
+### Changing the log level without rebuilding
+
+The `log` crate here has no compile-time level cap (`log` is a plain `0.4`
+dependency, no `max_level_*` feature), so every level is compiled in and only
+filtered at runtime. Four layers, most specific first, all taking the same
+spec vocabulary — an optional default level plus `target=level` overrides,
+levels being `0`/`off`, `1`/`error`, `2`/`warn`, `3`/`info`, `4`/`debug`,
+`5`/`trace`:
+
+| # | Layer | Scope | Needs |
+| --- | --- | --- | --- |
+| 1 | `echo 'warn ksyscall=trace' > /proc/sys/kernel/log_filter` | live, until reboot | nothing — the node already exists |
+| 2 | `loglevel=5`, `loglevel=warn,ksyscall=5`, `quiet`, `debug` on the cmdline (`/chosen/bootargs`) | boot of that run | the boot loader |
+| 3 | `/chosen/x-kernel,log-level = "warn ksyscall=debug";` | boot of that board | editing the DTB |
+| 4 | `LOG_FILTER` (spec) / `LOG_LEVEL_*` (build floor) Kconfig | build default | a rebuild |
+
+Layer 1 is the one to reach for while debugging on hardware: it changes
+verbosity mid-session (`cat /proc/sys/kernel/log_filter` reports the whole spec,
+while `/proc/sys/kernel/printk` reports just the console level)
+and leaves the flashed image and the documented behaviour identical. It cannot
+help with what the **serial console** shows during boot — the node only exists
+once userland runs — which is what layers 2-4 are for. It does not lose the
+boot-time records either: a later increase is what reveals them.
+
+A command-line request wins over the device-tree default, which wins over
+`LOG_FILTER` and the build level — an operator can always override what the board
+shipped. Invalid values are reported and ignored rather than silently applied; the
+value order is X-Kernel's (higher = more verbose) and *not* Linux
+`console_loglevel` compatible. On the command line the whole spec has to stay
+inside one whitespace-free word, so use the comma form
+(`loglevel=warn,ksyscall=debug`); a space-separated spec is cut at the first
+word because whitespace separates kernel parameters.
+
+`LOG_LEVEL_*` is the build-time **default and floor**, not a hard ceiling: the
+logger never runs below it, so layers 1-3 can quiet the serial console on their
+own; and a spec that asks for *more* raises the ceiling and reveals the
+higher-level sites compiled into the image (this is what `make run LOG=debug`
+does on a `warn` build). The extra cost of those sites is paid only while such a
+request is in force.
+
+Every layer takes a full spec, so logging can be *retargeted* rather than
+raised globally: `warn ksyscall=debug` keeps unrelated chatter off the console
+while one stack talks, and the spec's ceiling is also what the ring buffer
+captures, so one rule widens both the console and the capture ceiling for that
+target.
+
 ### Symbolizing logs from real hardware
 
 Board logs work the same way. The kernel runs at its link-time virtual
@@ -296,6 +361,7 @@ make ramdisk_img
 make install-tools
 make check_deps
 make check_header
+make check_lints
 make doc
 make doc_check_missing
 make fmt
@@ -313,6 +379,33 @@ command.
 `xkmake hygiene header`. Use `make header` to add or update the configured
 three-line header. XKMake passes tracked and non-ignored untracked Rust source
 files to licensure; deleted worktree paths and non-Rust files are not checked.
+
+`make check_test_layout` checks source layout without a platform `.config`.
+The pre-commit hook delegates it to Clippy for configured Rust commits, and
+runs it directly for manifest-only changes, deletions, or when Clippy is skipped.
+Each path checks layout once. Check failures, including toolchain/setup failures,
+block the commit rather than silently passing. `make clippy`, `make dylint`, and `make dylint_test` also run
+it before their other checks; Jenkins already invokes `make clippy`, so layout
+violations block CI through that existing entry point. Hooks inspect the working
+tree, not an isolated index snapshot; CI checks the committed tree. `SKIP_ALL=1`
+bypasses local hook checks only, not CI. `make check_host_tests` remains manual.
+`make check_hooks` runs the hook dispatch regression suite without building a
+kernel; `make check_lints` depends on it, so the existing lint/CI paths run it too.
+
+An `include!` call
+alone is not evidence of test code: production modules also include generated
+configuration and bindings. Recognized test-module markers are still checked
+when their module body uses `include!`. The checker does not expand macros or
+resolve dynamically generated include contents; passing it does not prove
+that such contents contain no misplaced tests. Host/guest test attributes are
+recognized from Rust tokens, excluding comments and string literals. The inline
+module checks remain textual; neither mechanism expands macros or evaluates
+cfg conditions, and neither is a complete Rust semantic analysis.
+
+`make check_lints` runs `xkmake hygiene lints`. Every root workspace member,
+including implicit path-dependency members, must declare
+`[lints] workspace = true`; there is no opt-out list. `make clippy`,
+`make dylint`, and `make dylint_test` run it before Cargo.
 
 `make unittest` means a kernel unit-test build followed by QEMU execution. It
 is equivalent to the former `make run UNITTEST=y` workflow:
@@ -339,7 +432,8 @@ are removed before processing so they cannot be mistaken for current output.
 
 `make justrun` runs an existing bundle without invoking Cargo.
 `make debug` builds first, starts QEMU with the GDB stub paused, and attaches
-the configured `GDB` command. `make disasm` consumes the bundle ELF.
+the configured `GDB` command with `kernel.debug.elf`. `make disasm` consumes
+the same complete ELF so instruction listings retain function names.
 
 `make ci-test` builds the kernel, clones or updates the Starry test harness
 into the ignored `ci-test/` directory, and runs its complete `ci-test` suite

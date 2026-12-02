@@ -4,9 +4,10 @@
 
 //! UTS namespace.
 
+use alloc::sync::Arc;
 use core::ffi::c_char;
 
-use kcred::NamespaceId;
+use kcred::{NamespaceId, UserNamespace};
 use ksync::RwLock;
 
 use crate::error::UtsError;
@@ -115,6 +116,7 @@ impl UtsInner {
 /// Other uname fields (sysname, release, version, machine) remain global kernel constants.
 pub struct UtsNamespace {
     id: NamespaceId,
+    owner: Arc<UserNamespace>,
     inner: RwLock<UtsInner>,
 }
 
@@ -125,19 +127,31 @@ impl Default for UtsNamespace {
 }
 
 impl UtsNamespace {
-    /// Creates a new UTS namespace with default hostname and domainname.
+    /// Creates a new UTS namespace owned by the initial user namespace.
     pub fn new() -> Self {
+        Self::new_in(kcred::initial_user_namespace())
+    }
+
+    /// Creates a new UTS namespace owned by `owner`.
+    pub fn new_in(owner: Arc<UserNamespace>) -> Self {
         Self {
             id: NamespaceId::new(),
+            owner,
             inner: RwLock::new(UtsInner::default()),
         }
     }
 
     /// Creates a new UTS namespace with the same hostname/domainname as the source.
     pub fn clone_from(source: &UtsNamespace) -> Self {
+        Self::clone_from_in(source, source.owner.clone())
+    }
+
+    /// Creates a new UTS namespace with `source`'s names and the given owner.
+    pub fn clone_from_in(source: &UtsNamespace, owner: Arc<UserNamespace>) -> Self {
         let inner = source.inner.read();
         Self {
             id: NamespaceId::new(),
+            owner,
             inner: RwLock::new(UtsInner {
                 nodename: inner.nodename,
                 domainname: inner.domainname,
@@ -148,6 +162,11 @@ impl UtsNamespace {
     /// Returns the namespace ID.
     pub fn id(&self) -> NamespaceId {
         self.id
+    }
+
+    /// Returns the user namespace that owns this UTS namespace.
+    pub fn owner(&self) -> &Arc<UserNamespace> {
+        &self.owner
     }
 
     /// Reads the current nodename.
@@ -197,57 +216,4 @@ impl UtsNamespace {
     }
 }
 
-#[unittest::mod_test]
-mod tests_uts {
-    use unittest::def_test;
-
-    use super::*;
-
-    #[def_test]
-    fn test_uts_namespace_default_values() {
-        let ns = UtsNamespace::new();
-        assert_eq!(ns.nodename(), b"kylin-x");
-        assert_eq!(ns.domainname(), b"https://gitee/openkylin/x-kernel");
-    }
-
-    #[def_test]
-    fn test_uts_namespace_set_nodename() {
-        let ns = UtsNamespace::new();
-        ns.set_nodename(b"testhost").unwrap();
-        assert_eq!(ns.nodename(), b"testhost");
-    }
-
-    #[def_test]
-    fn test_uts_namespace_set_domainname() {
-        let ns = UtsNamespace::new();
-        ns.set_domainname(b"example.com").unwrap();
-        assert_eq!(ns.domainname(), b"example.com");
-    }
-
-    #[def_test]
-    fn test_uts_namespace_rejects_oversized_name() {
-        let ns = UtsNamespace::new();
-        let long_name = [b'x'; 65];
-        assert!(ns.set_nodename(&long_name).is_err());
-        assert!(ns.set_domainname(&long_name).is_err());
-    }
-
-    #[def_test]
-    fn test_uts_namespace_clone_isolation() {
-        let original = UtsNamespace::new();
-        original.set_nodename(b"parent").unwrap();
-
-        let cloned = UtsNamespace::clone_from(&original);
-        cloned.set_nodename(b"child").unwrap();
-
-        assert_eq!(original.nodename(), b"parent");
-        assert_eq!(cloned.nodename(), b"child");
-    }
-
-    #[def_test]
-    fn test_uts_namespace_unique_ids() {
-        let ns1 = UtsNamespace::new();
-        let ns2 = UtsNamespace::new();
-        assert_ne!(ns1.id(), ns2.id());
-    }
-}
+unittest::path_mod_test!(tests_uts, "../ut-tests/uts.rs");

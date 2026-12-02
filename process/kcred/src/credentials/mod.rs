@@ -4,11 +4,15 @@
 
 //! POSIX process credentials.
 
+pub(crate) mod caps;
+mod file_caps;
 mod group;
 mod model;
 mod securebits;
 mod user;
 
-pub use group::Gid;
-pub use model::Cred;
-pub use user::Uid;
+pub use caps::*;
+pub use file_caps::*;
+pub use group::{Gid, INVALID_GID, is_valid_gid};
+pub use model::{Cred, ExecIds, ExecSecurity, PtraceAccessMode};
+pub use user::{INVALID_UID, Uid, is_valid_uid};

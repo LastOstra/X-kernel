@@ -20,7 +20,7 @@ use alloc::{
 };
 
 use kdevice::{
-    DeviceLocation, DeviceNode, DeviceNodeKind, DeviceNodeLifecycleEvent,
+    DRM_RENDER_MINOR_BASE, DeviceLocation, DeviceNode, DeviceNodeKind, DeviceNodeLifecycleEvent,
     install_device_node_lifecycle_publisher,
 };
 use klazy::Once;
@@ -30,16 +30,18 @@ const UEVENT_GROUP: u32 = 1;
 static INITIALIZATION: Once<()> = Once::new();
 
 /// Device object whose properties and path are represented by one event.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum UeventScope {
     /// The character device leaf, such as `event0` or `card0`.
     Device,
     /// The Linux input parent object, such as `input0`.
     InputParent,
+    /// The render minor of a DRM card, such as `renderD128`.
+    Render,
 }
 
 /// Valid Linux kobject event action.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum UeventAction {
     /// Object creation.
     Add,
@@ -74,8 +76,12 @@ impl UeventAction {
     }
 }
 
+/// The input does not name a supported uevent action.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct InvalidUeventAction;
+
 impl TryFrom<&str> for UeventAction {
-    type Error = ();
+    type Error = InvalidUeventAction;
 
     fn try_from(value: &str) -> Result<Self, Self::Error> {
         match value {
@@ -87,7 +93,7 @@ impl TryFrom<&str> for UeventAction {
             "offline" => Ok(Self::Offline),
             "bind" => Ok(Self::Bind),
             "unbind" => Ok(Self::Unbind),
-            _ => Err(()),
+            _ => Err(InvalidUeventAction),
         }
     }
 }
@@ -131,21 +137,27 @@ pub fn physical_device_path(location: DeviceLocation) -> String {
     }
 }
 
-fn uevent_path(node: &DeviceNode, scope: UeventScope) -> String {
+fn uevent_path(node: &DeviceNode, scope: UeventScope) -> Option<String> {
     let physical = physical_device_path(node.location());
     match (node.kind(), scope) {
-        (DeviceNodeKind::Input, UeventScope::Device) => {
-            format!("devices/{physical}/input/input{0}/event{0}", node.index())
-        }
+        (DeviceNodeKind::Input, UeventScope::Device) => Some(format!(
+            "devices/{physical}/input/input{0}/event{0}",
+            node.index()
+        )),
         (DeviceNodeKind::Input, UeventScope::InputParent) => {
-            format!("devices/{physical}/input/input{}", node.index())
+            Some(format!("devices/{physical}/input/input{}", node.index()))
         }
         (DeviceNodeKind::Drm, UeventScope::Device) => {
-            format!("devices/{physical}/drm/card{}", node.index())
+            Some(format!("devices/{physical}/drm/card{}", node.index()))
         }
-        (DeviceNodeKind::Drm, UeventScope::InputParent) => {
-            unreachable!("DRM nodes do not have input-parent uevents")
-        }
+        (DeviceNodeKind::Drm, UeventScope::Render) => Some(format!(
+            "devices/{physical}/drm/renderD{}",
+            DRM_RENDER_MINOR_BASE + node.index()
+        )),
+        // Input nodes have no render minor and DRM nodes have no input parent;
+        // both combinations are structurally impossible call sites.
+        (DeviceNodeKind::Input, UeventScope::Render)
+        | (DeviceNodeKind::Drm, UeventScope::InputParent) => None,
     }
 }
 
@@ -239,6 +251,10 @@ pub fn uevent_properties(node: &DeviceNode, scope: UeventScope) -> Vec<(String, 
         return properties;
     }
 
+    if node.kind() == DeviceNodeKind::Drm && scope == UeventScope::Render {
+        return render_uevent_properties(node).unwrap_or_default();
+    }
+
     let number = node.device_number();
     let mut properties = alloc::vec![
         ("MAJOR".to_string(), number.major().to_string()),
@@ -253,14 +269,44 @@ pub fn uevent_properties(node: &DeviceNode, scope: UeventScope) -> Vec<(String, 
 
 /// Renders the newline-delimited contents of a sysfs `uevent` attribute.
 pub fn uevent_file_contents(node: &DeviceNode, scope: UeventScope) -> Vec<u8> {
+    properties_to_uevent(&uevent_properties(node, scope))
+}
+
+fn properties_to_uevent(properties: &[(String, String)]) -> Vec<u8> {
     let mut contents = String::new();
-    for (key, value) in uevent_properties(node, scope) {
-        contents.push_str(&key);
+    for (key, value) in properties {
+        contents.push_str(key);
         contents.push('=');
-        contents.push_str(&value);
+        contents.push_str(value);
         contents.push('\n');
     }
     contents.into_bytes()
+}
+
+/// Returns the sysfs path of the render node belonging to a DRM node.
+///
+/// This is the same `128 + card index` projection devfs registers as
+/// `/dev/dri/renderD*`; both derive it from [`DeviceNode`] so the two views
+/// cannot disagree.
+pub fn render_uevent_path(node: &DeviceNode) -> Option<String> {
+    let devname = node.render_devname()?;
+    let physical = physical_device_path(node.location());
+    Some(format!(
+        "devices/{physical}/drm/{}",
+        devname.rsplit('/').next()?
+    ))
+}
+
+/// Returns the properties of a DRM render node's `uevent` attribute.
+pub fn render_uevent_properties(node: &DeviceNode) -> Option<Vec<(String, String)>> {
+    let number = node.render_device_number()?;
+    let devname = node.render_devname()?;
+    Some(alloc::vec![
+        ("MAJOR".to_string(), number.major().to_string()),
+        ("MINOR".to_string(), number.minor().to_string()),
+        ("DEVNAME".to_string(), devname),
+        ("DEVTYPE".to_string(), "drm_minor".to_string()),
+    ])
 }
 
 /// Publishes one action for a device object.
@@ -271,59 +317,102 @@ pub fn publish(action: UeventAction, node: &DeviceNode, scope: UeventScope) {
     if scope == UeventScope::InputParent && node.kind() != DeviceNodeKind::Input {
         return;
     }
+    let Some(path) = uevent_path(node, scope) else {
+        return;
+    };
+    publish_object(
+        action,
+        &path,
+        subsystem_name(node),
+        &uevent_properties(node, scope),
+    );
+}
+
+/// Publishes a userspace-requested uevent for a sysfs object that the device
+/// model does not represent as an input/DRM [`DeviceNode`].
+pub fn publish_raw(
+    action: UeventAction,
+    path: &str,
+    subsystem: &str,
+    properties: &[(String, String)],
+) {
+    publish_object(action, path, subsystem, properties);
+}
+
+fn publish_object(
+    action: UeventAction,
+    path: &str,
+    subsystem: &str,
+    properties: &[(String, String)],
+) {
     let action = action.as_str();
-    let devpath = format!("/{}", uevent_path(node, scope));
+    let devpath = format!("/{path}");
     let mut payload = format!("{action}@{devpath}\0ACTION={action}\0DEVPATH={devpath}\0");
     payload.push_str("SUBSYSTEM=");
-    payload.push_str(subsystem_name(node));
+    payload.push_str(subsystem);
     payload.push('\0');
-    for (key, value) in uevent_properties(node, scope) {
-        payload.push_str(&key);
+    for (key, value) in properties {
+        payload.push_str(key);
         payload.push('=');
-        payload.push_str(&value);
+        payload.push_str(value);
         payload.push('\0');
     }
     knet::netlink::publish_kobject_uevent(UEVENT_GROUP, payload.as_bytes());
 }
 
+/// Publishes a DRM connector hotplug notification for a card node.
+///
+/// Linux sends `KOBJ_CHANGE` with `HOTPLUG=1` on the card's kobject when a
+/// connector's mode set changes, and userspace re-reads the connector in
+/// response. This is the same notification on the same object: the card is
+/// the only DRM kobject the device model publishes, so no connector object is
+/// required for a client to re-probe.
+pub fn publish_drm_hotplug(node: &DeviceNode) {
+    if node.kind() != DeviceNodeKind::Drm {
+        return;
+    }
+    let Some(path) = uevent_path(node, UeventScope::Device) else {
+        return;
+    };
+    let mut properties = uevent_properties(node, UeventScope::Device);
+    // The Linux kernel adds this to the uevent environment so a listener can
+    // tell a connector change from an unrelated change on the same object.
+    properties.push(("HOTPLUG".to_string(), "1".to_string()));
+    publish_object(
+        UeventAction::Change,
+        &path,
+        subsystem_name(node),
+        &properties,
+    );
+}
+
+/// Publishes the render minor of a DRM node when the node has one.
+fn publish_render(action: UeventAction, node: &DeviceNode) {
+    publish(action, node, UeventScope::Render);
+}
+
+/// Publishes the render minor's uevent on user request (a write to the sysfs
+/// `uevent` attribute).
+pub fn publish_render_uevent(action: UeventAction, node: &DeviceNode) {
+    publish_render(action, node);
+}
+
+/// Publishes the render minor's uevent on user request (a write to the sysfs
+/// `uevent` attribute).
 fn publish_add(node: &DeviceNode) {
     if node.kind() == DeviceNodeKind::Input {
         publish(UeventAction::Add, node, UeventScope::InputParent);
     }
     publish(UeventAction::Add, node, UeventScope::Device);
+    publish_render(UeventAction::Add, node);
 }
 
 fn publish_remove(node: &DeviceNode) {
+    publish_render(UeventAction::Remove, node);
     publish(UeventAction::Remove, node, UeventScope::Device);
     if node.kind() == DeviceNodeKind::Input {
         publish(UeventAction::Remove, node, UeventScope::InputParent);
     }
 }
 
-#[unittest::mod_test]
-mod tests {
-    use unittest::{assert_eq, def_test};
-
-    use super::*;
-
-    #[def_test]
-    fn property_values_cannot_inject_uevent_fields() {
-        assert_eq!(
-            sanitized_property("keyboard\0ACTION=remove\n"),
-            "keyboard ACTION=remove "
-        );
-    }
-
-    #[def_test]
-    fn capability_bitmaps_use_linux_word_order() {
-        assert_eq!(bitmap_value(&[1, 0, 0, 0, 2]), "200000001");
-        assert_eq!(bitmap_value(&[0]), "0");
-        assert_eq!(bitmap_value(&[]), "0");
-    }
-
-    #[def_test]
-    fn actions_accept_only_the_linux_kobject_set() {
-        assert_eq!(UeventAction::try_from("change"), Ok(UeventAction::Change));
-        assert_eq!(UeventAction::try_from("change\0remove"), Err(()));
-    }
-}
+unittest::path_mod_test!(tests, "../ut-tests/lib.rs");

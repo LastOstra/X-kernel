@@ -21,14 +21,16 @@
               sites, too many to judge individually in this migration; new code remains reviewed"
 )]
 #![cfg_attr(not(test), no_std)]
+#![feature(arbitrary_self_types)]
 
 #[cfg(all(feature = "smp", not(feature = "ipi")))]
 compile_error!(
     "ktask's SMP run queues require the `ipi` feature so remote runnable tasks can wake a NOHZ CPU"
 );
 
-#[cfg(test)]
-mod tests;
+unittest::path_mod_test!(tests, "../ut-tests/task_lifecycle.rs");
+#[cfg(unittest)]
+unittest::path_mod_test!(tests_stop_machine, "../ut-tests/stop_machine.rs");
 
 #[macro_use]
 extern crate log;
@@ -40,30 +42,43 @@ extern crate alloc;
 extern crate ktimer_core;
 
 #[cfg(all(unittest, feature = "smp"))]
-mod tests_timer_routing;
+unittest::path_mod_test!(tests_timer_routing, "../ut-tests/tests_timer_routing.rs");
 
 #[cfg(unittest)]
-mod tests_timer_irq;
+unittest::path_mod_test!(tests_timer_irq, "../ut-tests/tests_timer_irq.rs");
 
 #[macro_use]
 mod api;
-mod irq_wait;
+pub mod cpu_park;
+mod lock_owner;
+mod park;
+mod pi;
 mod run_queue;
 #[cfg(feature = "snapshot")]
 pub mod snapshot;
 mod softirqd;
+mod stop_machine;
 mod task;
+mod task_api;
 #[cfg(feature = "snapshot")]
 mod task_registry;
+mod timer_api;
+pub mod timer_suspend;
 mod timers;
 mod tracing_hooks;
 mod wait_queue;
 
+pub mod completion;
+pub mod freezer;
 pub mod future;
 
 pub use self::{
     api::{sleep, sleep_until, yield_now, *},
+    completion::wait_for_completion,
+    lock_owner::{LockOwner, LockOwnerState, can_optimistic_spin},
+    pi::TaskPiHost,
     softirqd::init_current_cpu as init_softirqd_current_cpu,
+    stop_machine::{CpuStopWork, stop_one_cpu, stop_one_cpu_nowait},
     timers::{CancelResult, Expiration, Timer, TimerControl, TimerHandler},
     tracing_hooks::register_sched_trace_hooks,
 };

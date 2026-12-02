@@ -24,10 +24,17 @@ kcpu_slot::cpu_slot_cell_with_template! {
 const SOFTLOCKUP_TOUCH_INTERVAL: TimeSpan = TimeSpan::from_secs(4);
 const WATCHDOG_TASK_PRIO: isize = -20;
 
+// Reused by the timer IRQ. The Stop thread clears `queued` before returning
+// from the touch, so the next sample can claim the same slot.
+kcpu_slot::cpu_slot_cell_with_template! {
+    // SAFETY: `CpuStopWork::empty` owns no heap memory and no queued callback.
+    static SOFTLOCKUP_STOP_WORK: ktask::CpuStopWork = unsafe { ktask::CpuStopWork::empty() };
+}
+
 /// Common watchdog initialization for both primary and secondary CPUs.
 ///
 /// It sets up:
-/// - soft lockup detection (timer check + per-CPU watchdog task)
+/// - soft lockup detection (timer check queued onto the per-CPU stop thread)
 fn init_common() {
     // Hardlockup is "this CPU stopped taking timer IRQs", not "the 4s sample
     // callback did not run between two PMU NMIs". Count every local timer IRQ.
@@ -63,18 +70,12 @@ fn init_nmi_watchdog() {
     crate::watchdog_task::publish_watchdog_tasks();
 
     // Start periodic NMI delivery through the source‑neutral NMI interface.
-    // The platform backend (currently the PMU cycle counter) internally:
-    //   1. Computes the cycle threshold from period_ns.
-    //   2. Initialises the per-CPU counter hardware.
-    //   3. Registers our per-CPU callback.
-    //   4. Promotes the PMU line to NMI delivery on this CPU (PPI).
-    //   5. Starts the counter.
-    // Steps 2-4 are fallible; the counter and callback are set up *before*
-    // the line is promoted, so any failure is rolled back completely by
-    // `deinit_cycle_counter()` and promotion is the last fallible step.
+    // The platform owns the complete local configuration transaction. It
+    // excludes delivery before publishing counter/callback storage and makes
+    // the handler ready before unmasking the PPI. Failure may retain disabled
+    // storage and a preparation obligation when controller teardown must retry.
     // The PMU overflow-dispatch handler on the interrupt line is registered
-    // independently by the `pmu` feature init (kruntime), so perf overflow
-    // delivery works even without the hardlockup watchdog.
+    // independently by the `pmu` feature init (kruntime), not by the watchdog.
     if !khal::nmi::enable_periodic_nmi(
         crate::lockup_detection::DEFAULT_HARDLOCKUP_THRESHOLD.as_nanos() as u64,
         #[expect(
@@ -158,6 +159,8 @@ impl ktask::TimerHandler for SoftlockupTimer {
         let now = khal::time::monotonic_time();
         crate::timer_tick(now);
 
+        queue_softlockup_touch();
+
         if crate::check_softlockup(now) {
             let guard = NoPreemptIrqSave::new();
             let last = LAST_SOFTLOCKUP_REPORT.read(&guard);
@@ -187,8 +190,9 @@ impl ktask::TimerHandler for SoftlockupTimer {
 
 /// Initialize soft lockup detection once on the current CPU after scheduler setup.
 ///
-/// A per-CPU watchdog task periodically updates a timestamp, and a retained
-/// timer checks whether the timestamp is stale. Its callback rearms on that CPU.
+/// A retained timer queues a touch on this CPU's stop thread and checks
+/// whether the timestamp is stale. A Stop-class touch that never runs while
+/// IRQs still fire is the softlockup signal. The callback rearms on that CPU.
 ///
 /// # Panics
 /// Panics if this CPU's timer was already initialized or its first deadline
@@ -247,15 +251,27 @@ fn start_softlockup_watchdog_task(cpu_id: LogicalCpuId) {
 
 fn softlockup_watchdog_task() {
     loop {
-        crate::touch_softlockup(khal::time::monotonic_time());
         #[cfg(feature = "workqueue-stall-check")]
-        crate::WorkqueueStallCheck::inspect(
+        crate::WorkqueueStallInspectorIf::inspect(
             khal::percpu::this_cpu_id(),
             khal::time::monotonic_time(),
             crate::lockup_detection::DEFAULT_SOFTLOCKUP_THRESHOLD,
         );
         ktask::sleep(SOFTLOCKUP_TOUCH_INTERVAL);
     }
+}
+
+fn queue_softlockup_touch() {
+    let guard = NoPreemptIrqSave::new();
+    // SAFETY: the guard pins this CPU. The timer callback and the stop thread
+    // on this CPU share the slot; `queued` keeps a second sample from reusing
+    // it before the touch returns.
+    let work = unsafe { SOFTLOCKUP_STOP_WORK.get_mut_unchecked(&guard) };
+    let _ = ktask::stop_one_cpu_nowait(this_cpu_id(), softlockup_fn, core::ptr::null_mut(), work);
+}
+
+fn softlockup_fn(_arg: *mut ()) {
+    crate::touch_softlockup(khal::time::monotonic_time());
 }
 
 /// Initialize watchdogs on the primary CPU.
@@ -268,35 +284,4 @@ pub fn init_secondary() {
     init_common();
 }
 
-#[unittest::mod_test]
-mod timer_irq_tests {
-    //! Runtime integration probes, not timing benchmarks. Boot-created owners
-    //! are intentionally permanent; this test only observes their IRQ progress.
-    //! The time bound detects a missing rearm without requiring precise latency.
-
-    use core::sync::atomic::Ordering;
-
-    use unittest::{assert, def_test};
-
-    use super::*;
-
-    #[def_test(serial)]
-    fn softlockup_sampling_repeats_on_every_cpu() {
-        let before: alloc::vec::Vec<_> = SAMPLE_COUNTS[..kcpu_id_map::nr_cpus()]
-            .iter()
-            .map(|count| count.load(Ordering::Acquire))
-            .collect();
-        let limit = khal::time::monotonic_time() + TimeSpan::from_secs(15);
-        loop {
-            if before
-                .iter()
-                .enumerate()
-                .all(|(cpu, before)| SAMPLE_COUNTS[cpu].load(Ordering::Acquire) >= before + 2)
-            {
-                break;
-            }
-            assert!(khal::time::monotonic_time() < limit);
-            ktask::sleep(TimeSpan::from_millis(100));
-        }
-    }
-}
+unittest::path_mod_test!(timer_irq_tests, "../ut-tests/init.rs");

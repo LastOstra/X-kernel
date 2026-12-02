@@ -13,11 +13,14 @@ documentation.workspace = true
 default = []
 
 [dependencies]
+kalloc-types.workspace = true
 p9.workspace = true
 kcred.workspace = true
 kerrno.workspace = true
 ktime_types.workspace = true
 kvfs.workspace = true
+memaddr.workspace = true
+pagecache.workspace = true
 unittest.workspace = true
 
 [lints]

@@ -13,17 +13,25 @@
 //! firmware-agnostic.
 
 use driver_base::DriverResult;
+use driver_os_api::{DmaInfo, IrqOp, IrqResource};
 use kdevice::{
-    BusId, BusTypeId, DeviceIdentity, DeviceLocation, DiscoveryOrigin, IrqResource, MmioRegion,
+    BusId, BusTypeId, DeviceIdentity, DeviceLocation, DiscoveryOrigin, MmioRegion,
     PlatformIdentity, ResourceDesc, ResourceSet,
 };
 use khal::firmware::devices as fw;
 use smallvec::smallvec;
 
 use super::{backend::BusBackend, local_id::LocalIdAlloc};
-use crate::enumeration::EnumerationContext;
+use crate::{driver_registry::virtio_ids::VIRTIO_MMIO_COMPATIBLE, enumeration::EnumerationContext};
 
-const VIRTIO_MMIO_DT_COMPATIBLE: &str = "virtio,mmio";
+/// Address capability of a modern direct virtio-mmio transport.
+///
+/// This is a device-transport constraint, not a firmware window: the queue
+/// address registers accept a full-width guest physical address, and the
+/// resolved firmware view still bounds every allocation. The scoped QEMU virt
+/// policy is the only current producer of such a view; no other device class
+/// receives an implicit mask.
+const VIRTIO_MMIO_DMA_MASK: u64 = u64::MAX;
 
 /// Unified platform bus backend covering both firmware-described and
 /// compile-time-known devices.
@@ -36,6 +44,42 @@ impl PlatformBackend {
         Self {
             id_alloc: LocalIdAlloc::new(),
         }
+    }
+
+    /// Register a compile-time-known platform device.
+    ///
+    /// These devices have no firmware description to associate, so the node is
+    /// explicitly `None` rather than omitted from the registration path.
+    #[cfg(any(
+        feature = "serial-ns16550-ioport",
+        feature = "ramdisk",
+        feature = "ahci",
+        feature = "bcm2835-sdhci",
+        feature = "sdmmc",
+        feature = "rknpu",
+        unittest,
+    ))]
+    fn register_static_device(
+        context: &mut EnumerationContext,
+        bus_id: BusId,
+        location: DeviceLocation,
+        identity: DeviceIdentity,
+        resources: ResourceSet,
+    ) -> DriverResult<()> {
+        context
+            .register_device(kdevice::DeviceDescSpec {
+                bus_id,
+                parent: None,
+                location,
+                origin: DiscoveryOrigin::PlatformStatic,
+                identity,
+                transport: None,
+                resources,
+                dma: None,
+                intx: None,
+                firmware_node: None,
+            })
+            .map(|_| ())
     }
 }
 
@@ -58,6 +102,161 @@ impl BusBackend for PlatformBackend {
 // -- Firmware enumeration (formerly PlatformFirmwareBackend) ------------------
 
 impl PlatformBackend {
+    /// Register one firmware-described platform device.
+    ///
+    /// The MMIO declaration is validated before any other side effect: a
+    /// malformed declaration rejects the node without allocating an id or
+    /// mapping an IRQ. A `virtio,mmio` node with an MMIO range yields a pair
+    /// of descriptors — a parentless `Mmio`-located transport descriptor
+    /// carrying the resources, and a resource-less `FirmwareNode`-located
+    /// function child parented to it (all-or-nothing, see below); without an
+    /// MMIO range it yields a single `FirmwareNode` descriptor. No register
+    /// is accessed here; the transport driver identifies the device during
+    /// probe. IRQ, DMA and registration failures return the error so the
+    /// caller can keep the first one while continuing to the remaining nodes.
+    /// The firmware node already carried by `dev` is stored as-is; this path
+    /// never searches nodes again.
+    #[expect(
+        clippy::too_many_lines,
+        reason = "single discovery transaction validates, maps IRQ/DMA, and registers \
+                  transport/function descriptors as an all-or-nothing pair"
+    )]
+    fn register_firmware_device(
+        &mut self,
+        context: &mut EnumerationContext,
+        bus_id: BusId,
+        dev: &fw::FirmwareDevice,
+    ) -> DriverResult<()> {
+        let mmio = match dev.mmio {
+            Ok(mmio) => mmio,
+            Err(error) => {
+                log::warn!(
+                    "platform: malformed MMIO declaration for {}: {error:?}",
+                    dev.firmware_id
+                );
+                return Err(super::firmware_error_to_driver(error));
+            }
+        };
+
+        let mut resources: ResourceSet = smallvec![];
+        if let Some(mmio) = mmio {
+            resources.push(ResourceDesc::Mmio(MmioRegion {
+                base: mmio.base,
+                size: mmio.size,
+            }));
+        }
+
+        let identity = DeviceIdentity::Platform(PlatformIdentity {
+            alias: None,
+            firmware_id: Some(dev.firmware_id),
+        });
+        let location = match (dev.firmware_id, mmio) {
+            (VIRTIO_MMIO_COMPATIBLE, Some(mmio)) => DeviceLocation::Mmio {
+                base: mmio.base,
+                size: mmio.size,
+            },
+            _ => DeviceLocation::FirmwareNode {
+                id: self.id_alloc.alloc()?,
+            },
+        };
+
+        match map_firmware_irq(dev) {
+            Ok(Some(mapped)) => resources.push(ResourceDesc::Irq(mapped)),
+            Ok(None) => {}
+            Err(error) => {
+                log::warn!(
+                    "platform: IRQ mapping failed for {}: {error:?}",
+                    dev.firmware_id
+                );
+                return Err(error);
+            }
+        }
+
+        let dma = firmware_dma_view(dev);
+        if dev.firmware_id == VIRTIO_MMIO_COMPATIBLE
+            && let Some(mmio) = mmio
+        {
+            // Allocate the function descriptor's location id before any
+            // publication: an allocator failure then leaves no side effect to
+            // undo, so the transport/function pair registers all-or-nothing.
+            let function_location = DeviceLocation::FirmwareNode {
+                id: self.id_alloc.alloc()?,
+            };
+            let transport_spec = kdevice::DeviceDescSpec {
+                bus_id,
+                parent: None,
+                location: DeviceLocation::Mmio {
+                    base: mmio.base,
+                    size: mmio.size,
+                },
+                origin: discovery_origin(dev.source),
+                identity: DeviceIdentity::Platform(PlatformIdentity {
+                    alias: Some("virtio-mmio-transport"),
+                    firmware_id: Some(dev.firmware_id),
+                }),
+                transport: None,
+                resources,
+                dma,
+                intx: None,
+                firmware_node: Some(dev.node),
+            };
+            let transport = context.register_device(transport_spec)?;
+            let Some(transport_device) =
+                kdevice::find_device_desc(transport).map(|desc| desc.device_id())
+            else {
+                // Unreachable in practice: descriptor registration publishes
+                // the descriptor before returning its id. Roll back anyway so
+                // no error path can leave a half pair behind.
+                let _ = kdevice::unregister_device_desc(transport);
+                return Err(driver_base::DriverError::BadState);
+            };
+            let function_spec = kdevice::DeviceDescSpec {
+                bus_id,
+                parent: Some(transport_device),
+                location: function_location,
+                origin: discovery_origin(dev.source),
+                identity: DeviceIdentity::Platform(PlatformIdentity {
+                    alias: Some("virtio-mmio-function"),
+                    firmware_id: Some(dev.firmware_id),
+                }),
+                transport: None,
+                resources: smallvec![],
+                dma: None,
+                intx: None,
+                firmware_node: Some(dev.node),
+            };
+            if let Err(error) = context.register_device(function_spec) {
+                let _ = kdevice::unregister_device_desc(transport);
+                return Err(error);
+            }
+            return Ok(());
+        }
+
+        let spec = kdevice::DeviceDescSpec {
+            bus_id,
+            parent: None,
+            location,
+            origin: discovery_origin(dev.source),
+            identity,
+            transport: None,
+            resources,
+            dma,
+            intx: None,
+            firmware_node: Some(dev.node),
+        };
+        context
+            .register_device(spec)
+            .map(|_| ())
+            .inspect_err(|err| {
+                log::warn!(
+                    "platform: failed to register {:?} from {:?}: {:?}",
+                    identity,
+                    dev.source,
+                    err
+                );
+            })
+    }
+
     fn enumerate_firmware(
         &mut self,
         context: &mut EnumerationContext,
@@ -75,8 +274,8 @@ impl PlatformBackend {
 
         fw::for_each_compatible(
             |compatible| {
-                if compatible == VIRTIO_MMIO_DT_COMPATIBLE {
-                    Some(VIRTIO_MMIO_DT_COMPATIBLE)
+                if compatible == VIRTIO_MMIO_COMPATIBLE {
+                    Some(VIRTIO_MMIO_COMPATIBLE)
                 } else {
                     firmware_specs
                         .iter()
@@ -84,70 +283,10 @@ impl PlatformBackend {
                 }
             },
             |dev| {
-                let mut resources: ResourceSet = smallvec![];
-                if let Some(mmio) = dev.mmio {
-                    resources.push(ResourceDesc::Mmio(MmioRegion {
-                        base: mmio.base,
-                        size: mmio.size,
-                    }));
-                }
-                if let Some(irq) = dev.irq {
-                    resources.push(ResourceDesc::Irq(IrqResource::new(
-                        irq.irq,
-                        super::irq_trigger_from_firmware(irq.trigger),
-                    )));
-                }
-
-                let registration = if dev.firmware_id == VIRTIO_MMIO_DT_COMPATIBLE {
-                    match dev.mmio {
-                        #[cfg(feature = "virtio")]
-                        Some(mmio) => virtio_mmio_registration(mmio),
-                        #[cfg(not(feature = "virtio"))]
-                        Some(_) => None,
-                        None => {
-                            log::warn!(
-                                "platform: skipping {} node without MMIO resource",
-                                VIRTIO_MMIO_DT_COMPATIBLE
-                            );
-                            None
-                        }
-                    }
-                } else {
-                    let id = match self.id_alloc.alloc() {
-                        Ok(id) => id,
-                        Err(error) => {
-                            first_error.get_or_insert(error);
-                            return;
-                        }
-                    };
-                    Some((
-                        DeviceLocation::FirmwareNode { id },
-                        DeviceIdentity::Platform(PlatformIdentity {
-                            alias: None,
-                            firmware_id: Some(dev.firmware_id),
-                        }),
-                        None,
-                    ))
-                };
-
-                let Some((location, identity, transport)) = registration else {
-                    return;
-                };
-
-                if let Err(err) = context.register_device(
-                    bus_id,
-                    location,
-                    discovery_origin(dev.source),
-                    identity,
-                    transport,
-                    resources,
-                ) {
-                    log::warn!(
-                        "platform: failed to register {:?} from {:?}: {:?}",
-                        identity,
-                        dev.source,
-                        err
-                    );
+                // Production discovery and the helper test share this exact
+                // path: the node stored on the descriptor is the one firmware
+                // already associated, never a re-lookup by compatible/name.
+                if let Err(err) = self.register_firmware_device(context, bus_id, &dev) {
                     first_error.get_or_insert(err);
                 }
             },
@@ -160,63 +299,52 @@ impl PlatformBackend {
     }
 }
 
-#[cfg(feature = "virtio")]
-fn virtio_mmio_registration(
-    mmio: fw::MmioResource,
-) -> Option<(
-    DeviceLocation,
-    DeviceIdentity,
-    Option<kdevice::TransportInfo>,
-)> {
-    let regs = match crate::iomap_mmio(mmio.base, mmio.size, "virtio-mmio-discovery") {
-        Ok(regs) => regs,
-        Err(err) => {
+/// Compose one firmware device's DMA view.
+///
+/// Only DT virtio-mmio devices currently have an explicit mask policy. A
+/// composition failure is logged and leaves the descriptor without a view, so
+/// non-DMA drivers can still bind; it never substitutes an identity window or
+/// a coherent default.
+fn firmware_dma_view(device: &fw::FirmwareDevice) -> Option<DmaInfo> {
+    if device.source != fw::FirmwareSource::DeviceTree
+        || device.firmware_id != VIRTIO_MMIO_COMPATIBLE
+    {
+        return None;
+    }
+    match crate::firmware_dma::from_firmware_with_qemu_virt_mmio_policy(
+        device,
+        VIRTIO_MMIO_DMA_MASK,
+    ) {
+        Ok(dma) => Some(dma),
+        Err(error) => {
             log::warn!(
-                "platform: failed to map {} at {:#x}: {:?}",
-                VIRTIO_MMIO_DT_COMPATIBLE,
-                mmio.base,
-                err
+                "platform: no DMA view for {}: {error:?}",
+                device.firmware_id
             );
-            return None;
+            None
         }
-    };
+    }
+}
 
-    // SAFETY: `regs` was obtained from `iomap_mmio` which maps a valid
-    // physical MMIO region, and `mmio.size` matches the region size.
-    let Some((device_kind, _transport)) =
-        (unsafe { virtio::probe_mmio_device(regs.as_ptr(), mmio.size) })
-    else {
-        log::trace!(
-            "platform: skipping empty {} slot at {:#x}",
-            VIRTIO_MMIO_DT_COMPATIBLE,
-            mmio.base,
-        );
-        return None;
-    };
-
-    let Some(device_type) =
-        crate::driver_registry::virtio::ids::device_kind_to_virtio_type(device_kind)
-    else {
-        log::debug!(
-            "platform: skipping unsupported {} kind {:?} at {:#x}",
-            VIRTIO_MMIO_DT_COMPATIBLE,
-            device_kind,
-            mmio.base,
-        );
-        return None;
-    };
-
-    Some((
-        DeviceLocation::Mmio {
-            base: mmio.base,
-            size: mmio.size,
-        },
-        DeviceIdentity::Platform(PlatformIdentity {
-            alias: None,
-            firmware_id: Some(VIRTIO_MMIO_DT_COMPATIBLE),
-        }),
-        Some(kdevice::TransportInfo::Virtio { device_type }),
-    ))
+/// Map a device's firmware interrupt declaration through the host provider.
+///
+/// `Ok(None)` means the node declares no interrupt; an unreadable declaration
+/// is an error, never an absent interrupt or a raw-number fallback.
+fn map_firmware_irq(device: &fw::FirmwareDevice) -> DriverResult<Option<IrqResource>> {
+    match device.irq {
+        Ok(Some(spec)) => crate::resource::resource_provider()
+            .map_fw_irq(spec)
+            .map(Some)
+            .map_err(crate::resource::map_res_err),
+        Ok(None) => Ok(None),
+        Err(error) => {
+            log::warn!(
+                "platform: malformed IRQ declaration for {}: {error:?}",
+                device.firmware_id
+            );
+            Err(super::firmware_error_to_driver(error))
+        }
+    }
 }
 
 fn discovery_origin(source: fw::FirmwareSource) -> DiscoveryOrigin {
@@ -259,20 +387,17 @@ impl PlatformBackend {
         // this alias and reuses the port printk already drives.
         #[cfg(feature = "serial-ns16550-ioport")]
         {
-            use kdevice::{
-                DeviceIdentity, DeviceLocation, DiscoveryOrigin, PlatformIdentity, ResourceSet,
-            };
-            context.register_device(
+            use kdevice::{DeviceIdentity, DeviceLocation, PlatformIdentity, ResourceSet};
+            Self::register_static_device(
+                context,
                 bus_id,
                 DeviceLocation::PlatformStatic {
                     id: self.id_alloc.alloc()?,
                 },
-                DiscoveryOrigin::PlatformStatic,
                 DeviceIdentity::Platform(PlatformIdentity {
                     alias: Some("serial-ns16550-ioport"),
                     firmware_id: None,
                 }),
-                None,
                 ResourceSet::new(),
             )?;
         }
@@ -280,20 +405,38 @@ impl PlatformBackend {
         // --- ramdisk ---
         #[cfg(feature = "ramdisk")]
         {
-            use kdevice::{
-                DeviceIdentity, DeviceLocation, DiscoveryOrigin, PlatformIdentity, ResourceSet,
-            };
-            context.register_device(
+            use kdevice::{DeviceIdentity, DeviceLocation, PlatformIdentity, ResourceSet};
+            Self::register_static_device(
+                context,
                 bus_id,
                 DeviceLocation::PlatformStatic {
                     id: self.id_alloc.alloc()?,
                 },
-                DiscoveryOrigin::PlatformStatic,
                 DeviceIdentity::Platform(PlatformIdentity {
                     alias: Some("ramdisk"),
                     firmware_id: None,
                 }),
-                None,
+                ResourceSet::new(),
+            )?;
+        }
+
+        // --- RK3588 NPU card substrate ---
+        // The DRM-shaped card exists whether or not an NPU was found. Device
+        // nodes are publication-scoped, so the substrate needs a bound device
+        // to own its node; this static device is that binding.
+        #[cfg(feature = "rknpu")]
+        {
+            use kdevice::{DeviceIdentity, DeviceLocation, PlatformIdentity, ResourceSet};
+            Self::register_static_device(
+                context,
+                bus_id,
+                DeviceLocation::PlatformStatic {
+                    id: self.id_alloc.alloc()?,
+                },
+                DeviceIdentity::Platform(PlatformIdentity {
+                    alias: Some("rknpu-card"),
+                    firmware_id: None,
+                }),
                 ResourceSet::new(),
             )?;
         }
@@ -305,24 +448,22 @@ impl PlatformBackend {
         #[cfg(feature = "ahci")]
         if !firmware_present {
             use kdevice::{
-                DeviceIdentity, DeviceLocation, DiscoveryOrigin, MmioRegion, PlatformIdentity,
-                ResourceDesc,
+                DeviceIdentity, DeviceLocation, MmioRegion, PlatformIdentity, ResourceDesc,
             };
             use smallvec::smallvec;
 
             use crate::driver_registry::firmware_specs::AHCI;
 
-            context.register_device(
+            Self::register_static_device(
+                context,
                 bus_id,
                 DeviceLocation::PlatformStatic {
                     id: self.id_alloc.alloc()?,
                 },
-                DiscoveryOrigin::PlatformStatic,
                 DeviceIdentity::Platform(PlatformIdentity {
                     alias: Some(AHCI.alias),
                     firmware_id: None,
                 }),
-                None,
                 smallvec![ResourceDesc::Mmio(MmioRegion {
                     base: kbuild_config::AHCI_PADDR,
                     size: 0x1000,
@@ -333,22 +474,19 @@ impl PlatformBackend {
         // --- bcm2835-sdhci ---
         #[cfg(feature = "bcm2835-sdhci")]
         if !firmware_present {
-            use kdevice::{
-                DeviceIdentity, DeviceLocation, DiscoveryOrigin, PlatformIdentity, ResourceSet,
-            };
+            use kdevice::{DeviceIdentity, DeviceLocation, PlatformIdentity, ResourceSet};
 
             use crate::driver_registry::firmware_specs::BCM2835_SDHCI;
-            context.register_device(
+            Self::register_static_device(
+                context,
                 bus_id,
                 DeviceLocation::PlatformStatic {
                     id: self.id_alloc.alloc()?,
                 },
-                DiscoveryOrigin::PlatformStatic,
                 DeviceIdentity::Platform(PlatformIdentity {
                     alias: Some(BCM2835_SDHCI.alias),
                     firmware_id: None,
                 }),
-                None,
                 ResourceSet::new(),
             )?;
         }
@@ -357,24 +495,22 @@ impl PlatformBackend {
         #[cfg(feature = "sdmmc")]
         if !firmware_present {
             use kdevice::{
-                DeviceIdentity, DeviceLocation, DiscoveryOrigin, MmioRegion, PlatformIdentity,
-                ResourceDesc,
+                DeviceIdentity, DeviceLocation, MmioRegion, PlatformIdentity, ResourceDesc,
             };
             use smallvec::smallvec;
 
             use crate::driver_registry::firmware_specs::SDMMC;
 
-            context.register_device(
+            Self::register_static_device(
+                context,
                 bus_id,
                 DeviceLocation::PlatformStatic {
                     id: self.id_alloc.alloc()?,
                 },
-                DiscoveryOrigin::PlatformStatic,
                 DeviceIdentity::Platform(PlatformIdentity {
                     alias: Some(SDMMC.alias),
                     firmware_id: None,
                 }),
-                None,
                 smallvec![ResourceDesc::Mmio(MmioRegion {
                     base: kbuild_config::SDMMC_PADDR,
                     size: 0x1000,
@@ -399,3 +535,12 @@ impl PlatformBackend {
         Ok(())
     }
 }
+
+unittest::path_mod_test!(
+    platform_backend_unittest,
+    "../../ut-tests/platform_backend_unittest.rs"
+);
+unittest::path_mod_test!(
+    platform_firmware_node_unittest,
+    "../../ut-tests/platform_firmware_node.rs"
+);

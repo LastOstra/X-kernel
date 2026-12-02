@@ -27,20 +27,33 @@ and MSI-X capability setup (`msix` module).
   naturally aligned) plus `pci_bar_allocation_range` source resolution
   (firmware range → kbuild `PCI_RANGES[1]`), and `configure_device` to
   assign unassigned memory BARs and enable IO/MEM/BUS-master command bits.
-- Resolve legacy interrupts: `legacy_interrupt_route` reads the interrupt
-  pin from config space offset `0x3C` and asks the firmware description
-  (`fw::pci_legacy_irq`) for the route, yielding `LegacyInterruptRoute`.
+- Interrupt Pin: `interrupt_pin` reads only the one-byte Interrupt Pin
+  register at config space offset `0x3D` through `try_read`, returning the PCI
+  encoding (`1`..=`4`, `0`, `0xff`) without interpreting it. It never reads
+  Interrupt Line (`0x3C`).
+- Resolve legacy interrupts (non-x86): `legacy_interrupt_route(config, bdf,
+  host)` reads the Interrupt Pin and asks the caller-supplied
+  `PciHostBridge.swizzle_irq` hook for a `PciIntxRoute`. The bridge and the
+  hook are provided by the firmware/integration layer; this crate only reads
+  the pin and forwards the key. A missing hook returns `None`; it never
+  substitutes a hard-coded range. `PciIntxRouteKind::Gsi` remains an ACPI
+  platform-wide number resolved by the x86 IRQ integration, while `Hwirq` is
+  a controller-local DT route. The ACPI `Gsi` producer is assembled in
+  `kdriver`: `bus::acpi_owner` publishes the `_PRT` lookup, and `bus::intx`
+  consumes this crate's `interrupt_pin` plus that lookup before mapping the
+  route through the provider. `pci` does not create an ACPI context.
 - MSI-X support in `msix`: capability discovery (`find_msix_capability`),
   layout validation against BAR bounds (`validate_msix_layout`),
   table mapping and entry programming on x86_64 (`MsixTable`,
-  `configure_msix_entry`), enable/disable (`activate_msix`,
+  `configure_msix_entry`), enable/unmask/disable (`prepare_msix`, `activate_msix`,
   `disable_msix`, `disable_msix_with_config`), and the `MsixCapability`
   / `MsixTableEntry` wire types.
 - Re-export the `virtio-drivers` bus vocabulary (`PciRoot`, `Cam`,
-  `BarInfo`, `DeviceFunction`, `Command`, `Status`, ...) and the
-  firmware interrupt enums (`InterruptControllerKind`, `InterruptTrigger`
-  from `khal::firmware::devices`) so downstream crates such as virtio
-  drivers need no direct `khal` dependency.
+  `BarInfo`, `DeviceFunction`, `Command`, `Status`, ...) plus the neutral
+  `pci_base` host/INTx vocabulary (`PciHostBridge`, `PciIntxKey`,
+  `PciIntxRoute`, `PciIntxRouteKind`, `IrqController`, `IrqTrigger`), so
+  downstream crates such as virtio can consume the same contract without
+  defining another route shape.
 
 ## Non-Responsibilities
 
@@ -51,7 +64,7 @@ and MSI-X capability setup (`msix` module).
   drivers.
 - No ECAM region discovery logic: sources are override, firmware
   description, or kbuild constants; this crate never parses ACPI MCFG or
-  device-tree `ranges` itself (that is `acpi` / `of` feeding `khal`).
+  device-tree `ranges` itself (ACPI fills `acpi`, DT facts fill `khal`).
 - No x86 I/O-port (CAM) access: only MMIO configuration spaces are
   supported.
 - No DMA or IOMMU management.
@@ -72,6 +85,7 @@ drivers/platform/pci/
 ```text
 kbuild_config ─┐
 khal firmware ─┼-> pci_config_space() -> (base, bus_end, source)
+pci_base ──────┘  (host facts / INTx route vocabulary)
 runtime override ┘            |
                     memspace::iomap_device("pci-ecam")
                               |
@@ -86,6 +100,11 @@ PciRoot<MmioCam> (virtio-drivers)          PciConfigAccess (own MMIO CAM)
 accesses `pub(crate)`; both types point at the same mapped window and the
 cam offset math is duplicated deliberately, documented on the type.
 
+`pci_base` is the provider of the neutral host-bridge and INTx route types.
+This crate re-exports those types and never defines a second host/window
+shape. The swizzle hook is a caller-owned callback: `PciHostBridge` comes
+from the firmware/integration layer, and the hook is installed there.
+
 ## Execution Context
 
 - Bus initialization is an early-boot, boot-task activity: it needs
@@ -97,6 +116,17 @@ cam offset math is duplicated deliberately, documented on the type.
 - MSI-X table programming (`configure_msix_entry`, `MsixTable`) is
   x86_64-only today (`#[cfg(target_arch = "x86_64")]`); capability
   discovery and enable/disable are cross-architecture.
+
+## MSI-X Shutdown
+
+MSI-X shutdown through either `disable_msix` entry point sets Function Mask
+and clears Enable, independent of the capability's discovery-time state.
+It preserves the other Message Control fields and re-enables legacy INTx.
+Neither current caller needs restoration of a previous owner's MSI-X setup:
+VirtIO initialization failure abandons the new allocation, and transport
+release shuts it down. There is therefore no restore operation here.
+The device owner must still stop event production, order already-issued
+messages, and remove IRQ actions before releasing the host vector allocation.
 
 ## Concurrency Model
 
@@ -118,10 +148,8 @@ cam offset math is duplicated deliberately, documented on the type.
 - Absence is `Option`: no config space (`(0, 0, Static)` sentinel meaning
   "PCI skipped"), no firmware BAR range, no programmed INTx pin, no
   MSI-X capability.
-- Panics: `configure_device` expects a BAR allocator to be present
-  (`"No memory ranges available for PCI BARs!"`) — assigning BARs without
-  an allocator range is a platform configuration error, not a runtime
-  condition.
+- `configure_device` returns `PciInitError::NoMemory` when an unassigned
+  memory BAR needs allocation but no BAR allocator is present.
 
 ## External Boundary And Inputs
 
@@ -174,3 +202,13 @@ cam offset math is duplicated deliberately, documented on the type.
 - MSI-X preferred over INTx where available: edge-triggered per-vector
   messages avoid shared-line and routing complexity; INTx remains via
   firmware route lookup for devices without MSI-X.
+
+## Regression Coverage
+
+`ut-tests/msix.rs` drives both public shutdown entry points using one private
+RAM-backed configuration window per case, with no PCI hardware access.
+It covers all discovery-time Enable/Function Mask combinations, including
+enabled and unmasked, while shutting down a currently enabled/unmasked
+function. Assertions check masked/disabled state, unrelated capability and
+command bits, INTx re-enable, and repeated shutdown. The backing storage is
+retained for program lifetime to satisfy `PciConfigAccess::new`.

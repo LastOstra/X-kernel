@@ -2,18 +2,20 @@
 // Copyright 2025 KylinSoft Co., Ltd. <https://www.kylinos.cn/>
 // See LICENSES for license details.
 
-const CRC32C_POLYNOMIAL: u32 = 0x82f6_3b78;
+use crc::{CRC_32_ISCSI, Crc};
 
-/// Updates a Linux-style CRC32C value without applying a final complement.
-pub(crate) fn crc32c(mut crc: u32, bytes: &[u8]) -> u32 {
-    for byte in bytes {
-        crc ^= u32::from(*byte);
-        for _ in 0..8 {
-            let mask = 0u32.wrapping_sub(crc & 1);
-            crc = (crc >> 1) ^ (CRC32C_POLYNOMIAL & mask);
-        }
-    }
-    crc
+/// Linux ext4 uses the reflected CRC32C polynomial with a caller-supplied raw
+/// register value and no final complement. `CRC_32_ISCSI` supplies the
+/// polynomial and table; its public `Digest` applies the algorithm's
+/// initial/final reflections and XOR, so convert the raw register to and from
+/// that representation here.
+static CRC32C: Crc<u32> = Crc::<u32>::new(&CRC_32_ISCSI);
+
+/// Updates a Linux-style raw CRC32C register without a final complement.
+pub(crate) fn crc32c(crc: u32, bytes: &[u8]) -> u32 {
+    let mut digest = CRC32C.digest_with_initial(crc.reverse_bits());
+    digest.update(bytes);
+    digest.finalize() ^ u32::MAX
 }
 
 pub(crate) fn group_descriptor_checksum(
@@ -35,22 +37,4 @@ pub(crate) fn bitmap_checksum(bitmap: &[u8], checksum_seed: u32) -> u32 {
     crc32c(checksum_seed, bitmap)
 }
 
-#[unittest::mod_test]
-mod tests {
-    use unittest::def_test;
-
-    use super::{bitmap_checksum, crc32c};
-
-    #[def_test]
-    fn linux_crc32c_golden_vector() {
-        assert_eq!(crc32c(u32::MAX, b"123456789"), 0x1cf9_6d7c);
-    }
-
-    #[def_test]
-    fn bitmap_checksum_matches_linux_seeded_bitmap_crc() {
-        let seed = 0x1122_3344;
-        let bitmap = [0b1010_0101, 0x5a, 0xff, 0x00];
-
-        assert_eq!(bitmap_checksum(&bitmap, seed), crc32c(seed, &bitmap));
-    }
-}
+unittest::path_mod_test!(tests, "../../ut-tests/disk/checksum/tests.rs");

@@ -113,7 +113,7 @@ impl OrphanInfo {
     }
 }
 
-impl Ext4SbInfo {
+impl Ext4SbInfo<'_> {
     /// Initializes orphan-file state after journal replay has established the
     /// authoritative home-block contents.
     pub(crate) fn initialize_orphan_info(&mut self) -> Ext4Result<()> {
@@ -286,11 +286,12 @@ impl Ext4SbInfo {
             return Ok(());
         }
         if self.superblock().features().has_orphan_file() {
-            let info = self
+            let state: &mut crate::superblock::Ext4MountState = self;
+            let info = state
                 .orphan_info
                 .as_mut()
                 .ok_or(Ext4Error::Corrupt(CorruptKind::InvalidOrphanFile))?;
-            match info.add(inode, &self.metadata_io, handle, &self.superblock) {
+            match info.add(inode, &state.storage.metadata_io, handle, &state.superblock) {
                 Ok(()) => return Ok(()),
                 Err(Ext4Error::NoSpace) => {}
                 Err(error) => return Err(error),
@@ -311,7 +312,7 @@ impl Ext4SbInfo {
         inode.bind_orphan(location)?;
         let head = self.orphan_head();
         let result = self
-            .update_inode_orphan_next(inode.number(), head, handle)
+            .update_inode_orphan_next(inode, head, handle)
             .and_then(|()| self.set_orphan_head(Some(inode.number()), handle));
         if let Err(error) = result {
             inode.clear_orphan(location);
@@ -325,12 +326,19 @@ impl Ext4SbInfo {
         inode: &Ext4Inode,
         handle: &mut crate::jbd2::JournalHandle<'_>,
     ) -> Ext4Result<()> {
+        let state: &mut crate::superblock::Ext4MountState = self;
         match inode.orphan_location() {
-            Some(OrphanLocation::File { index }) => self
+            Some(OrphanLocation::File { index }) => state
                 .orphan_info
                 .as_mut()
                 .ok_or(Ext4Error::Corrupt(CorruptKind::InvalidOrphanFile))?
-                .remove(inode, index, &self.metadata_io, handle, &self.superblock),
+                .remove(
+                    inode,
+                    index,
+                    &state.storage.metadata_io,
+                    handle,
+                    &state.superblock,
+                ),
             Some(OrphanLocation::LegacyList) => self.remove_orphan_from_legacy_list(inode, handle),
             None => Ok(()),
         }
@@ -436,6 +444,7 @@ impl Ext4SbInfo {
         inode: &Ext4Inode,
         recovery_flag_policy: RecoveryFlagPolicy,
     ) -> Ext4Result<()> {
+        self.initialize_inode_quotas_with_policy(inode, recovery_flag_policy)?;
         if inode.links_count() == 0 {
             self.cleanup_unlinked_orphan(inode, recovery_flag_policy)
         } else {
@@ -469,10 +478,10 @@ impl Ext4SbInfo {
             let next = self.orphan_next(number)?;
             if number == inode.number() {
                 match previous {
-                    Some(previous) => self.update_inode_orphan_next(previous, next, handle)?,
+                    Some(previous) => self.update_orphan_chain_link(previous, next, handle)?,
                     None => self.set_orphan_head(next, handle)?,
                 }
-                self.update_inode_orphan_next(inode.number(), None, handle)?;
+                self.update_inode_orphan_next(inode, None, handle)?;
                 inode.clear_orphan(OrphanLocation::LegacyList);
                 return Ok(());
             }
@@ -573,43 +582,10 @@ fn orphan_block_checksum(checksum_seed: u32, physical: FilesystemBlock, entries:
     checksum::crc32c(checksum, entries)
 }
 
-#[unittest::mod_test]
-mod tests {
-    use unittest::def_test;
-
-    use super::*;
-    use crate::superblock::test_fixtures::{TEST_FREE_BLOCKS, journal_allocator_test_filesystem};
-
-    #[def_test]
-    fn recovery_rejects_reserved_out_of_range_and_unallocated_heads() {
-        let (filesystem, _) = journal_allocator_test_filesystem(TEST_FREE_BLOCKS, 0b0011_1111);
-        let first = filesystem.superblock().first_inode();
-        let count = filesystem.superblock().inodes_count();
-        for number in (1..first).chain(core::iter::once(count.checked_add(1).unwrap())) {
-            assert!(
-                filesystem
-                    .recovery_orphan(InodeNumber::new(number), OrphanLocation::LegacyList)
-                    .unwrap()
-                    .is_none(),
-                "invalid orphan number {number} must not be loaded"
-            );
-        }
-        let unallocated = (first..=count)
-            .map(InodeNumber::new)
-            .find(|inode| !filesystem.is_inode_allocated(*inode).unwrap())
-            .expect("fixture must contain an unallocated inode");
-        assert!(
-            filesystem
-                .recovery_orphan(unallocated, OrphanLocation::LegacyList)
-                .unwrap()
-                .is_none(),
-            "an unallocated inode must not be loaded as an orphan"
-        );
-    }
-}
+unittest::path_mod_test!(tests, "../ut-tests/orphan/tests.rs");
 
 #[cfg(unittest)]
-mod component_tests;
+unittest::path_mod_test!(component_tests, "../ut-tests/orphan/component_tests.rs");
 
 #[cfg(unittest)]
-mod file_tests;
+unittest::path_mod_test!(file_tests, "../ut-tests/orphan/file_tests.rs");

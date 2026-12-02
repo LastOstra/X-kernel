@@ -16,15 +16,10 @@ imports, crate dependencies, macros, lints, or attributes.
   multiple peer crates;
 - avoid catch-all crates that aggregate unrelated resources only because migration or wiring
   is temporarily convenient;
-- keep internal representation objects, staging types, registry plumbing,
-  and bridge helpers at `pub(crate)` unless they are intentionally part of the crate's
-  external semantic model;
-- a crate should publicly expose its natural domain objects and stable capabilities,
-  not the internal structures used to assemble or cache them;
-- use workspace dependencies instead of ad hoc per-crate version drift.
-
-## Attributes
-
+- use workspace dependencies instead of ad hoc per-crate version drift;
+- when importing or upgrading a third-party package under `vendor/`, add or update its
+  entry in `vendor/sources.toml` in the same change; local patches keep the upstream
+  entry unchanged. `vendor/README.md` describes the record and the vendoring rules.
 
 ## Macros
 
@@ -41,7 +36,6 @@ Check specifically for:
 - implementation-only modules promoted to crates without a real cross-crate reuse boundary;
 - shared state/data components left inside one crate even though multiple peer crates depend
   on them;
-- internal structs or free functions that were made public only for convenience,
-  testing, or migration wiring;
 - dependency declarations that bypass workspace conventions;
+- vendored package imports or upgrades without a matching `vendor/sources.toml` entry;
 - macros used where a normal function would be clearer.

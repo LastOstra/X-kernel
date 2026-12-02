@@ -10,17 +10,18 @@ extern crate log;
 extern crate alloc;
 
 use alloc::{
-    boxed::Box,
     sync::{Arc, Weak},
     vec::Vec,
 };
 
 use bitmaps::Bitmap;
+use kalloc_types::KBox;
 use kclass::{
-    ClassDevice, Event, EventType, InputDevice, InputDeviceImpl, InputEventNotifier,
-    input_devices as class_input_devices, subscribe_input_available,
+    ABS_CNT, ABS_MT_FIRST, ABS_MT_LAST, ABS_MT_SLOT, ClassDevice, Event, EventType, InputDevice,
+    InputDeviceImpl, InputEventNotifier, input_devices as class_input_devices,
+    subscribe_input_available, subscribe_input_removed,
 };
-use kdevice::{DeviceId, subscribe_device_removed};
+use kdevice::PublicationId;
 use ksync::Mutex;
 use ktime_types::{MonotonicInstant, SystemTime};
 use kworkng::{SubmitError, WorkHandle};
@@ -33,7 +34,7 @@ const POLL_ROUNDS_PER_WORK: usize = 2;
 const SYN_REPORT: u16 = 0;
 const SYN_DROPPED: u16 = 3;
 
-type InputPoller = WorkHandle<Box<dyn Fn() + Send + Sync>>;
+type InputPoller = WorkHandle<KBox<dyn Fn() + Send + Sync>>;
 type FrameDelivery = (Vec<TimedInputEvent>, Vec<Arc<dyn InputEventListener>>);
 
 /// An input event timestamped when the input layer receives it.
@@ -65,19 +66,62 @@ struct EndpointState {
     pending_listeners: Vec<Weak<dyn InputEventListener>>,
     frame: Vec<TimedInputEvent>,
     key_state: Bitmap<KEY_COUNT>,
+    /// Linux scalar `input_absinfo.value` snapshots, excluding MT payloads.
+    abs_values: [i32; ABS_CNT],
+    /// Highest `ABS_MT_SLOT` selector advertised by the device, if any.
+    mt_slot_max: Option<i32>,
+    /// A slot selector waiting for the first MT payload that flushes it.
+    pending_mt_slot: Option<i32>,
     is_discarding_frame: bool,
     is_detached: bool,
 }
 
 impl EndpointState {
-    fn new() -> Self {
+    fn new(mt_slot_max: Option<i32>) -> Self {
         Self {
             listeners: Vec::new(),
             pending_listeners: Vec::new(),
             frame: Vec::with_capacity(MAX_FRAME_EVENTS),
             key_state: Bitmap::new(),
+            abs_values: [0; ABS_CNT],
+            mt_slot_max,
+            pending_mt_slot: None,
             is_discarding_frame: false,
             is_detached: false,
+        }
+    }
+
+    /// Records the scalar part of Linux absolute-axis state.
+    ///
+    /// Linux keeps `ABS_MT_*` payload values in per-slot state, not in
+    /// `input_absinfo[code].value`. `ABS_MT_SLOT` is a selector: Linux commits
+    /// it to `input_absinfo[ABS_MT_SLOT].value` when the next payload flushes a
+    /// new slot. Reproduce that split here so `EVIOCGABS` never exposes one
+    /// finger's payload as a device-wide axis position.
+    fn observe_abs_value(&mut self, code: u16, value: i32) {
+        match code {
+            ABS_MT_SLOT => {
+                // Linux accepts only selectors below `mt->num_slots`; the
+                // advertised maximum is `num_slots - 1`.
+                if self
+                    .mt_slot_max
+                    .is_some_and(|max| (0..=max).contains(&value))
+                {
+                    self.pending_mt_slot = Some(value);
+                }
+            }
+            ABS_MT_FIRST..=ABS_MT_LAST => {
+                if let Some(slot) = self.pending_mt_slot.take() {
+                    self.abs_values[usize::from(ABS_MT_SLOT)] = slot;
+                }
+            }
+            _ => {
+                if let Some(current) = self.abs_values.get_mut(usize::from(code)) {
+                    // The evdev wire value is an unsigned word carrying a
+                    // signed Linux `__s32`; preserve the bit pattern.
+                    *current = value;
+                }
+            }
         }
     }
 
@@ -97,6 +141,9 @@ impl EndpointState {
             && matches!(event.value, 0 | 1)
         {
             self.key_state.set(event.code as usize, event.value == 1);
+        }
+        if event.event_type == EventType::Absolute as u16 {
+            self.observe_abs_value(event.code, event.value as i32);
         }
 
         let is_report =
@@ -170,18 +217,30 @@ impl InputEndpoint {
     fn new(
         device: ClassDevice<InputDeviceImpl>,
     ) -> Result<Arc<Self>, kclass::prelude::DriverError> {
+        let mt_slot_max = match device.abs_info(ABS_MT_SLOT) {
+            Ok(info) => info.map(|info| info.max),
+            Err(error) => {
+                warn!(
+                    "input: failed to query MT slot range for {}: {error:?}",
+                    device.name()
+                );
+                None
+            }
+        };
         let endpoint = Arc::new(Self {
             device,
             poller: LazyInit::new(),
-            state: Mutex::new(EndpointState::new()),
+            state: Mutex::new(EndpointState::new(mt_slot_max)),
         });
         let weak_endpoint = Arc::downgrade(&endpoint);
-        let poller = WorkHandle::new(Box::new(move || {
+        let callback: KBox<dyn Fn() + Send + Sync> = KBox::new_nowait(move || {
             if let Some(endpoint) = weak_endpoint.upgrade() {
                 endpoint.poll_background();
             }
-        }) as Box<dyn Fn() + Send + Sync>)
-        .map_err(|_| kclass::prelude::DriverError::BadState)?;
+        })
+        .map_err(|_| kclass::prelude::DriverError::NoMemory)?;
+        let poller =
+            WorkHandle::new(callback).map_err(|_| kclass::prelude::DriverError::BadState)?;
         endpoint.poller.init_once(poller);
         Ok(endpoint)
     }
@@ -306,6 +365,17 @@ impl InputEndpoint {
         self.state.lock().key_state.as_bytes().to_vec()
     }
 
+    /// Snapshot the value Linux exposes through `EVIOCGABS` for one axis.
+    ///
+    /// Returns `None` for a code outside the `ABS_CNT` range. Multi-touch
+    /// payload axes (`ABS_MT_FIRST..=ABS_MT_LAST`) always read as zero because
+    /// Linux keeps their per-slot state outside `input_absinfo`. `ABS_MT_SLOT`
+    /// reports the slot last flushed by an MT payload. The default zero is also
+    /// the value Linux retains for a registered but not-yet-moved axis.
+    pub fn abs_value(&self, code: u16) -> Option<i32> {
+        self.state.lock().abs_values.get(usize::from(code)).copied()
+    }
+
     /// Stop the worker and notify all consumers during device removal.
     pub fn detach(&self) {
         let listeners = {
@@ -341,10 +411,12 @@ impl InputEndpoint {
 static INPUT_ENDPOINTS: LazyInit<Mutex<Vec<Arc<InputEndpoint>>>> = LazyInit::new();
 
 /// Initialize input devices and subscribe to later class activation/removal.
+///
+/// Requires sleepable task context as described by [`input_endpoint`].
 pub fn init_input() {
     info!("Initialize input subsystem...");
     INPUT_ENDPOINTS.init_once(Mutex::new(Vec::new()));
-    subscribe_device_removed(Arc::new(remove_input_device));
+    subscribe_input_removed(Arc::new(|_, publication| remove_input_device(publication)));
     subscribe_input_available(Arc::new(register_input_device));
     for device in class_input_devices() {
         register_input_device(device);
@@ -358,12 +430,12 @@ fn register_input_device(device: ClassDevice<InputDeviceImpl>) {
     }
 }
 
-fn remove_input_device(id: DeviceId) {
+fn remove_input_device(publication: PublicationId) {
     let endpoint = {
         let mut endpoints = INPUT_ENDPOINTS.lock();
         endpoints
             .iter()
-            .position(|endpoint| endpoint.device.id() == id)
+            .position(|endpoint| endpoint.device.publication_id() == publication)
             .map(|index| endpoints.swap_remove(index))
     };
     if let Some(endpoint) = endpoint {
@@ -376,17 +448,27 @@ fn remove_input_device(id: DeviceId) {
 /// Device-node publication can precede the class availability callback, so
 /// devfs also uses this function to create the endpoint on first sight.
 ///
+/// # Execution context
+/// Requires sleepable task context with IRQs/preemption enabled, outside
+/// non-sleepable RCU sections, for worker preparation and device operations.
+/// The callback owner uses NOWAIT while the endpoint registry mutex is held,
+/// avoiding synchronous reclaim that could re-enter endpoint discovery/removal.
+/// This does not make the whole function nonblocking or constrain nested Arc,
+/// Vec and worker allocations. Failed callback allocation publishes no endpoint
+/// or notifier; its captured Weak is released while the registry is locked.
+///
 /// # Errors
 ///
 /// Returns `BadState` for removed devices or unavailable worker queues, or
-/// propagates a driver notification-registration failure.
+/// propagates a driver notification-registration failure. Returns `NoMemory`
+/// if callback owner allocation fails, without replacing an existing endpoint.
 pub fn input_endpoint(
     device: ClassDevice<InputDeviceImpl>,
 ) -> Result<Arc<InputEndpoint>, kclass::prelude::DriverError> {
     let mut endpoints = INPUT_ENDPOINTS.lock();
     if let Some(endpoint) = endpoints
         .iter()
-        .find(|endpoint| endpoint.device.id() == device.id())
+        .find(|endpoint| endpoint.device.publication_id() == device.publication_id())
     {
         return Ok(endpoint.clone());
     }
@@ -412,114 +494,4 @@ pub fn input_devices() -> Vec<ClassDevice<InputDeviceImpl>> {
         .collect()
 }
 
-#[cfg(unittest)]
-mod tests {
-    use unittest::{assert, assert_eq, def_test};
-
-    use super::*;
-
-    struct RecordingListener {
-        frames: Mutex<Vec<Vec<TimedInputEvent>>>,
-    }
-
-    impl InputEventListener for RecordingListener {
-        fn receive_frame(&self, frame: &[TimedInputEvent]) {
-            self.frames.lock().push(frame.to_vec());
-        }
-
-        fn detach(&self) {}
-    }
-
-    fn timed(event_type: u16, code: u16, value: u32) -> TimedInputEvent {
-        TimedInputEvent {
-            time: SystemTime::UNIX_EPOCH,
-            monotonic: MonotonicInstant::ORIGIN,
-            event: Event::new(event_type, code, value),
-        }
-    }
-
-    fn report() -> TimedInputEvent {
-        timed(EventType::Synchronization as u16, SYN_REPORT, 0)
-    }
-
-    #[def_test]
-    fn input_frames_are_copied_to_each_listener() {
-        let mut state = EndpointState::new();
-        let first = Arc::new(RecordingListener {
-            frames: Mutex::new(Vec::new()),
-        });
-        let second = Arc::new(RecordingListener {
-            frames: Mutex::new(Vec::new()),
-        });
-        let first_listener: Arc<dyn InputEventListener> = first.clone();
-        let second_listener: Arc<dyn InputEventListener> = second.clone();
-        state.listeners.push(Arc::downgrade(&first_listener));
-        state.listeners.push(Arc::downgrade(&second_listener));
-
-        assert!(state.accept(timed(EventType::Key as u16, 30, 1)).is_none());
-        let (frame, listeners) = state.accept(report()).unwrap();
-        for listener in listeners {
-            listener.receive_frame(&frame);
-        }
-
-        let first_frames = first.frames.lock();
-        let second_frames = second.frames.lock();
-        assert_eq!(first_frames[0].as_slice(), frame.as_slice());
-        assert_eq!(second_frames[0].as_slice(), frame.as_slice());
-        assert_eq!(frame.len(), 2);
-        assert!(state.key_state.get(30));
-    }
-
-    #[def_test]
-    fn listener_added_mid_frame_starts_with_next_report() {
-        let mut state = EndpointState::new();
-        let listener = Arc::new(RecordingListener {
-            frames: Mutex::new(Vec::new()),
-        });
-        let subscriber: Arc<dyn InputEventListener> = listener.clone();
-
-        assert!(state.accept(timed(EventType::Key as u16, 30, 1)).is_none());
-        state.add_listener(&subscriber);
-        let (old_frame, old_listeners) = state.accept(report()).unwrap();
-        assert_eq!(old_frame.len(), 0);
-        assert_eq!(old_listeners.len(), 0);
-
-        assert!(state.accept(timed(EventType::Key as u16, 30, 0)).is_none());
-        let (new_frame, new_listeners) = state.accept(report()).unwrap();
-        assert_eq!(new_frame.len(), 2);
-        assert_eq!(new_listeners.len(), 1);
-        for current in new_listeners {
-            current.receive_frame(&new_frame);
-        }
-        let frames = listener.frames.lock();
-        assert_eq!(frames.len(), 1);
-        assert_eq!(frames[0].as_slice(), new_frame.as_slice());
-    }
-
-    #[def_test]
-    fn oversized_input_frame_reports_loss_at_next_sync() {
-        let mut state = EndpointState::new();
-        let listener = Arc::new(RecordingListener {
-            frames: Mutex::new(Vec::new()),
-        });
-        let subscriber: Arc<dyn InputEventListener> = listener.clone();
-        state.listeners.push(Arc::downgrade(&subscriber));
-
-        for _ in 0..=MAX_FRAME_EVENTS {
-            assert!(state.accept(timed(EventType::Key as u16, 30, 1)).is_none());
-        }
-        let mut sync = report();
-        sync.time = SystemTime::from_unix_seconds(1_700_000_000);
-        sync.monotonic =
-            MonotonicInstant::from_span_since_origin(ktime_types::TimeSpan::from_secs(45));
-        let (frame, _) = state.accept(sync).unwrap();
-        assert_eq!(frame.len(), 2);
-        for event in &frame {
-            assert_eq!(event.time, sync.time);
-            assert_eq!(event.monotonic, sync.monotonic);
-        }
-        assert_eq!(frame[0].event.code, SYN_DROPPED);
-        assert_eq!(frame[1].event.code, SYN_REPORT);
-        assert!(state.key_state.get(30));
-    }
-}
+unittest::path_mod_test!(inputdev_unittest, "../ut-tests/inputdev_unittest.rs");

@@ -1,0 +1,25 @@
+# MM API Design
+
+DmaMappingIf accepts only the two attribute transitions needed by coherent DMA:
+Coherent and Normal. It cannot request arbitrary user/execute/page-table flags.
+memspace owns the mapping lock, range validation and flag selection. kdma
+owns allocation, device quiescence and platform sharing. No runtime adapter,
+page allocator or page-table implementation is part of this API.
+
+`set_mode` retains its optional `DmaMappingCompletion` result. The memspace
+provider completes its PTE changes and required TLB invalidation while holding
+the kernel task mutex, then returns `None`. Runtime calls require sleepable task
+context. kdma invokes the provider without holding its IRQ-safe allocator lock.
+
+A provider that returns a completion requires the caller to run `complete()`
+outside its IRQ-safe locks and wait for it to return before publishing or
+recycling the range. `complete()` and the completion's destructor synchronously
+finish the owned invalidation and return `()`; there is no incomplete-invalidation
+result to inspect. A required target that never responds can prevent completion
+indefinitely, without permitting the range to be reused.
+
+`set_mode()` still returns `KResult<Option<DmaMappingCompletion>>`. Range
+validation and page-table protection errors can follow partial PTE changes, so
+the caller retains the allocation on those errors. These errors belong to the
+mapping transition, while a returned completion owns the remaining synchronous
+invalidation work.

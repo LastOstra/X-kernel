@@ -29,6 +29,7 @@ pub(super) struct ValidatedLoadSegment {
     pub(super) mapping_end: usize,
     pub(super) file_start: u64,
     pub(super) file_data_end: u64,
+    pub(super) has_file_data: bool,
     pub(super) flags: Flags,
 }
 
@@ -164,7 +165,8 @@ impl ValidatedElfImage {
                 .offset
                 .checked_add(header.file_size)
                 .ok_or(KError::InvalidExecutable)?;
-            if header.offset > file_size || file_data_end > file_size {
+            // A pure BSS segment has no bytes to read; its offset may be beyond EOF.
+            if header.file_size != 0 && file_data_end > file_size {
                 return Err(KError::InvalidExecutable);
             }
 
@@ -187,6 +189,7 @@ impl ValidatedElfImage {
                 mapping_end,
                 file_start,
                 file_data_end,
+                has_file_data: header.file_size != 0,
                 flags: header.flags,
             });
         }
@@ -422,24 +425,29 @@ fn validate_alignment(alignment: u64) -> KResult<usize> {
 }
 
 fn trim_overlapping_segment_pages(segments: &mut Vec<ValidatedLoadSegment>) -> KResult {
-    let mut index = 0;
-    while index + 1 < segments.len() {
+    let mut write = 0;
+    let len = segments.len();
+    for read in 0..len {
         // Page alignment may make adjacent segments share one page. A true
         // memory overlap would require splitting the earlier mapping around a
         // later MAP_FIXED replacement, so reject it instead of dropping data.
-        if segments[index].memory_end > segments[index + 1].memory_start {
-            return Err(KError::InvalidExecutable);
+        if read + 1 < len {
+            if segments[read].memory_end > segments[read + 1].memory_start {
+                return Err(KError::InvalidExecutable);
+            }
+            let next_start = segments[read + 1].mapping_start;
+            if segments[read].mapping_end > next_start {
+                segments[read].mapping_end = next_start;
+            }
         }
-        let next_start = segments[index + 1].mapping_start;
-        if segments[index].mapping_end > next_start {
-            segments[index].mapping_end = next_start;
-        }
-        if segments[index].mapping_start == segments[index].mapping_end {
-            segments.remove(index);
-        } else {
-            index += 1;
+        if segments[read].mapping_start != segments[read].mapping_end {
+            if write != read {
+                segments[write] = segments[read];
+            }
+            write += 1;
         }
     }
+    segments.truncate(write);
     if segments.is_empty() {
         return Err(KError::InvalidExecutable);
     }
@@ -527,7 +535,4 @@ fn ranges_overlap(left: &Range<usize>, right: &Range<usize>) -> bool {
     left.start < right.end && right.start < left.end
 }
 
-#[unittest::mod_test]
-pub(crate) mod tests {
-    include!("elf_image/tests.rs");
-}
+unittest::path_mod_test!(pub(crate) mod tests, "../ut-tests/elf_image.rs");

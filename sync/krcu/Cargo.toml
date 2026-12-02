@@ -1,0 +1,39 @@
+[package]
+name = "krcu"
+description = "Kernel RCU context integration and grace-period service"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+homepage.workspace = true
+repository.workspace = true
+documentation.workspace = true
+
+[features]
+default = []
+# kfeat selects matching protocol and host-provider capabilities together.
+ipi = []
+smp = []
+
+[dependencies]
+kalloc-types.workspace = true
+kiface-time-api.workspace = true
+kiface-irq-context-api.workspace = true
+kiface-cpu-api.workspace = true
+krcu-core.workspace = true
+karch.workspace = true
+kcpu_id_map.workspace = true
+kcpu_slot.workspace = true
+kbuild_config.workspace = true
+kspin.workspace = true
+kiface.workspace = true
+kerrno.workspace = true
+klazy.workspace = true
+kmutex.workspace = true
+kcompletion.workspace = true
+kiface-task-api.workspace = true
+kiface-task-wait-api.workspace = true
+unittest.workspace = true
+
+[lints]
+workspace = true

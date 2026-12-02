@@ -2,20 +2,21 @@
 // Copyright 2025 KylinSoft Co., Ltd. <https://www.kylinos.cn/>
 // See LICENSES for license details.
 
-use alloc::{boxed::Box, string::String, sync::Arc, vec, vec::Vec};
+use alloc::{string::String, sync::Arc, vec, vec::Vec};
 use core::{
     ffi::{c_uint, c_ulong, c_void},
     mem::{offset_of, size_of, size_of_val},
 };
 
 use bytemuck::{Pod, Zeroable, bytes_of_mut};
+use kalloc_types::{AllocFlags, KBox};
 use klazy::Once;
 use ksync::Mutex;
-use osvm::MemError;
 use posix_types::{UserConstPtr, UserPtr};
 use tee_raw_sys::*;
 
 use super::{
+    TeeError,
     common::file_ops::FileVariant,
     fs_dirfile::{TeeFsDirfileFileh, tee_fs_dirfile_fileh_to_fname},
     tee_fs::TeeFsDirent,
@@ -33,24 +34,21 @@ use super::{
 };
 use crate::tee::TeeResult;
 
-fn map_user_mem_error(err: MemError) -> u32 {
-    match err {
-        MemError::InvalidAddr | MemError::NoAccess => TEE_ERROR_BAD_PARAMETERS,
-        _ => TEE_ERROR_GENERIC,
-    }
-}
-
-fn read_user_bytes_optional(addr: *const c_void, len: usize) -> TeeResult<Box<[u8]>> {
+fn read_user_bytes_optional(
+    addr: *const c_void,
+    len: usize,
+    flags: AllocFlags,
+) -> TeeResult<KBox<[u8]>> {
     if len == 0 {
-        return Ok(Box::new([]));
+        return KBox::new_slice_with_flags(0, 0, flags)
+            .map_err(|error| TeeError::from(error).into());
     }
     if addr.is_null() {
         return Err(TEE_ERROR_BAD_PARAMETERS);
     }
-    Ok(UserConstPtr::<u8>::from(addr.cast::<u8>())
-        .load_vm_vec(len)
-        .map_err(map_user_mem_error)?
-        .into_boxed_slice())
+    UserConstPtr::<u8>::from(addr.cast::<u8>())
+        .load_vm_kbox_with_flags(len, flags)
+        .map_err(|error| TeeError::from(error).into())
 }
 
 fn write_user_bytes(addr: *mut c_void, data: &[u8]) -> TeeResult {
@@ -62,15 +60,15 @@ fn write_user_bytes(addr: *mut c_void, data: &[u8]) -> TeeResult {
     }
     UserPtr::<u8>::from(addr.cast::<u8>())
         .write_vm_slice(data)
-        .map_err(map_user_mem_error)
+        .map_err(|error| TeeError::from(error).into())
 }
 
 /// Copy object id from TA user memory. `object_id_len == 0` is valid (GP).
 fn bb_memdup_object_id_from_user(
     object_id: *const c_void,
     object_id_len: usize,
-) -> TeeResult<Box<[u8]>> {
-    read_user_bytes_optional(object_id, object_id_len)
+) -> TeeResult<KBox<[u8]>> {
+    read_user_bytes_optional(object_id, object_id_len, AllocFlags::KERNEL)
 }
 
 #[cfg(unittest)]
@@ -98,7 +96,7 @@ struct TeeSvcStorageHead {
 /// GP: `struct tee_storage_enum`
 pub(super) struct TeeStorageEnum {
     pub id: c_ulong,
-    pub dir: Option<Box<TeeFsDir>>,
+    pub dir: Option<KBox<TeeFsDir>>,
     pub fops: Option<&'static TeeFileOperations>,
 }
 
@@ -448,7 +446,7 @@ pub(super) fn syscall_storage_obj_open(
 
         UserPtr::<c_uint>::from(obj)
             .write_vm(tee_obj_id)
-            .map_err(map_user_mem_error)?;
+            .map_err(TeeError::from)?;
 
         Ok(())
     })();
@@ -478,7 +476,7 @@ fn tee_svc_storage_init_file(
     };
 
     let mut attr_size = 0;
-    let mut attr: Box<[u8]> = Vec::<u8>::new().into_boxed_slice();
+    let mut attr = KBox::new_slice_with_flags(0, 0, AllocFlags::NOWAIT).map_err(TeeError::from)?;
     if let Some(attr_o) = attr_o {
         if !src_is_dst {
             tee_obj_set_type(o, attr_o.info.objectType, attr_o.info.maxObjectSize as _)?;
@@ -497,7 +495,8 @@ fn tee_svc_storage_init_file(
         }
         tee_obj_attr_to_binary(o, &mut [], &mut attr_size)?;
         if attr_size > 0 {
-            attr = vec![0u8; attr_size].into_boxed_slice();
+            attr = KBox::new_slice_with_flags(0, attr_size, AllocFlags::NOWAIT)
+                .map_err(TeeError::from)?;
             tee_obj_attr_to_binary(o, &mut attr, &mut attr_size)?;
         }
     } else {
@@ -807,6 +806,8 @@ pub(super) fn syscall_storage_obj_create(
     tee_debug!("uuid: {:?}", uuid);
     let uuid = Uuid::parse_str(&uuid)?;
 
+    let data_buf = read_user_bytes_optional(data.cast_const(), len, AllocFlags::KERNEL)?;
+
     // === tee_pobj_get - need resource cleanup from here ===
     let po = tee_pobj_get(
         uuid.as_raw_ref(),
@@ -817,8 +818,6 @@ pub(super) fn syscall_storage_obj_create(
         fops,
     )?;
     tee_debug!("syscall_storage_obj_create: tee_pobj_get po: {:?}", po);
-
-    let data_buf = read_user_bytes_optional(data.cast_const(), len)?;
 
     // === call inner function ===
     let mut inner_ctx = CreateInnerCtx {
@@ -840,7 +839,7 @@ pub(super) fn syscall_storage_obj_create(
             if !obj.is_null()
                 && let Err(e) = UserPtr::<c_uint>::from(obj)
                     .write_vm(o_id)
-                    .map_err(map_user_mem_error)
+                    .map_err(|error| TeeError::from(error).into())
             {
                 // oclose 路径：C 逻辑中 oclose 不进行错误码转换
                 let _ = tee_obj_close(o_id);
@@ -1012,14 +1011,7 @@ pub(super) fn syscall_storage_obj_rename(
         }
         fs_res?;
 
-        let (new_obj_id_buf, new_obj_id_len) = {
-            let objid = po.obj_id.lock();
-            (
-                objid.obj_id[..objid.obj_id_len as usize].to_vec(),
-                objid.obj_id_len,
-            )
-        };
-        let pobj_res = tee_pobj_rename(old_pobj.as_ref(), &new_obj_id_buf, new_obj_id_len);
+        let pobj_res = tee_pobj_rename(old_pobj.as_ref(), oid_bbuf, object_id_len as u32);
         if let Err(e) = pobj_res {
             error!(
                 "syscall_storage_obj_rename: tee_pobj_rename error: {:#X?} (fops.rename already \
@@ -1104,8 +1096,9 @@ pub(super) fn syscall_storage_obj_read(
     };
 
     let mut bytes = len;
+    let mut data_buf =
+        KBox::new_slice_with_flags(0, len, AllocFlags::KERNEL).map_err(TeeError::from)?;
     let mut o_guard = o.lock();
-    let mut data_buf = vec![0u8; len].into_boxed_slice();
     tee_debug!(
         "syscall_storage_obj_read: bytes: {:X?} dataPosition: 0x{:X?}",
         bytes,
@@ -1125,7 +1118,7 @@ pub(super) fn syscall_storage_obj_read(
     let u_count = bytes as u64;
     UserPtr::<u64>::from(count)
         .write_vm(u_count)
-        .map_err(map_user_mem_error)?;
+        .map_err(TeeError::from)?;
     write_user_bytes(data, &data_buf[..bytes])?;
 
     Ok(())
@@ -1183,7 +1176,7 @@ pub(super) fn syscall_storage_obj_write(obj: c_ulong, data: *mut c_void, len: us
         "syscall_storage_obj_write: dataPosition: {:X?}",
         o_guard.info.dataPosition
     );
-    let data_buf = read_user_bytes_optional(data.cast_const(), len)?;
+    let data_buf = read_user_bytes_optional(data.cast_const(), len, AllocFlags::NOWAIT)?;
     let fh = o_guard.fh.as_mut().ok_or(TEE_ERROR_BAD_STATE)?;
     (fops.write)(fh, pos_tmp, &[], &data_buf, len).inspect_err(|e| {
         error!("syscall_storage_obj_write: write failed: {:X?}", e);
@@ -1355,7 +1348,7 @@ pub(super) fn syscall_storage_alloc_enum(obj_enum: *mut c_uint) -> TeeResult {
     let id = tee_svc_storage_add_enum(obj)? as u32;
     UserPtr::<c_uint>::from(obj_enum)
         .write_vm(id)
-        .map_err(map_user_mem_error)?;
+        .map_err(TeeError::from)?;
     Ok(())
 }
 
@@ -1446,7 +1439,17 @@ pub(super) fn syscall_storage_next_enum(
     obj_id: *mut c_void,
     len: *mut u64,
 ) -> TeeResult {
-    let mut o: Option<Box<TeeObj>> = None;
+    syscall_storage_next_enum_with(obj_enum, info, obj_id, len, KBox::<TeeObj>::new_uninit)
+}
+
+fn syscall_storage_next_enum_with(
+    obj_enum: c_ulong,
+    info: *mut utee_object_info,
+    obj_id: *mut c_void,
+    len: *mut u64,
+    reserve: impl FnOnce() -> kerrno::KResult<KBox<core::mem::MaybeUninit<TeeObj>>>,
+) -> TeeResult {
+    let mut o: Option<KBox<TeeObj>> = None;
     // Hold the pobj from tee_pobj_get(USAGE_ENUM) so we can always release it,
     // even when the closure fails before storing it in o.pobj.
     let mut enum_pobj: Option<Arc<TeePobj>> = None;
@@ -1459,6 +1462,7 @@ pub(super) fn syscall_storage_next_enum(
             obj_guard.fops.ok_or(TEE_ERROR_ITEM_NOT_FOUND)?
         };
 
+        let prepared = reserve().map_err(TeeError::from)?;
         let mut obj_guard = e.lock();
         let dir = obj_guard.dir.as_mut().ok_or(TEE_ERROR_BAD_STATE)?;
         let mut d = TeeFsDirent::default();
@@ -1466,7 +1470,7 @@ pub(super) fn syscall_storage_next_enum(
             .inspect_err(|e| debug!("syscall_storage_next_enum: readdir: {:#010X?}", e))?;
         drop(obj_guard); // 释放 e 的锁，避免在 tee_pobj_get 中持有多个锁
 
-        o = Some(Box::new(TeeObj::default()));
+        o = Some(KBox::write(prepared, TeeObj::default()));
         let o = o.as_mut().ok_or(TEE_ERROR_BAD_STATE)?;
 
         let uuid = with_tee_ta_ctx(|ctx| Ok(ctx.uuid.clone()))?;
@@ -1509,7 +1513,7 @@ pub(super) fn syscall_storage_next_enum(
 
         UserPtr::<utee_object_info>::from(info)
             .write_vm(bbuf)
-            .map_err(map_user_mem_error)?;
+            .map_err(TeeError::from)?;
 
         let (obj_id_len, obj_id_vec, l) = {
             let objid = pobj.obj_id.lock();
@@ -1523,7 +1527,7 @@ pub(super) fn syscall_storage_next_enum(
 
         UserPtr::<u64>::from(len)
             .write_vm(l)
-            .map_err(map_user_mem_error)?;
+            .map_err(TeeError::from)?;
 
         Ok(())
     })();
@@ -1548,554 +1552,4 @@ pub(super) fn syscall_storage_next_enum(
     res
 }
 
-#[unittest::mod_test]
-pub(super) mod tests_tee_svc_storage {
-    use alloc::{string::String, vec::Vec};
-    use core::ffi::c_ulong;
-
-    use kvfs::{
-        DirContext, DirEntrySink, Filename, LookupFlags, LookupIntent, NodeType, dentry_open,
-    };
-    use unittest::{assert, assert_eq, assert_ne};
-
-    use super::*;
-    use crate::{
-        TestUserBuffer, TestUserValue,
-        tee::{
-            tee_misc::{tee_b2hs, tee_b2hs_hsbuf_size},
-            tee_svc_cryp::{syscall_cryp_obj_close, syscall_cryp_obj_get_info},
-        },
-    };
-
-    const TEE_DIRNAME_BUFFER_REQUIRED_LEN: usize = tee_b2hs_hsbuf_size(TEE_UUID_HEX_LEN) + 1;
-
-    #[unittest::def_test]
-    fn test_size_of_val() {
-        assert_eq!(
-            size_of_val(&TeeSvcStorageHead::default()),
-            size_of::<TeeSvcStorageHead>()
-        );
-    }
-
-    // Helper to create a TeeUuid from its raw byte representation for predictable testing
-    // This assumes little-endian for u16/u32 fields, adjust if your target is big-endian.
-    fn create_uuid_from_bytes(bytes: [u8; 16]) -> TEE_UUID {
-        TEE_UUID {
-            timeLow: u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]),
-            timeMid: u16::from_le_bytes([bytes[4], bytes[5]]),
-            timeHiAndVersion: u16::from_le_bytes([bytes[6], bytes[7]]),
-            clockSeqAndNode: [
-                bytes[8], bytes[9], bytes[10], bytes[11], bytes[12], bytes[13], bytes[14],
-                bytes[15],
-            ],
-        }
-    }
-
-    fn user_buffer_from_bytes(bytes: &[u8]) -> TestUserBuffer {
-        let buffer = TestUserBuffer::new(bytes.len()).unwrap();
-        buffer.write_bytes(bytes).unwrap();
-        buffer
-    }
-
-    #[derive(Default)]
-    struct TestStorageDirSink {
-        entries: Vec<(String, NodeType)>,
-        next_offset: Option<u64>,
-    }
-
-    impl DirEntrySink for TestStorageDirSink {
-        fn accept(&mut self, name: &str, _ino: u64, node_type: NodeType, offset: u64) -> bool {
-            if name != "." && name != ".." {
-                self.entries.push((name.into(), node_type));
-            }
-            self.next_offset = Some(offset);
-            true
-        }
-    }
-
-    fn list_test_storage_entries(path: &str) -> Vec<(String, NodeType)> {
-        let cred = kprocess::current_cred();
-        let fs_struct = kprocess::current_fs_context();
-        let fs = fs_struct.lock();
-        let Ok(dir) = Filename::new(path).lookup_at(
-            fs.root(),
-            fs.pwd(),
-            LookupIntent::Open,
-            LookupFlags::follow(),
-            &cred,
-        ) else {
-            return Vec::new();
-        };
-
-        let mut entries = Vec::new();
-        let mut offset = 0;
-        loop {
-            let mut sink = TestStorageDirSink::default();
-            let Ok(file) = dentry_open(dir.clone(), 0, cred.clone()) else {
-                break;
-            };
-            file.set_position(offset);
-            let mut ctx = DirContext::new(offset, &mut sink);
-            let Ok(read) = file.iterate_dir(&mut ctx) else {
-                break;
-            };
-            entries.extend(sink.entries);
-            let Some(next_offset) = sink.next_offset else {
-                break;
-            };
-            if read == 0 || next_offset <= offset {
-                break;
-            }
-            offset = next_offset;
-        }
-        entries
-    }
-
-    fn join_test_storage_path(parent: &str, name: &str) -> String {
-        if parent.ends_with('/') {
-            alloc::format!("{parent}{name}")
-        } else {
-            alloc::format!("{parent}/{name}")
-        }
-    }
-
-    fn cleanup_test_storage_contents(path: &str) {
-        for (name, node_type) in list_test_storage_entries(path) {
-            let path = join_test_storage_path(path, &name);
-            if node_type == NodeType::Directory {
-                remove_test_storage_tree(&path);
-            } else {
-                let _ = FileVariant::remove_file(&path);
-            }
-        }
-    }
-
-    fn remove_test_storage_tree(path: &str) {
-        cleanup_test_storage_contents(path);
-        let _ = FileVariant::remove_dir(path);
-    }
-
-    fn cleanup_test_storage_root() {
-        cleanup_test_storage_contents(CFG_TEE_FS_PARENT_PATH);
-        let _ = FileVariant::create_dir(CFG_TEE_FS_PARENT_PATH);
-    }
-
-    // --- Tests for tee_svc_storage_create_dirname ---
-
-    #[unittest::def_test]
-    fn test_create_dirname_standard_uuid() {
-        let uuid_bytes: [u8; 16] = [
-            0x78, 0x56, 0x34, 0x12, 0xBC, 0x9A, 0xF0, 0xDE, 0x11, 0x22, 0x33, 0x44, 0x55, 0x66,
-            0x77, 0x88,
-        ];
-        let uuid = create_uuid_from_bytes(uuid_bytes);
-        let mut buf = [0u8; TEE_DIRNAME_BUFFER_REQUIRED_LEN];
-        let result = tee_svc_storage_create_dirname(&mut buf, &uuid);
-
-        assert!(result.is_ok());
-        assert_eq!(
-            str::from_utf8(&buf[..TEE_DIRNAME_BUFFER_REQUIRED_LEN - 1]).unwrap(),
-            "/78563412BC9AF0DE1122334455667788"
-        );
-        assert_eq!(buf[TEE_DIRNAME_BUFFER_REQUIRED_LEN - 1], 0);
-    }
-
-    #[unittest::def_test]
-    fn test_create_dirname_all_zeros_uuid() {
-        let uuid = TEE_UUID {
-            timeLow: 0,
-            timeMid: 0,
-            timeHiAndVersion: 0,
-            clockSeqAndNode: [0; 8],
-        };
-        let mut buf = [0u8; TEE_DIRNAME_BUFFER_REQUIRED_LEN];
-        let result = tee_svc_storage_create_dirname(&mut buf, &uuid);
-
-        assert!(result.is_ok());
-        assert_eq!(
-            str::from_utf8(&buf[..TEE_DIRNAME_BUFFER_REQUIRED_LEN - 1]).unwrap(),
-            "/00000000000000000000000000000000"
-        );
-        assert_eq!(buf[TEE_DIRNAME_BUFFER_REQUIRED_LEN - 1], 0);
-    }
-
-    #[unittest::def_test]
-    fn test_create_dirname_specific_uuid_values() {
-        let uuid_bytes: [u8; 16] = [
-            0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0x09, 0x0A, 0x0B, 0x0C, 0x0D, 0x0E,
-            0x0F, 0x10,
-        ];
-        let uuid = create_uuid_from_bytes(uuid_bytes);
-        let mut buf = [0u8; TEE_DIRNAME_BUFFER_REQUIRED_LEN];
-        let result = tee_svc_storage_create_dirname(&mut buf, &uuid);
-
-        assert!(result.is_ok());
-        assert_eq!(
-            str::from_utf8(&buf[..TEE_DIRNAME_BUFFER_REQUIRED_LEN - 1]).unwrap(),
-            "/0102030405060708090A0B0C0D0E0F10"
-        );
-        assert_eq!(buf[TEE_DIRNAME_BUFFER_REQUIRED_LEN - 1], 0);
-    }
-
-    #[unittest::def_test]
-    fn test_create_dirname_short_buffer() {
-        let uuid = TEE_UUID {
-            timeLow: 0,
-            timeMid: 0,
-            timeHiAndVersion: 0,
-            clockSeqAndNode: [0; 8],
-        };
-        let mut buf = [0u8; TEE_DIRNAME_BUFFER_REQUIRED_LEN - 1];
-        let result = tee_svc_storage_create_dirname(&mut buf, &uuid);
-
-        assert!(result.is_err());
-        assert_eq!(result.unwrap_err(), TEE_ERROR_SHORT_BUFFER);
-    }
-
-    #[unittest::def_test]
-    fn test_create_dirname_empty_buffer() {
-        let uuid = TEE_UUID {
-            timeLow: 0,
-            timeMid: 0,
-            timeHiAndVersion: 0,
-            clockSeqAndNode: [0; 8],
-        };
-        let mut buf = [0u8; 0];
-        let result = tee_svc_storage_create_dirname(&mut buf, &uuid);
-
-        assert!(result.is_err());
-        assert_eq!(result.unwrap_err(), TEE_ERROR_SHORT_BUFFER);
-    }
-
-    #[unittest::def_test]
-    fn test_create_dirname_exact_buffer() {
-        let uuid = TEE_UUID {
-            timeLow: 0xAABBCCDD,
-            timeMid: 0xEEFF,
-            timeHiAndVersion: 0x1122,
-            clockSeqAndNode: [0x33, 0x44, 0x55, 0x66, 0x77, 0x88, 0x99, 0xAA],
-        };
-        let mut buf = [0u8; TEE_DIRNAME_BUFFER_REQUIRED_LEN];
-        let result = tee_svc_storage_create_dirname(&mut buf, &uuid);
-
-        assert!(result.is_ok());
-        assert_eq!(
-            str::from_utf8(&buf[..TEE_DIRNAME_BUFFER_REQUIRED_LEN - 1]).unwrap(),
-            "/DDCCBBAAFFEE221133445566778899AA"
-        );
-        assert_eq!(buf[TEE_DIRNAME_BUFFER_REQUIRED_LEN - 1], 0);
-    }
-
-    // --- Additional tests for tee_b2hs if needed ---
-
-    #[unittest::def_test]
-    fn test_tee_b2hs_uppercase_conversion() {
-        let b = &[0xab, 0xcd, 0xef];
-        let mut hs = [0u8; tee_b2hs_hsbuf_size(3)];
-        let result = tee_b2hs(b, &mut hs);
-        assert!(result.is_ok());
-        assert_eq!(result.unwrap(), 6);
-        assert_eq!(str::from_utf8(&hs[..6]).unwrap(), "ABCDEF");
-        assert_eq!(hs[6], 0);
-    }
-
-    #[unittest::def_test]
-    fn test_tee_b2hs_null_termination() {
-        let b = &[0x12];
-        let mut hs = [0u8; tee_b2hs_hsbuf_size(1)];
-        let result = tee_b2hs(b, &mut hs);
-        assert!(result.is_ok());
-        assert_eq!(result.unwrap(), 2);
-        assert_eq!(str::from_utf8(&hs[..2]).unwrap(), "12");
-        assert_eq!(hs[2], 0);
-    }
-
-    #[unittest::def_test]
-    fn test_tee_b2hs_short_output_buffer() {
-        let b = &[0x12, 0x34];
-        let mut hs = [0u8; tee_b2hs_hsbuf_size(2) - 1];
-        let result = tee_b2hs(b, &mut hs);
-        assert!(result.is_err());
-    }
-
-    #[unittest::def_test]
-    fn test_tee_b2hs_empty_input() {
-        let mut hs = [0u8; tee_b2hs_hsbuf_size(0)];
-        let result = tee_b2hs(&[], &mut hs);
-        assert!(result.is_ok());
-        assert_eq!(result.unwrap(), 0);
-        assert_eq!(hs, [0]);
-    }
-
-    #[unittest::def_test(user)]
-    fn test_syscall_storage_obj_create_type_data() {
-        let storage_id = TEE_STORAGE_PRIVATE as c_ulong;
-        let object_id = "test_object_create";
-        cleanup_test_storage_root();
-        let flags = TEE_DATA_FLAG_ACCESS_READ
-            | TEE_DATA_FLAG_ACCESS_WRITE
-            | TEE_DATA_FLAG_ACCESS_WRITE_META
-            | TEE_DATA_FLAG_OVERWRITE;
-        let attr = TEE_HANDLE_NULL;
-        let data_create = b"test_data";
-
-        let object_id_user = user_buffer_from_bytes(object_id.as_bytes());
-        let data_create_user = user_buffer_from_bytes(data_create);
-        let obj = TestUserValue::<c_uint>::from_value(0).unwrap();
-
-        let result = syscall_storage_obj_create(
-            storage_id,
-            object_id_user.as_user_ptr(),
-            object_id.len(),
-            flags as c_ulong,
-            attr as c_ulong,
-            data_create_user.as_user_ptr(),
-            data_create.len(),
-            obj.as_user_ptr(),
-        );
-        assert!(result.is_ok());
-
-        let obj_id = obj.read() as c_ulong;
-
-        let data_read = TestUserBuffer::new(data_create.len()).unwrap();
-        let count = TestUserValue::<u64>::from_value(0).unwrap();
-        let result = syscall_storage_obj_read(
-            obj_id,
-            data_read.as_user_ptr(),
-            data_create.len(),
-            count.as_user_ptr(),
-        );
-        assert!(result.is_ok());
-        let data_read_back = data_read.read_bytes(data_create.len()).unwrap();
-        assert_eq!(data_read_back.as_slice(), data_create);
-        assert_eq!(count.read(), data_create.len() as u64);
-
-        let data_write = b"TEST_DATA";
-        let data_write_user = user_buffer_from_bytes(data_write);
-        let result =
-            syscall_storage_obj_write(obj_id, data_write_user.as_user_ptr(), data_write.len());
-        assert!(result.is_ok());
-
-        let result = syscall_storage_obj_seek(
-            obj_id,
-            -(data_write.len() as i32),
-            TEE_DATA_SEEK_CUR as c_ulong,
-        );
-        assert!(result.is_ok());
-
-        let data_read = TestUserBuffer::new(data_write.len()).unwrap();
-        let count = TestUserValue::<u64>::from_value(0).unwrap();
-        let result = syscall_storage_obj_read(
-            obj_id,
-            data_read.as_user_ptr(),
-            data_write.len(),
-            count.as_user_ptr(),
-        );
-        assert!(result.is_ok());
-        let data_read_back = data_read.read_bytes(data_write.len()).unwrap();
-        assert_eq!(data_read_back.as_slice(), data_write);
-        assert_eq!(count.read(), data_write.len() as u64);
-
-        let result = syscall_storage_obj_trunc(obj_id, data_create.len());
-        assert!(result.is_ok());
-        let result = syscall_storage_obj_seek(obj_id, 0, TEE_DATA_SEEK_SET as c_ulong);
-        assert!(result.is_ok());
-
-        let data_read = TestUserBuffer::new(data_create.len()).unwrap();
-        let count = TestUserValue::<u64>::from_value(0).unwrap();
-        let result = syscall_storage_obj_read(
-            obj_id,
-            data_read.as_user_ptr(),
-            data_create.len(),
-            count.as_user_ptr(),
-        );
-        assert!(result.is_ok());
-        let data_read_back = data_read.read_bytes(data_create.len()).unwrap();
-        assert_eq!(data_read_back.as_slice(), data_create);
-        assert_eq!(count.read(), data_create.len() as u64);
-
-        let data_read = TestUserBuffer::new(1).unwrap();
-        let count = TestUserValue::<u64>::from_value(0).unwrap();
-        let _result =
-            syscall_storage_obj_read(obj_id, data_read.as_user_ptr(), 1, count.as_user_ptr());
-        assert_eq!(count.read(), 0);
-
-        let result = syscall_storage_obj_seek(
-            obj_id,
-            (data_create.len() + 1) as i32,
-            TEE_DATA_SEEK_SET as c_ulong,
-        );
-        assert!(result.is_ok());
-
-        let info =
-            TestUserValue::<utee_object_info>::from_value(utee_object_info::default()).unwrap();
-        let result = syscall_cryp_obj_get_info(obj_id, info.as_user_ptr());
-        assert!(result.is_ok());
-        let info = info.read();
-        assert_eq!(info.data_size, data_create.len() as u32);
-        assert!(
-            info.handle_flags
-                & (TEE_HANDLE_FLAG_PERSISTENT
-                    | TEE_HANDLE_FLAG_INITIALIZED
-                    | TEE_DATA_FLAG_ACCESS_READ
-                    | TEE_DATA_FLAG_ACCESS_WRITE
-                    | TEE_DATA_FLAG_ACCESS_WRITE_META)
-                != 0
-        );
-        assert_eq!(info.obj_type, TEE_TYPE_DATA);
-
-        let object_id_new = "test_object_new";
-        let object_id_new_user = user_buffer_from_bytes(object_id_new.as_bytes());
-        let result = syscall_storage_obj_rename(
-            obj_id,
-            object_id_new_user.as_user_ptr(),
-            object_id_new.len(),
-        );
-        assert!(result.is_ok());
-
-        let result = syscall_storage_obj_del(obj_id);
-        assert!(result.is_ok());
-        let result = tee_obj_get(obj_id as TeeObjIdType);
-        assert!(matches!(result, Err(TEE_ERROR_ITEM_NOT_FOUND)));
-    }
-
-    #[unittest::def_test]
-    fn test_syscall_storage_init() {}
-
-    #[unittest::def_test(user)]
-    fn test_syscall_storage_obj_create_rejects_invalid_parameters() {
-        let object_id = user_buffer_from_bytes(b"invalid_create");
-        let obj = TestUserValue::<c_uint>::from_value(0).unwrap();
-
-        let result = syscall_storage_obj_create(
-            TEE_STORAGE_PRIVATE as c_ulong,
-            object_id.as_user_ptr(),
-            "invalid_create".len(),
-            1u64 << 63,
-            TEE_HANDLE_NULL as c_ulong,
-            core::ptr::null_mut(),
-            0,
-            obj.as_user_ptr(),
-        );
-        assert_eq!(result.err(), Some(TEE_ERROR_BAD_PARAMETERS));
-
-        let result = syscall_storage_obj_create(
-            TEE_STORAGE_PRIVATE as c_ulong,
-            object_id.as_user_ptr(),
-            "invalid_create".len(),
-            TEE_DATA_FLAG_ACCESS_READ as c_ulong,
-            TEE_HANDLE_NULL as c_ulong,
-            core::ptr::null_mut(),
-            4,
-            obj.as_user_ptr(),
-        );
-        assert_eq!(result.err(), Some(TEE_ERROR_BAD_PARAMETERS));
-    }
-
-    #[unittest::def_test(user)]
-    fn test_syscall_storage_obj_open() {
-        let storage_id = TEE_STORAGE_PRIVATE as c_ulong;
-        let object_id = "test_object";
-        cleanup_test_storage_root();
-        let create_flags = TEE_DATA_FLAG_ACCESS_READ
-            | TEE_DATA_FLAG_ACCESS_WRITE
-            | TEE_DATA_FLAG_ACCESS_WRITE_META
-            | TEE_DATA_FLAG_OVERWRITE;
-        let open_flags = TEE_DATA_FLAG_ACCESS_READ
-            | TEE_DATA_FLAG_ACCESS_WRITE
-            | TEE_DATA_FLAG_ACCESS_WRITE_META;
-        let data_create = b"test_data";
-
-        let object_id_create_user = user_buffer_from_bytes(object_id.as_bytes());
-        let data_create_user = user_buffer_from_bytes(data_create);
-        let created_obj = TestUserValue::<c_uint>::from_value(0).unwrap();
-        let result = syscall_storage_obj_create(
-            storage_id,
-            object_id_create_user.as_user_ptr(),
-            object_id.len(),
-            create_flags as c_ulong,
-            TEE_HANDLE_NULL as c_ulong,
-            data_create_user.as_user_ptr(),
-            data_create.len(),
-            created_obj.as_user_ptr(),
-        );
-        assert!(result.is_ok());
-
-        let created_obj_id = created_obj.read() as c_ulong;
-        let result = syscall_cryp_obj_close(created_obj_id);
-        assert!(result.is_ok());
-
-        let object_id_user = user_buffer_from_bytes(object_id.as_bytes());
-        let obj = TestUserValue::<c_uint>::from_value(0).unwrap();
-        let result = syscall_storage_obj_open(
-            storage_id,
-            object_id_user.as_user_ptr(),
-            object_id.len(),
-            open_flags as c_ulong,
-            obj.as_user_ptr(),
-        );
-        assert!(result.is_ok());
-
-        let opened_obj_id = obj.read() as c_ulong;
-        let result = syscall_storage_obj_del(opened_obj_id);
-        assert!(result.is_ok());
-    }
-
-    #[unittest::def_test(user)]
-    fn test_syscall_storage_obj_open_rejects_invalid_parameters() {
-        let object_id = user_buffer_from_bytes(b"missing_object");
-        let obj = TestUserValue::<c_uint>::from_value(0).unwrap();
-
-        let result = syscall_storage_obj_open(
-            TEE_STORAGE_PRIVATE as c_ulong,
-            object_id.as_user_ptr(),
-            "missing_object".len(),
-            1u64 << 62,
-            obj.as_user_ptr(),
-        );
-        assert_eq!(result.err(), Some(TEE_ERROR_BAD_PARAMETERS));
-
-        let result = syscall_storage_obj_open(
-            TEE_STORAGE_PRIVATE as c_ulong,
-            object_id.as_user_ptr(),
-            "missing_object".len(),
-            TEE_DATA_FLAG_ACCESS_READ as c_ulong,
-            obj.as_user_ptr(),
-        );
-        assert!(result.is_err());
-        assert_ne!(result.unwrap_err(), TEE_ERROR_BAD_PARAMETERS);
-    }
-
-    #[unittest::def_test(user)]
-    fn test_syscall_storage_obj_seek_rejects_invalid_whence() {
-        let storage_id = TEE_STORAGE_PRIVATE as c_ulong;
-        let object_id = "seek_invalid_whence";
-        cleanup_test_storage_root();
-        let data_create = b"seek_data";
-        let object_id_user = user_buffer_from_bytes(object_id.as_bytes());
-        let data_create_user = user_buffer_from_bytes(data_create);
-        let obj = TestUserValue::<c_uint>::from_value(0).unwrap();
-
-        let result = syscall_storage_obj_create(
-            storage_id,
-            object_id_user.as_user_ptr(),
-            object_id.len(),
-            (TEE_DATA_FLAG_ACCESS_READ
-                | TEE_DATA_FLAG_ACCESS_WRITE
-                | TEE_DATA_FLAG_ACCESS_WRITE_META
-                | TEE_DATA_FLAG_OVERWRITE) as c_ulong,
-            TEE_HANDLE_NULL as c_ulong,
-            data_create_user.as_user_ptr(),
-            data_create.len(),
-            obj.as_user_ptr(),
-        );
-        assert!(result.is_ok());
-
-        let obj_id = obj.read() as c_ulong;
-        let result = syscall_storage_obj_seek(obj_id, 0, 0xFFFF_FFFF);
-        assert_eq!(result.err(), Some(TEE_ERROR_BAD_PARAMETERS));
-
-        let result = syscall_storage_obj_del(obj_id);
-        assert!(result.is_ok());
-    }
-}
+unittest::path_mod_test!(pub(super) mod tests_tee_svc_storage, "../../ut-tests/tee/tee_svc_storage/tests_tee_svc_storage.rs");

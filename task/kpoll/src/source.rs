@@ -15,7 +15,7 @@ use crate::{PollRegisterError, registration::PollRegistration};
 
 const INLINE_WAITER_SLOTS: usize = 4;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) struct RegistrationToken {
     slot: usize,
     id: u64,
@@ -218,6 +218,15 @@ impl PollSet {
         Ok(PollRegistration::new(Arc::downgrade(&self.inner), token))
     }
 
+    /// Returns whether a registration is currently present, without waking it.
+    ///
+    /// The result is an advisory O(1) snapshot: a cancellation or registration
+    /// can race immediately after it. Producers that stop retrying on `false`
+    /// must let a concurrent/new registration restart the retry.
+    pub fn has_waiters(&self) -> bool {
+        self.inner.state.lock().active != 0
+    }
+
     /// Wakes every currently registered waiter.
     ///
     /// A registration concurrently cancelled after this method detaches its
@@ -280,7 +289,7 @@ impl Wake for PollSet {
 
 #[cfg(feature = "stats")]
 /// Statistics about a [`PollSet`]'s registration lifecycle.
-#[derive(Debug, Clone, Copy)]
+#[derive(Clone, Copy, Debug)]
 pub struct WakerStats {
     /// Total successful registrations.
     pub register_count: usize,

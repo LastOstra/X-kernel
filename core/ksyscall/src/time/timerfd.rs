@@ -12,32 +12,35 @@
 use kerrno::{KError, KResult};
 use kfd_objects::timerfd::TimerFd;
 use linux_raw_sys::general::{
-    CLOCK_BOOTTIME, CLOCK_MONOTONIC, CLOCK_REALTIME, O_RDWR, TFD_CLOEXEC, TFD_NONBLOCK,
-    TFD_TIMER_ABSTIME, itimerspec, timespec,
+    O_RDWR, TFD_CLOEXEC, TFD_NONBLOCK, TFD_TIMER_ABSTIME, TFD_TIMER_CANCEL_ON_SET, itimerspec,
+    timespec,
 };
 use posix_types::{TimeSpanLike, UserConstPtr, UserPtr};
+
+use super::clock_id::{parse_clock_id, timerfd_clock};
 
 /// Creates a timerfd file descriptor.
 pub(crate) fn sys_timerfd_create(clock_id: i32, flags: u32) -> KResult<isize> {
     debug!("sys_timerfd_create <= clock_id: {clock_id}, flags: {flags:#x}");
 
-    match clock_id as u32 {
-        CLOCK_REALTIME | CLOCK_MONOTONIC | CLOCK_BOOTTIME => {}
-        _ => return Err(KError::InvalidInput),
-    }
+    let clock = parse_clock_id(clock_id)
+        .and_then(timerfd_clock)
+        .ok_or(KError::InvalidInput)?;
 
+    // Linux timerfd_create only accepts TFD_CLOEXEC and TFD_NONBLOCK;
+    // TFD_TIMER_CANCEL_ON_SET is a settime-only flag (see sys_timerfd_settime).
     let unknown = flags & !(TFD_CLOEXEC | TFD_NONBLOCK);
     if unknown != 0 {
         return Err(KError::InvalidInput);
     }
 
     let file = TimerFd::new_file(
-        clock_id as u32,
+        clock,
         O_RDWR | (flags & TFD_NONBLOCK),
         kprocess::current_cred(),
     )?;
 
-    kprocess::current_resources()
+    kprocess::current_files()
         .add_file(file, flags & TFD_CLOEXEC != 0)
         .map(|fd| fd as _)
 }
@@ -51,7 +54,11 @@ pub(crate) fn sys_timerfd_settime(
 ) -> KResult<isize> {
     debug!("sys_timerfd_settime <= fd: {fd}, flags: {flags:#x}");
 
-    let unknown = flags & !TFD_TIMER_ABSTIME;
+    // TFD_TIMER_CANCEL_ON_SET is accepted so callers (e.g. systemd's
+    // clock-change event source) can arm wall-clock timers. The
+    // cancel-on-clock-set behaviour (reads returning ECANCELED after
+    // clock_settime) is not yet enforced.
+    let unknown = flags & !(TFD_TIMER_ABSTIME | TFD_TIMER_CANCEL_ON_SET);
     if unknown != 0 {
         return Err(KError::InvalidInput);
     }
@@ -62,7 +69,7 @@ pub(crate) fn sys_timerfd_settime(
     let value = new.it_value.try_into_time_span()?;
     let interval = new.it_interval.try_into_time_span()?;
 
-    let file = kprocess::current_resources().get_file(fd)?;
+    let file = kprocess::current_files().get_file(fd)?;
     let tfd = TimerFd::from_file(&file)?;
     let (old_interval, old_remaining) = tfd.settime(absolute, value, interval)?;
 
@@ -80,7 +87,7 @@ pub(crate) fn sys_timerfd_settime(
 pub(crate) fn sys_timerfd_gettime(fd: i32, curr_value: UserPtr<itimerspec>) -> KResult<isize> {
     debug!("sys_timerfd_gettime <= fd: {fd}");
 
-    let file = kprocess::current_resources().get_file(fd)?;
+    let file = kprocess::current_files().get_file(fd)?;
     let tfd = TimerFd::from_file(&file)?;
     let (interval, remaining) = tfd.gettime();
 

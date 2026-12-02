@@ -2,281 +2,426 @@
 // Copyright 2025 KylinSoft Co., Ltd. <https://www.kylinos.cn/>
 // See LICENSES for license details.
 
-//! Per-domain IRQ reverse maps and lock-free data-plane resolution.
+//! Domain-owned RCU indexes. Entries retain the same Line as the logical directory.
 //!
-//! Each [`IrqDomain`] owns an immutable `hwirq -> virq` snapshot that is
-//! published atomically by the control plane and read without any lock by the
-//! dispatch data path (hardirq / irqson NMI). Snapshots are never freed and
-//! never mutated after publication, which is what makes the lock-free read
-//! sound without RCU or seqlocks.
+//! This module owns the registered hardware-number namespaces, their fallback
+//! policy and the append-only domain registry. Registry transactions publish
+//! into these indexes; domain lookup neither installs actions nor grants
+//! permission to service a source. Firmware parsing and concrete
+//! interrupt-controller setup are outside this module.
 
-use alloc::{boxed::Box, vec, vec::Vec};
-use core::{
-    marker::PhantomData,
-    sync::atomic::{AtomicPtr, AtomicUsize, Ordering},
+use alloc::sync::Arc;
+use core::sync::atomic::{AtomicPtr, AtomicU32, Ordering};
+
+use kalloc_types::{AllocFlags, KBox};
+use kspin::SpinNoIrq;
+use kxarray::XArray;
+
+pub(crate) mod fw;
+
+use crate::{
+    desc::{Hwirq, IrqDomainId, Virq},
+    model::desc::IrqController,
+    runtime::state::IrqLine,
 };
 
-use crate::desc::{Hwirq, IrqDomainId, Virq};
-
-/// A frozen `hwirq -> virq` reverse map, published per domain.
+/// Hardware-number window owned by one IRQ domain.
 ///
-/// # Invariants
-///
-/// - Immutable after publication: no field is ever written again.
-/// - Never freed: superseded snapshots are intentionally leaked.
-#[derive(Debug)]
-pub(crate) enum ReverseMap {
-    /// Dense linear table for small contiguous domains (IO-APIC), indexed by
-    /// `hwirq`. Sized to the highest mapped line at build time.
-    Linear(Box<[Option<Virq>]>),
-    /// Sorted ascending slice for sparse domains (GIC, PLIC); binary search.
-    /// Chosen over `BTreeMap` because the snapshot is read-only: one
-    /// contiguous allocation, cache-friendly, no node-pointer chasing.
-    Sparse(Box<[(Hwirq, Virq)]>),
+/// `Unbounded` is the legacy compatibility space for roots whose controller
+/// does not publish a finite namespace. New child domains must use an explicit
+/// half-open range so a parent and child cannot silently claim the same
+/// hardware number.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct HwirqSpace {
+    kind: HwirqSpaceKind,
 }
 
-impl ReverseMap {
-    /// Returns the mapped logical IRQ, or `None` when this domain has no
-    /// mapping for `hwirq`. Deterministic and allocation-free.
-    #[inline]
-    fn lookup(&self, hwirq: Hwirq) -> Option<Virq> {
-        match self {
-            Self::Linear(table) => table.get(hwirq).copied().flatten(),
-            Self::Sparse(entries) => entries
-                .binary_search_by_key(&hwirq, |&(hwirq, _)| hwirq)
-                .ok()
-                .map(|index| entries[index].1),
-        }
-    }
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum HwirqSpaceKind {
+    Unbounded,
+    Range { base: Hwirq, end: Hwirq },
 }
 
-/// Atomically published immutable snapshot.
-///
-/// Readers pay a single `Acquire` load and then read through a reference that
-/// is valid for the rest of the program. Writers serialize on the IRQ control
-/// lock and publish with `AcqRel`, leaking the superseded snapshot on purpose.
-/// `get()` returns `&'static T` so the "pointee lives forever" property is
-/// encoded in the type, not just in comments.
-///
-/// This type deliberately has **no `Drop` implementation**: freeing a snapshot
-/// would dangle racing readers. It is only ever used as a static.
-pub(crate) struct Published<T> {
-    ptr: AtomicPtr<T>,
-    // Raw-pointer marker negates the auto Send/Sync traits of `AtomicPtr<T>`
-    // so the shared-read soundness bound can be re-established explicitly.
-    _not_send_sync: PhantomData<*mut T>,
-}
-
-// SAFETY: moving `Published<T>` to another CPU only transfers the atomic
-// pointer; readers dereference through `get()`, whose returned references are
-// valid for the program lifetime. `T` must be `Send` for the pointee to be
-// usable on the destination CPU.
-unsafe impl<T: Send + Sync> Send for Published<T> {}
-// SAFETY: `get()` may run on any CPU and hands out `'static` shared references
-// to a pointee that is never mutated or freed after publication, so cross-CPU
-// sharing is sound exactly when `T` is `Send + Sync`. The `Acquire` load in
-// `get()` pairs with the `AcqRel` store in `publish()`, making snapshot
-// contents visible to readers.
-unsafe impl<T: Send + Sync> Sync for Published<T> {}
-
-impl<T> Published<T> {
-    pub(crate) const fn new() -> Self {
+impl HwirqSpace {
+    /// Creates the half-open range `[base, end)`.
+    ///
+    /// A range whose end is not greater than its base contains no hardware
+    /// number; it is still valid syntax and all mappings are rejected.
+    pub const fn new(base: Hwirq, end: Hwirq) -> Self {
         Self {
-            ptr: AtomicPtr::new(core::ptr::null_mut()),
-            _not_send_sync: PhantomData,
+            kind: HwirqSpaceKind::Range { base, end },
         }
     }
 
-    /// Lock-free read of the current snapshot, if any has been published.
-    ///
-    /// Safe to call from hardirq / NMI context: one atomic load, no allocation,
-    /// no blocking. The returned reference is `'static`: published snapshots
-    /// are never freed, so the pointee outlives every use of it, including use
-    /// after this `Published` itself has been dropped.
-    pub(crate) fn get(&self) -> Option<&'static T> {
-        let ptr = self.ptr.load(Ordering::Acquire);
-        // SAFETY: a non-null pointer here was produced by `Box::into_raw` in
-        // `publish()` and is never freed or mutated afterwards; the Acquire
-        // load synchronizes with the AcqRel store in `publish()` so the
-        // snapshot contents are visible. The pointee is never deallocated, so
-        // the reference is valid for the program lifetime and may be given the
-        // `'static` lifetime. A null pointer means "not published yet" and
-        // yields `None`.
-        unsafe { ptr.as_ref() }
+    /// Creates the legacy unbounded space.
+    pub const fn unbounded() -> Self {
+        Self {
+            kind: HwirqSpaceKind::Unbounded,
+        }
     }
 
-    /// Publishes a new snapshot, leaking any previously published one.
+    /// Returns whether `hwirq` is inside this space.
+    pub const fn contains(self, hwirq: Hwirq) -> bool {
+        match self.kind {
+            HwirqSpaceKind::Unbounded => true,
+            HwirqSpaceKind::Range { base, end } => hwirq >= base && hwirq < end,
+        }
+    }
+
+    /// Returns whether this space overlaps `other`.
     ///
-    /// Must be called with the control lock held so writers serialize.
-    pub(crate) fn publish(&self, value: Box<T>) {
-        let new = Box::into_raw(value);
-        let old = self.ptr.swap(new, Ordering::AcqRel);
-        // Deliberately leak `old`: a racing reader may still hold a reference
-        // to it, so it must remain alive for the rest of the program. Dropping
-        // the raw pointer here only discards the value; it does not free it.
-        let _ = old;
+    /// `Unbounded` overlaps every space; callers that need legacy compatibility
+    /// must skip the check explicitly instead of treating it as empty.
+    pub const fn overlaps(self, other: Self) -> bool {
+        match (self.kind, other.kind) {
+            (HwirqSpaceKind::Unbounded, _) | (_, HwirqSpaceKind::Unbounded) => true,
+            (
+                HwirqSpaceKind::Range { base: a, end: b },
+                HwirqSpaceKind::Range { base: c, end: d },
+            ) => a < d && c < b,
+        }
+    }
+
+    /// Returns whether this space is the legacy unbounded one.
+    pub const fn is_unbounded(self) -> bool {
+        matches!(self.kind, HwirqSpaceKind::Unbounded)
     }
 }
 
-/// How a domain resolves hardware IRQs that have no published mapping.
+/// Role of a domain in the parent chain.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum IrqDomainRole {
+    Root,
+    MsiChild,
+    OtherChild,
+}
+
+/// Controller-local hardware-number namespace retaining its own Lines.
+/// Numeric identity fallback is a lookup policy, not implicit flow binding.
 ///
-/// This is a per-domain declaration (D-10), **never** a failure fallback:
-/// resolution is lock-free, so a missing mapping can only mean the line is
-/// genuinely not mapped.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum UnmappedPolicy {
-    /// Unmapped lines resolve to their raw hardware number (identity
-    /// dispatch) — e.g. the GIC domain, where the arch timer and IPIs are
-    /// registered as plain numbers and dispatched through this domain.
-    Identity,
-    /// Unmapped lines are strict misses; callers report them unhandled.
-    Strict,
-}
-
-/// One interrupt domain: identity plus its published reverse-map snapshot.
+/// The domain also owns the firmware-controller association registered for it.
+/// `kind` is domain metadata, so the controller family used in mapped
+/// descriptors has one authoritative source. Domains are allocated at boot and
+/// live for the kernel lifetime; they are never unregistered or freed.
 pub(crate) struct IrqDomain {
     id: IrqDomainId,
-    revmap: Published<ReverseMap>,
-    unmapped_policy: UnmappedPolicy,
-    /// Monotonic snapshot counter, bumped on every publish. Lets the control
-    /// plane observe abnormal runtime re-publication frequency.
-    publishes: AtomicUsize,
+    pub(crate) lines: XArray<Arc<IrqLine>>,
+    is_identity: bool,
+    kind: IrqController,
+    #[cfg_attr(
+        not(unittest),
+        expect(
+            dead_code,
+            reason = "B2a stores the derived role for the B2b MSI/ITS consumer;                       tests read it now"
+        )
+    )]
+    role: IrqDomainRole,
+    parent: Option<IrqDomainId>,
+    space: HwirqSpace,
+    /// Set once during boot by `fw::register_irq_domain`, or left empty for a
+    /// controller instance that has no firmware namespace node.
+    pub(crate) firmware: SpinNoIrq<Option<fw::DomainEntry>>,
+    /// Next domain in the append-only registry. Written once before the domain
+    /// is published to readers.
+    next: AtomicPtr<IrqDomain>,
 }
 
 impl IrqDomain {
-    pub(crate) const fn new(id: IrqDomainId, unmapped_policy: UnmappedPolicy) -> Self {
+    const fn new(
+        id: IrqDomainId,
+        is_identity: bool,
+        kind: IrqController,
+        parent: Option<IrqDomainId>,
+        space: HwirqSpace,
+    ) -> Self {
+        let role = match (parent, kind) {
+            (None, _) => IrqDomainRole::Root,
+            (Some(_), IrqController::Msi) => IrqDomainRole::MsiChild,
+            (Some(_), _) => IrqDomainRole::OtherChild,
+        };
         Self {
             id,
-            revmap: Published::new(),
-            unmapped_policy,
-            publishes: AtomicUsize::new(0),
+            lines: XArray::new(),
+            is_identity,
+            kind,
+            role,
+            parent,
+            space,
+            firmware: SpinNoIrq::new(None),
+            next: AtomicPtr::new(core::ptr::null_mut()),
         }
     }
 
-    /// Lock-free lookup.
-    ///
-    /// Returns the mapped virq, or — for domains with the explicit identity
-    /// policy — the raw `hwirq`. `None` means the domain has no mapping and
-    /// no identity policy; callers report the interrupt as unhandled.
-    pub(crate) fn resolve(&self, hwirq: Hwirq) -> Option<Virq> {
-        if let Some(virq) = self.revmap.get().and_then(|map| map.lookup(hwirq)) {
-            return Some(virq);
-        }
-        if matches!(self.unmapped_policy, UnmappedPolicy::Identity) {
-            // Identity returns the raw hwirq as the virq. This overlaps the
-            // dynamic virq space when hwirq >= DYNAMIC_VIRQ_BASE (4096), which
-            // matches the pre-refactor `unwrap_or(hwirq)` fallback; real GIC
-            // lines (SGI/PPI/SPI) stay below that bound, and larger line
-            // numbers must be explicitly mapped.
-            return Some(hwirq);
-        }
-        None
+    pub(crate) const fn id(&self) -> IrqDomainId {
+        self.id
     }
 
-    pub(crate) fn publish(&self, revmap: Box<ReverseMap>) {
-        self.revmap.publish(revmap);
-        self.publishes.fetch_add(1, Ordering::Relaxed);
+    pub(crate) const fn kind(&self) -> IrqController {
+        self.kind
     }
 
-    pub(crate) fn publish_count(&self) -> usize {
-        self.publishes.load(Ordering::Relaxed)
+    /// Returns the immutable parent, if this is a child domain.
+    pub(crate) const fn parent(&self) -> Option<IrqDomainId> {
+        self.parent
+    }
+
+    /// Returns the role derived at creation from kind and parent.
+    #[cfg(unittest)]
+    pub(crate) const fn role(&self) -> IrqDomainRole {
+        self.role
+    }
+
+    /// Returns the hardware-number space owned by this domain.
+    pub(crate) const fn space(&self) -> HwirqSpace {
+        self.space
+    }
+
+    #[cfg(unittest)]
+    pub(crate) const fn is_identity(&self) -> bool {
+        self.is_identity
+    }
+
+    pub(crate) fn resolve_unmapped(&self, hwirq: Hwirq) -> Option<Virq> {
+        (self.is_identity && self.space.contains(hwirq)).then_some(hwirq)
+    }
+
+    fn resolve(&self, hwirq: Hwirq) -> Option<Virq> {
+        let mapped = if kiface_irq_context_api::InterruptContextIf::is_in_interrupt_handler() {
+            // NMI borrows only: it must not drop a potentially final Arc owner.
+            krcu::with_interrupt_read(|scope| {
+                self.lines.read(scope, hwirq).and_then(IrqLine::logical_irq)
+            })
+        } else {
+            self.lines
+                .get_owned_locked(hwirq)
+                .and_then(|line| line.logical_irq())
+        };
+        mapped.or_else(|| self.resolve_unmapped(hwirq))
     }
 }
 
-/// Compile-time domain registry: each domain ID binds to exactly one static
-/// instance here, and [`domain`] is the single lookup entry point. New
-/// domains add one static plus one match arm.
-static GIC_IRQ_DOMAIN: IrqDomain =
-    IrqDomain::new(crate::desc::GIC_ROOT_DOMAIN, UnmappedPolicy::Identity);
-static PLIC_IRQ_DOMAIN: IrqDomain =
-    IrqDomain::new(crate::desc::PLIC_ROOT_DOMAIN, UnmappedPolicy::Strict);
-static IO_APIC_IRQ_DOMAIN: IrqDomain =
-    IrqDomain::new(crate::desc::IO_APIC_DOMAIN, UnmappedPolicy::Strict);
-static MSI_IRQ_DOMAIN: IrqDomain = IrqDomain::new(crate::desc::MSI_DOMAIN, UnmappedPolicy::Strict);
+// Well-known domains remain available before any firmware association so
+// platform-static and legacy consumers keep stable identities. Boot wiring may
+// explicitly associate a primary controller with one of these roots; additional
+// instances receive dynamically allocated domains. Domains without a firmware
+// registration path (IO-APIC, MSI) and test fixtures stay static.
+pub(crate) static GIC_IRQ_DOMAIN: IrqDomain = IrqDomain::new(
+    crate::desc::GIC_ROOT_DOMAIN,
+    true,
+    IrqController::Gic,
+    None,
+    HwirqSpace::new(0, 1020),
+);
+pub(crate) static PLIC_IRQ_DOMAIN: IrqDomain = IrqDomain::new(
+    crate::desc::PLIC_ROOT_DOMAIN,
+    false,
+    IrqController::Plic,
+    None,
+    HwirqSpace::new(0, 1024),
+);
+pub(crate) static IO_APIC_IRQ_DOMAIN: IrqDomain = IrqDomain::new(
+    crate::desc::IO_APIC_DOMAIN,
+    false,
+    IrqController::IoApic,
+    None,
+    HwirqSpace::unbounded(),
+);
+pub(crate) static MSI_IRQ_DOMAIN: IrqDomain = IrqDomain::new(
+    crate::desc::MSI_DOMAIN,
+    false,
+    IrqController::Msi,
+    None,
+    HwirqSpace::unbounded(),
+);
+#[cfg(unittest)]
+pub(crate) const TEST_DOMAIN: IrqDomainId = IrqDomainId::new(u32::MAX);
+#[cfg(unittest)]
+pub(crate) static TEST_IRQ_DOMAIN: IrqDomain = IrqDomain::new(
+    TEST_DOMAIN,
+    false,
+    IrqController::Gic,
+    None,
+    HwirqSpace::unbounded(),
+);
+// Namespace-isolation fixtures must not borrow a real controller's domain:
+// its provider validates hardware bounds and may reject synthetic sources.
+#[cfg(unittest)]
+pub(crate) const SECOND_TEST_DOMAIN: IrqDomainId = IrqDomainId::new(u32::MAX - 1);
+#[cfg(unittest)]
+pub(crate) static SECOND_TEST_IRQ_DOMAIN: IrqDomain = IrqDomain::new(
+    SECOND_TEST_DOMAIN,
+    false,
+    IrqController::Plic,
+    None,
+    HwirqSpace::unbounded(),
+);
 
-/// Upper bound on the IO-APIC linear reverse-map size, indexed by hwirq.
+/// First identifier used for domains allocated after the well-known set.
+const DYNAMIC_DOMAIN_ID_BASE: u32 = 5;
+
+#[cfg(unittest)]
+pub(crate) const DOMAIN_COUNT: usize = 6;
+#[cfg(not(unittest))]
+pub(crate) const DOMAIN_COUNT: usize = 4;
+
+#[cfg(unittest)]
+static STATIC_DOMAINS: [&IrqDomain; DOMAIN_COUNT] = [
+    &GIC_IRQ_DOMAIN,
+    &PLIC_IRQ_DOMAIN,
+    &IO_APIC_IRQ_DOMAIN,
+    &MSI_IRQ_DOMAIN,
+    &TEST_IRQ_DOMAIN,
+    &SECOND_TEST_IRQ_DOMAIN,
+];
+#[cfg(not(unittest))]
+static STATIC_DOMAINS: [&IrqDomain; DOMAIN_COUNT] = [
+    &GIC_IRQ_DOMAIN,
+    &PLIC_IRQ_DOMAIN,
+    &IO_APIC_IRQ_DOMAIN,
+    &MSI_IRQ_DOMAIN,
+];
+
+/// Head of the append-only list of domains allocated after the static set.
 ///
-/// The linear table is sized `max(hwirq)+1`, so an unvalidated hwirq from a
-/// malformed firmware/ACPI table could otherwise force a giant allocation
-/// while the IRQ control lock is held. 4096 covers any realistic IO-APIC GSI
-/// space (hardware redirection tables are at most a few hundred pins per
-/// controller); larger values are treated as a configuration error and abort.
-const MAX_IO_APIC_LINEAR_ENTRIES: usize = 0x1000;
+/// Readers traverse atomically published links without a lock or RCU scope.
+/// Domains are never removed, so a link observed here keeps referring to the
+/// same live domain. Writers serialize through `fw::FW_REGISTRATION`.
+static DOMAIN_HEAD: AtomicPtr<IrqDomain> = AtomicPtr::new(core::ptr::null_mut());
+static NEXT_DOMAIN_ID: AtomicU32 = AtomicU32::new(DYNAMIC_DOMAIN_ID_BASE);
 
-/// Returns the registered domain for `id`, if any.
-pub(crate) fn domain(id: IrqDomainId) -> Option<&'static IrqDomain> {
+/// Allocates and publishes a domain already associated with its controller.
+///
+/// Requires the caller to serialize with other registration writers. A
+/// firmware association, when supplied, is installed before the domain becomes
+/// reachable, so a reader that observes the new domain also observes its
+/// binding. Controller instances without a firmware namespace node pass
+/// `None`; they remain pure hardware-number namespaces. The new domain is
+/// leaked for the kernel lifetime; `None` means its storage could not be
+/// reserved. A failed attempt may consume an identifier.
+///
+/// Allocated domains require explicit mappings. Numeric identity fallback is a
+/// compatibility policy of a reserved well-known root and is never inherited by
+/// an additional controller instance; an unmapped hardware number must not
+/// resolve to an unrelated global logical number.
+pub(super) fn create_domain(
+    kind: IrqController,
+    parent: Option<IrqDomainId>,
+    space: HwirqSpace,
+    entry: Option<fw::DomainEntry>,
+) -> Option<&'static IrqDomain> {
+    let id = IrqDomainId::new(NEXT_DOMAIN_ID.fetch_add(1, Ordering::Relaxed));
+    let domain = KBox::new_with_flags(
+        IrqDomain::new(id, false, kind, parent, space),
+        AllocFlags::NOWAIT,
+    )
+    .ok()?;
+    *domain.firmware.lock() = entry;
+    let pointer = KBox::into_raw(domain);
+    // SAFETY: `into_raw` transfers the sole owner of a live domain. The domain
+    // is published below and intentionally never reclaimed, so the reference
+    // stays valid for the kernel lifetime and no mutable access exists after
+    // publication.
+    let domain: &'static IrqDomain = unsafe { &*pointer };
+    // The registration lock makes this the only writer. Release publishes the
+    // initialized fields before a reader can acquire the new head.
+    domain
+        .next
+        .store(DOMAIN_HEAD.load(Ordering::Relaxed), Ordering::Relaxed);
+    DOMAIN_HEAD.store(pointer, Ordering::Release);
+    Some(domain)
+}
+
+/// Every registered domain, static then dynamically allocated.
+///
+/// Traversal takes no lock and only reads immutable fields plus atomically
+/// published links. Visitors may take their own control-plane locks, so this
+/// enumeration is used for boot registration and mapping lookup; interrupt
+/// delivery resolves one domain by identifier through [`domain`] instead.
+pub(crate) fn for_each_domain(mut visit: impl FnMut(&'static IrqDomain) -> bool) {
+    for domain in STATIC_DOMAINS {
+        if !visit(domain) {
+            return;
+        }
+    }
+    let mut pointer = DOMAIN_HEAD.load(Ordering::Acquire);
+    while !pointer.is_null() {
+        // SAFETY: published domains are leaked and never mutated after
+        // publication; `next` is written once before the release store above.
+        let domain = unsafe { &*pointer };
+        if !visit(domain) {
+            return;
+        }
+        pointer = domain.next.load(Ordering::Acquire);
+    }
+}
+
+#[cfg(unittest)]
+#[expect(
+    clippy::expect_used,
+    reason = "CG-021-no-panic-on-reachable-failure: test-only domain allocation helper"
+)]
+pub(crate) fn create_test_domain(
+    kind: IrqController,
+    parent: Option<IrqDomainId>,
+    space: HwirqSpace,
+) -> &'static IrqDomain {
+    create_domain(kind, parent, space, None).expect("test domain allocation")
+}
+
+#[cfg(unittest)]
+pub(crate) fn slot(id: IrqDomainId) -> Option<usize> {
     match id {
-        crate::desc::GIC_ROOT_DOMAIN => Some(&GIC_IRQ_DOMAIN),
-        crate::desc::PLIC_ROOT_DOMAIN => Some(&PLIC_IRQ_DOMAIN),
-        crate::desc::IO_APIC_DOMAIN => Some(&IO_APIC_IRQ_DOMAIN),
-        crate::desc::MSI_DOMAIN => Some(&MSI_IRQ_DOMAIN),
+        crate::desc::GIC_ROOT_DOMAIN => Some(0),
+        crate::desc::PLIC_ROOT_DOMAIN => Some(1),
+        crate::desc::IO_APIC_DOMAIN => Some(2),
+        crate::desc::MSI_DOMAIN => Some(3),
+        #[cfg(unittest)]
+        TEST_DOMAIN => Some(4),
+        #[cfg(unittest)]
+        SECOND_TEST_DOMAIN => Some(5),
         _ => None,
     }
 }
 
-/// Lock-free data-plane resolution for one domain.
-///
-/// Safe to call from hardirq / irqson NMI context. `None` means the domain has
-/// no mapping for this hardware IRQ; it is never used as an identity fallback.
-pub(crate) fn resolve(domain_id: IrqDomainId, hwirq: Hwirq) -> Option<Virq> {
-    domain(domain_id)?.resolve(hwirq)
-}
-
-/// Rebuilds and atomically publishes the reverse map of one domain from its
-/// current build-table entries.
-///
-/// Must be called with the IRQ control lock held (single writer). Readers on
-/// the data path never block: they observe either the previous or the new
-/// complete snapshot. Ordinary IRQ unregister keeps mappings append-only, while
-/// MSI resource final free may remove a mapping and publish a replacement
-/// snapshot after the backend vector is no longer owned by the device.
-pub(crate) fn publish_snapshot(
-    domain_id: IrqDomainId,
-    entries: impl Iterator<Item = (Hwirq, Virq)>,
-) -> bool {
-    let Some(irq_domain) = domain(domain_id) else {
-        return false;
-    };
-    let revmap = if domain_id == crate::desc::IO_APIC_DOMAIN {
-        let collected: Vec<(Hwirq, Virq)> = entries.collect();
-        let max_hwirq = collected.iter().map(|&(hwirq, _)| hwirq).max().unwrap_or(0);
-        assert!(
-            max_hwirq < MAX_IO_APIC_LINEAR_ENTRIES,
-            "IO-APIC hwirq {max_hwirq} exceeds linear snapshot bound {}",
-            MAX_IO_APIC_LINEAR_ENTRIES - 1
-        );
-        let size = max_hwirq + 1;
-        let mut linear = vec![None::<Virq>; size];
-        for (hwirq, virq) in collected {
-            linear[hwirq] = Some(virq);
+pub(crate) fn domain(id: IrqDomainId) -> Option<&'static IrqDomain> {
+    for domain in STATIC_DOMAINS {
+        if domain.id == id {
+            return Some(domain);
         }
-        ReverseMap::Linear(linear.into_boxed_slice())
-    } else {
-        let sparse: Vec<(Hwirq, Virq)> = entries.collect();
-        // The control plane feeds entries from one domain's `hwirq_to_virq`
-        // BTreeMap, so they are already ordered by hwirq. Keep a defensive
-        // check so a future caller that feeds unsorted entries fails loudly in
-        // debug builds instead of silently breaking the binary search in
-        // `ReverseMap::lookup`.
-        debug_assert!(sparse.windows(2).all(|w| w[0].0 <= w[1].0));
-        ReverseMap::Sparse(sparse.into_boxed_slice())
-    };
-    irq_domain.publish(Box::new(revmap));
-    debug!(
-        "published irq domain {} snapshot #{}",
-        irq_domain.id.as_u32(),
-        irq_domain.publish_count()
-    );
-    true
+    }
+    let mut pointer = DOMAIN_HEAD.load(Ordering::Acquire);
+    while !pointer.is_null() {
+        // SAFETY: published domains are leaked and immutable after publication,
+        // so both the pointee and its `next` link remain valid for the read.
+        let domain = unsafe { &*pointer };
+        if domain.id == id {
+            return Some(domain);
+        }
+        pointer = domain.next.load(Ordering::Acquire);
+    }
+    None
 }
 
-/// How a claimed interrupt should be turned into an OS-visible logical IRQ.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// Returns the controller family metadata of a registered domain.
+///
+/// Internal query only. This is domain metadata, not proof that the caller may
+/// operate a particular controller instance; admission must use the domain
+/// identifier registered by the instance's own boot wiring.
+#[cfg(unittest)]
+pub(crate) fn domain_kind(id: IrqDomainId) -> Option<IrqController> {
+    domain(id).map(IrqDomain::kind)
+}
+
+/// Numeric observation grants no service admission or retained ownership.
+pub(crate) fn resolve(id: IrqDomainId, hwirq: Hwirq) -> Option<Virq> {
+    domain(id)?.resolve(hwirq)
+}
+
+/// The namespace of a controller claim; completion always uses its original cookie.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum IrqRef {
-    /// Resolve through the domain's published reverse map (lock-free).
+    /// Domain-local hardware number, resolved through an RCU-protected Line index.
     Domain(IrqDomainId, Hwirq),
-    /// The claim is already an OS-visible logical IRQ — an explicit identity /
-    /// `NO_MAP` line (e.g. LAPIC timer, RISC-V timer/IPI, LoongArch EXTIOI).
-    /// Identity is a deliberate policy, not a fallback for failed lookups.
+    /// Explicit logical identity (for example a LAPIC timer or RISC-V local IRQ).
     Virq(Virq),
 }

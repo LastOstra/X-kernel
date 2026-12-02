@@ -14,6 +14,8 @@ use super::{ASSIST_BUDGET, BACKGROUND_BUDGET, BACKGROUND_MAX_ROUNDS, PollBudget,
 pub(crate) struct NetworkPoller {
     work: Work<fn()>,
     state: SpinNoIrq<PollState>,
+    #[cfg(unittest)]
+    poll_once: fn(PollBudget) -> super::PollProgress,
 }
 
 struct PollState {
@@ -48,18 +50,26 @@ impl NetworkPoller {
                 is_running: false,
                 has_pending: false,
             }),
+            #[cfg(unittest)]
+            poll_once: super::poll_network_once,
         }
     }
 
-    /// Prepares the private queue in task context before network producers start.
+    /// Prepares the private queue before network producers start, in sleepable,
+    /// reclaim-safe task context without locks needed by reclaim, IO or filesystems.
     pub(crate) fn start(&'static self) {
         if self.state.lock().queue.is_some() {
             return;
         }
         let mut cpus = Vec::new();
         kcpu_id_map::for_each_present_logical_cpu(|_, cpu, _| cpus.push(cpu));
-        let config = QueueConfig::new(&cpus, CpuPolicy::CurrentCpu, 1)
-            .expect("network uses the complete initialized boot CPU set");
+        let config = match QueueConfig::new(&cpus, CpuPolicy::CurrentCpu, 1) {
+            Ok(config) => config,
+            Err(error) => {
+                warn!("failed to prepare NG knet-poller configuration: {error:?}");
+                return;
+            }
+        };
         let queue = match NormalQueue::new("knet-poller", config) {
             Ok(queue) => queue,
             Err(error) => {
@@ -86,7 +96,15 @@ impl NetworkPoller {
 
     /// Competes for one scheduled round without waiting for another executor.
     pub(crate) fn assist_once(&'static self) {
-        self.run(ASSIST_BUDGET, 1);
+        self.run(ASSIST_BUDGET, 1, false);
+    }
+
+    /// Records task-context demand and assists before submitting background work.
+    ///
+    /// An existing executor schedules follow-up work when it finishes. Otherwise,
+    /// this round submits unfinished work and concurrent notifications to the queue.
+    pub(crate) fn notify_and_assist(&'static self, _: PollReason) {
+        self.run(ASSIST_BUDGET, 1, true);
     }
 
     fn kick(&'static self) {
@@ -104,16 +122,17 @@ impl NetworkPoller {
         }
     }
 
-    fn run(&'static self, budget: PollBudget, rounds: usize) {
-        {
-            let mut state = self.state.lock();
-            if state.queue.is_none() || !state.claim() {
-                return;
-            }
+    fn run(&'static self, budget: PollBudget, rounds: usize, has_new_demand: bool) {
+        if !self.try_claim(has_new_demand) {
+            return;
         }
         let mut has_more = false;
         for _ in 0..rounds {
-            has_more = super::poll_network_once(budget).has_more;
+            #[cfg(unittest)]
+            let progress = (self.poll_once)(budget);
+            #[cfg(not(unittest))]
+            let progress = super::poll_network_once(budget);
+            has_more = progress.has_more;
             if !has_more {
                 break;
             }
@@ -123,10 +142,16 @@ impl NetworkPoller {
             self.kick();
         }
     }
+
+    fn try_claim(&self, has_new_demand: bool) -> bool {
+        let mut state = self.state.lock();
+        state.has_pending |= has_new_demand;
+        state.queue.is_some() && state.claim()
+    }
 }
 
 fn run_background() {
-    super::network_poller().run(BACKGROUND_BUDGET, BACKGROUND_MAX_ROUNDS);
+    super::network_poller().run(BACKGROUND_BUDGET, BACKGROUND_MAX_ROUNDS, false);
     #[cfg(unittest)]
     BACKGROUND_RUNS.fetch_add(1, core::sync::atomic::Ordering::Release);
 }
@@ -134,79 +159,4 @@ fn run_background() {
 #[cfg(unittest)]
 static BACKGROUND_RUNS: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
 
-#[unittest::mod_test]
-mod tests {
-    use unittest::def_test;
-
-    use super::PollState;
-
-    /// IRQ-side requests reach the boot-bound reusable network Work.
-    ///
-    /// # Panics
-    /// Panics if startup omitted the private queue or notifications make no progress.
-    #[def_test(serial)]
-    fn boot_network_poller_handles_irq_notifications() {
-        use core::sync::atomic::Ordering;
-
-        use ktime_types::TimeSpan;
-
-        let poller = super::super::network_poller();
-        assert!(poller.state.lock().queue.is_some());
-        for _ in 0..2 {
-            let before = super::BACKGROUND_RUNS.load(Ordering::Acquire);
-            {
-                let _irq = kspin::NoPreemptIrqSave::new();
-                for _ in 0..16 {
-                    poller.notify(super::PollReason::Rx);
-                }
-            }
-            let limit = khal::time::monotonic_time() + TimeSpan::from_secs(2);
-            while super::BACKGROUND_RUNS.load(Ordering::Acquire) == before
-                && khal::time::monotonic_time() < limit
-            {
-                ktask::sleep(TimeSpan::from_millis(1));
-            }
-            assert!(super::BACKGROUND_RUNS.load(Ordering::Acquire) > before);
-        }
-        // Do not cancel the kernel-lifetime poller: network producers stay live.
-    }
-
-    /// Concurrent demand survives completion; a second executor cannot claim.
-    ///
-    /// # Panics
-    /// Panics if running demand is lost or two executors can own the poller.
-    #[def_test]
-    fn notifications_during_poll_require_another_round() {
-        let mut state = PollState {
-            queue: None,
-            is_running: false,
-            has_pending: true,
-        };
-        assert!(state.claim());
-        state.has_pending = true;
-        assert!(!state.claim());
-        assert!(state.finish(false));
-        assert!(state.claim());
-        assert!(!state.finish(false));
-        assert!(!state.claim());
-    }
-
-    /// Exhausted budget preserves demand even without another IRQ notification.
-    ///
-    /// # Panics
-    /// Panics if budget exhaustion cannot schedule a continuation.
-    #[def_test]
-    fn budget_exhaustion_preserves_pending_demand() {
-        let mut state = PollState {
-            queue: None,
-            is_running: false,
-            has_pending: true,
-        };
-        assert!(state.claim());
-        assert!(state.finish(true));
-        assert!(state.claim());
-        assert!(!state.finish(false));
-        state.has_pending = true;
-        assert!(state.claim());
-    }
-}
+unittest::path_mod_test!(tests, "../../../ut-tests/runtime/poller/worker/tests.rs");

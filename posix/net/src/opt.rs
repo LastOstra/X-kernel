@@ -12,22 +12,36 @@
 //! Linux stores nonzero send and receive timeouts in jiffies. Socket timeout
 //! conversion therefore rounds a userspace `timeval` up to one kernel tick.
 
-use alloc::{vec, vec::Vec};
+use alloc::{sync::Arc, vec, vec::Vec};
 
 use kerrno::{KError, KResult, LinuxError};
 use knet::{
-    options::{Configurable, GetSocketOption, SetSocketOption},
+    Socket, SocketOps,
+    options::{Configurable, GetSocketOption, PeerCredentials, SetSocketOption, UnixCredentials},
     sock_from_file,
 };
 use linux_raw_sys::net::{
-    SO_ATTACH_FILTER, SO_BINDTODEVICE, SO_DETACH_FILTER, SOL_SOCKET, socklen_t,
+    SO_ATTACH_FILTER, SO_BINDTODEVICE, SO_DETACH_FILTER, SO_DOMAIN, SO_PEERCRED, SO_PROTOCOL,
+    SO_TYPE, SOL_NETLINK, SOL_SOCKET, socklen_t,
 };
-use osvm::{VirtPtr, write_vm_mem};
-use posix_types::{UserConstPtr, UserPtr, UserRead};
+use osvm::VirtPtr;
+use posix_types::{UserConstPtr, UserPtr, UserRead, UserWrite};
+
+use crate::legacy_iptables::{LegacyGetOption, LegacySetOption};
 
 const PROTO_TCP: u32 = linux_raw_sys::net::IPPROTO_TCP as u32;
 
 const PROTO_IP: u32 = linux_raw_sys::net::IPPROTO_IP as u32;
+
+/// `NETLINK_CAP_ACK` is not exposed by `linux_raw_sys` on every target.
+const NETLINK_CAP_ACK: u32 = 10;
+/// Netlink options not exposed by `linux_raw_sys` on every target.
+const NETLINK_ADD_MEMBERSHIP: u32 = 1;
+const NETLINK_DROP_MEMBERSHIP: u32 = 2;
+const NETLINK_PKTINFO: u32 = 3;
+const NETLINK_LIST_MEMBERSHIPS: u32 = 9;
+const NETLINK_EXT_ACK: u32 = 11;
+const NETLINK_GET_STRICT_CHK: u32 = 12;
 
 const PACKET_ADD_MEMBERSHIP: u32 = 1;
 const PACKET_DROP_MEMBERSHIP: u32 = 2;
@@ -106,9 +120,9 @@ fn supports_kobject_filter_compat(socket: &knet::Socket) -> bool {
 
 mod conv {
     use kerrno::{KError, KResult};
-    use knet::options::{PacketMembership, PacketStatistics, UnixCredentials};
+    use knet::options::{PacketMembership, PacketStatistics};
     use ktime_types::{NANOS_PER_SEC, TimeSpan};
-    use linux_raw_sys::{general::timeval, net::ucred};
+    use linux_raw_sys::general::timeval;
     use posix_types::{TimeSpanLike, UserRead};
 
     pub(super) struct Int<T>(T);
@@ -137,6 +151,22 @@ mod conv {
 
     pub(super) struct SocketTimeout;
 
+    pub(super) struct SocketLinger;
+
+    impl SocketLinger {
+        pub(super) fn sys_to_rust(val: [i32; 2]) -> KResult<Option<TimeSpan>> {
+            match val {
+                [0, _] => Ok(None),
+                [_, 0] => Ok(Some(TimeSpan::ZERO)),
+                _ => Err(KError::OperationNotSupported),
+            }
+        }
+
+        pub(super) fn rust_to_sys(val: Option<TimeSpan>) -> KResult<[i32; 2]> {
+            Ok([i32::from(val.is_some()), 0])
+        }
+    }
+
     impl SocketTimeout {
         pub(super) fn sys_to_rust(val: timeval) -> KResult<TimeSpan> {
             let timeout = val.try_into_time_span()?;
@@ -159,28 +189,8 @@ mod conv {
         }
     }
 
-    pub(super) struct Ucred;
-
-    impl Ucred {
-        pub(super) fn sys_to_rust(val: ucred) -> KResult<UnixCredentials> {
-            Ok(UnixCredentials {
-                pid: val.pid,
-                uid: val.uid,
-                gid: val.gid,
-            })
-        }
-
-        pub(super) fn rust_to_sys(val: UnixCredentials) -> KResult<ucred> {
-            Ok(ucred {
-                pid: val.pid,
-                uid: val.uid,
-                gid: val.gid,
-            })
-        }
-    }
-
     #[repr(C)]
-    #[derive(Clone, Copy, Default)]
+    #[derive(Clone, Copy, Default, posix_types::UserWrite)]
     pub(super) struct tpacket_stats {
         pub tp_packets: u32,
         pub tp_drops: u32,
@@ -208,7 +218,7 @@ mod conv {
     }
 
     #[repr(C)]
-    #[derive(Clone, Copy, Default)]
+    #[derive(Clone, Copy, Default, posix_types::UserWrite)]
     pub(super) struct packet_mreq {
         pub mr_ifindex: i32,
         pub mr_type: u16,
@@ -255,19 +265,48 @@ macro_rules! call_dispatch {
             (SOL_SOCKET, SO_BROADCAST) => Broadcast as IntBool,
             (SOL_SOCKET, SO_SNDBUF) => SendBuffer as Int<usize>,
             (SOL_SOCKET, SO_RCVBUF) => ReceiveBuffer as Int<usize>,
+            (SOL_SOCKET, SO_SNDBUFFORCE) => SendBufferForce as Int<usize>,
             (SOL_SOCKET, SO_KEEPALIVE) => KeepAlive as IntBool,
+            (SOL_SOCKET, SO_LINGER) => Linger as SocketLinger,
             (SOL_SOCKET, SO_RCVTIMEO) => ReceiveTimeout as SocketTimeout,
             (SOL_SOCKET, SO_SNDTIMEO) => SendTimeout as SocketTimeout,
             (SOL_SOCKET, SO_PASSCRED) => PassCredentials as IntBool,
-            (SOL_SOCKET, SO_PEERCRED) => PeerCredentials as Ucred,
+            (SOL_SOCKET, SO_PASSSEC) => PassSecurity as IntBool,
+            (SOL_SOCKET, SO_PASSRIGHTS) => PassRights as IntBool,
+            (SOL_SOCKET, SO_ACCEPTCONN) => AcceptConn as IntBool,
+            (SOL_SOCKET, SO_RCVBUFFORCE) => ReceiveBufferForce as Int<usize>,
+            (SOL_SOCKET, SO_BINDTOIFINDEX) => BindToIfindex as Int<i32>,
+            (SOL_SOCKET, SO_PASSPIDFD) => PassPidfd as IntBool,
+            (SOL_SOCKET, SO_TIMESTAMP) => Timestamp as IntBool,
+            (SOL_SOCKET, SO_TIMESTAMP_NEW) => Timestamp as IntBool,
+            (SOL_SOCKET, SO_TIMESTAMPNS) => TimestampNs as IntBool,
+            (SOL_SOCKET, SO_TIMESTAMPNS_NEW) => TimestampNs as IntBool,
+            (SOL_SOCKET, SO_TIMESTAMPING) => Timestamping as Int<u32>,
+            (SOL_SOCKET, SO_TIMESTAMPING_NEW) => Timestamping as Int<u32>,
+
+            (SOL_NETLINK, NETLINK_CAP_ACK) => NetlinkCapAck as IntBool,
+            (SOL_NETLINK, NETLINK_ADD_MEMBERSHIP) => NetlinkAddMembership as Int<u32>,
+            (SOL_NETLINK, NETLINK_DROP_MEMBERSHIP) => NetlinkDropMembership as Int<u32>,
+            (SOL_NETLINK, NETLINK_EXT_ACK) => NetlinkExtAck as IntBool,
+            (SOL_NETLINK, NETLINK_GET_STRICT_CHK) => NetlinkGetStrictChk as IntBool,
+            (SOL_NETLINK, NETLINK_PKTINFO) => NetlinkPktinfo as IntBool,
 
             (PROTO_TCP, TCP_NODELAY) => NoDelay as IntBool,
             (PROTO_TCP, TCP_MAXSEG) => MaxSegment as Int<usize>,
             (PROTO_TCP, TCP_INFO) => TcpInfo,
+            (PROTO_TCP, TCP_KEEPIDLE) => KeepIdle as Int<u32>,
+            (PROTO_TCP, TCP_KEEPINTVL) => KeepInterval as Int<u32>,
+            (PROTO_TCP, TCP_KEEPCNT) => KeepCount as Int<u32>,
+            (PROTO_TCP, TCP_FASTOPEN) => TcpFastopen as Int<u32>,
 
             (PROTO_IP, IP_TTL) => Ttl as Int<u8>,
             (PROTO_IP, IP_RECVERR) => RecvErr as IntBool,
             (PROTO_IP, IP_MTU_DISCOVER) => MtuDiscover as Int<u8>,
+            (PROTO_IP, IP_PKTINFO) => IpPktinfo as IntBool,
+            (PROTO_IP, IP_RECVTTL) => IpRecvTtl as IntBool,
+            (PROTO_IP, IP_RECVTOS) => IpRecvTos as IntBool,
+            (PROTO_IP, IP_MULTICAST_TTL) => IpMulticastTtl as Int<u32>,
+            (PROTO_IP, IP_RECVFRAGSIZE) => IpRecvFragsize as IntBool,
 
             (SOL_PACKET, PACKET_STATISTICS) => PacketStatistics as PacketStats,
             (SOL_PACKET, PACKET_ADD_MEMBERSHIP) => PacketAddMembership as PacketMembershipConv,
@@ -281,7 +320,13 @@ macro_rules! call_dispatch {
                     dispatch!($which $(as $conv)?);
                 }
             )*
-            _ => return Err(KError::from(LinuxError::ENOPROTOOPT)),
+            (other_level, other_optname) => {
+                // Probing unsupported options is normal user-space control
+                // flow. Keep it at trace: its frequency is caller-controlled,
+                // so even debug would drown useful diagnostics.
+                trace!("sockopt rejected: level={other_level}, optname={other_optname}");
+                return Err(KError::from(LinuxError::ENOPROTOOPT));
+            }
         }
     }
 }
@@ -321,26 +366,82 @@ pub fn sys_getsockopt(
     optval: UserPtr<u8>,
     optlen_ptr: UserPtr<socklen_t>,
 ) -> KResult<isize> {
+    fn put<T: UserWrite + Copy>(dst: UserPtr<u8>, len: &mut socklen_t, value: &T) -> KResult<()> {
+        if (*len as usize) < size_of::<T>() {
+            return Err(KError::InvalidInput);
+        }
+        *len = size_of::<T>() as socklen_t;
+        dst.cast::<T>().write_vm(*value).map_err(Into::into)
+    }
+
+    /// Writes an `int` option the way Linux `sk_getsockopt` does: it copies
+    /// `min(optlen, size_of::<i32>())` bytes and reports back the length it
+    /// actually wrote, so a short buffer truncates instead of failing and a
+    /// zero length leaves the buffer untouched (and may be a null pointer).
+    fn put_truncated(dst: UserPtr<u8>, len: &mut socklen_t, value: i32) -> KResult<()> {
+        put_truncated_bytes(dst, len, &value.to_ne_bytes())
+    }
+
+    /// The common short-buffer copy used by options whose Linux handler copies
+    /// `min(optlen, sizeof(result))` bytes and reports the copied length.
+    fn put_truncated_bytes(dst: UserPtr<u8>, len: &mut socklen_t, bytes: &[u8]) -> KResult<()> {
+        // `sk_getsockopt` reads the length as a signed `int`; a negative value
+        // is rejected before any copy, even when the buffer pointer is valid.
+        if (*len as i32) < 0 {
+            return Err(KError::InvalidInput);
+        }
+        let written = (*len as usize).min(bytes.len());
+        if written > 0 {
+            osvm::write_vm_bytes(dst.as_ptr() as *mut u8, &bytes[..written])?;
+        }
+        *len = written as socklen_t;
+        Ok(())
+    }
+
+    /// Copies a Linux `struct ucred` image with the same truncating rule as
+    /// `sock_getsockopt` for `SO_PEERCRED`.
+    ///
+    /// The ABI image is built field by field instead of casting
+    /// [`UnixCredentials`], so neither structure padding nor its Rust layout
+    /// can leak into userspace.
+    fn put_truncated_ucred(
+        dst: UserPtr<u8>,
+        len: &mut socklen_t,
+        value: &UnixCredentials,
+    ) -> KResult<()> {
+        let mut bytes = [0u8; 3 * size_of::<u32>()];
+        for (index, field) in [value.pid, value.uid, value.gid].into_iter().enumerate() {
+            let start = index * size_of::<u32>();
+            bytes[start..start + size_of::<u32>()].copy_from_slice(&field.to_ne_bytes());
+        }
+        put_truncated_bytes(dst, len, &bytes)
+    }
+
+    // Linux resolves the descriptor first: `__sys_getsockopt` reports `EBADF`
+    // or `ENOTSOCK` before the protocol layer runs, and the length is read and
+    // rejected inside `sk_getsockopt` only afterwards (net/core/sock.c). The
+    // order is observable, so a bad descriptor wins over an unreachable length
+    // pointer and over a negative length.
+    let file = kprocess::current_files().get_file(fd)?;
+    let socket = sock_from_file(&file)?;
     let mut optlen = optlen_ptr.read_vm()?;
     debug!(
         "sys_getsockopt <= fd: {}, level: {}, optname: {}, optlen: {}",
         fd, level, optname, optlen,
     );
-
-    fn put<T>(dst: UserPtr<u8>, len: &mut socklen_t, value: &T) -> KResult<()> {
-        if (*len as usize) < size_of::<T>() {
-            return Err(KError::InvalidInput);
-        }
-        *len = size_of::<T>() as socklen_t;
-        write_vm_mem(
-            dst.cast::<T>().as_ptr().cast_mut(),
-            core::slice::from_ref(value),
-        )
-        .map_err(Into::into)
+    // A `socklen_t` carries the same four bytes as the signed `int` Linux
+    // reads, so the sign bit is the test.
+    if (optlen as i32) < 0 {
+        return Err(KError::InvalidInput);
     }
 
-    let file = kprocess::current_resources().get_file(fd)?;
-    let socket = sock_from_file(&file)?;
+    if level == PROTO_IP
+        && let Some(option) = LegacyGetOption::from_raw(optname)
+    {
+        option.get(socket.as_ref(), optval, optlen as usize)?;
+        optlen_ptr.write_vm(optlen)?;
+        return Ok(0);
+    }
 
     macro_rules! dispatch {
         ($which:ident) => {
@@ -355,7 +456,32 @@ pub fn sys_getsockopt(
             put(optval, &mut optlen, &sys_val)?;
         };
     }
-    if level == SOL_SOCKET && optname == SO_BINDTODEVICE {
+    // `SO_TYPE`, `SO_DOMAIN` and `SO_PROTOCOL` describe the socket itself
+    // rather than a stored option: Linux reports `sk_type`, `sk_family` and
+    // `sk_protocol` back from `sk_getsockopt` (net/core/sock.c), and runtime
+    // supervisors (containerd-shim, ttrpc) use `SO_TYPE` to validate inherited
+    // descriptors right after spawn. All three copy with the caller's length,
+    // so a short buffer truncates rather than failing.
+    let identity = match (level, optname) {
+        (SOL_SOCKET, SO_TYPE) => Some(socket.socket_type()),
+        (SOL_SOCKET, SO_DOMAIN) => Some(socket.socket_family()),
+        (SOL_SOCKET, SO_PROTOCOL) => Some(socket.socket_protocol()),
+        _ => None,
+    };
+    if level == SOL_SOCKET && optname == SO_PEERCRED {
+        let mut peer = PeerCredentials::default();
+        socket.get_option(GetSocketOption::PeerCredentials(&mut peer))?;
+        // `SO_PEERCRED` projects the stored peer PID into the caller's active
+        // PID namespace at read time, like Linux `pid_vnr`. A peer that is not
+        // visible there reports PID 0 while keeping its real UID and GID.
+        let namespace = kprocess::current_user_thread()
+            .process()
+            .active_pid_namespace();
+        let value = peer.resolve_in(&namespace);
+        put_truncated_ucred(optval, &mut optlen, &value)?;
+    } else if let Some(identity) = identity {
+        put_truncated(optval, &mut optlen, identity)?;
+    } else if level == SOL_SOCKET && optname == SO_BINDTODEVICE {
         let mut name: Option<alloc::string::String> = None;
         socket.get_option(GetSocketOption::BindToDevice(&mut name))?;
         let buf = encode_bound_device_name(name.as_deref(), optlen as usize)?;
@@ -363,12 +489,204 @@ pub fn sys_getsockopt(
             osvm::write_vm_bytes(optval.as_ptr() as *mut u8, &buf)?;
         }
         optlen = buf.len() as socklen_t;
+    } else if level == SOL_NETLINK && optname == NETLINK_LIST_MEMBERSHIPS {
+        optlen = put_list_memberships(&socket, optval, optlen)?;
     } else {
         call_dispatch!(dispatch, (level, optname));
     }
 
     optlen_ptr.write_vm(optlen)?;
     Ok(0)
+}
+
+/// Writes `NETLINK_LIST_MEMBERSHIPS` and returns the new `optlen`.
+///
+/// `netlink_getsockopt(NETLINK_LIST_MEMBERSHIPS)` copies as much of the socket's
+/// group bitmap as fits and reports the bitmap's full byte length, so a caller
+/// can size the buffer from a zero-length query. Reporting a zero length for a
+/// socket that did join groups would tell it there are no memberships at all.
+fn put_list_memberships(
+    socket: &Arc<Socket>,
+    optval: UserPtr<u8>,
+    optlen: socklen_t,
+) -> KResult<socklen_t> {
+    let mut groups = 0u32;
+    socket.get_option(GetSocketOption::NetlinkMemberships(&mut groups))?;
+    let bytes = groups.to_ne_bytes();
+    // `netlink_getsockopt` copies whole `u32` words only (`if (len - pos <
+    // sizeof(u32)) break;`), so a buffer shorter than one word receives nothing
+    // while `optlen` still reports the full length for sizing.
+    if (optlen as usize) >= size_of::<u32>() {
+        osvm::write_vm_bytes(optval.as_ptr() as *mut u8, &bytes)?;
+    }
+    Ok(bytes.len() as socklen_t)
+}
+
+/// Reads an `IP_*` integer option the way `do_ip_setsockopt` does.
+///
+/// Linux's `IP_*` option handlers accept either a full `int` or a single
+/// `unsigned char` (`if (optlen >= sizeof(int)) ... else if (optlen >=
+/// sizeof(char))`), because callers commonly pass a boolean as one byte.
+fn get_int_or_byte(val: UserConstPtr<u8>, len: socklen_t) -> KResult<i32> {
+    if len as usize >= size_of::<i32>() {
+        val.cast::<i32>().read_vm().map_err(KError::from)
+    } else if len as usize >= size_of::<u8>() {
+        let byte = val.read_vm().map_err(KError::from)?;
+        Ok(i32::from(byte))
+    } else {
+        // `do_ip_setsockopt` initialises `val = 0` and only overwrites it for a
+        // length of at least one byte, so a zero-length request means "disable"
+        // rather than EINVAL.
+        Ok(0)
+    }
+}
+
+/// Applies an `IP_*` option whose argument Linux reads as an `int` *or* a byte.
+///
+/// `do_ip_setsockopt` handles `IP_PKTINFO`, `IP_RECVTTL`, `IP_RECVTOS`,
+/// `IP_RECVFRAGSIZE` and `IP_MULTICAST_TTL` (among others) with `if (optlen >=
+/// sizeof(int)) ... else if (optlen >= sizeof(char))`, because callers commonly
+/// pass a boolean as one byte. This mirrors that, and reports whether the
+/// option was one of them.
+fn set_ip_length_tolerant(
+    socket: &Arc<Socket>,
+    optname: u32,
+    optval: UserConstPtr<u8>,
+    optlen: socklen_t,
+) -> KResult<Option<()>> {
+    let value = match optname {
+        linux_raw_sys::net::IP_PKTINFO
+        | linux_raw_sys::net::IP_RECVTTL
+        | linux_raw_sys::net::IP_RECVTOS
+        | linux_raw_sys::net::IP_RECVFRAGSIZE => get_int_or_byte(optval, optlen)?,
+        linux_raw_sys::net::IP_MULTICAST_TTL => get_int_or_byte(optval, optlen)?,
+        _ => return Ok(None),
+    };
+    match optname {
+        linux_raw_sys::net::IP_PKTINFO => {
+            let enabled = value != 0;
+            socket.set_option(SetSocketOption::IpPktinfo(&enabled))?;
+        }
+        linux_raw_sys::net::IP_RECVTTL => {
+            let enabled = value != 0;
+            socket.set_option(SetSocketOption::IpRecvTtl(&enabled))?;
+        }
+        linux_raw_sys::net::IP_RECVTOS => {
+            let enabled = value != 0;
+            socket.set_option(SetSocketOption::IpRecvTos(&enabled))?;
+        }
+        linux_raw_sys::net::IP_RECVFRAGSIZE => {
+            // `do_ip_setsockopt`: only raw and datagram sockets ever carry
+            // fragments, so a stream socket is EINVAL rather than silently
+            // tracking a flag it can never report.
+            let socket_type = socket.socket_type();
+            if socket_type != linux_raw_sys::net::SOCK_RAW as i32
+                && socket_type != linux_raw_sys::net::SOCK_DGRAM as i32
+            {
+                return Err(KError::InvalidInput);
+            }
+            let enabled = value != 0;
+            socket.set_option(SetSocketOption::IpRecvFragsize(&enabled))?;
+        }
+        linux_raw_sys::net::IP_MULTICAST_TTL => {
+            // `do_ip_setsockopt`: a stream socket cannot take it, a zero-length
+            // argument is `EINVAL` (this option has an explicit `optlen < 1`
+            // check, unlike the boolean ones above), `-1` means "use 1", and
+            // anything else outside 0..=255 is `EINVAL`. Treating the value as
+            // an unsigned byte would have accepted 256 and rejected -1, which is
+            // the common "reset" value.
+            if socket.socket_type() == linux_raw_sys::net::SOCK_STREAM as i32 || optlen < 1 {
+                return Err(KError::InvalidInput);
+            }
+            let ttl = if value == -1 { 1 } else { value };
+            if !(0..=255).contains(&ttl) {
+                return Err(KError::InvalidInput);
+            }
+            let ttl = ttl as u32;
+            socket.set_option(SetSocketOption::IpMulticastTtl(&ttl))?;
+        }
+        _ => unreachable!(),
+    }
+    Ok(Some(()))
+}
+
+/// Applies `SO_BINDTOIFINDEX` the way `sock_bindtoindex_locked` does.
+///
+/// The capability check comes first, as in the reference: once a socket is
+/// bound to a device, changing or clearing that binding needs `CAP_NET_RAW`.
+/// A negative index is `EINVAL` rather than a value to store -- storing it
+/// would let an unprivileged caller clear a binding it may not have set and
+/// would turn into `ENODEV` when the socket later connects.
+fn set_bind_to_ifindex(
+    socket: &Arc<Socket>,
+    optval: UserConstPtr<u8>,
+    optlen: socklen_t,
+) -> KResult<()> {
+    let ifindex: i32 = if optlen as usize != size_of::<i32>() {
+        return Err(KError::InvalidInput);
+    } else {
+        optval.cast::<i32>().read_vm().map_err(KError::from)?
+    };
+    let mut bound = 0i32;
+    socket.get_option(GetSocketOption::BindToIfindex(&mut bound))?;
+    if bound != 0 && !crate::net_capable(&kprocess::current_cred(), kcred::CAP_NET_RAW) {
+        return Err(KError::OperationNotPermitted);
+    }
+    if ifindex < 0 {
+        return Err(KError::InvalidInput);
+    }
+    socket.set_option(SetSocketOption::BindToIfindex(&ifindex))
+}
+
+/// Applies one `NETLINK_ADD_MEMBERSHIP` / `NETLINK_DROP_MEMBERSHIP` request.
+///
+/// `netlink_setsockopt` copies the option value before it switches on the
+/// option, so an unreadable buffer is `EFAULT` even for a caller that would then
+/// be refused for lack of privilege; the capability check runs after the read.
+fn set_group_membership(
+    socket: &Arc<Socket>,
+    optname: u32,
+    optval: UserConstPtr<u8>,
+    optlen: socklen_t,
+) -> KResult<()> {
+    // Linux dispatches SOL_NETLINK per family, so a UDP or TCP socket answers
+    // `inet_setsockopt`'s default before any value is read: ENOPROTOOPT and no
+    // user-memory access. Only a netlink socket reaches the copy below.
+    if !socket.is_netlink() {
+        return Err(LinuxError::ENOPROTOOPT.into());
+    }
+    // `netlink_setsockopt` copies `sizeof(int)` bytes when `optlen >=
+    // sizeof(int)` and leaves `val` at 0 for a shorter length, so a short
+    // request fails the group check with EINVAL rather than the length check.
+    let group: u32 = if optlen as usize >= size_of::<u32>() {
+        optval.cast::<u32>().read_vm().map_err(KError::from)?
+    } else {
+        0
+    };
+    check_group_membership_privilege(socket)?;
+    if optname == NETLINK_ADD_MEMBERSHIP {
+        socket.set_option(SetSocketOption::NetlinkAddMembership(&group))
+    } else {
+        socket.set_option(SetSocketOption::NetlinkDropMembership(&group))
+    }
+}
+
+/// Checks the family and the capability `NETLINK_ADD_MEMBERSHIP` needs.
+///
+/// Linux's `sock_setsockopt` answers EINVAL for an option a family does not
+/// implement, and that precedes any privilege check, so a non-netlink socket is
+/// refused as a wrong option rather than as a credentials failure. A netlink
+/// socket then goes through `netlink_allowed(sock, NL_CFG_F_NONROOT_RECV)`:
+/// the protocol's table decides, or CAP_NET_ADMIN overrides. `NETLINK_USERSOCK`
+/// sets only `NL_CFG_F_NONROOT_SEND`, so its groups need the capability, and
+/// `ns_capable`'s failure is EPERM.
+fn check_group_membership_privilege(socket: &Arc<Socket>) -> KResult<()> {
+    if !socket.allows_unprivileged_group_subscribe()
+        && !crate::net_capable(&kprocess::current_cred(), kcred::CAP_NET_ADMIN)
+    {
+        return Err(KError::OperationNotPermitted);
+    }
+    Ok(())
 }
 
 /// Sets a socket option at a specified protocol level.
@@ -399,8 +717,20 @@ pub fn sys_setsockopt(
         val.cast::<T>().read_vm().map_err(KError::from)
     }
 
-    let file = kprocess::current_resources().get_file(fd)?;
+    let file = kprocess::current_files().get_file(fd)?;
     let socket = sock_from_file(&file)?;
+    // `do_sock_setsockopt` rejects a negative length before any option handler
+    // runs, so a `(socklen_t)-1` never reaches an option that treats "large
+    // enough" lengths as an `int` read.
+    if (optlen as i32) < 0 {
+        return Err(KError::InvalidInput);
+    }
+    if level == PROTO_IP
+        && let Some(option) = LegacySetOption::from_raw(optname)
+    {
+        option.set(socket.as_ref(), optval, optlen as usize)?;
+        return Ok(0);
+    }
     if level == SOL_SOCKET && optname == SO_ATTACH_FILTER {
         if !supports_kobject_filter_compat(socket.as_ref()) {
             return Err(KError::OperationNotSupported);
@@ -427,6 +757,43 @@ pub fn sys_setsockopt(
         };
     }
 
+    if level == SOL_NETLINK && optname == NETLINK_CAP_ACK {
+        // Linux `netlink_setsockopt()` treats a short option length as a zero
+        // value for NETLINK_CAP_ACK rather than rejecting it: it only reads
+        // the integer when `optlen >= sizeof(int)`.
+        let enabled = if optlen >= size_of::<i32>() as socklen_t {
+            optval.cast::<i32>().read_vm().map_err(KError::from)? != 0
+        } else {
+            false
+        };
+        socket.set_option(SetSocketOption::NetlinkCapAck(&enabled))?;
+        return Ok(0);
+    }
+    if level == PROTO_IP && set_ip_length_tolerant(&socket, optname, optval, optlen)?.is_some() {
+        return Ok(0);
+    }
+    if level == SOL_SOCKET
+        && (optname == linux_raw_sys::net::SO_SNDBUFFORCE
+            || optname == linux_raw_sys::net::SO_RCVBUFFORCE)
+    {
+        // `sock_setsockopt` gates both force forms on `sockopt_capable(
+        // CAP_NET_ADMIN)`: they bypass the `wmem_max`/`rmem_max` clamp, which is
+        // exactly the privilege a non-root caller must not have.
+        if !crate::net_capable(&kprocess::current_cred(), kcred::CAP_NET_ADMIN) {
+            // `sockopt_capable` returns `capable(cap)`, whose failure is EPERM.
+            return Err(KError::OperationNotPermitted);
+        }
+    }
+    if level == SOL_NETLINK
+        && (optname == NETLINK_ADD_MEMBERSHIP || optname == NETLINK_DROP_MEMBERSHIP)
+    {
+        set_group_membership(&socket, optname, optval, optlen)?;
+        return Ok(0);
+    }
+    if level == SOL_SOCKET && optname == linux_raw_sys::net::SO_BINDTOIFINDEX {
+        set_bind_to_ifindex(&socket, optval, optlen)?;
+        return Ok(0);
+    }
     if level == SOL_SOCKET && optname == SO_BINDTODEVICE {
         if optlen == 0 {
             socket.set_option(SetSocketOption::BindToDevice(&None))?;
@@ -453,106 +820,4 @@ pub fn sys_setsockopt(
     Ok(0)
 }
 
-#[unittest::mod_test]
-mod tests {
-    use kerrno::KError;
-    use ktime_types::{NANOS_PER_SEC, TimeSpan};
-    use linux_raw_sys::general::timeval;
-    use unittest::{assert_eq, def_test};
-
-    use super::{
-        BPF_JA, BPF_JMP, BPF_RET, IFNAMSIZ, SockFilter, conv::SocketTimeout,
-        encode_bound_device_name, validate_classic_filter_instructions,
-    };
-
-    const NANOS_PER_TICK: u64 = NANOS_PER_SEC / kbuild_config::TICKS_PER_SECOND as u64;
-
-    #[def_test]
-    fn unbound_device_get_accepts_zero_length() {
-        let encoded = encode_bound_device_name(None, 0).unwrap();
-
-        assert_eq!(encoded.len(), 0);
-        assert_eq!(encode_bound_device_name(None, IFNAMSIZ).unwrap().len(), 0);
-    }
-
-    #[def_test]
-    fn bound_device_get_requires_ifnamsiz_and_returns_actual_length() {
-        assert_eq!(
-            encode_bound_device_name(Some("eth0"), IFNAMSIZ - 1).unwrap_err(),
-            KError::InvalidInput
-        );
-
-        let encoded = encode_bound_device_name(Some("eth0"), IFNAMSIZ).unwrap();
-        assert_eq!(encoded.as_slice(), b"eth0\0");
-    }
-
-    #[def_test]
-    fn zero_socket_timeout_remains_infinite() {
-        let timeout = SocketTimeout::sys_to_rust(timeval {
-            tv_sec: 0,
-            tv_usec: 0,
-        })
-        .unwrap();
-
-        assert_eq!(timeout, TimeSpan::ZERO);
-    }
-
-    /// Regression test for <https://gitee.com/openkylin/x-kernel/issues/IK97G7>.
-    #[def_test]
-    fn one_microsecond_socket_timeout_rounds_up_to_one_tick() {
-        let timeout = SocketTimeout::sys_to_rust(timeval {
-            tv_sec: 0,
-            tv_usec: 1,
-        })
-        .unwrap();
-
-        assert_eq!(timeout, TimeSpan::from_nanos(NANOS_PER_TICK));
-    }
-
-    #[def_test]
-    fn exact_tick_socket_timeout_is_unchanged() {
-        let timeout = SocketTimeout::sys_to_rust(timeval {
-            tv_sec: 0,
-            tv_usec: (NANOS_PER_TICK / 1_000) as _,
-        })
-        .unwrap();
-
-        assert_eq!(timeout, TimeSpan::from_nanos(NANOS_PER_TICK));
-    }
-
-    #[def_test]
-    fn classic_filter_requires_a_return_terminator() {
-        let unterminated = [SockFilter {
-            code: 0,
-            jt: 0,
-            jf: 0,
-            k: 0,
-        }];
-        assert_eq!(
-            validate_classic_filter_instructions(&unterminated),
-            Err(KError::InvalidInput)
-        );
-    }
-
-    #[def_test]
-    fn classic_filter_rejects_out_of_range_jumps() {
-        let program = [
-            SockFilter {
-                code: BPF_JMP | BPF_JA,
-                jt: 0,
-                jf: 0,
-                k: 1,
-            },
-            SockFilter {
-                code: BPF_RET,
-                jt: 0,
-                jf: 0,
-                k: u32::MAX,
-            },
-        ];
-        assert_eq!(
-            validate_classic_filter_instructions(&program),
-            Err(KError::InvalidInput)
-        );
-    }
-}
+unittest::path_mod_test!(tests, "../ut-tests/opt.rs");

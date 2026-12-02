@@ -7,13 +7,15 @@
 use core::ffi::{c_char, c_int};
 
 use kerrno::{KError, KResult};
+use kfd::Kstat;
 use kprocess::current_user_process;
 use kvfs::{
     Filename, LookupFlags, LookupIntent, MountFlags, NodeType, Path, Permission, StatFsFlags,
     SuperBlockFlags,
 };
 use linux_raw_sys::general::{
-    __kernel_fsid_t, AT_EACCESS, AT_EMPTY_PATH, AT_SYMLINK_NOFOLLOW, R_OK, W_OK, X_OK, stat,
+    __kernel_fsid_t, AT_EACCESS, AT_EMPTY_PATH, AT_STATX_SYNC_TYPE, AT_SYMLINK_NOFOLLOW, R_OK,
+    STATX__RESERVED, STATX_ATTR_MOUNT_ROOT, STATX_MNT_ID, STATX_MNT_ID_UNIQUE, W_OK, X_OK, stat,
     statfs, statx,
 };
 use posix_types::{UserConstPtr, UserPtr};
@@ -56,29 +58,69 @@ pub fn sys_fstatat(
     debug!("sys_fstatat <= dirfd: {dirfd}, path: {path:?}, flags: {flags}");
 
     let loc = resolve_at(dirfd, path.as_deref(), flags)?;
-    statbuf.write_vm(loc.stat()?.into())?;
+    let mut value: Kstat = loc.stat()?;
+    let namespace = kprocess::current_cred().user_ns_arc().clone();
+    kfd::project_into_namespace(&mut value, &namespace);
+    statbuf.write_vm(value.into())?;
 
     Ok(0)
 }
 
-/// Gets extended file metadata (statx).
+/// Gets extended file metadata and the resolved mount identity (statx).
+///
+/// Reports `STATX_MNT_ID` and `STATX_MNT_ID_UNIQUE` as valid for the same
+/// resolved object as the metadata, including empty-path descriptors and
+/// followed procfs magic links. Mount IDs are drawn from a monotonic counter
+/// and never reused, so the unique-ID contract holds.
+/// Rejects the reserved request-mask bit and mutually exclusive sync modes
+/// before copying the pathname, resolving the target, or writing output.
+/// Other mask bits are hints.
 pub fn sys_statx(
     dirfd: c_int,
     path: UserConstPtr<c_char>,
     flags: u32,
-    _mask: u32,
+    mask: u32,
     statxbuf: UserPtr<statx>,
 ) -> KResult<isize> {
+    // Linux do_statx reports request errors before pathname errors, including
+    // an empty pathname without AT_EMPTY_PATH or an inaccessible user pointer.
+    if mask & STATX__RESERVED != 0 || flags & AT_STATX_SYNC_TYPE == AT_STATX_SYNC_TYPE {
+        return Err(KError::InvalidInput);
+    }
+
     let path = path
         .check_non_null()
         .map(UserConstPtr::load_string)
         .transpose()?;
     debug!("sys_statx <= dirfd: {dirfd}, path: {path:?}, flags: {flags}");
 
-    statxbuf.write_vm(resolve_at(dirfd, path.as_deref(), flags)?.stat()?.into())?;
+    let location = resolve_at(dirfd, path.as_deref(), flags)?;
+    let mut kstat = location.stat()?;
+    let namespace = kprocess::current_cred().user_ns_arc().clone();
+    kfd::project_into_namespace(&mut kstat, &namespace);
+    let mut metadata: statx = kstat.into();
+    let resolved = location.into_path()?;
+    metadata.stx_mnt_id = resolved.mount().mount_id();
+    // Mount IDs come from a monotonic counter that never reuses a value, so the
+    // unique-mount-ID contract holds and callers (e.g. systemd's mount-point
+    // detection) can rely on STATX_MNT_ID_UNIQUE without falling back to
+    // name_to_handle_at.
+    metadata.stx_mask |= STATX_MNT_ID | STATX_MNT_ID_UNIQUE;
+    // Advertise STATX_ATTR_MOUNT_ROOT so callers can identify mount roots
+    // directly. systemd's mount-point probe requests this attribute and treats
+    // an absent attribute mask as "cannot determine", failing with EUNATCH.
+    // Linux sets the bit from dentry == mnt_root (path_mounted) alone, so a
+    // mount root captured before an overmount still reports it.
+    metadata.stx_attributes_mask |= STATX_ATTR_MOUNT_ROOT as u64;
+    if resolved.dentry_is_mount_root() {
+        metadata.stx_attributes |= STATX_ATTR_MOUNT_ROOT as u64;
+    }
+    statxbuf.write_vm(metadata)?;
 
     Ok(0)
 }
+
+unittest::path_mod_test!(statx_request_tests, "../ut-tests/statx_request.rs");
 
 #[cfg(target_arch = "x86_64")]
 pub fn sys_access(path: UserConstPtr<c_char>, mode: u32) -> KResult<isize> {
@@ -204,7 +246,7 @@ fn statfs(loc: &Path) -> KResult<statfs> {
         f_files: stat.file_count as _,
         f_ffree: stat.free_file_count as _,
         f_fsid: __kernel_fsid_t {
-            val: [0, loc.mount().synthetic_device_id() as _],
+            val: [0, loc.mount().device_id() as _],
         },
         f_namelen: stat.name_length as _,
         f_frsize: stat.fragment_size as _,
@@ -237,55 +279,17 @@ pub fn sys_statfs(path: UserConstPtr<c_char>, buf: UserPtr<statfs>) -> KResult<i
 pub fn sys_fstatfs(fd: i32, buf: UserPtr<statfs>) -> KResult<isize> {
     debug!("sys_fstatfs <= fd: {fd}");
 
-    let resources = current_user_process().resources()?;
+    let resources = kprocess::current_files();
     let file = resources.get_file(fd)?;
-    buf.write_vm(statfs(file.path())?)?;
+    let mut st = statfs(file.path())?;
+    // Sockets live on the anonymous-inode mount, but Linux reports them on
+    // sockfs; consumers such as dbus-broker validate a passed listener with
+    // `fstatfs().f_type == SOCKFS_MAGIC`.
+    if file.inode().node_type() == NodeType::Socket {
+        st.f_type = linux_raw_sys::general::SOCKFS_MAGIC as _;
+    }
+    buf.write_vm(st)?;
     Ok(0)
 }
 
-#[unittest::mod_test]
-mod tests {
-    use kvfs::{MountFlags, StatFsFlags, SuperBlockFlags};
-    use unittest::{assert, assert_eq, def_test};
-
-    #[def_test]
-    fn test_statfs_flags_include_per_mount_flags() {
-        let flags = MountFlags::RDONLY
-            | MountFlags::NOSUID
-            | MountFlags::NODEV
-            | MountFlags::NOEXEC
-            | MountFlags::NOATIME
-            | MountFlags::NODIRATIME
-            | MountFlags::RELATIME
-            | MountFlags::NOSYMFOLLOW;
-        let result = super::statfs_flags(flags, SuperBlockFlags::empty());
-
-        assert!(result.contains(StatFsFlags::RDONLY));
-        assert!(result.contains(StatFsFlags::NOSUID));
-        assert!(result.contains(StatFsFlags::NODEV));
-        assert!(result.contains(StatFsFlags::NOEXEC));
-        assert!(result.contains(StatFsFlags::NOATIME));
-        assert!(result.contains(StatFsFlags::NODIRATIME));
-        assert!(result.contains(StatFsFlags::RELATIME));
-        assert!(result.contains(StatFsFlags::NOSYMFOLLOW));
-        assert!(result.contains(StatFsFlags::VALID));
-    }
-
-    #[def_test]
-    fn test_statfs_flags_preserve_supported_superblock_flags() {
-        assert_eq!(
-            super::statfs_flags(MountFlags::NODEV, SuperBlockFlags::RDONLY),
-            StatFsFlags::VALID | StatFsFlags::RDONLY | StatFsFlags::NODEV
-        );
-    }
-
-    #[def_test]
-    fn test_superblock_statfs_flags_filter_mount_only_flags() {
-        assert_eq!(
-            super::superblock_statfs_flags(
-                SuperBlockFlags::RDONLY | SuperBlockFlags::NOATIME | SuperBlockFlags::NODIRATIME
-            ),
-            StatFsFlags::RDONLY
-        );
-    }
-}
+unittest::path_mod_test!(tests, "../ut-tests/stat.rs");

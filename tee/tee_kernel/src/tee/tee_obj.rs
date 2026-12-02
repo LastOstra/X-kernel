@@ -2,9 +2,10 @@
 // Copyright 2025 KylinSoft Co., Ltd. <https://www.kylinos.cn/>
 // See LICENSES for license details.
 
-use alloc::{boxed::Box, sync::Arc, vec::Vec};
+use alloc::{sync::Arc, vec::Vec};
 use core::{default, ffi::c_ulong, fmt, fmt::Debug};
 
+use kalloc_types::KBox;
 use ksync::Mutex;
 use tee_raw_sys::{libc_compat::size_t, *};
 
@@ -35,7 +36,7 @@ pub(super) struct TeeObj {
     pub ds_pos: size_t,
     pub pobj: Option<Arc<TeePobj>>,
     /// file handle for the pobject
-    pub fh: Option<Box<TeeFsFd>>,
+    pub fh: Option<KBox<TeeFsFd>>,
 }
 
 impl Debug for TeeObj {
@@ -176,14 +177,4 @@ pub(super) fn tee_obj_close_all() -> TeeResult {
     Ok(())
 }
 
-#[unittest::def_test(user)]
-fn test_tee_obj_add_get() {
-    let obj = TeeObj {
-        busy: true,
-        ..Default::default()
-    };
-    let obj_id = tee_obj_add(obj).expect("Failed to add TeeObj");
-    info!("Added TeeObj with id {}", obj_id);
-    let retrieved_obj = tee_obj_get(obj_id).expect("Failed to get TeeObj");
-    assert!(retrieved_obj.lock().busy);
-}
+unittest::path_mod_test!(tests, "../../ut-tests/tee/tee_obj.rs");

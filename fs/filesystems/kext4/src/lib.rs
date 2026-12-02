@@ -56,8 +56,14 @@
 //! `I_NEW`/`I_FREEING`-equivalent lookup and eviction; KExt4 owns no resident
 //! inode cache or lifecycle. Namespace mutation receives the already resident
 //! child/moved/replaced private state instead of reloading it by number.
-//! Recovery runs before VFS identity publication and uses temporary private
-//! state with the normal truncate/eviction algorithms. The R8 write strategy adds
+//! Recovery keeps one mount state through journal replay and private-owner
+//! installation. Orphan cleanup then uses unpublished inode components with the
+//! normal truncate/eviction algorithms before root publication.
+//! User/group quota uses the VFS superblock's existing quota owner.
+//! Inode/block allocation, delayed reservations, ownership transfer and final
+//! disable share the filesystem's journal and canonical inode identities.
+//! Allocation requests borrow their inode owner; bitmap updates remain separate
+//! physical primitives. The R8 write strategy adds
 //! per-group order-bucket free extent caches, interval-based delayed-allocation
 //! reservation with core-owned inode/mount accounting, writeback-time physical allocation,
 //! normalized unwritten preallocation, EOF preallocation discard after the
@@ -133,6 +139,7 @@ mod dirhash;
 mod disk;
 mod error;
 mod extent;
+mod falloc;
 mod file;
 mod ialloc;
 mod inode;
@@ -142,11 +149,14 @@ mod journal;
 mod mballoc;
 mod namei;
 mod orphan;
+mod prealloc_space;
+mod quota;
 mod superblock;
 mod sync;
 mod truncate;
 mod types;
 mod vfs;
+mod writeback_io;
 mod xattr;
 
 #[cfg(unittest)]
@@ -191,11 +201,64 @@ fn ext4_get_tree(
 fn ext4_reconfigure(context: &mut kvfs::FsContext<'_>) -> kvfs::VfsResult<()> {
     let options = *context.private::<Ext4MountOptions>()?;
     let super_block = context.super_block()?;
-    if let Some(statfs_mode) = options.statfs_mode {
-        sync::write_lock(super_block.private::<sync::RwLock<Ext4SbInfo>>()?)
-            .set_statfs_mode(statfs_mode);
+    let flags = (super_block.flags() & !context.sb_flags_mask())
+        | (context.sb_flags() & context.sb_flags_mask());
+    let ext4 = super_block.private::<vfs::Ext4Mount>()?;
+    let is_writable = !flags.contains(kvfs::SuperBlockFlags::RDONLY);
+    let is_resuming = is_writable && super_block.is_readonly();
+    if let Some(types) = options.quota_types {
+        let state = ext4.read();
+        if types & 4 != 0 && !state.superblock().features().has_project() {
+            return Err(kvfs::VfsError::InvalidInput);
+        }
+        if !state.has_quota_feature() {
+            let quota = super_block.quota_info();
+            for kind in kquota::QuotaType::ALL {
+                if types & (1 << kind as u8) == 0 && quota.info(kind).is_some() {
+                    return Err(kvfs::VfsError::InvalidInput);
+                }
+            }
+        }
     }
-    Ok(())
+    let mut prepared = vfs::PreparedInternalQuotas::default();
+    if is_writable {
+        ext4.read().ensure_writable().map_err(vfs::into_vfs_err)?;
+        if is_resuming && ext4.read().has_quota_feature() {
+            let owner = ext4
+                .read()
+                .vfs_superblock
+                .upgrade()
+                .ok_or(kvfs::VfsError::InvalidData)?;
+            prepared = Ext4SuperOperations::prepare_internal_quotas(&owner)?;
+        }
+    } else if !super_block.flags().contains(kvfs::SuperBlockFlags::RDONLY) {
+        context.sync_filesystem()?;
+        ext4.suspend_internal_quotas(super_block)
+            .map_err(vfs::into_vfs_err)?;
+        ext4.sync_filesystem(super_block, false)?;
+    }
+    let mut state = ext4.write(super_block);
+    if is_writable {
+        state.ensure_writable().map_err(vfs::into_vfs_err)?;
+    }
+    let limit_types = options
+        .quota_types
+        .filter(|_| state.has_quota_feature() && is_writable);
+    let mut quota = super_block.quota_info();
+    let quota_update = quota.prepare_reconfigure(&mut prepared.quota, is_resuming, limit_types)?;
+    context.commit_reconfigure(|| {
+        quota_update.apply();
+        for inode in &prepared.inodes {
+            inode.set_noquota(true);
+        }
+        if let Some(statfs_mode) = options.statfs_mode {
+            state.set_statfs_mode(statfs_mode);
+        }
+        if let Some(types) = options.quota_types {
+            state.quota_mount_options = types;
+        }
+        Ok(())
+    })
 }
 
 static FS_CONTEXT_OPERATIONS: kvfs::FsContextOperations =
@@ -203,7 +266,7 @@ static FS_CONTEXT_OPERATIONS: kvfs::FsContextOperations =
 
 fn init_fs_context(context: &mut kvfs::FsContext<'_>) -> kvfs::VfsResult<()> {
     context.set_operations(&FS_CONTEXT_OPERATIONS);
-    context.set_private(Ext4MountOptions::parse(context.data())?);
+    context.set_private(Ext4MountOptions::parse(context.data())?)?;
     Ok(())
 }
 

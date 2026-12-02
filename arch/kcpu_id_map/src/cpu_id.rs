@@ -2,10 +2,92 @@
 // Copyright 2025 KylinSoft Co., Ltd. <https://www.kylinos.cn/>
 // See LICENSES for license details.
 
+use core::sync::atomic::{AtomicUsize, Ordering};
+
 use kbuild_config::NR_CPUS;
 use klazy::Once;
+#[cfg(any(
+    target_arch = "aarch64",
+    target_arch = "riscv64",
+    target_arch = "loongarch64"
+))]
+use rs_fdtree::{CpuNode, FdtNode, LinuxFdt};
 
 const INVALID_RAW_CPU_ID: usize = usize::MAX;
+
+/// Number of machine words needed to hold one bit per configured CPU.
+const ONLINE_MASK_WORDS: usize = NR_CPUS.div_ceil(usize::BITS as usize);
+
+#[cfg(all(unittest, not(target_arch = "x86_64")))]
+static EARLY_BOOT_ACTIVE: core::sync::atomic::AtomicBool =
+    core::sync::atomic::AtomicBool::new(false);
+#[cfg(all(unittest, not(target_arch = "x86_64")))]
+static EARLY_BOOT_QUERIED: core::sync::atomic::AtomicBool =
+    core::sync::atomic::AtomicBool::new(false);
+
+#[cfg(all(unittest, not(target_arch = "x86_64")))]
+pub(crate) struct EarlyBootGuard;
+
+#[cfg(all(unittest, not(target_arch = "x86_64")))]
+impl EarlyBootGuard {
+    pub(crate) fn enter() -> Self {
+        EARLY_BOOT_QUERIED.store(false, Ordering::Release);
+        EARLY_BOOT_ACTIVE.store(true, Ordering::Release);
+        Self
+    }
+}
+
+#[cfg(all(unittest, not(target_arch = "x86_64")))]
+impl Drop for EarlyBootGuard {
+    fn drop(&mut self) {
+        EARLY_BOOT_ACTIVE.store(false, Ordering::Release);
+    }
+}
+
+#[cfg(all(unittest, not(target_arch = "x86_64")))]
+pub(crate) fn early_boot_queried() -> bool {
+    EARLY_BOOT_QUERIED.load(Ordering::Acquire)
+}
+
+/// Returns the published runtime tree.
+///
+/// Early CPU-ID bootstrap must not call this: it runs before `rs_fdtree::boot`
+/// publishes the global handle and uses `LinuxFdt::from_ptr` instead.
+#[cfg(any(
+    target_arch = "aarch64",
+    target_arch = "riscv64",
+    target_arch = "loongarch64"
+))]
+pub(crate) fn runtime_fdt() -> Option<&'static LinuxFdt<'static>> {
+    #[cfg(unittest)]
+    if EARLY_BOOT_ACTIVE.load(Ordering::Acquire) {
+        EARLY_BOOT_QUERIED.store(true, Ordering::Release);
+        return None;
+    }
+    rs_fdtree::boot::fdt()
+}
+
+#[cfg(any(
+    target_arch = "aarch64",
+    target_arch = "riscv64",
+    target_arch = "loongarch64"
+))]
+pub(crate) fn enabled_cpu_nodes<'b, 'a: 'b>(
+    fdt: &'b LinuxFdt<'a>,
+) -> impl Iterator<Item = FdtNode<'b, 'a>> + 'b {
+    fdt.all_nodes().filter(|node| {
+        CpuNode::from_node(*node).is_some() && node.property_str("status") != Some("disabled")
+    })
+}
+
+#[cfg(any(
+    target_arch = "aarch64",
+    target_arch = "riscv64",
+    target_arch = "loongarch64"
+))]
+pub(crate) fn cpu_node_reg(node: FdtNode<'_, '_>) -> Option<u64> {
+    CpuNode::from_node(node)?.hardware_id().ok().flatten()
+}
 
 #[cfg_attr(target_arch = "aarch64", unsafe(link_section = ".data"))]
 static CPU_ID_MAP: Once<CpuIdMap> = Once::new();
@@ -22,7 +104,7 @@ pub(crate) fn cpu_map_initialized() -> bool {
     target_arch = "loongarch64"
 ))]
 pub(crate) fn load_cpu_id_map_from_fdt(
-    fdt: &of::LinuxFdt<'_>,
+    fdt: &LinuxFdt<'_>,
     normalize_raw_id: fn(RawCpuId) -> RawCpuId,
 ) -> bool {
     load_cpu_id_map(|map| map.load_from_fdt(fdt, normalize_raw_id))
@@ -30,7 +112,7 @@ pub(crate) fn load_cpu_id_map_from_fdt(
 
 #[cfg(target_arch = "x86_64")]
 pub(crate) fn load_cpu_id_map_from_madt(
-    entries: acpi::MadtEntryIter,
+    entries: acpi::MadtEntryIter<'static>,
     normalize_raw_id: fn(RawCpuId) -> RawCpuId,
 ) -> bool {
     load_cpu_id_map(|map| map.load_from_madt(entries, normalize_raw_id))
@@ -48,14 +130,37 @@ pub(crate) fn for_each_present_logical_cpu(mut f: impl FnMut(usize, LogicalCpuId
     current_cpu_id_map().for_each_present_logical_cpu(&mut f);
 }
 
+pub(crate) fn for_each_online_logical_cpu(mut f: impl FnMut(usize, LogicalCpuId, usize)) {
+    current_cpu_id_map().for_each_online_logical_cpu(&mut f);
+}
+
+pub(crate) fn is_online(logical_cpu_id: LogicalCpuId) -> bool {
+    current_cpu_id_map().is_online(logical_cpu_id)
+}
+
+pub(crate) fn set_online(logical_cpu_id: LogicalCpuId, is_online: bool) -> Option<bool> {
+    let map = current_cpu_id_map();
+    map.logical_to_raw(logical_cpu_id)?;
+    Some(map.set_online(logical_cpu_id, is_online))
+}
+
+pub(crate) fn online_count() -> usize {
+    current_cpu_id_map().online_count()
+}
+
 /// Returns the number of present logical CPUs discovered from the device tree
 /// or ACPI MADT. Returns 0 before the CPU id map has been populated.
 pub(crate) fn present_count() -> usize {
     current_cpu_id_map().present_count()
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+/// Returns the highest present logical ID plus one, or 1 when uninitialized.
+pub(crate) fn nr_cpu_ids() -> usize {
+    current_cpu_id_map().nr_cpu_ids()
+}
+
 #[repr(transparent)]
+#[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
 pub struct LogicalCpuId(usize);
 
 impl LogicalCpuId {
@@ -84,8 +189,8 @@ impl From<LogicalCpuId> for usize {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 #[repr(transparent)]
+#[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
 pub struct RawCpuId(usize);
 
 impl RawCpuId {
@@ -118,7 +223,7 @@ fn current_cpu_id_map() -> &'static CpuIdMap {
     CPU_ID_MAP.get().unwrap_or(&UNINITIALIZED_CPU_ID_MAP)
 }
 
-fn load_cpu_id_map(load: impl FnOnce(&mut CpuIdMap) -> bool) -> bool {
+pub(crate) fn load_cpu_id_map(load: impl FnOnce(&mut CpuIdMap) -> bool) -> bool {
     assert!(
         CPU_ID_MAP.get().is_none(),
         "CPU id map is already initialized"
@@ -130,10 +235,13 @@ fn load_cpu_id_map(load: impl FnOnce(&mut CpuIdMap) -> bool) -> bool {
     truncated
 }
 
-#[derive(Clone, Copy)]
 #[repr(C)]
 pub(crate) struct CpuIdMap {
     raw_cpu_ids_by_logical: [usize; NR_CPUS],
+    /// One bit per logical CPU. Present CPUs start online and only an
+    /// explicit hotplug request clears a bit, so this is *not* derivable
+    /// from `raw_cpu_ids_by_logical`.
+    online_words: [AtomicUsize; ONLINE_MASK_WORDS],
     present_count: usize,
     invalid_raw_cpu_id: usize,
 }
@@ -143,6 +251,7 @@ impl CpuIdMap {
     pub(crate) const fn new(invalid_raw_cpu_id: usize) -> Self {
         Self {
             raw_cpu_ids_by_logical: [invalid_raw_cpu_id; NR_CPUS],
+            online_words: [const { AtomicUsize::new(0) }; ONLINE_MASK_WORDS],
             present_count: 0,
             invalid_raw_cpu_id,
         }
@@ -161,10 +270,19 @@ impl CpuIdMap {
             self.present_count += 1;
         }
         self.raw_cpu_ids_by_logical[logical_cpu_index] = raw_cpu_id.as_usize();
+        // Every CPU described by the firmware starts online; hotplug can take
+        // it offline later.
+        self.online_words[logical_cpu_index / usize::BITS as usize].fetch_or(
+            1 << (logical_cpu_index % usize::BITS as usize),
+            Ordering::Relaxed,
+        );
     }
 
     fn clear(&mut self) {
         self.raw_cpu_ids_by_logical.fill(self.invalid_raw_cpu_id);
+        for word in &self.online_words {
+            word.store(0, Ordering::Relaxed);
+        }
         self.present_count = 0;
     }
 
@@ -199,11 +317,11 @@ impl CpuIdMap {
     ))]
     pub(crate) fn load_from_fdt(
         &mut self,
-        fdt: &of::LinuxFdt<'_>,
+        fdt: &LinuxFdt<'_>,
         normalize_raw_id: fn(RawCpuId) -> RawCpuId,
     ) -> bool {
-        let raw_cpu_ids = of::enabled_cpu_nodes(fdt)
-            .filter_map(of::cpu_node_reg)
+        let raw_cpu_ids = enabled_cpu_nodes(fdt)
+            .filter_map(cpu_node_reg)
             .map(|raw_cpu_id| normalize_raw_id(RawCpuId::new(raw_cpu_id as usize)));
         self.load_from_raw_cpu_ids(raw_cpu_ids)
     }
@@ -215,14 +333,22 @@ impl CpuIdMap {
     #[cfg(target_arch = "x86_64")]
     pub(crate) fn load_from_madt(
         &mut self,
-        entries: acpi::MadtEntryIter,
+        entries: acpi::MadtEntryIter<'static>,
         normalize_raw_id: fn(RawCpuId) -> RawCpuId,
     ) -> bool {
         let raw_cpu_ids = entries.filter_map(|entry| match entry {
-            acpi::MadtEntry::LocalApic(cpu) if cpu.enabled() => {
+            Ok(acpi::MadtEntry::LocalApic(cpu)) if cpu.enabled() => {
                 Some(normalize_raw_id(RawCpuId::new(cpu.apic_id as usize)))
             }
-            _ => None,
+            Ok(_) => None,
+            Err(error) => {
+                log::warn!(
+                    "ACPI MADT parse error at offset {}: {:?}; remaining CPUs ignored",
+                    error.offset,
+                    error.kind
+                );
+                None
+            }
         });
         self.load_from_raw_cpu_ids(raw_cpu_ids)
     }
@@ -256,6 +382,75 @@ impl CpuIdMap {
     /// Counts logical CPUs that have a raw CPU id mapping.
     pub(crate) fn present_count(&self) -> usize {
         self.present_count
+    }
+
+    /// Highest present logical ID plus one, clamped to the initialized floor of 1.
+    pub(crate) fn nr_cpu_ids(&self) -> usize {
+        let mut nr_cpu_ids = 1;
+        for (index, raw_cpu_id) in self.raw_cpu_ids_by_logical.iter().enumerate() {
+            if *raw_cpu_id != self.invalid_raw_cpu_id {
+                nr_cpu_ids = index + 1;
+            }
+        }
+        nr_cpu_ids
+    }
+
+    /// Reports whether a present logical CPU is currently online.
+    #[inline]
+    pub(crate) fn is_online(&self, logical_cpu_id: LogicalCpuId) -> bool {
+        let logical_cpu_index = logical_cpu_id.as_usize();
+        if logical_cpu_index >= NR_CPUS {
+            return false;
+        }
+
+        self.online_words[logical_cpu_index / usize::BITS as usize].load(Ordering::Relaxed)
+            & (1 << (logical_cpu_index % usize::BITS as usize))
+            != 0
+    }
+
+    /// Sets the online bit and returns its previous value.
+    ///
+    /// The caller must already have established that the CPU is present;
+    /// presence is immutable here because it comes from firmware tables.
+    pub(crate) fn set_online(&self, logical_cpu_id: LogicalCpuId, is_online: bool) -> bool {
+        let logical_cpu_index = logical_cpu_id.as_usize();
+        if logical_cpu_index >= NR_CPUS {
+            return false;
+        }
+        let bit = 1 << (logical_cpu_index % usize::BITS as usize);
+        let word = &self.online_words[logical_cpu_index / usize::BITS as usize];
+        let previous = if is_online {
+            word.fetch_or(bit, Ordering::AcqRel)
+        } else {
+            word.fetch_and(!bit, Ordering::AcqRel)
+        };
+        previous & bit != 0
+    }
+
+    /// Counts logical CPUs that are currently online.
+    pub(crate) fn online_count(&self) -> usize {
+        self.online_words
+            .iter()
+            .map(|word| word.load(Ordering::Relaxed).count_ones() as usize)
+            .sum()
+    }
+
+    pub(crate) fn for_each_online_logical_cpu(
+        &self,
+        mut f: impl FnMut(usize, LogicalCpuId, usize),
+    ) {
+        let online_count = self.online_count();
+        let mut online_index = 0;
+
+        for logical_cpu_index in 0..NR_CPUS {
+            let logical_cpu_id = LogicalCpuId::new(logical_cpu_index);
+            if !self.is_online(logical_cpu_id) {
+                continue;
+            }
+
+            f(online_index, logical_cpu_id, online_count);
+            online_index += 1;
+        }
     }
 
     pub(crate) fn for_each_present_logical_cpu(

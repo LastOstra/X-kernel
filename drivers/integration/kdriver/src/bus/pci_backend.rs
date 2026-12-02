@@ -16,11 +16,12 @@
 use alloc::{collections::BTreeMap, sync::Arc, vec::Vec};
 
 use driver_base::DriverResult;
+#[cfg(not(target_arch = "x86_64"))]
+use driver_os_api::IrqOp;
 use kdevice::{
     ActiveDeviceAdoption, BusId, BusTypeId, DeviceDriver, DeviceId, DeviceIdentity, DeviceKind,
-    DeviceLocation, DeviceMatcher, DeviceObject, DiscoveryOrigin, DriverObject, IoPortRange,
-    IrqResource, MmioRegion, NeverMatcher, PciIdentity, PlatformIdentity, ResourceDesc,
-    ResourceSet,
+    DeviceLocation, DeviceMatcher, DiscoveryOrigin, DriverObject, IoPortRange, MmioRegion,
+    NeverMatcher, PciIdentity, PlatformIdentity, ResourceDesc, ResourceSet,
 };
 use lazyinit::LazyInit;
 use pci::{Cam, HeaderType, PciBus, PciConfigSource};
@@ -28,7 +29,7 @@ use smallvec::SmallVec;
 
 use super::{backend::BusBackend, pci_support::configure_pci_device_if_needed};
 use crate::{
-    driver_registry::virtio::ids::{VIRTIO_PCI_VENDOR_ID, pci_device_id_to_virtio_type},
+    driver_registry::virtio_ids::{VIRTIO_PCI_VENDOR_ID, pci_device_id_to_virtio_type},
     enumeration::EnumerationContext,
 };
 
@@ -44,6 +45,14 @@ use crate::{
 struct PciHostDriver;
 
 impl DeviceDriver for PciHostDriver {
+    type Data = ();
+
+    // ECAM remains mapped throughout QEMU S3. Endpoint BAR/decode/bus-master
+    // state is retained and restored by PowerDevices, not this synthetic node.
+    fn supports_suspend(&self) -> bool {
+        true
+    }
+
     fn name(&self) -> &'static str {
         "pci-host"
     }
@@ -60,16 +69,18 @@ impl DeviceDriver for PciHostDriver {
         &NeverMatcher
     }
 
-    fn probe_device(&self, _device: Arc<DeviceObject>) -> DriverResult<()> {
+    fn probe_device(&self, _ctx: &kdevice::ProbeContext<'_>) -> DriverResult<()> {
         Ok(())
     }
 }
 
-/// Lazily-registered handle to the shared `PciHostDriver` driver object.
+/// Register-once slot for the shared `PciHostDriver` driver object.
 static PCI_HOST_DRIVER: LazyInit<Arc<DriverObject>> = LazyInit::new();
 
 fn pci_host_driver() -> Arc<DriverObject> {
-    PCI_HOST_DRIVER.call_once(|| kdevice::register_driver_object(Arc::new(PciHostDriver)));
+    PCI_HOST_DRIVER.call_once(|| {
+        kdevice::register_driver_object(kdevice::BoxedDriver::new_adoptable(PciHostDriver))
+    });
     PCI_HOST_DRIVER.clone()
 }
 
@@ -85,6 +96,8 @@ fn pci_host_driver() -> Arc<DriverObject> {
 struct PciBridgeDriver;
 
 impl DeviceDriver for PciBridgeDriver {
+    type Data = ();
+
     fn name(&self) -> &'static str {
         "pci-bridge"
     }
@@ -101,16 +114,18 @@ impl DeviceDriver for PciBridgeDriver {
         &NeverMatcher
     }
 
-    fn probe_device(&self, _device: Arc<DeviceObject>) -> DriverResult<()> {
+    fn probe_device(&self, _ctx: &kdevice::ProbeContext<'_>) -> DriverResult<()> {
         Ok(())
     }
 }
 
-/// Lazily-registered handle to the shared `PciBridgeDriver` driver object.
+/// Register-once slot for the shared `PciBridgeDriver` driver object.
 static PCI_BRIDGE_DRIVER: LazyInit<Arc<DriverObject>> = LazyInit::new();
 
 fn pci_bridge_driver() -> Arc<DriverObject> {
-    PCI_BRIDGE_DRIVER.call_once(|| kdevice::register_driver_object(Arc::new(PciBridgeDriver)));
+    PCI_BRIDGE_DRIVER.call_once(|| {
+        kdevice::register_driver_object(kdevice::BoxedDriver::new_adoptable(PciBridgeDriver))
+    });
     PCI_BRIDGE_DRIVER.clone()
 }
 
@@ -133,12 +148,25 @@ struct BridgeEntry {
 /// PCI bus discovery backend.
 pub(crate) struct PciBackend {
     cam: Cam,
+    host_driver: Arc<DriverObject>,
+    bridge_driver: Arc<DriverObject>,
 }
 
 impl PciBackend {
     /// Create a PCI backend with the given CAM type.
+    ///
+    /// The synthetic host/bridge drivers are registered here, at assembly
+    /// time, because `register_driver_object` allocates and may probe pending
+    /// descriptors. `BusManager` and `default_bus_manager()` are public and
+    /// callers may enumerate without going through `DeviceManager`, so
+    /// enumeration itself must never register or acquire these handles
+    /// lazily.
     pub(crate) fn new(cam: Cam) -> Self {
-        Self { cam }
+        Self {
+            cam,
+            host_driver: pci_host_driver(),
+            bridge_driver: pci_bridge_driver(),
+        }
     }
 
     /// Auto-detect the right CAM type based on feature flags.
@@ -154,6 +182,11 @@ impl BusBackend for PciBackend {
 
     fn bus_type_id(&self) -> BusTypeId {
         BusTypeId::PCI
+    }
+
+    #[cfg(unittest)]
+    fn pci_driver_handles(&self) -> Option<(Arc<DriverObject>, Arc<DriverObject>)> {
+        Some((self.host_driver.clone(), self.bridge_driver.clone()))
     }
 
     #[expect(
@@ -192,6 +225,14 @@ impl BusBackend for PciBackend {
             bus.bus_end()
         );
 
+        // The ACPI AML owner is created once, before any endpoint is
+        // registered. Its constructor runs `_PIC`/`_PRT` outside any lock.
+        #[cfg(target_arch = "x86_64")]
+        if origin == DiscoveryOrigin::Acpi {
+            let (_, config) = bus.parts_mut();
+            super::acpi_owner::init(*config);
+        }
+
         // The PCI host bridge is a platform device that *owns* the PCI bus.
         // Adopt it on the appropriate platform bus and cross-link with the
         // PCI bus so:
@@ -218,7 +259,8 @@ impl BusBackend for PciBackend {
                 }),
                 transport: None,
                 resources: SmallVec::new(),
-                driver: pci_host_driver(),
+                dma: None,
+                driver: self.host_driver.clone(),
             }) {
                 Ok(host) => {
                     host.set_child_bus(Some(bus_id));
@@ -316,10 +358,13 @@ impl BusBackend for PciBackend {
                     device_id: bridge.info.device_id,
                     class: bridge.info.class,
                     subclass: bridge.info.subclass,
+                    subsystem_vendor_id: bridge.info.subsystem_vendor_id,
+                    subsystem_device_id: bridge.info.subsystem_device_id,
                 }),
                 transport: None,
                 resources: SmallVec::new(),
-                driver: pci_bridge_driver(),
+                dma: None,
+                driver: self.bridge_driver.clone(),
             }) {
                 Ok(bridge_dev) => {
                     log::info!(
@@ -356,6 +401,8 @@ impl BusBackend for PciBackend {
         }
 
         // Pass 3: configure BARs and gather resources for each endpoint.
+        #[cfg(not(target_arch = "x86_64"))]
+        let intx_host = super::firmware_host();
         for (bdf, dev_info) in endpoints {
             let mut resources: ResourceSet = SmallVec::new();
 
@@ -430,14 +477,38 @@ impl BusBackend for PciBackend {
             }
 
             // Legacy INTx routing — only meaningful for devices that have not
-            // negotiated MSI/MSI-X. Best-effort: errors from firmware lookup
-            // are silently ignored because most modern devices use MSI-X.
-            if let Some(route) = pci::legacy_interrupt_route(config, bdf) {
-                resources.push(ResourceDesc::Irq(IrqResource::new(
-                    route.irq,
-                    super::irq_trigger_from_firmware(route.trigger),
-                )));
-            }
+            // negotiated MSI/MSI-X. On x86 the route comes from the published
+            // ACPI `_PRT`; the discovery result is stored on the descriptor so
+            // the probe can tell "no interrupt" from "transport failure".
+            #[cfg(target_arch = "x86_64")]
+            let intx = match super::intx::resolve(config, bdf, origin) {
+                Ok(mapped) => {
+                    resources.push(ResourceDesc::Irq(mapped));
+                    Some(kdevice::IntxRouteStatus::Routed)
+                }
+                Err(status) => Some(status),
+            };
+
+            #[cfg(not(target_arch = "x86_64"))]
+            let intx = {
+                if let Some(route) = intx_host
+                    .as_ref()
+                    .and_then(|host| pci::legacy_interrupt_route(config, bdf, host))
+                {
+                    let provider = crate::resource::resource_provider();
+                    match super::map_pci_legacy_irq(
+                        route,
+                        |route| provider.map_irq(route),
+                        |gsi, trigger| provider.map_gsi(gsi, trigger),
+                    ) {
+                        Ok(mapped) => resources.push(ResourceDesc::Irq(mapped)),
+                        Err(error) => log::warn!(
+                            "PCI backend: {bdf:?} INTx mapping failed: {route:?}: {error:?}"
+                        ),
+                    }
+                }
+                None
+            };
 
             let location = DeviceLocation::Pci {
                 segment: 0,
@@ -470,11 +541,22 @@ impl BusBackend for PciBackend {
                 device_id: dev_info.device_id,
                 class: dev_info.class,
                 subclass: dev_info.subclass,
+                subsystem_vendor_id: dev_info.subsystem_vendor_id,
+                subsystem_device_id: dev_info.subsystem_device_id,
             });
 
-            context.register_device_with_parent(
-                ep_bus, parent, location, origin, identity, transport, resources,
-            )?;
+            context.register_device(kdevice::DeviceDescSpec {
+                bus_id: ep_bus,
+                parent,
+                location,
+                origin,
+                identity,
+                transport,
+                resources,
+                dma: None,
+                intx,
+                firmware_node: None,
+            })?;
         }
 
         Ok(())

@@ -8,15 +8,17 @@
 //! infrastructure. It is intentionally separate from scheduler preemption
 //! accounting: `kspin` guards still control task preemption, while this module
 //! answers whether the current CPU is inside a hardirq handler, serving softirq
-//! work, or running with local bottom halves disabled.
+//! work, or running with local bottom halves disabled. Effective NMI scopes
+//! have a separate lock-free counter so coarse queries can bypass those locks.
 //!
 //! Hardirq, softirq, and BH-disabled contexts are all non-sleepable. Future
 //! IRQ-thread execution will need its own sleepable context model instead of
 //! being represented by [`is_in_interrupt_context`].
 
-use core::marker::PhantomData;
-#[cfg(any(unittest, feature = "irq_stat"))]
-use core::sync::atomic::{AtomicUsize, Ordering};
+use core::{
+    marker::PhantomData,
+    sync::atomic::{AtomicUsize, Ordering},
+};
 
 use kspin::{NoPreempt, NoPreemptIrqSave};
 
@@ -51,6 +53,52 @@ impl IrqContextState {
 kcpu_slot::cpu_slot_cell_with_template! {
     static IRQ_CONTEXT_STATE: kspin::SpinNoIrq<crate::bottom_half::context::IrqContextState> =
         unsafe { kspin::SpinNoIrq::new(crate::bottom_half::context::IrqContextState::empty()) };
+}
+
+// Unlike ordinary context counters, NMI entry must not take an interrupted
+// CPU's lock. These count effective scopes, not physical interrupt arrivals:
+// a dedicated NMI route can contain a nested controller-classified scope.
+kcpu_slot::cpu_slot! {
+    static NMI_SCOPE_DEPTH: core::sync::atomic::AtomicUsize =
+        core::sync::atomic::AtomicUsize::new(0);
+}
+
+pub(crate) struct NmiContextGuard {
+    depth: &'static AtomicUsize,
+    cpu_local: PhantomData<*mut ()>,
+}
+
+impl NmiContextGuard {
+    /// # Safety
+    /// CPU slots must be initialized. Remain on this CPU with ordinary IRQs
+    /// excluded until this guard is dropped; nested entries must unwind first.
+    pub(crate) unsafe fn enter() -> Self {
+        let depth = NMI_SCOPE_DEPTH.current_shared();
+        // An address-sized count cannot overflow within a kernel stack's
+        // bounded nesting. RMW retains nested updates without exclusive borrows;
+        // acquire keeps the scope's work after effective NMI entry.
+        depth.fetch_add(1, Ordering::AcqRel);
+        Self {
+            depth,
+            cpu_local: PhantomData,
+        }
+    }
+}
+
+impl Drop for NmiContextGuard {
+    fn drop(&mut self) {
+        // Keep all scope work before removing effective NMI context.
+        self.depth.fetch_sub(1, Ordering::Release);
+    }
+}
+
+/// Reports effective NMI context without locks, guards or scheduler access.
+///
+/// Requires initialized CPU slots. The observation describes this CPU at the
+/// call, not a transferable context token or a count of hardware NMI arrivals.
+#[inline]
+pub fn is_in_nmi() -> bool {
+    NMI_SCOPE_DEPTH.current_shared().load(Ordering::Relaxed) != 0
 }
 
 #[cfg(any(unittest, feature = "irq_stat"))]
@@ -120,6 +168,8 @@ impl IrqContextSnapshot {
 /// Coarse interrupt context level for diagnostics.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum InterruptContextLevel {
+    /// Currently in an effective NMI scope, including controller classification.
+    Nmi,
     /// Ordinary task context.
     Task,
     /// Ordinary task context with local bottom halves disabled.
@@ -144,15 +194,19 @@ pub(crate) struct IrqContextDiagnostics {
 ///
 /// The function pins the current CPU and masks local IRQs while reading the
 /// per-CPU state so callers do not need to establish their own guard.
+/// This locking snapshot excludes NMI state and must not be called from NMI;
+/// use [`is_in_nmi`] or [`interrupt_context_level`] there.
 #[inline]
 pub fn irq_context_snapshot() -> IrqContextSnapshot {
-    let _guard = NoPreemptIrqSave::new();
     current_state_snapshot()
 }
 
 /// Returns the current CPU's coarse interrupt context level.
 #[inline]
 pub fn interrupt_context_level() -> InterruptContextLevel {
+    if is_in_nmi() {
+        return InterruptContextLevel::Nmi;
+    }
     let snapshot = irq_context_snapshot();
     if snapshot.is_in_hardirq() {
         InterruptContextLevel::Hardirq
@@ -192,14 +246,14 @@ pub fn is_bh_disabled() -> bool {
     irq_context_snapshot().is_bh_disabled()
 }
 
-/// Returns whether the current CPU is in hardirq, softirq, or BH-disabled state.
+/// Returns whether the current CPU is in NMI, hardirq, softirq, or BH-disabled state.
 ///
 /// Prefer the more specific query helpers in new code. This combined predicate
 /// is intended for bottom-half gating and diagnostics. A future sleepable IRQ
 /// thread must not be reported through this predicate.
 #[inline]
 pub fn is_in_interrupt_context() -> bool {
-    irq_context_snapshot().is_in_interrupt_context()
+    is_in_nmi() || irq_context_snapshot().is_in_interrupt_context()
 }
 
 /// Returns current IRQ-context diagnostic counters.
@@ -257,30 +311,7 @@ impl Drop for HardIrqContextGuard {
     }
 }
 
-#[unittest::mod_test]
-pub mod test_support {
-    use kspin::NoPreemptIrqSave;
-
-    use super::HardIrqContextGuard;
-
-    /// Test-only hardirq context with local IRQs masked and preemption disabled.
-    pub struct ScopedHardIrqContext {
-        _guard: HardIrqContextGuard,
-        // Restore context before permitting task preemption or local IRQs.
-        _irq_pin: NoPreemptIrqSave,
-    }
-
-    impl ScopedHardIrqContext {
-        /// Pins the CPU before entering synthetic hardirq context for tests.
-        pub fn enter() -> Self {
-            let irq_pin = NoPreemptIrqSave::new();
-            Self {
-                _guard: HardIrqContextGuard::enter(),
-                _irq_pin: irq_pin,
-            }
-        }
-    }
-}
+unittest::path_mod_test!(pub mod test_support, "../../ut-tests/bottom_half_context_test_support.rs");
 
 pub(crate) struct SoftIrqContextGuard {
     irqoff: bool,
@@ -361,19 +392,22 @@ impl Drop for LocalBhGuard {
         });
 
         if should_run_softirqs {
-            crate::softirq::run_pending_softirqs();
+            let _irq = kspin::IrqSave::new();
+            crate::softirq::run_pending_softirqs_irqoff();
         }
     }
 }
 
 #[inline]
 fn current_state_snapshot() -> IrqContextSnapshot {
-    // Nested save/restore is near-free on already-masked entry paths, and the
-    // guard gives the copy real CPU-local exclusion.
-    let pin = NoPreemptIrqSave::new();
-    // The guard-bounded accessor selects this CPU's permanently allocated
-    // lock; the lock provides synchronized access to the state itself.
-    IRQ_CONTEXT_STATE.get(&pin).lock().snapshot()
+    let _irq = kspin::IrqSave::new();
+    // Queries are also used by scheduler/RCU checks. Keep the lock's guard
+    // release from recursively entering those checks, then balance our credit
+    // without creating a scheduling checkpoint. IRQ exclusion pins the slot.
+    let preempt = NoPreempt::new();
+    let snapshot = IRQ_CONTEXT_STATE.shared_current().lock().snapshot();
+    preempt.release_without_check();
+    snapshot
 }
 
 /// Returns the current CPU IRQ-context snapshot when the caller already masked
@@ -465,136 +499,4 @@ fn should_log_context_warning(warning_count: usize) -> bool {
     warning_count <= INITIAL_CONTEXT_WARNING_LOGS || warning_count.is_power_of_two()
 }
 
-#[unittest::mod_test]
-pub mod tests_context {
-    use unittest::{assert, assert_eq, def_test};
-
-    use super::{
-        HardIrqContextGuard, InterruptContextLevel, SoftIrqContextGuard,
-        clear_irq_context_diagnostics, interrupt_context_level, irq_context_diagnostics,
-        irq_context_snapshot, is_bh_disabled, is_in_hardirq, is_in_interrupt_context,
-        is_serving_softirq, local_bh_disable,
-    };
-
-    #[def_test(serial)]
-    fn test_irq_context_snapshot_empty_by_default() {
-        clear_irq_context_diagnostics();
-        let snapshot = irq_context_snapshot();
-        assert_eq!(snapshot.hardirq_depth(), 0);
-        assert_eq!(snapshot.softirq_depth(), 0);
-        assert_eq!(snapshot.bh_disable_depth(), 0);
-        assert_eq!(interrupt_context_level(), InterruptContextLevel::Task);
-        assert!(!is_in_interrupt_context());
-    }
-
-    #[def_test(serial)]
-    fn test_hardirq_context_guard_sets_and_restores_depth() {
-        clear_irq_context_diagnostics();
-        let _irq_guard = kspin::NoPreemptIrqSave::new();
-        {
-            let _guard = HardIrqContextGuard::enter();
-            assert!(is_in_hardirq());
-            assert!(is_in_interrupt_context());
-            assert_eq!(interrupt_context_level(), InterruptContextLevel::Hardirq);
-            assert_eq!(irq_context_snapshot().hardirq_depth(), 1);
-        }
-        assert!(!is_in_hardirq());
-        assert!(!is_in_interrupt_context());
-        assert_eq!(irq_context_diagnostics().context_underflow_warnings, 0);
-    }
-
-    #[def_test(serial)]
-    fn test_hardirq_context_guard_supports_nesting() {
-        clear_irq_context_diagnostics();
-        let _irq_guard = kspin::NoPreemptIrqSave::new();
-        {
-            let _outer = HardIrqContextGuard::enter();
-            {
-                let _inner = HardIrqContextGuard::enter();
-                assert_eq!(irq_context_snapshot().hardirq_depth(), 2);
-            }
-            assert_eq!(irq_context_snapshot().hardirq_depth(), 1);
-        }
-        assert_eq!(irq_context_snapshot().hardirq_depth(), 0);
-    }
-
-    #[def_test(serial)]
-    fn test_synthetic_hardirq_masks_irqs_and_restores_context() {
-        let before = irq_context_snapshot();
-        let was_enabled = karch::local_irq_enabled();
-        {
-            let _irq = super::test_support::ScopedHardIrqContext::enter();
-            assert!(!karch::local_irq_enabled());
-            assert!(is_in_hardirq());
-        }
-        assert_eq!(irq_context_snapshot(), before);
-        assert_eq!(karch::local_irq_enabled(), was_enabled);
-    }
-
-    #[def_test(serial)]
-    fn test_softirq_context_guard_sets_serving_state() {
-        clear_irq_context_diagnostics();
-        {
-            let _guard = SoftIrqContextGuard::enter();
-            assert!(is_serving_softirq());
-            assert!(is_in_interrupt_context());
-            assert_eq!(interrupt_context_level(), InterruptContextLevel::Softirq);
-        }
-        assert!(!is_serving_softirq());
-    }
-
-    #[def_test(serial)]
-    fn test_hardirq_level_takes_precedence_over_softirq() {
-        clear_irq_context_diagnostics();
-        let _irq_guard = kspin::NoPreemptIrqSave::new();
-        assert!(!super::is_softirq_context());
-        {
-            let _softirq = SoftIrqContextGuard::enter();
-            assert!(super::is_softirq_context());
-            {
-                let _hardirq = HardIrqContextGuard::enter();
-                assert!(is_serving_softirq());
-                assert!(!super::is_softirq_context());
-                assert_eq!(interrupt_context_level(), InterruptContextLevel::Hardirq);
-            }
-            assert!(super::is_softirq_context());
-        }
-        assert!(!super::is_softirq_context());
-    }
-
-    #[def_test(serial)]
-    fn test_local_bh_guard_sets_and_restores_depth() {
-        clear_irq_context_diagnostics();
-        {
-            let _guard = local_bh_disable();
-            assert!(is_bh_disabled());
-            assert!(is_in_interrupt_context());
-            assert_eq!(interrupt_context_level(), InterruptContextLevel::BhDisabled);
-            assert_eq!(irq_context_snapshot().bh_disable_depth(), 1);
-        }
-        assert!(!is_bh_disabled());
-        assert!(!is_in_interrupt_context());
-    }
-
-    #[def_test(serial)]
-    fn test_softirq_level_takes_precedence_over_bh_disabled() {
-        clear_irq_context_diagnostics();
-        let _bh = local_bh_disable();
-        let _softirq = SoftIrqContextGuard::enter();
-        assert_eq!(interrupt_context_level(), InterruptContextLevel::Softirq);
-    }
-
-    #[def_test(serial)]
-    fn test_nested_local_bh_guard_restores_outer_depth() {
-        clear_irq_context_diagnostics();
-        {
-            let _outer = local_bh_disable();
-            {
-                let _inner = local_bh_disable();
-                assert_eq!(irq_context_snapshot().bh_disable_depth(), 2);
-            }
-            assert_eq!(irq_context_snapshot().bh_disable_depth(), 1);
-        }
-        assert_eq!(irq_context_snapshot().bh_disable_depth(), 0);
-    }
-}
+unittest::path_mod_test!(pub mod tests_context, "../../ut-tests/bottom_half_context.rs");

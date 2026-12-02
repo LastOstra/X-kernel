@@ -4,54 +4,36 @@
 
 //! Unified time capability exposed by `khal`.
 
+pub use kiface_time_api::{ClockEventIf, ClockSourceIf, CounterSourceIf, TimerTicks};
 use ktime_types::{Frequency, MonotonicInstant, TimeSpan};
 
-/// Raw counter ticks in the platform monotonic timer domain.
-#[repr(transparent)]
-#[derive(Clone, Copy, Debug, Default, Eq, Ord, PartialEq, PartialOrd)]
-pub struct TimerTicks(u64);
+mod epoch;
+mod suspend;
+pub use suspend::{
+    MonotonicSuspendError, MonotonicSuspendToken, resume_monotonic_clock, suspend_monotonic_clock,
+};
 
-impl TimerTicks {
-    /// Wraps a raw hardware counter value at a timer backend boundary.
-    pub const fn from_raw(raw: u64) -> Self {
-        Self(raw)
+#[kiface::provide]
+impl ClockSourceIf {
+    fn now_ticks() -> TimerTicks {
+        TimerTicks::from_raw(
+            suspend::CLOCK
+                .read(|| CounterSourceIf::now_ticks().as_raw())
+                .0,
+        )
     }
 
-    /// Exposes the raw counter representation at a hardware or ABI boundary.
-    pub const fn as_raw(self) -> u64 {
-        self.0
+    fn ticks_to_span(ticks: TimerTicks) -> TimeSpan {
+        CounterSourceIf::ticks_to_span(ticks)
     }
 
-    /// Returns the wrapping tick delta between two counter samples.
-    pub const fn wrapping_duration_since(self, earlier: Self) -> Self {
-        Self(self.0.wrapping_sub(earlier.0))
+    fn frequency() -> Frequency {
+        CounterSourceIf::frequency()
     }
-}
 
-/// Provides a monotonic counter and conversions for its tick domain.
-#[kiface::interface]
-pub trait ClockSourceIf {
-    /// Returns the current monotonic timer tick count.
-    fn now_ticks() -> TimerTicks;
-    /// Converts monotonic timer ticks to elapsed time.
-    fn ticks_to_span(ticks: TimerTicks) -> TimeSpan;
-    /// Returns the monotonic counter frequency.
-    fn frequency() -> Frequency;
-    /// Converts elapsed time to monotonic timer ticks.
-    fn span_to_ticks(span: TimeSpan) -> TimerTicks;
-}
-
-/// Provides per-CPU clock events for monotonic deadlines.
-#[kiface::interface]
-pub trait ClockEventIf {
-    /// Returns the clock-event interrupt ID.
-    fn interrupt_id() -> usize;
-    /// Arms the local clock event to trigger at the given deadline.
-    fn arm_timer(deadline: MonotonicInstant);
-    /// Disarms the local clock event so it will not interrupt until re-armed.
-    fn disarm_timer();
-    /// Allows the clock-event backend to repair timer state after idle returns.
-    fn handle_idle_return(previous_ticks: TimerTicks) -> bool;
+    fn span_to_ticks(span: TimeSpan) -> TimerTicks {
+        CounterSourceIf::span_to_ticks(span)
+    }
 }
 
 #[inline]
@@ -81,7 +63,37 @@ pub fn interrupt_id() -> usize {
 
 #[inline]
 pub fn arm_timer(deadline: MonotonicInstant) {
-    ClockEventIf::arm_timer(deadline)
+    // PM must exclude reprogramming across epoch changes. Keep the CPU pinned
+    // from sampling through the local hardware write, as on the timer IRQ path.
+    let _guard = kspin::NoPreemptIrqSave::new();
+    let (ticks, is_suspended) = suspend::CLOCK.read(|| CounterSourceIf::now_ticks().as_raw());
+    let now = MonotonicInstant::from_span_since_origin(ticks_to_span(TimerTicks::from_raw(ticks)));
+    match timer_interval(deadline, now, is_suspended) {
+        Some(interval) => ClockEventIf::arm_timer_after(interval),
+        None => ClockEventIf::disarm_timer(),
+    }
+}
+
+fn timer_interval(
+    deadline: MonotonicInstant,
+    now: MonotonicInstant,
+    is_suspended: bool,
+) -> Option<TimeSpan> {
+    if is_suspended {
+        None
+    } else {
+        Some(deadline.saturating_duration_since(now))
+    }
+}
+
+/// Restores the current CPU's event configuration with its countdown stopped.
+///
+/// Requires initialized per-CPU timer state, restored interrupt-controller
+/// access/routing, masked local IRQs and quiesced competing programming/repair.
+/// Does not restore the clock source or re-arbitrate software deadlines.
+#[inline]
+pub fn restore_local_timer() {
+    ClockEventIf::restore_local_timer()
 }
 
 #[inline]
@@ -91,7 +103,7 @@ pub fn disarm_timer() {
 
 #[inline]
 pub fn handle_idle_return(previous_ticks: TimerTicks) -> bool {
-    ClockEventIf::handle_idle_return(previous_ticks)
+    kiface_time_api::ClockResumeIf::handle_idle_return(previous_ticks)
 }
 
 #[inline]
@@ -127,23 +139,5 @@ pub fn busy_wait_until(deadline: MonotonicInstant) {
     spin_until(deadline);
 }
 
-#[unittest::mod_test]
-pub mod tests_time {
-    use ktime_types::{NANOS_PER_SEC, TimeSpan};
-    use unittest::def_test;
-
-    #[def_test]
-    fn test_duration_from_nanos() {
-        let nanos = NANOS_PER_SEC;
-        let from = TimeSpan::from_nanos(nanos);
-        let one = TimeSpan::from_secs(1);
-        assert_eq!(from, one);
-    }
-
-    #[def_test]
-    fn test_duration_ordering() {
-        let short = TimeSpan::from_millis(1);
-        let long = TimeSpan::from_millis(2);
-        assert!(long > short);
-    }
-}
+#[cfg(unittest)]
+unittest::path_mod_test!(pub mod tests_time, "../../ut-tests/time.rs");

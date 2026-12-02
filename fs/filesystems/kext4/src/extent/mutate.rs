@@ -20,7 +20,23 @@ use crate::{
     superblock::{metadata_access_bytes, replace_metadata_access_bytes},
 };
 
-impl Ext4SbInfo {
+impl Ext4SbInfo<'_> {
+    /// Bounds independent directory appends without predicting physical placement.
+    pub(crate) fn directory_append_metadata_credits(
+        &self,
+        inode: &Ext4Inode,
+        append_count: u16,
+    ) -> Ext4Result<u32> {
+        let mut depth = decode_header(&inode.raw_i_block())?.depth();
+        let mut credits = 0;
+        for _ in 0..append_count {
+            credits += directory_append_credits(depth);
+            // Each append can grow the root by at most one level.
+            depth = (depth + 1).min(disk_extent::EXTENT_MAX_DEPTH);
+        }
+        Ok(credits)
+    }
+
     /// Returns a conservative credit bound for an ordered-data writeback.
     pub(crate) fn extent_writeback_metadata_credits(
         &self,
@@ -30,6 +46,96 @@ impl Ext4SbInfo {
     ) -> Ext4Result<u32> {
         self.ensure_extent_mutation_supported(inode)?;
         ordered_writeback_credit_bound(allocation_runs, extent_mutations)
+    }
+
+    /// Plans one rightmost-leaf edit. No retained subtree is collected or rebuilt.
+    pub(crate) fn plan_extent_tail_release(
+        &self,
+        inode: &Ext4Inode,
+        max_blocks: u32,
+    ) -> Ext4Result<ExtentTailRelease> {
+        self.ensure_extent_mutation_supported(inode)?;
+        if max_blocks == 0 {
+            return Err(Ext4Error::OutOfBounds);
+        }
+        let path = self.locate_extent_path(inode, u32::MAX)?;
+        let mut remaining = path.decode_leaf_extents(self, inode)?;
+        let mut released = Vec::new();
+        let mut freed = 0;
+        while let Some(last) = remaining.last_mut() {
+            let count = last.len.min(max_blocks - freed);
+            let keep = last.len - count;
+            released.push(MutableExtent {
+                logical: last.logical + keep,
+                physical: PhysicalBlock::new(last.physical.get() + u64::from(keep)),
+                len: count,
+                is_unwritten: last.is_unwritten,
+            });
+            freed += count;
+            if keep == 0 {
+                remaining.pop();
+            } else {
+                last.len = keep;
+            }
+            if freed == max_blocks {
+                break;
+            }
+        }
+        let mut groups = BTreeSet::new();
+        for extent in &released {
+            self.collect_extent_block_groups(*extent, &mut groups)?;
+        }
+        let mut path_blocks = 0u32;
+        for block in path
+            .parents
+            .iter()
+            .filter_map(|parent| parent.block)
+            .chain(path.block)
+        {
+            groups.insert(self.block_group_for_block(FilesystemBlock::new(block.get()))?);
+            path_blocks += 1;
+        }
+        // Every path node may be rewritten or revoked, each touched allocator
+        // group needs bitmap+descriptor, plus inode, superblock and API headroom.
+        let revokes = if self.extent_data_blocks_need_metadata_release(inode)
+            && self.journal_supports_revoke()
+        {
+            freed
+        } else {
+            0
+        };
+        let credits = 6
+            + path_blocks * 2
+            + u32::try_from(groups.len()).map_err(|_| Ext4Error::Overflow)? * 2
+            + revokes;
+        Ok(ExtentTailRelease {
+            path,
+            remaining,
+            released,
+            freed,
+            credits,
+        })
+    }
+
+    /// Applies a plan under mount mutation exclusion; this path cannot allocate.
+    pub(crate) fn release_extent_tail(
+        &self,
+        inode: &Ext4Inode,
+        plan: ExtentTailRelease,
+        handle: &mut crate::jbd2::JournalHandle<'_>,
+    ) -> Ext4Result<u32> {
+        self.begin_extent_mutation(inode, handle)?;
+        if plan.remaining.is_empty() {
+            plan.path.prune_empty_leaf(self, inode, handle)?;
+        } else {
+            plan.path
+                .rewrite_leaf(self, inode, &plan.remaining, handle)?;
+        }
+        for extent in plan.released {
+            self.release_extent_data_blocks(inode, extent, handle)?;
+        }
+        self.update_inode_blocks_metadata(inode, handle)?;
+        Ok(plan.freed)
     }
 
     /// Returns a conservative credit bound for rewriting an extent tree and
@@ -44,10 +150,8 @@ impl Ext4SbInfo {
         self.extent_truncate_metadata_credits_from(inode, &collected, new_blocks)
     }
 
-    /// Credit bound variant that reuses an already-collected extent tree,
-    /// avoiding a redundant tree walk.  Used by the eviction path, which
-    /// collects the tree once per batch and reuses it for the credit estimate
-    /// and the truncation itself.
+    /// Credit bound for the general truncation fallback using a collected tree.
+    /// Eviction instead plans and edits one tail leaf without tree rebuilding.
     pub(crate) fn extent_truncate_metadata_credits_from(
         &self,
         inode: &Ext4Inode,
@@ -64,7 +168,7 @@ impl Ext4SbInfo {
             return Ok(0);
         };
         let mut remaining_extents = collected.extents.clone();
-        let released_extents = remove_extent_range(&mut remaining_extents, range)?;
+        let released_extents = remove_extent_range(&mut remaining_extents, range, false)?;
         if released_extents.is_empty() {
             return Ok(0);
         }
@@ -197,14 +301,27 @@ impl Ext4SbInfo {
             return Err(Ext4Error::Unsupported(UnsupportedKind::ExtentDepth));
         }
 
-        // A split reuses at most one block at each existing level. Reserving
-        // two fresh blocks for the leaf and every parent/root level is a
-        // bounded overestimate that keeps NoSpace ahead of metadata access.
-        u64::try_from(path.parents.len())
-            .map_err(|_| Ext4Error::Overflow)?
-            .checked_add(2)
-            .and_then(|levels| levels.checked_mul(2))
-            .ok_or(Ext4Error::Overflow)
+        path.split_allocation_blocks(self, &extents)
+    }
+
+    /// Uses the same leaf edit and split layout as unwritten conversion.
+    pub(crate) fn extent_conversion_allocation_blocks(
+        &self,
+        inode: &Ext4Inode,
+        logical: LogicalBlock,
+        len: BlockCount,
+    ) -> Ext4Result<u64> {
+        let range = LogicalExtentRange::new(logical, len)?;
+        let path = self.locate_extent_path(inode, range.start_u32()?)?;
+        if !path.contains_range(range) {
+            return Err(Ext4Error::Unsupported(UnsupportedKind::ExtentMutation));
+        }
+        let mut extents = path.decode_leaf_extents(self, inode)?;
+        set_extent_range_state(&mut extents, range, ExtentMappingState::Initialized)?;
+        if extents.len() <= usize::from(path.leaf_header()?.max()) {
+            return Ok(0);
+        }
+        path.split_allocation_blocks(self, &extents)
     }
 
     fn collect_extent_block_groups(
@@ -229,7 +346,7 @@ impl Ext4SbInfo {
     }
 
     pub(crate) fn insert_extent_mapping(
-        &mut self,
+        &self,
         inode: &Ext4Inode,
         logical: LogicalBlock,
         physical: PhysicalBlock,
@@ -237,7 +354,7 @@ impl Ext4SbInfo {
         state: ExtentMappingState,
         handle: &mut crate::jbd2::JournalHandle<'_>,
     ) -> Ext4Result<()> {
-        self.begin_extent_mutation(inode)?;
+        self.begin_extent_mutation(inode, handle)?;
         let logical = logical_block_u32(logical)?;
         let new_extents =
             MutableExtent::from_run(logical, physical, len, state, |block, count| {
@@ -248,7 +365,7 @@ impl Ext4SbInfo {
 
     #[allow(dead_code)]
     pub(crate) fn insert_inline_extent_mapping(
-        &mut self,
+        &self,
         inode: &Ext4Inode,
         logical: LogicalBlock,
         physical: PhysicalBlock,
@@ -256,7 +373,7 @@ impl Ext4SbInfo {
         state: ExtentMappingState,
         handle: &mut crate::jbd2::JournalHandle<'_>,
     ) -> Ext4Result<()> {
-        self.begin_extent_mutation(inode)?;
+        self.begin_extent_mutation(inode, handle)?;
 
         let logical = logical_block_u32(logical)?;
         self.update_dirty_inode_metadata(inode, handle, |filesystem, inode_bytes| {
@@ -273,13 +390,13 @@ impl Ext4SbInfo {
     }
 
     pub(crate) fn convert_unwritten_extent_range(
-        &mut self,
+        &self,
         inode: &Ext4Inode,
         logical: LogicalBlock,
         len: BlockCount,
         handle: &mut crate::jbd2::JournalHandle<'_>,
     ) -> Ext4Result<()> {
-        self.begin_extent_mutation(inode)?;
+        self.begin_extent_mutation(inode, handle)?;
         let range = LogicalExtentRange::new(logical, len)?;
         self.set_extent_range_state_path_local(
             inode,
@@ -291,64 +408,58 @@ impl Ext4SbInfo {
 
     #[allow(dead_code)]
     pub(crate) fn remove_extent_range(
-        &mut self,
+        &self,
         inode: &Ext4Inode,
         logical: LogicalBlock,
         len: BlockCount,
         handle: &mut crate::jbd2::JournalHandle<'_>,
     ) -> Ext4Result<()> {
-        self.begin_extent_mutation(inode)?;
+        self.begin_extent_mutation(inode, handle)?;
         let range = LogicalExtentRange::new(logical, len)?;
-        if self.try_remove_extent_range_path_local(inode, range, handle)? {
+        if self.try_remove_extent_range_path_local(inode, range, false, handle)? {
             return Ok(());
         }
-        self.mutate_extent_tree(inode, handle, None, |extents| {
-            remove_extent_range(extents, range)
+        self.mutate_extent_tree(inode, handle, |extents| {
+            remove_extent_range(extents, range, false)
         })
     }
 
+    /// Removes mappings at or beyond `new_blocks`.
+    ///
+    /// - `inode`: file whose extent tree is updated.
+    /// - `new_blocks`: first logical block to remove, in blocks.
+    /// - `retain_unwritten`: keeps unwritten preallocation in place so a
+    ///   bounded sweep (the final-close discard) preserves fallocate
+    ///   reservations.
+    /// - `handle`: journal handle receiving the tree and allocator updates.
+    ///
+    /// Returns: `()` after the affected leaf or the whole tree is rewritten.
+    ///
+    /// Errors: journal, allocation and corruption errors propagate unchanged.
+    ///
+    /// Locking: caller holds the ext4 write lock; may sleep on journal and
+    /// device I/O.
     pub(crate) fn truncate_extent_mappings(
-        &mut self,
+        &self,
         inode: &Ext4Inode,
         new_blocks: LogicalBlock,
+        retain_unwritten: bool,
         handle: &mut crate::jbd2::JournalHandle<'_>,
     ) -> Ext4Result<()> {
-        self.begin_extent_mutation(inode)?;
+        self.begin_extent_mutation(inode, handle)?;
         let Some(range) = LogicalExtentRange::from_logical_to_tree_end(new_blocks)? else {
             return Ok(());
         };
-        if self.try_remove_extent_range_path_local(inode, range, handle)? {
+        if self.try_remove_extent_range_path_local(inode, range, retain_unwritten, handle)? {
             return Ok(());
         }
-        self.mutate_extent_tree(inode, handle, None, |extents| {
-            remove_extent_range(extents, range)
-        })
-    }
-
-    /// Truncation variant that reuses an already-collected extent tree,
-    /// avoiding a redundant tree walk in the full-tree fallback path.  Used by
-    /// the eviction path, which collects the tree once per batch.
-    pub(crate) fn truncate_extent_mappings_with(
-        &mut self,
-        inode: &Ext4Inode,
-        collected: &CollectedExtentTree,
-        new_blocks: LogicalBlock,
-        handle: &mut crate::jbd2::JournalHandle<'_>,
-    ) -> Ext4Result<()> {
-        self.begin_extent_mutation(inode)?;
-        let Some(range) = LogicalExtentRange::from_logical_to_tree_end(new_blocks)? else {
-            return Ok(());
-        };
-        if self.try_remove_extent_range_path_local(inode, range, handle)? {
-            return Ok(());
-        }
-        self.mutate_extent_tree(inode, handle, Some(collected), |extents| {
-            remove_extent_range(extents, range)
+        self.mutate_extent_tree(inode, handle, |extents| {
+            remove_extent_range(extents, range, retain_unwritten)
         })
     }
 
     fn insert_extent_mapping_path_local(
-        &mut self,
+        &self,
         inode: &Ext4Inode,
         new_extents: &[MutableExtent],
         handle: &mut crate::jbd2::JournalHandle<'_>,
@@ -373,21 +484,12 @@ impl Ext4SbInfo {
         let header = path.leaf_header()?;
         let mut extents = path.decode_leaf_extents(self, inode)?;
         insert_extent_run(&mut extents, new_extents)?;
-        let new_metadata_blocks = if extents.len() > usize::from(header.max()) {
-            path.split_leaf(self, inode, &extents, handle)?
+        if extents.len() > usize::from(header.max()) {
+            path.split_leaf(self, inode, &extents, handle)?;
         } else {
             path.rewrite_leaf(self, inode, &extents, handle)?;
-            0
-        };
-        let added_blocks = new_extents.iter().try_fold(0u64, |blocks, extent| {
-            blocks
-                .checked_add(u64::from(extent.len))
-                .ok_or(Ext4Error::Overflow)
-        })?;
-        let allocated_delta = added_blocks
-            .checked_add(new_metadata_blocks)
-            .ok_or(Ext4Error::Overflow)?;
-        self.update_inode_extent_block_delta(inode, i128::from(allocated_delta), handle)
+        }
+        self.update_inode_blocks_metadata(inode, handle)
     }
 
     fn inline_extent_root_growth_is_supported(
@@ -414,7 +516,7 @@ impl Ext4SbInfo {
 
     #[allow(clippy::too_many_arguments)]
     fn rewrite_split_extent_index_blocks(
-        &mut self,
+        &self,
         inode: &Ext4Inode,
         generation: u32,
         depth: u16,
@@ -444,7 +546,7 @@ impl Ext4SbInfo {
                 *new_metadata_blocks = new_metadata_blocks
                     .checked_add(1)
                     .ok_or(Ext4Error::Overflow)?;
-                self.allocate_extent_tree_block(None, handle)?
+                self.allocate_extent_tree_block(inode, None, handle)?
             };
             let access = if reused_block.is_some() {
                 self.metadata_io
@@ -467,7 +569,7 @@ impl Ext4SbInfo {
 
     #[allow(clippy::too_many_arguments)]
     fn install_inline_extent_root_from_children(
-        &mut self,
+        &self,
         inode: &Ext4Inode,
         generation: u32,
         mut root_depth: u16,
@@ -492,7 +594,7 @@ impl Ext4SbInfo {
                     .first()
                     .copied()
                     .ok_or(Ext4Error::Corrupt(CorruptKind::InvalidExtent))?;
-                let block = self.allocate_extent_tree_block(None, handle)?;
+                let block = self.allocate_extent_tree_block(inode, None, handle)?;
                 *new_metadata_blocks = new_metadata_blocks
                     .checked_add(1)
                     .ok_or(Ext4Error::Overflow)?;
@@ -517,7 +619,7 @@ impl Ext4SbInfo {
     }
 
     fn set_extent_range_state_path_local(
-        &mut self,
+        &self,
         inode: &Ext4Inode,
         range: LogicalExtentRange,
         state: ExtentMappingState,
@@ -543,13 +645,31 @@ impl Ext4SbInfo {
             path.rewrite_leaf(self, inode, &extents, handle)?;
             0
         };
-        self.update_inode_extent_block_delta(inode, i128::from(new_metadata_blocks), handle)
+        if new_metadata_blocks != 0 {
+            self.update_inode_blocks_metadata(inode, handle)?;
+        }
+        Ok(())
     }
 
+    /// Removes `range` when it is contained in a single leaf path.
+    ///
+    /// - `inode`: file whose extent tree is updated.
+    /// - `range`: logical range to remove.
+    /// - `retain_unwritten`: keeps overlapping unwritten extents.
+    /// - `handle`: journal handle receiving the updates.
+    ///
+    /// Returns: `true` when the range was handled here; `false` when the
+    /// caller must run the full-tree algorithm because the path does not
+    /// contain the range or a leaf split is unsupported.
+    ///
+    /// Errors: journal, allocation and corruption errors propagate unchanged.
+    ///
+    /// Locking: caller holds the ext4 write lock; may sleep on journal I/O.
     fn try_remove_extent_range_path_local(
-        &mut self,
+        &self,
         inode: &Ext4Inode,
         range: LogicalExtentRange,
+        retain_unwritten: bool,
         handle: &mut crate::jbd2::JournalHandle<'_>,
     ) -> Ext4Result<bool> {
         let path = self.locate_extent_path(inode, range.start_u32()?)?;
@@ -560,7 +680,7 @@ impl Ext4SbInfo {
         }
         let header = path.leaf_header()?;
         let mut extents = path.decode_leaf_extents(self, inode)?;
-        let released = remove_extent_range(&mut extents, range)?;
+        let released = remove_extent_range(&mut extents, range, retain_unwritten)?;
         if released.is_empty() {
             return Ok(true);
         }
@@ -568,33 +688,33 @@ impl Ext4SbInfo {
             return Ok(false);
         }
 
-        let released_data_blocks = released.iter().try_fold(0u64, |blocks, extent| {
-            blocks
-                .checked_add(u64::from(extent.len))
-                .ok_or(Ext4Error::Overflow)
-        })?;
-
-        let metadata_delta = if extents.is_empty() {
-            -i128::from(path.prune_empty_leaf(self, inode, handle)?)
+        if extents.is_empty() {
+            path.prune_empty_leaf(self, inode, handle)?;
         } else if extents.len() > usize::from(header.max()) {
-            i128::from(path.split_leaf(self, inode, &extents, handle)?)
+            path.split_leaf(self, inode, &extents, handle)?;
         } else {
             path.rewrite_leaf(self, inode, &extents, handle)?;
-            0
-        };
+        }
 
         for extent in released {
             self.release_extent_data_blocks(inode, extent, handle)?;
         }
-        let delta = metadata_delta
-            .checked_sub(i128::from(released_data_blocks))
-            .ok_or(Ext4Error::Overflow)?;
-        self.update_inode_extent_block_delta(inode, delta, handle)?;
+        self.update_inode_blocks_metadata(inode, handle)?;
         Ok(true)
     }
 
+    #[expect(
+        clippy::allow_attributes,
+        reason = "CG-024-lint-exceptions: Dylint lint is unknown to ordinary Clippy"
+    )]
+    #[allow(
+        unknown_lints,
+        vec_shift_in_loop,
+        reason = "CG-009-vec-shift-in-loop: extent path depth is bounded by the on-disk tree \
+                  depth (at most five levels)"
+    )]
     fn prune_extent_path_leaf(
-        &mut self,
+        &self,
         inode: &Ext4Inode,
         location: &ExtentPath,
         handle: &mut crate::jbd2::JournalHandle<'_>,
@@ -687,9 +807,9 @@ impl Ext4SbInfo {
         }
         for block in &released_blocks {
             if self.journal_supports_revoke() {
-                self.release_allocated_metadata_block(*block, handle)?;
+                self.release_allocated_metadata_block(inode, *block, handle)?;
             } else {
-                self.release_allocated_metadata_block_without_revoke(*block, handle)?;
+                self.release_allocated_metadata_block_without_revoke(inode, *block, handle)?;
             }
         }
         let released_blocks =
@@ -761,7 +881,7 @@ impl Ext4SbInfo {
     }
 
     fn rewrite_extent_path_leaf_and_indexes(
-        &mut self,
+        &self,
         inode: &Ext4Inode,
         location: &ExtentPath,
         extents: &[MutableExtent],
@@ -857,7 +977,7 @@ impl Ext4SbInfo {
         Err(Ext4Error::Corrupt(CorruptKind::InvalidExtent))
     }
 
-    pub(crate) fn has_extent_mapping_from(
+    pub(crate) fn has_initialized_extent_mapping_from(
         &self,
         inode: &Ext4Inode,
         logical: LogicalBlock,
@@ -866,7 +986,7 @@ impl Ext4SbInfo {
         let start = logical.get();
         let collected = self.collect_extent_tree(inode)?;
         for extent in collected.extents {
-            if extent.end_u64()? > start {
+            if !extent.is_unwritten && extent.end_u64()? > start {
                 return Ok(true);
             }
         }
@@ -875,9 +995,14 @@ impl Ext4SbInfo {
 
     /// Invalidates cached proofs before a mutation can change external leaves.
     /// Keep read-only capability and credit queries free of this side effect.
-    fn begin_extent_mutation(&mut self, inode: &Ext4Inode) -> Ext4Result<()> {
-        inode.invalidate_extent_status();
-        self.ensure_extent_mutation_supported(inode)
+    fn begin_extent_mutation(
+        &self,
+        inode: &Ext4Inode,
+        handle: &crate::jbd2::JournalHandle<'_>,
+    ) -> Ext4Result<()> {
+        self.ensure_extent_mutation_supported(inode)?;
+        inode.invalidate_extent_status(Some(handle.transaction()?));
+        Ok(())
     }
 
     fn ensure_extent_mutation_supported(&self, inode: &Ext4Inode) -> Ext4Result<()> {
@@ -900,16 +1025,12 @@ impl Ext4SbInfo {
     /// and rewrite the tree.  Returns `None` when the mutation has no effect
     /// (extents unchanged and nothing released).
     fn prepare_extent_tree_mutation(
-        &mut self,
+        &self,
         inode: &Ext4Inode,
         handle: &mut crate::jbd2::JournalHandle<'_>,
-        collected: Option<&CollectedExtentTree>,
         mutate: impl FnOnce(&mut Vec<MutableExtent>) -> Ext4Result<Vec<MutableExtent>>,
     ) -> Ext4Result<Option<ExtentMutationState>> {
-        let collected = match collected {
-            Some(tree) => tree.clone(),
-            None => self.collect_extent_tree(inode)?,
-        };
+        let collected = self.collect_extent_tree(inode)?;
         let mut extents = collected.extents;
         let old_extents = extents.clone();
         let released_data = mutate(&mut extents)?;
@@ -922,28 +1043,20 @@ impl Ext4SbInfo {
             return Ok(None);
         }
 
-        let old_metadata_blocks =
-            u64::try_from(collected.metadata_blocks.len()).map_err(|_| Ext4Error::Overflow)?;
-        let old_allocated_blocks = extent_tree_allocated_blocks(&old_extents, old_metadata_blocks)?;
-        let rewrite_metadata_blocks = self.rewrite_extent_tree(inode, &extents, handle)?;
+        self.rewrite_extent_tree(inode, &extents, handle)?;
         Ok(Some(ExtentMutationState {
-            rewrite_metadata_blocks,
-            old_allocated_blocks,
             released_data,
             metadata_blocks: collected.metadata_blocks,
-            extents,
         }))
     }
 
     fn mutate_extent_tree(
-        &mut self,
+        &self,
         inode: &Ext4Inode,
         handle: &mut crate::jbd2::JournalHandle<'_>,
-        collected: Option<&CollectedExtentTree>,
         mutate: impl FnOnce(&mut Vec<MutableExtent>) -> Ext4Result<Vec<MutableExtent>>,
     ) -> Ext4Result<()> {
-        let Some(state) = self.prepare_extent_tree_mutation(inode, handle, collected, mutate)?
-        else {
+        let Some(state) = self.prepare_extent_tree_mutation(inode, handle, mutate)? else {
             return Ok(());
         };
         for extent in state.released_data {
@@ -951,21 +1064,15 @@ impl Ext4SbInfo {
         }
         for block in state.metadata_blocks {
             if self.journal_supports_revoke() {
-                self.release_allocated_metadata_block(block, handle)?;
+                self.release_allocated_metadata_block(inode, block, handle)?;
             } else {
                 // The transaction engine checkpoints every older transaction
                 // before opening this handle, so recovery has no older image
                 // to suppress for a reused block.
-                self.release_allocated_metadata_block_without_revoke(block, handle)?;
+                self.release_allocated_metadata_block_without_revoke(inode, block, handle)?;
             }
         }
-        self.update_inode_extent_block_accounting(
-            inode,
-            state.old_allocated_blocks,
-            &state.extents,
-            state.rewrite_metadata_blocks,
-            handle,
-        )
+        self.update_inode_blocks_metadata(inode, handle)
     }
 
     pub(crate) fn collect_extent_tree(&self, inode: &Ext4Inode) -> Ext4Result<CollectedExtentTree> {
@@ -1065,22 +1172,21 @@ impl Ext4SbInfo {
     }
 
     fn rewrite_extent_tree(
-        &mut self,
+        &self,
         inode: &Ext4Inode,
         extents: &[MutableExtent],
         handle: &mut crate::jbd2::JournalHandle<'_>,
-    ) -> Ext4Result<u64> {
+    ) -> Ext4Result<()> {
         let generation = decode_header(&inode.raw_i_block())?.generation();
         let inline_capacity = usize::from(disk_extent::inline_extent_capacity()?);
         if extents.len() <= inline_capacity {
             self.rewrite_inode_extent_root(inode, handle, |i_block| {
                 encode_inline_leaf_root(i_block, generation, extents, |_, _| true)
             })?;
-            return Ok(0);
+            return Ok(());
         }
 
-        let created = self.create_extent_tree_blocks(inode, generation, extents, handle)?;
-        let children = created.root_children;
+        let children = self.create_extent_tree_blocks(inode, generation, extents, handle)?;
         let root_depth = children
             .first()
             .ok_or(Ext4Error::Corrupt(CorruptKind::InvalidExtent))?
@@ -1093,11 +1199,11 @@ impl Ext4SbInfo {
         self.rewrite_inode_extent_root(inode, handle, |i_block| {
             encode_inline_index_root(i_block, generation, root_depth, &children, |_, _| true)
         })?;
-        Ok(created.metadata_blocks)
+        Ok(())
     }
 
     fn rewrite_inode_extent_root(
-        &mut self,
+        &self,
         inode: &Ext4Inode,
         handle: &mut crate::jbd2::JournalHandle<'_>,
         encode: impl FnOnce(&mut [u8]) -> Ext4Result<()>,
@@ -1114,12 +1220,12 @@ impl Ext4SbInfo {
     }
 
     fn create_extent_tree_blocks(
-        &mut self,
+        &self,
         inode: &Ext4Inode,
         generation: u32,
         extents: &[MutableExtent],
         handle: &mut crate::jbd2::JournalHandle<'_>,
-    ) -> Ext4Result<CreatedExtentTree> {
+    ) -> Ext4Result<Vec<ExtentTreeBlockRef>> {
         let block_size = self.device.block_size();
         let leaf_capacity = usize::from(disk_extent::extent_block_capacity(block_size)?);
         if leaf_capacity == 0 {
@@ -1127,10 +1233,8 @@ impl Ext4SbInfo {
         }
 
         let mut level = Vec::new();
-        let mut metadata_blocks = 0u64;
         for chunk in extents.chunks(leaf_capacity) {
-            let block = self.allocate_extent_tree_block(chunk.first().copied(), handle)?;
-            metadata_blocks = metadata_blocks.checked_add(1).ok_or(Ext4Error::Overflow)?;
+            let block = self.allocate_extent_tree_block(inode, chunk.first().copied(), handle)?;
             let access = self
                 .metadata_io
                 .create_access(FilesystemBlock::new(block.get()), handle)?;
@@ -1160,8 +1264,7 @@ impl Ext4SbInfo {
             }
             let mut next_level = Vec::new();
             for chunk in level.chunks(index_capacity) {
-                let block = self.allocate_extent_tree_block(None, handle)?;
-                metadata_blocks = metadata_blocks.checked_add(1).ok_or(Ext4Error::Overflow)?;
+                let block = self.allocate_extent_tree_block(inode, None, handle)?;
                 let access = self
                     .metadata_io
                     .create_access(FilesystemBlock::new(block.get()), handle)?;
@@ -1186,47 +1289,17 @@ impl Ext4SbInfo {
             }
             level = next_level;
         }
-        Ok(CreatedExtentTree {
-            root_children: level,
-            metadata_blocks,
-        })
-    }
-
-    fn update_inode_extent_block_accounting(
-        &mut self,
-        inode: &Ext4Inode,
-        old_allocated_blocks: u64,
-        extents: &[MutableExtent],
-        metadata_blocks: u64,
-        handle: &mut crate::jbd2::JournalHandle<'_>,
-    ) -> Ext4Result<()> {
-        let new_allocated_blocks = extent_tree_allocated_blocks(extents, metadata_blocks)?;
-        let delta = i128::from(new_allocated_blocks)
-            .checked_sub(i128::from(old_allocated_blocks))
-            .ok_or(Ext4Error::Overflow)?;
-        self.update_inode_extent_block_delta(inode, delta, handle)
-    }
-
-    fn update_inode_extent_block_delta(
-        &mut self,
-        inode: &Ext4Inode,
-        delta: i128,
-        handle: &mut crate::jbd2::JournalHandle<'_>,
-    ) -> Ext4Result<()> {
-        if delta == 0 {
-            return Ok(());
-        }
-        let blocks = inode_blocks_after_extent_delta(inode, self.layout().block_size(), delta)?;
-        self.update_inode_blocks_metadata(inode, blocks, handle)
+        Ok(level)
     }
 
     fn allocate_extent_tree_block(
-        &mut self,
+        &self,
+        inode: &Ext4Inode,
         goal_extent: Option<MutableExtent>,
         handle: &mut crate::jbd2::JournalHandle<'_>,
     ) -> Ext4Result<PhysicalBlock> {
         let goal = goal_extent.map(|extent| FilesystemBlock::new(extent.physical.get()));
-        let block = self.allocate_block(goal, handle)?.block();
+        let block = self.allocate_block(inode, goal, handle)?.block();
         Ok(block)
     }
 
@@ -1236,48 +1309,41 @@ impl Ext4SbInfo {
     ///
     /// This is the single source of truth for that policy, mirroring Linux's
     /// get_default_free_blocks_flags() (S_ISDIR/S_ISLNK/EA_INODE => METADATA |
-    /// FORGET). Both the journal-credit estimate
+    /// FORGET). Internal quota payload also belongs to the journal. Both the journal-credit estimate
     /// (extent_truncate_metadata_credits_from) and the actual release
     /// (release_extent_data_blocks) consult it, so extending the kind set or
     /// adding a journal-data mount mode cannot desynchronize the two.
     fn extent_data_blocks_need_metadata_release(&self, inode: &Ext4Inode) -> bool {
-        matches!(
-            inode.kind(),
-            crate::inode::InodeKind::Directory | crate::inode::InodeKind::Symlink
-        )
+        self.is_quota_inode(inode.number())
+            || matches!(
+                inode.kind(),
+                crate::inode::InodeKind::Directory | crate::inode::InodeKind::Symlink
+            )
     }
 
     fn release_extent_data_blocks(
-        &mut self,
+        &self,
         inode: &Ext4Inode,
         extent: MutableExtent,
         handle: &mut crate::jbd2::JournalHandle<'_>,
     ) -> Ext4Result<()> {
-        let start = extent.physical.get();
-        let end = extent.physical_end()?;
-        for block in start..end {
-            // Directory blocks and block-mapped symlink targets are journaled
-            // metadata buffers even though they are mapped as data extents.
-            // Linux's get_default_free_blocks_flags() treats S_ISLNK the same
-            // as S_ISDIR; fold both kinds in so any pending metadata checkpoint
-            // is revoked or forgotten before the blocks can be reallocated.
-            // Otherwise a quick create/delete/recreate cycle can reallocate a
-            // block whose old metadata checkpoint is still pending and abort
-            // the journal.
-            if self.extent_data_blocks_need_metadata_release(inode) {
-                if self.journal_supports_revoke() {
-                    self.release_allocated_metadata_block(PhysicalBlock::new(block), handle)?;
-                } else {
-                    self.release_allocated_metadata_block_without_revoke(
-                        PhysicalBlock::new(block),
-                        handle,
-                    )?;
-                }
+        use crate::balloc::BlockReleaseKind;
+        let kind = if self.extent_data_blocks_need_metadata_release(inode) {
+            if self.journal_supports_revoke() {
+                BlockReleaseKind::Metadata
             } else {
-                self.release_allocated_block(PhysicalBlock::new(block), handle)?;
+                BlockReleaseKind::MetadataWithoutRevoke
             }
-        }
-        Ok(())
+        } else {
+            BlockReleaseKind::Data
+        };
+        self.release_allocated_block_range(
+            inode,
+            extent.physical,
+            BlockCount::new(extent.len),
+            kind,
+            handle,
+        )
     }
 }
 
@@ -1324,6 +1390,16 @@ fn balanced_partition_ranges(
         return Err(Ext4Error::Corrupt(CorruptKind::InvalidExtent));
     }
     Ok(ranges)
+}
+
+/// Bounds one directory append, including allocation, tree splits and rewrites.
+const fn directory_append_credits(depth: u16) -> u32 {
+    let depth = depth as u32;
+    // An inline leaf can spill into two blocks. External splits reuse the old
+    // block, add one sibling per level, and can grow the root by one level.
+    // Include the new directory block and rewrites of the old external path.
+    let new_blocks = depth + 3;
+    new_blocks * crate::balloc::BLOCK_ALLOCATION_METADATA_CREDITS + depth
 }
 
 pub(crate) fn ordered_writeback_credit_bound(
@@ -1479,9 +1555,24 @@ fn set_extent_range_state(
     Ok(Vec::new())
 }
 
+/// Removes mappings inside `range` from an in-memory leaf extent list.
+///
+/// - `extents`: leaf extents rewritten in place and re-merged.
+/// - `range`: logical range to remove.
+/// - `retain_unwritten`: keeps overlapping unwritten extents instead of
+///   releasing them.
+///
+/// Returns: the released extents for block-free accounting; empty when the
+/// range overlaps nothing.
+///
+/// Errors: `Overflow` and corruption errors from extent slicing propagate
+/// unchanged.
+///
+/// Locking: pure in-memory transformation; the caller owns `extents`.
 fn remove_extent_range(
     extents: &mut Vec<MutableExtent>,
     range: LogicalExtentRange,
+    retain_unwritten: bool,
 ) -> Ext4Result<Vec<MutableExtent>> {
     let mut kept = Vec::with_capacity(extents.len());
     let mut released = Vec::new();
@@ -1499,7 +1590,12 @@ fn remove_extent_range(
         if extent_start < overlap_start {
             kept.push(extent.slice(extent_start, overlap_start)?);
         }
-        released.push(extent.slice(overlap_start, overlap_end)?);
+        let overlap = extent.slice(overlap_start, overlap_end)?;
+        if retain_unwritten && overlap.is_unwritten {
+            kept.push(overlap);
+        } else {
+            released.push(overlap);
+        }
         if overlap_end < extent_end {
             kept.push(extent.slice(overlap_end, extent_end)?);
         }
@@ -1680,6 +1776,15 @@ pub(crate) struct CollectedExtentTree {
     pub(crate) metadata_blocks: Vec<PhysicalBlock>,
 }
 
+/// Bounded leaf contents and credits consumed by the same tail operation.
+pub(crate) struct ExtentTailRelease {
+    path: ExtentPath,
+    remaining: Vec<MutableExtent>,
+    released: Vec<MutableExtent>,
+    pub(crate) freed: u32,
+    pub(crate) credits: u32,
+}
+
 struct ExtentPath {
     block: Option<PhysicalBlock>,
     expected_lblk: Option<u32>,
@@ -1794,16 +1899,48 @@ impl ExtentPath {
         Ok(false)
     }
 
-    fn split_leaf(
+    /// Counts fresh blocks in the split layout used below, including root growth.
+    fn split_allocation_blocks(
         &self,
-        filesystem: &mut Ext4SbInfo,
-        inode: &Ext4Inode,
+        filesystem: &Ext4SbInfo,
         extents: &[MutableExtent],
-        handle: &mut crate::jbd2::JournalHandle<'_>,
     ) -> Ext4Result<u64> {
         if !self.is_split_supported(filesystem, extents)? {
             return Err(Ext4Error::Unsupported(UnsupportedKind::ExtentDepth));
         }
+        let mut replacements =
+            balanced_partition_ranges(extents.len(), self.leaf_capacity(filesystem)?)?.len();
+        let mut allocated = replacements - usize::from(self.block.is_some());
+        let mut root_children = replacements;
+        for parent in self.parents.iter().rev() {
+            let header = decode_header(&parent.bytes)?;
+            let count = usize::from(header.entries()) - 1 + replacements;
+            if parent.block.is_none() {
+                root_children = count;
+                break;
+            }
+            replacements = balanced_partition_ranges(count, usize::from(header.max()))?.len();
+            allocated += replacements - 1;
+        }
+        let inline_capacity = usize::from(disk_extent::inline_extent_capacity()?);
+        let capacity = usize::from(disk_extent::extent_block_capacity(
+            filesystem.device.block_size(),
+        )?);
+        while root_children > inline_capacity {
+            root_children = root_children.div_ceil(capacity);
+            allocated += root_children;
+        }
+        u64::try_from(allocated).map_err(|_| Ext4Error::Overflow)
+    }
+
+    fn split_leaf(
+        &self,
+        filesystem: &Ext4SbInfo,
+        inode: &Ext4Inode,
+        extents: &[MutableExtent],
+        handle: &mut crate::jbd2::JournalHandle<'_>,
+    ) -> Ext4Result<u64> {
+        let planned_blocks = self.split_allocation_blocks(filesystem, extents)?;
 
         let leaf_ranges =
             balanced_partition_ranges(extents.len(), self.leaf_capacity(filesystem)?)?;
@@ -1825,7 +1962,7 @@ impl ExtentPath {
                 new_metadata_blocks = new_metadata_blocks
                     .checked_add(1)
                     .ok_or(Ext4Error::Overflow)?;
-                filesystem.allocate_extent_tree_block(Some(first), handle)?
+                filesystem.allocate_extent_tree_block(inode, Some(first), handle)?
             };
             let access = if reused_block.is_some() {
                 filesystem
@@ -1858,6 +1995,7 @@ impl ExtentPath {
                 &mut new_metadata_blocks,
                 handle,
             )?;
+            debug_assert_eq!(new_metadata_blocks, planned_blocks);
             return Ok(new_metadata_blocks);
         }
 
@@ -1903,12 +2041,13 @@ impl ExtentPath {
             &mut new_metadata_blocks,
             handle,
         )?;
+        debug_assert_eq!(new_metadata_blocks, planned_blocks);
         Ok(new_metadata_blocks)
     }
 
     fn rewrite_leaf(
         &self,
-        filesystem: &mut Ext4SbInfo,
+        filesystem: &Ext4SbInfo,
         inode: &Ext4Inode,
         extents: &[MutableExtent],
         handle: &mut crate::jbd2::JournalHandle<'_>,
@@ -1918,7 +2057,7 @@ impl ExtentPath {
 
     fn prune_empty_leaf(
         &self,
-        filesystem: &mut Ext4SbInfo,
+        filesystem: &Ext4SbInfo,
         inode: &Ext4Inode,
         handle: &mut crate::jbd2::JournalHandle<'_>,
     ) -> Ext4Result<u64> {
@@ -1929,17 +2068,8 @@ impl ExtentPath {
 /// Intermediate state between collecting/rewriting an extent tree and
 /// releasing (or collecting) the old blocks.
 struct ExtentMutationState {
-    rewrite_metadata_blocks: u64,
-    old_allocated_blocks: u64,
     released_data: Vec<MutableExtent>,
     metadata_blocks: Vec<PhysicalBlock>,
-    extents: Vec<MutableExtent>,
-}
-
-#[derive(Clone, Debug, Eq, PartialEq)]
-struct CreatedExtentTree {
-    root_children: Vec<ExtentTreeBlockRef>,
-    metadata_blocks: u64,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -2173,17 +2303,23 @@ fn validate_mutable_extents(
 
 // Merges adjacent extents that are logically and physically contiguous.
 fn merge_adjacent_extents(extents: &mut Vec<MutableExtent>) -> Ext4Result<()> {
-    let mut index = 0usize;
-    while index + 1 < extents.len() {
-        let left = extents[index];
-        let right = extents[index + 1];
+    if extents.is_empty() {
+        return Ok(());
+    }
+    let mut write = 0usize;
+    for read in 1..extents.len() {
+        let left = extents[write];
+        let right = extents[read];
         if left.can_merge(right)? {
-            extents[index] = left.merge(right)?;
-            extents.remove(index + 1);
+            extents[write] = left.merge(right)?;
         } else {
-            index += 1;
+            write += 1;
+            if write != read {
+                extents[write] = right;
+            }
         }
     }
+    extents.truncate(write + 1);
     debug_assert!(
         extents
             .windows(2)
@@ -2208,41 +2344,6 @@ fn clear_extent_entries(bytes: &mut [u8], header: disk_extent::ExtentHeader) -> 
 
 fn logical_block_u32(logical: LogicalBlock) -> Ext4Result<u32> {
     u32::try_from(logical.get()).map_err(|_| Ext4Error::Overflow)
-}
-
-fn extent_tree_allocated_blocks(
-    extents: &[MutableExtent],
-    metadata_blocks: u64,
-) -> Ext4Result<u64> {
-    extents.iter().try_fold(metadata_blocks, |blocks, extent| {
-        blocks
-            .checked_add(u64::from(extent.len))
-            .ok_or(Ext4Error::Overflow)
-    })
-}
-
-fn inode_blocks_after_extent_delta(
-    inode: &Ext4Inode,
-    block_size: u32,
-    fs_block_delta: i128,
-) -> Ext4Result<u64> {
-    if inode.flags() & disk_inode::EXT4_HUGE_FILE_FL != 0 {
-        return Err(Ext4Error::Unsupported(UnsupportedKind::HugeFile));
-    }
-    if !block_size.is_multiple_of(512) {
-        return Err(Ext4Error::Corrupt(CorruptKind::InvalidBlockSize));
-    }
-    let sectors_per_block = i128::from(block_size / 512);
-    let sector_delta = fs_block_delta
-        .checked_mul(sectors_per_block)
-        .ok_or(Ext4Error::Overflow)?;
-    let blocks = i128::from(inode.blocks())
-        .checked_add(sector_delta)
-        .ok_or(Ext4Error::Overflow)?;
-    if blocks < 0 {
-        return Err(Ext4Error::Overflow);
-    }
-    u64::try_from(blocks).map_err(|_| Ext4Error::Overflow)
 }
 
 fn extent_tree_logical_end() -> u64 {
@@ -2279,101 +2380,4 @@ fn encode_extent_len(len: u32, is_unwritten: bool) -> Ext4Result<u16> {
     u16::try_from(len).map_err(|_| Ext4Error::Overflow)
 }
 
-#[unittest::mod_test]
-mod tests {
-    use unittest::def_test;
-
-    use super::{
-        MutableExtent, balanced_partition_ranges, extent_tree_metadata_block_count,
-        independent_block_extents, insert_extent_run, ordered_writeback_credit_bound,
-    };
-    use crate::{BlockCount, PhysicalBlock, extent::ExtentMappingState};
-
-    #[def_test]
-    fn single_block_writeback_covers_maximum_extent_path() {
-        assert_eq!(ordered_writeback_credit_bound(1, 2), Ok(75));
-    }
-
-    #[def_test]
-    fn multi_block_writeback_scales_credit_budget() {
-        let single = ordered_writeback_credit_bound(1, 2).unwrap();
-        let multiple = ordered_writeback_credit_bound(8, 16).unwrap();
-
-        assert!(multiple > single);
-    }
-
-    #[def_test]
-    fn writeback_credit_budget_is_not_truncated() {
-        assert!(ordered_writeback_credit_bound(8, 16).unwrap() > 512);
-    }
-
-    #[def_test]
-    fn writeback_credit_budget_follows_mapping_work() {
-        assert_eq!(ordered_writeback_credit_bound(0, 0), Ok(8));
-        assert_eq!(ordered_writeback_credit_bound(0, 1), Ok(40));
-    }
-
-    #[def_test]
-    fn local_split_balances_new_partitions() {
-        assert_eq!(
-            balanced_partition_ranges(341, 340),
-            Ok(alloc::vec![0..171, 171..341])
-        );
-    }
-
-    #[def_test]
-    fn independent_block_preflight_preserves_separate_extent_entries() {
-        let existing = alloc::vec![
-            MutableExtent::new(
-                0,
-                PhysicalBlock::new(10),
-                BlockCount::new(1),
-                ExtentMappingState::Initialized,
-                |_, _| true,
-            )
-            .unwrap(),
-            MutableExtent::new(
-                1,
-                PhysicalBlock::new(20),
-                BlockCount::new(1),
-                ExtentMappingState::Initialized,
-                |_, _| true,
-            )
-            .unwrap(),
-            MutableExtent::new(
-                2,
-                PhysicalBlock::new(30),
-                BlockCount::new(1),
-                ExtentMappingState::Initialized,
-                |_, _| true,
-            )
-            .unwrap(),
-        ];
-
-        let mut contiguous = existing.clone();
-        let contiguous_insert = MutableExtent::from_run(
-            3,
-            PhysicalBlock::new(100),
-            BlockCount::new(2),
-            ExtentMappingState::Initialized,
-            |_, _| true,
-        )
-        .unwrap();
-        insert_extent_run(&mut contiguous, &contiguous_insert).unwrap();
-
-        let mut independent = existing;
-        let independent_insert = independent_block_extents(3, BlockCount::new(2)).unwrap();
-        insert_extent_run(&mut independent, &independent_insert).unwrap();
-
-        assert_eq!(contiguous.len(), 4);
-        assert_eq!(independent.len(), 5);
-        assert_eq!(
-            extent_tree_metadata_block_count(contiguous.len(), 4096),
-            Ok(0)
-        );
-        assert_eq!(
-            extent_tree_metadata_block_count(independent.len(), 4096),
-            Ok(1)
-        );
-    }
-}
+unittest::path_mod_test!(tests, "../../ut-tests/extent/mutate/tests.rs");

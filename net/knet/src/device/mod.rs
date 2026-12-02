@@ -3,7 +3,7 @@
 // See LICENSES for license details.
 
 //! Network device abstractions.
-use alloc::string::String;
+use alloc::{string::String, vec::Vec};
 
 use ::core::task::Waker;
 use kerrno::{KResult, LinuxError};
@@ -11,11 +11,15 @@ use kpoll::{PollContext, PollRegisterError};
 use ktime_types::MonotonicInstant;
 
 mod ethernet;
+mod id;
 mod loopback;
-mod net_rx;
+pub(crate) mod net_rx;
+mod registry;
 
 pub(crate) use ethernet::*;
+pub(crate) use id::{NetDeviceId, RxDeviceSelection};
 pub(crate) use loopback::*;
+pub(crate) use registry::{DeviceRegistry, Ipv4AddrChange};
 
 use crate::{
     buf::PacketBuf,
@@ -88,7 +92,7 @@ pub(crate) fn validate_interface_name(name: &str) -> Result<(), LinuxError> {
     (!is_invalid).then_some(()).ok_or(LinuxError::EINVAL)
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) struct LinkSnapshot {
     pub(crate) ifindex: i32,
     pub(crate) name: String,
@@ -107,19 +111,66 @@ pub(crate) struct LinkSendSnapshot {
     pub(crate) hardware_addr: [u8; 6],
 }
 
-/// Neighbor states accepted from the control plane.
+/// State of one neighbor-table entry.
+///
+/// `Reachable` is the state learned from address resolution; `Permanent` is
+/// installed by the control plane and never ages out.  Keeping the state on
+/// the entry is required because deletion notifications report the state that
+/// actually existed, not a state inferred from whether a link-layer address is
+/// present.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum NeighborState {
     Incomplete,
+    Reachable { hardware_addr: [u8; 6] },
+    Stale { hardware_addr: [u8; 6] },
+    Failed,
     Permanent { hardware_addr: [u8; 6] },
+}
+
+impl NeighborState {
+    /// Returns the link-layer address, or `None` while resolution is pending.
+    pub(crate) const fn hardware_addr(self) -> Option<[u8; 6]> {
+        match self {
+            Self::Incomplete | Self::Failed => None,
+            Self::Reachable { hardware_addr }
+            | Self::Stale { hardware_addr }
+            | Self::Permanent { hardware_addr } => Some(hardware_addr),
+        }
+    }
 }
 
 /// A control-plane neighbor update targeted at one network device.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) struct NeighborUpdate {
-    pub(crate) dev: usize,
+    pub(crate) dev: NetDeviceId,
     pub(crate) dst: IpAddress,
     pub(crate) state: NeighborState,
+}
+
+/// A neighbor-table entry removed from a network device.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) struct NeighborSnapshot {
+    pub(crate) dev: NetDeviceId,
+    pub(crate) dst: IpAddress,
+    pub(crate) state: NeighborState,
+}
+
+/// Asynchronous neighbor-table change owned by the data plane.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum NeighborEvent {
+    Added(NeighborSnapshot),
+    Removed(NeighborSnapshot),
+}
+
+/// Outcome charged to the Router's device RX budget.
+#[derive(Debug)]
+pub(crate) enum RxPoll {
+    /// No work item was consumed by the budgeted receive step.
+    /// Loopback may still have progressed its independent UDP fallback.
+    Empty,
+    /// One frame or deferred packet was consumed by the budgeted receive step.
+    /// Ethernet ARP handling and dropped frames yield `None`.
+    Consumed(Option<net_rx::RxPacket>),
 }
 
 /// Trait implemented by network device backends.
@@ -142,26 +193,55 @@ pub(crate) trait NetDevice: Send + Sync {
     fn link_send_snapshot(&self) -> LinkSendSnapshot;
 
     /// Device-model ID for driver-backed devices.
+    #[cfg(unittest)]
     fn device_id(&self) -> Option<kdevice::DeviceId> {
         None
     }
 
-    /// Polls one received packet from the device.
+    /// Exact class publication identity for driver-backed devices.
+    fn publication_id(&self) -> Option<kdevice::PublicationId> {
+        None
+    }
+
+    /// Polls one budgeted device receive work item.
     ///
-    /// `Ok(None)` means no packet is available. Receive or buffer-recycling
-    /// failures are returned separately so the caller can end and report a
-    /// failed poll instead of treating a device error as an empty queue.
-    fn poll_rx(&mut self, ifindex: i32, timestamp: MonotonicInstant) -> KResult<Option<PacketBuf>>;
+    /// Ethernet consumes at most one driver frame per call, returning after
+    /// handling or dropping it instead of searching for a deliverable packet.
+    /// [`RxPoll::Consumed`] charges one unit of RX budget even when the frame
+    /// produces no IP packet.
+    ///
+    /// Loopback first runs a separately bounded stamped-UDP fallback, whose
+    /// round limit is derived from the queue length at entry. That work is
+    /// outside the Router's device RX budget. It then polls at most one deferred
+    /// packet, returning [`RxPoll::Consumed`] only when it removes one.
+    /// [`RxPoll::Empty`] can therefore follow successful UDP fallback delivery.
+    ///
+    /// Receive or recycling failures end the caller's RX round through a
+    /// separate error result.
+    fn poll_rx(&mut self, ifindex: i32, timestamp: MonotonicInstant) -> KResult<RxPoll>;
 
     /// Returns whether the device has RX work available without waiting.
     fn has_rx_work(&self) -> bool;
+
+    /// Returns the next time this device needs timer work even without a
+    /// received frame.
+    ///
+    /// Ethernet uses this for neighbor expiry and unresolved-probe retries.
+    /// The Service includes the earliest device deadline in its timer wakeup
+    /// so an idle link still advances those state machines. A device whose
+    /// poll path freezes timer work, such as an administratively down link,
+    /// must report `None` rather than a deadline that cannot make progress.
+    fn next_neighbor_deadline(&self) -> Option<MonotonicInstant> {
+        None
+    }
 
     /// Sends a validated IP packet to the next hop.
     ///
     /// The Router calls this in task context. Implementations may allocate and
     /// callers must not invoke it from hardirq, softirq, or BH-disabled context.
     ///
-    /// `source_addr` is the source parsed by the Router before dispatch.
+    /// `source_addr` supplies the local sender for neighbor resolution. It does
+    /// not replace the source address in a forwarded packet's header.
     /// Returns `true` when the send made RX ready, typically after a
     /// successful loopback enqueue. Returns `false` when it did not:
     /// Ethernet TX, or a drop such as link down, over-MTU, or a full
@@ -224,7 +304,15 @@ pub(crate) trait NetDevice: Send + Sync {
     fn remove_pending_ipv4_source(&mut self, _addr: crate::ip::Ipv4Address) {}
 
     /// Applies one neighbor-table update to this device.
-    fn apply_neighbor_update(&mut self, _update: NeighborUpdate) -> Result<(), LinuxError> {
+    ///
+    /// `can_override` is false when the request did not carry `NLM_F_REPLACE`.
+    /// In that case an existing valid entry keeps its current link-layer
+    /// address, matching Linux `__neigh_update`.
+    fn apply_neighbor_update(
+        &mut self,
+        _update: NeighborUpdate,
+        _can_override: bool,
+    ) -> Result<(), LinuxError> {
         Err(LinuxError::EOPNOTSUPP)
     }
 
@@ -232,30 +320,35 @@ pub(crate) trait NetDevice: Send + Sync {
     fn has_neighbor(&self, _dst: IpAddress) -> bool {
         false
     }
-}
 
-#[unittest::mod_test]
-mod tests {
-    use unittest::def_test;
-
-    use super::*;
-
-    #[def_test]
-    fn ethernet_mtu_validation_accepts_only_supported_boundaries() {
-        assert_eq!(LinkKind::Ethernet.validate_mtu(IPV4_MIN_MTU), Ok(()));
-        assert_eq!(LinkKind::Ethernet.validate_mtu(ETHERNET_MAX_MTU), Ok(()));
-        assert_eq!(
-            LinkKind::Ethernet.validate_mtu(IPV4_MIN_MTU - 1),
-            Err(LinuxError::EINVAL)
-        );
-        assert_eq!(
-            LinkKind::Ethernet.validate_mtu(ETHERNET_MAX_MTU + 1),
-            Err(LinuxError::EINVAL)
-        );
+    /// Returns the state of a neighbor entry.
+    ///
+    /// The outer option distinguishes a missing entry from an entry in the
+    /// incomplete state, whose hardware address is not known yet.
+    fn neighbor_state(&self, _dst: IpAddress) -> Option<NeighborState> {
+        None
     }
 
-    #[def_test]
-    fn interface_name_rejects_linux_whitespace_bytes() {
-        assert_eq!(validate_interface_name("eth\x0b1"), Err(LinuxError::EINVAL));
+    /// Returns every neighbor entry currently owned by this device.
+    ///
+    /// Device teardown snapshots these entries before destroying the device so
+    /// subscribers receive one `RTM_DELNEIGH` per flushed neighbor.
+    fn neighbor_snapshots(&self, _dev: NetDeviceId) -> Vec<NeighborSnapshot> {
+        Vec::new()
+    }
+
+    /// Removes a neighbor entry and reports whether it existed.
+    fn remove_neighbor(&mut self, _dst: IpAddress) -> bool {
+        false
+    }
+
+    /// Drains neighbor changes produced by data-plane packet processing.
+    ///
+    /// Control-plane mutations return their own events to the caller, so this
+    /// queue is reserved for asynchronous ARP learning and resolution.
+    fn take_neighbor_events(&mut self) -> Vec<NeighborEvent> {
+        Vec::new()
     }
 }
+
+unittest::path_mod_test!(tests, "../../ut-tests/device/mod/tests.rs");

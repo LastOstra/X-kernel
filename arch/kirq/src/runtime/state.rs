@@ -2,175 +2,149 @@
 // Copyright 2025 KylinSoft Co., Ltd. <https://www.kylinos.cn/>
 // See LICENSES for license details.
 
-//! IRQ descriptor and action state.
+//! Single-Line descriptor, action and execution-admission state.
+//!
+//! A retained `IrqLine` preserves one identity across namespace removal; its
+//! short state lock protects action membership, flow binding and local control.
+//! The management mutex serializes sleepable membership/lifecycle operations
+//! before registry and Line locks. Retaining storage alone grants no admission.
+//! Serialized ordinary flows use running ownership; NMI has a separate owner.
+//! PerCpu reclamation relies on caller-provided dispatch/completion quiescence,
+//! not on local enabled bits or ordinary running ownership.
+//!
+//! Global namespace, mapping and MSI transactions live in the private
+//! `registry` child. The explicit reexports below preserve the internal facade
+//! without exposing Line fields or moving controller/source policy here.
 
-use alloc::{
-    collections::{BTreeMap, btree_map::Entry},
-    sync::Arc,
+use alloc::{sync::Arc, vec::Vec};
+
+use intrusive_collections::{LinkedList, intrusive_adapter};
+
+#[cfg(any(target_arch = "x86_64", unittest))]
+use crate::backend::msi::MsiReservation;
+#[path = "state_local.rs"]
+mod local;
+
+use kcompletion::{Completion, DeferredWake};
+use kcpu_id_map::{KCpuMask, KCpuMaskExt, LogicalCpuId};
+use klazy::Once;
+use kspin::{SpinNoIrq, SpinNoIrqGuard};
+
+#[cfg(any(target_arch = "x86_64", unittest))]
+use super::index::PreparedWithdrawal;
+use super::{
+    action_set::{ActionSet, RetiredAction},
+    retirement::{RetirementAdapter, RetirementSlot},
+    unhandled::{UnhandledIrqReport, UnhandledIrqState},
 };
-use core::array;
-
-use kpoll::{Completion, PollSet};
-use kspin::{SpinNoIrq, static_lock};
-
-use super::unhandled::{UnhandledIrqReport, UnhandledIrqState};
+#[cfg(unittest)]
+use crate::action::IrqAction;
 use crate::{
-    Hwirq, IrqDesc, IrqDescError, IrqDomainId, IrqFlags, IrqSpec, Virq,
-    action::{IrqAction, IrqActionToken},
+    IrqDesc, IrqDescError, IrqFlags, Virq,
+    action::{IrqActionToken, PreparedAction},
 };
 
-static_lock! {
-    /// IRQ control-plane aggregate.
-    ///
-    /// All descriptor, handler, and `(domain, hwirq) -> virq` namespace changes go
-    /// through this lock. Dispatch may briefly snapshot an action from this state,
-    /// but hardware IRQ translation on the hot path consumes the immutable reverse
-    /// maps published by `domain.rs` instead of walking these mutable maps directly.
-    pub(super) static IRQ_STATE: SpinNoIrq<IrqState> = SpinNoIrq::new(IrqState::new());
-}
-pub const DYNAMIC_VIRQ_BASE: Virq = 4096;
-pub(super) const MAX_IRQ_ACTIONS: usize = 4;
+// Keep existing internal state imports stable while the registry owns namespace
+// transactions. Child access avoids exposing Line internals to sibling modules.
+mod registry;
+pub use registry::DYNAMIC_VIRQ_BASE;
+#[cfg(unittest)]
+pub use registry::RcuIndexProbe;
+#[cfg(any(target_arch = "x86_64", unittest))]
+pub(crate) use registry::free_msi_if_unused;
+#[cfg(any(target_arch = "x86_64", unittest))]
+pub(crate) use registry::publish_msi_reservation;
+pub(super) use registry::{
+    IRQ_STATE, IrqState, resolve_prepared_locked, validate_resolution_domain,
+};
 
-/// Result of resolving one caller-provided IRQ descriptor.
-///
-/// This is the handoff object between the locked control-plane mutation and
-/// the publication step. Keeping the publication target here makes mapping
-/// changes explicit instead of hiding them behind a global dirty flag. The
-/// snapshot field is deliberately separate from `IrqDesc::domain`: a
-/// descriptor may belong to a domain without inserting a new mapping, and only
-/// newly inserted mappings require publishing a new lock-free reverse-map
-/// snapshot.
-pub(super) struct ResolvedIrqDesc {
-    desc: IrqDesc,
-    snapshot_domain_to_publish: Option<IrqDomainId>,
+#[cfg(unittest)]
+pub(crate) fn validate_resolution_domain_for_tests(
+    spec: crate::IrqSpec,
+) -> Result<(), IrqDescError> {
+    registry::validate_resolution_domain(spec)
 }
 
-impl ResolvedIrqDesc {
-    const fn new(desc: IrqDesc, snapshot_domain_to_publish: Option<IrqDomainId>) -> Self {
-        Self {
-            desc,
-            snapshot_domain_to_publish,
-        }
-    }
+pub(super) use super::action_set::IrqActionSnapshot;
 
-    const fn snapshot_domain_to_publish(&self) -> Option<IrqDomainId> {
-        self.snapshot_domain_to_publish
-    }
-
-    pub(super) const fn into_desc(self) -> IrqDesc {
-        self.desc
-    }
-}
-
-/// Control-plane state owned by one IRQ domain.
-///
-/// This table is the mutable build source for the immutable reverse-map
-/// snapshot published by `domain.rs`. It is not read by the hardirq data path.
-struct IrqDomainState {
-    hwirq_to_virq: BTreeMap<Hwirq, Virq>,
-}
-
-impl IrqDomainState {
-    const fn new() -> Self {
-        Self {
-            hwirq_to_virq: BTreeMap::new(),
-        }
-    }
-
-    fn virq_for_hwirq(&self, hwirq: Hwirq) -> Option<Virq> {
-        self.hwirq_to_virq.get(&hwirq).copied()
-    }
-
-    fn insert_mapping(&mut self, hwirq: Hwirq, virq: Virq) -> bool {
-        if let Entry::Vacant(entry) = self.hwirq_to_virq.entry(hwirq) {
-            entry.insert(virq);
-            return true;
-        }
-        false
-    }
-
-    fn remove_mapping(&mut self, hwirq: Hwirq) -> bool {
-        self.hwirq_to_virq.remove(&hwirq).is_some()
-    }
-
-    fn is_empty(&self) -> bool {
-        self.hwirq_to_virq.is_empty()
-    }
-
-    fn entries(&self) -> impl Iterator<Item = (Hwirq, Virq)> + '_ {
-        self.hwirq_to_virq
-            .iter()
-            .map(|(&hwirq, &virq)| (hwirq, virq))
-    }
-}
-
-pub(super) struct IrqActionSnapshot {
-    pub(super) actions: [Option<IrqAction>; MAX_IRQ_ACTIONS],
-    pub(super) action_count: usize,
-}
-
-impl IrqActionSnapshot {
-    /// Returns whether this snapshot contains hardirq-stage primary actions.
-    ///
-    /// Only primary actions leave `IRQ_STATE` and run later outside the lock, so
-    /// only they require an in-flight dispatch guard.
-    pub(super) fn has_primary_actions(&self) -> bool {
-        self.action_count != 0
-    }
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+/// Hardware operations and the disable depth to publish after they complete.
+/// Preparing or discarding this plan does not change runtime state.
+#[must_use = "preparing a plan has no effect; apply and commit it to change runtime state"]
+#[derive(Clone, Copy, Debug)]
 pub(super) struct IrqPlatformPlan {
+    cpu: Option<usize>,
     pub(super) desc: IrqDesc,
     pub(super) configure: bool,
     pub(super) enable: Option<bool>,
+    pub(super) flow_unmask: Option<fn(IrqDesc)>,
+    disable_depth: usize,
 }
 
 impl IrqPlatformPlan {
-    pub(super) const fn none(desc: IrqDesc) -> Self {
+    const fn none(desc: IrqDesc, disable_depth: usize) -> Self {
         Self {
+            cpu: None,
             desc,
             configure: false,
             enable: None,
+            flow_unmask: None,
+            disable_depth,
         }
     }
 }
 
+/// Line-locked action membership, ordinary source control and drain notification.
+/// The enclosing descriptor pairs this bookkeeping with flow admission. PerCpu
+/// enable/configuration lives in LocalControl; NMI handler storage lives in
+/// IrqLine::nmi_action. Neither the completion nor enabled bits prove source stop.
 pub(super) struct IrqDescRuntimeState {
-    actions: [Option<IrqAction>; MAX_IRQ_ACTIONS],
-    action_count: usize,
+    actions: ActionSet,
+    // NMI ownership lives in IrqLine::nmi_action, not in the ordinary collection.
+    has_nmi_action: bool,
     generation: u64,
     configured_generation: Option<u64>,
+    is_configuration_failed: bool,
     is_enabled: bool,
     disable_depth: usize,
-    in_flight: usize,
-    in_flight_zero: Arc<Completion>,
+    execution_idle: Arc<Completion>,
     teardown_depth: usize,
     is_msi: bool,
     oneshot_mask_pending: bool,
-    next_shared_action_token: usize,
+    affinity_hint: Option<KCpuMask>,
     unhandled: UnhandledIrqState,
 }
 
 impl IrqDescRuntimeState {
     fn new(desc: IrqDesc) -> Self {
-        let in_flight_zero = Arc::new(Completion::new());
-        in_flight_zero.complete_all();
+        let execution_idle = Arc::new(Completion::new());
+        execution_idle.complete_all();
         Self {
-            actions: array::from_fn(|_| None),
-            action_count: 0,
+            actions: ActionSet::new(),
+            has_nmi_action: false,
             generation: 0,
             configured_generation: None,
+            is_configuration_failed: false,
             is_enabled: false,
             disable_depth: 0,
-            in_flight: 0,
-            in_flight_zero,
+            execution_idle,
             teardown_depth: 0,
             is_msi: desc.flags.contains(IrqFlags::MSI),
             oneshot_mask_pending: false,
-            next_shared_action_token: 1,
+            affinity_hint: None,
             unhandled: UnhandledIrqState::new(),
         }
+    }
+
+    pub(super) fn affinity_hint(&self) -> Option<KCpuMask> {
+        self.affinity_hint
+    }
+
+    pub(super) fn set_affinity_hint(&mut self, hint: Option<&KCpuMask>) {
+        self.affinity_hint = hint.copied();
+    }
+
+    pub(super) fn clear_affinity_hint(&mut self) {
+        self.affinity_hint = None;
     }
 
     fn remember_desc(&mut self, desc: IrqDesc) {
@@ -181,199 +155,114 @@ impl IrqDescRuntimeState {
         self.generation = self.generation.wrapping_add(1);
     }
 
-    fn prepare_auto_enable(&mut self, desc: IrqDesc) -> IrqPlatformPlan {
-        self.disable_depth = 0;
+    fn prepare_auto_enable(&self, desc: IrqDesc) -> IrqPlatformPlan {
         self.prepare_enable_at_depth_zero(desc, false)
     }
 
-    fn prepare_register_disabled(&mut self, desc: IrqDesc) -> IrqPlatformPlan {
-        if self.disable_depth == 0 {
-            self.disable_depth = 1;
+    fn prepare_register_disabled(&self, desc: IrqDesc) -> IrqPlatformPlan {
+        // Compatibility bring-up can enable an actionless Line. Disabled
+        // registration must close that delivery gate before committing depth.
+        IrqPlatformPlan {
+            enable: self.is_enabled.then_some(false),
+            ..IrqPlatformPlan::none(desc, self.disable_depth.max(1))
         }
-        IrqPlatformPlan::none(desc)
     }
 
-    fn prepare_enable_irq(
-        &mut self,
-        desc: IrqDesc,
-        force_platform_enable: bool,
-    ) -> IrqPlatformPlan {
-        if self.disable_depth > 0 {
-            self.disable_depth -= 1;
-            if self.disable_depth > 0 {
-                return IrqPlatformPlan::none(desc);
-            }
+    fn prepare_enable_irq(&self, desc: IrqDesc, force_platform_enable: bool) -> IrqPlatformPlan {
+        let disable_depth = self.disable_depth.saturating_sub(1);
+        if disable_depth > 0 {
+            return IrqPlatformPlan::none(desc, disable_depth);
         }
         self.prepare_enable_at_depth_zero(desc, force_platform_enable)
     }
 
     fn prepare_enable_at_depth_zero(
-        &mut self,
+        &self,
         desc: IrqDesc,
         force_platform_enable: bool,
     ) -> IrqPlatformPlan {
-        let configure = self.configured_generation != Some(self.generation);
-        let enable = (force_platform_enable || !self.is_enabled).then_some(true);
-        if configure {
-            self.configured_generation = Some(self.generation);
-        }
-        if enable.is_some() {
-            self.is_enabled = true;
-        }
         IrqPlatformPlan {
+            cpu: None,
             desc,
-            configure,
-            enable,
+            configure: self.is_configuration_failed
+                || self.configured_generation != Some(self.generation),
+            enable: (force_platform_enable || !self.is_enabled || self.is_configuration_failed)
+                .then_some(true),
+            flow_unmask: None,
+            disable_depth: 0,
         }
     }
 
-    fn prepare_reconfigure_if_stale(&mut self, desc: IrqDesc) -> IrqPlatformPlan {
-        let configure = self.configured_generation != Some(self.generation);
-        if configure {
-            self.configured_generation = Some(self.generation);
-        }
+    fn prepare_reconfigure_if_stale(&self, desc: IrqDesc) -> IrqPlatformPlan {
         IrqPlatformPlan {
-            desc,
-            configure,
-            enable: None,
+            configure: self.is_configuration_failed
+                || self.configured_generation != Some(self.generation),
+            ..IrqPlatformPlan::none(desc, self.disable_depth)
         }
     }
 
-    fn prepare_disable_irq_nosync(&mut self, desc: IrqDesc) -> IrqPlatformPlan {
-        let was_enabled_depth = self.disable_depth == 0;
-        self.disable_depth = self.disable_depth.saturating_add(1);
-        let enable = (was_enabled_depth && self.is_enabled).then_some(false);
-        if enable.is_some() {
-            self.is_enabled = false;
-        }
+    fn prepare_disable_irq_nosync(&self, desc: IrqDesc) -> IrqPlatformPlan {
         IrqPlatformPlan {
-            desc,
-            configure: false,
-            enable,
+            enable: (self.disable_depth == 0 && self.is_enabled).then_some(false),
+            ..IrqPlatformPlan::none(desc, self.disable_depth.saturating_add(1))
         }
     }
 
-    fn prepare_disable_if_no_actions(&mut self, desc: IrqDesc) -> Option<IrqPlatformPlan> {
-        // Platform masking is based only on action ownership. Existing teardown
-        // waiters or old in-flight snapshots must not keep an action-less line
-        // enabled; they only delay descriptor cleanup.
-        if self.action_count != 0 {
+    fn prepare_disable_if_no_actions(&self, desc: IrqDesc) -> Option<IrqPlatformPlan> {
+        // The removal path owns old-snapshot exclusion; only action ownership
+        // decides whether the final withdrawal must mask the source.
+        if self.has_actions() {
             return None;
         }
-        self.disable_depth = self.disable_depth.max(1);
-        let enable = self.is_enabled.then_some(false);
-        if enable.is_some() {
-            self.is_enabled = false;
-        }
         Some(IrqPlatformPlan {
-            desc,
-            configure: false,
-            enable,
+            enable: self.is_enabled.then_some(false),
+            ..IrqPlatformPlan::none(desc, self.disable_depth.max(1))
         })
     }
 
-    fn install_regular_action(&mut self, action: IrqAction) -> bool {
-        if self.teardown_depth != 0 {
+    fn can_install_regular_action(&self) -> bool {
+        self.teardown_depth == 0 && !self.has_actions() && self.actions.can_install_regular()
+    }
+
+    fn publish_regular_action(&mut self, prepared: &mut PreparedAction) -> bool {
+        if !self.can_install_regular_action() {
             return false;
         }
-        if self.action_count != 0 {
-            return false;
-        }
-        self.actions[0] = Some(action);
-        self.action_count = 1;
-        true
+        self.actions.publish_regular(prepared)
     }
 
-    fn take_regular_action(&mut self) -> Option<IrqAction> {
-        if self.action_count != 1 {
-            return None;
-        }
-        if self.actions[0].as_ref().is_some_and(IrqAction::is_shared) {
-            return None;
-        }
-        let action = self.actions[0].take();
-        self.action_count = 0;
-        self.oneshot_mask_pending = false;
-        action
+    fn can_install_shared_action(&self) -> bool {
+        self.teardown_depth == 0 && !self.has_nmi_action && self.actions.can_install_shared()
     }
 
-    fn install_shared_action(
-        &mut self,
-        handler: crate::platform::Handler,
-    ) -> Option<IrqActionToken> {
-        if self.teardown_depth != 0 {
+    fn publish_shared_action(&mut self, prepared: &mut PreparedAction) -> Option<IrqActionToken> {
+        if !self.can_install_shared_action() {
             return None;
         }
-        if self.action_count >= MAX_IRQ_ACTIONS {
-            return None;
-        }
-        if self
-            .actions
-            .iter()
-            .flatten()
-            .any(|action| !action.is_shared())
-        {
-            return None;
-        }
-        let token = IrqActionToken::new(self.next_shared_action_token);
-        self.next_shared_action_token = self.next_shared_action_token.checked_add(1)?;
-        let slot = self.actions.iter_mut().find(|slot| slot.is_none())?;
-        *slot = Some(IrqAction::shared(token, handler));
-        self.action_count += 1;
-        Some(token)
+        self.actions.publish_shared(prepared)
     }
 
-    fn take_action(&mut self, token: IrqActionToken) -> Option<IrqAction> {
-        let action_index = self.actions.iter().position(|action| {
-            action
-                .as_ref()
-                .is_some_and(|action| action.token() == token)
-        })?;
-        if !self.actions[action_index]
-            .as_ref()
-            .is_some_and(IrqAction::is_shared)
-        {
+    fn withdraw_action(&mut self, token: Option<IrqActionToken>) -> Option<RetiredAction> {
+        if self.has_nmi_action {
             return None;
         }
-        let action = self.actions[action_index].take();
-        self.action_count -= 1;
-        if self.action_count == 0 {
+        let retired = self.actions.withdraw(token)?;
+        if !self.has_actions() {
             self.oneshot_mask_pending = false;
         }
-        action
+        Some(retired)
     }
 
     const fn has_actions(&self) -> bool {
-        self.action_count != 0
+        self.action_count() != 0
     }
 
     const fn action_count(&self) -> usize {
-        self.action_count
+        self.actions.len() + self.has_nmi_action as usize
     }
 
-    fn begin_dispatch(&mut self) {
-        if self.in_flight == 0 {
-            self.in_flight_zero.reinit();
-        }
-        self.in_flight = self.in_flight.saturating_add(1);
-    }
-
-    fn finish_dispatch(&mut self) -> Option<PollSet> {
-        if self.in_flight == 0 {
-            warn!("IRQ dispatch in-flight underflow");
-            None
-        } else {
-            self.in_flight -= 1;
-            (self.in_flight == 0).then(|| self.in_flight_zero.complete_all_defer_wake())
-        }
-    }
-
-    const fn in_flight(&self) -> usize {
-        self.in_flight
-    }
-
-    fn in_flight_zero_completion(&self) -> Arc<Completion> {
-        self.in_flight_zero.clone()
+    fn execution_idle_completion(&self) -> Arc<Completion> {
+        self.execution_idle.clone()
     }
 
     fn begin_teardown(&mut self) {
@@ -412,31 +301,186 @@ impl IrqDescRuntimeState {
         self.is_msi
     }
 
+    #[cfg_attr(
+        not(target_arch = "x86_64"),
+        expect(
+            clippy::allow_attributes,
+            reason = "CG-024-lint-exceptions: teardown queries are used only by the x86 MSI \
+                      backend"
+        )
+    )]
+    #[cfg_attr(
+        not(target_arch = "x86_64"),
+        allow(
+            dead_code,
+            reason = "CG-024-lint-exceptions: dead_code: MSI teardown queries are used only by \
+                      the x86 MSI backend"
+        )
+    )]
     const fn is_unused(&self) -> bool {
-        self.is_unused_ignoring_in_flight() && self.in_flight == 0
-    }
-
-    const fn is_unused_ignoring_in_flight(&self) -> bool {
-        self.action_count == 0 && self.teardown_depth == 0
+        !self.has_actions() && self.teardown_depth == 0
     }
 }
 
+/// Retained storage for one original IRQ line's mutable state.
+///
+/// The registry owns an `Arc`; retaining another owner preserves this object
+/// after namespace removal, without redirecting it to a same-number successor.
+/// Construct candidates outside short locks, including their runtime completion
+/// and management mutex. Acquire management exclusion before global state or
+/// Line state locks; the short-lock order remains global state then Line, never
+/// Line then global state. Release the Line guard before registry removal.
+/// Retention alone does not admit an operation: callers must revalidate original
+/// Line membership and pair management admission under global state serialization.
+pub(crate) struct IrqLine {
+    // Assigned before publication, independent of mutable controller metadata.
+    virq: Once<Virq>,
+    pub(super) management: kmutex::Mutex<()>,
+    pub(super) nmi_action: super::nmi::NmiAction,
+    state: SpinNoIrq<IrqStateDesc>,
+    stats: super::stats::LineStats,
+    replay_links: intrusive_collections::LinkedListAtomicLink,
+}
+
+impl IrqLine {
+    pub(super) fn new(state: IrqStateDesc) -> Self {
+        Self {
+            virq: Once::new(),
+            management: kmutex::Mutex::new(()),
+            nmi_action: super::nmi::NmiAction::new(),
+            state: SpinNoIrq::new(state),
+            stats: super::stats::LineStats::new(),
+            replay_links: intrusive_collections::LinkedListAtomicLink::new(),
+        }
+    }
+
+    pub(super) fn lock(&self) -> SpinNoIrqGuard<'_, IrqStateDesc> {
+        self.state.lock()
+    }
+
+    /// Observes the assigned identity without locking, waiting or cloning an owner.
+    /// None means publication has not assigned it; Some survives retirement and
+    /// does not grant service admission or prove current directory membership.
+    pub(crate) fn logical_irq(&self) -> Option<Virq> {
+        self.virq.get().copied()
+    }
+
+    /// Records one hardware receive on the claiming CPU.
+    pub(super) fn record_receive(&self) {
+        let cpu = kiface_cpu_api::CurrentCpuIf::current_cpu().as_usize();
+        self.stats.record_receive(cpu);
+    }
+
+    pub(super) fn stats(&self) -> &super::stats::LineStats {
+        &self.stats
+    }
+
+    #[cfg(unittest)]
+    pub(super) fn is_state_locked_for_tests(&self) -> bool {
+        self.state.is_locked()
+    }
+}
+
+intrusive_adapter!(pub(super) ReplayAdapter = Arc<IrqLine>: IrqLine {
+    replay_links => intrusive_collections::LinkedListAtomicLink
+});
+
+/// Mutable state for one Line, protected by its short IRQ-masking lock.
+///
+/// Flow/descriptor binding, action publication and execution admission are
+/// validated together under this lock. Candidate, live and retired storage are
+/// distinct from reversible disable/teardown state. Namespace ownership and
+/// cross-index transactions belong to `registry`; this state does not prove
+/// that an external interrupt producer has stopped.
 pub(super) struct IrqStateDesc {
     pub(super) desc: IrqDesc,
+    pub(super) affinity: crate::IrqAffinitySnapshot,
+    #[cfg(unittest)]
+    pub(super) test_affinity_chip: Option<&'static crate::IrqAffinityChip>,
+    #[cfg(unittest)]
+    pub(super) test_deferred_affinity: Option<&'static crate::IrqDeferredAffinityChip>,
+    #[cfg(any(target_arch = "x86_64", unittest))]
+    msi_reservation: Option<MsiReservation>,
+    // Allocation-time storage, consumed only after successful release validation.
+    #[cfg(any(target_arch = "x86_64", unittest))]
+    msi_withdrawal: Option<PreparedWithdrawal>,
     runtime: IrqDescRuntimeState,
+    is_managed: bool,
+    // One-way storage lifecycle state, distinct from reversible action teardown.
+    is_retired: bool,
+    // Persistent fact for procfs visibility; never cleared on action removal.
+    has_action_history: bool,
+    retirement_slots: LinkedList<RetirementAdapter>,
+    // Unlike transient teardown, a failed NMI close keeps enable admission shut.
+    is_nmi_closing: bool,
+    has_nmi_shutdown: bool,
+    // A private candidate has no executable flow until resolution succeeds.
+    pub(super) flow: Option<crate::IrqFlow>,
+    #[cfg(unittest)]
+    test_flow: Option<crate::IrqFlow>,
+    pub(super) is_running: bool,
+    // Software service has no hardware claim keeping the gateway occupied.
+    pub(super) is_replaying: bool,
+    pub(super) is_pending: bool,
+    pub(super) is_replay_queued: bool,
+    local: [local::LocalControl; kbuild_config::NR_CPUS],
 }
 
 impl IrqStateDesc {
     pub(super) fn new(desc: IrqDesc) -> Self {
         Self {
             desc,
+            affinity: crate::IrqAffinitySnapshot::default(),
+            #[cfg(unittest)]
+            test_affinity_chip: None,
+            #[cfg(unittest)]
+            test_deferred_affinity: None,
+            #[cfg(any(target_arch = "x86_64", unittest))]
+            msi_reservation: None,
+            #[cfg(any(target_arch = "x86_64", unittest))]
+            msi_withdrawal: None,
             runtime: IrqDescRuntimeState::new(desc),
+            is_managed: false,
+            is_retired: false,
+            has_action_history: false,
+            retirement_slots: LinkedList::new(RetirementAdapter::NEW),
+            is_nmi_closing: false,
+            has_nmi_shutdown: false,
+            flow: None,
+            #[cfg(unittest)]
+            test_flow: None,
+            is_running: false,
+            is_replaying: false,
+            is_pending: false,
+            is_replay_queued: false,
+            local: [local::LocalControl::new(); kbuild_config::NR_CPUS],
         }
+    }
+
+    pub(super) fn affinity_hint(&self) -> Option<KCpuMask> {
+        self.runtime.affinity_hint()
+    }
+
+    pub(super) fn set_affinity_hint(&mut self, hint: Option<&KCpuMask>) {
+        self.runtime.set_affinity_hint(hint);
+    }
+
+    pub(super) fn clear_affinity_hint(&mut self) {
+        self.runtime.clear_affinity_hint();
     }
 
     pub(super) fn update_desc(&mut self, desc: IrqDesc) {
         if self.desc != desc {
             self.runtime.bump_generation();
+        }
+        if self.desc.hwirq != desc.hwirq
+            || self.desc.domain != desc.domain
+            || self.desc.controller != desc.controller
+        {
+            // Metadata rebinding cannot certify a previously established route
+            // or clear a failed programming obligation.
+            self.affinity.requested = None;
+            self.affinity.effective = None;
         }
         self.desc = desc;
         self.runtime.remember_desc(desc);
@@ -449,23 +493,163 @@ impl IrqStateDesc {
         });
     }
 
+    pub(super) fn publish_regular_action(&mut self, prepared: &mut PreparedAction) -> bool {
+        let installed = self.flow.is_some()
+            && !self.affinity.has_failed_programming
+            && !self.is_retired
+            && !self.has_nmi_shutdown
+            && self.runtime.publish_regular_action(prepared);
+        if installed {
+            self.has_action_history = true;
+        }
+        installed
+    }
+
+    #[cfg(unittest)]
     pub(super) fn install_regular_action(&mut self, action: IrqAction) -> bool {
-        self.runtime.install_regular_action(action)
+        let Ok(mut prepared) = PreparedAction::from_action(action) else {
+            return false;
+        };
+        self.publish_regular_action(&mut prepared)
     }
 
-    pub(super) fn take_regular_action(&mut self) -> Option<IrqAction> {
-        self.runtime.take_regular_action()
+    pub(super) fn can_install_regular_action(&self) -> bool {
+        (!self.affinity.has_failed_programming || self.can_attempt_deferred_recovery())
+            && !self.is_retired
+            && !self.has_nmi_shutdown
+            && self.runtime.can_install_regular_action()
     }
 
+    /// A failed route may re-enter registration only for the masked retry that
+    /// the activation path will resolve before publishing the action.
+    fn can_attempt_deferred_recovery(&self) -> bool {
+        self.affinity.is_pending && self.is_affinity_disabled()
+    }
+
+    pub(super) fn can_install_nmi_action(&self) -> bool {
+        !self.affinity.has_failed_programming
+            && !self.is_retired
+            && !self.has_nmi_shutdown
+            && self.runtime.teardown_depth == 0
+            && !self.runtime.has_actions()
+    }
+
+    pub(super) fn can_install_shared_action(&self) -> bool {
+        (!self.affinity.has_failed_programming || self.can_attempt_deferred_recovery())
+            && !self.is_retired
+            && !self.has_nmi_shutdown
+            && self.runtime.can_install_shared_action()
+    }
+
+    pub(super) fn withdraw_action(
+        &mut self,
+        token: Option<IrqActionToken>,
+    ) -> Option<RetiredAction> {
+        if self.is_retired || self.has_nmi_shutdown {
+            return None;
+        }
+        self.runtime.withdraw_action(token)
+    }
+
+    #[cfg(unittest)]
+    pub(super) fn exhaust_action_sequences_for_tests(&mut self) {
+        self.runtime.actions.exhaust_sequences();
+    }
+
+    /// Called under Line exclusion after the sole NMI owner is published.
+    pub(super) fn install_nmi_action(&mut self) {
+        debug_assert!(self.can_install_nmi_action());
+        self.runtime.has_nmi_action = true;
+        self.has_action_history = true;
+    }
+
+    /// Admission remains closed until local action publications are withdrawn.
+    pub(super) fn finish_nmi_retirement(&mut self) {
+        debug_assert!(self.has_nmi_action() && self.is_nmi_closing);
+        self.runtime.has_nmi_action = false;
+        self.is_nmi_closing = self.has_nmi_shutdown;
+    }
+
+    pub(super) fn begin_nmi_close(&mut self) {
+        self.is_nmi_closing = true;
+    }
+
+    pub(super) fn is_nmi_closing(&self) -> bool {
+        self.is_nmi_closing
+    }
+
+    pub(super) fn has_nmi_shutdown(&self) -> bool {
+        self.has_nmi_shutdown
+    }
+
+    pub(super) fn claim_nmi_shutdown(&mut self) -> [bool; kbuild_config::NR_CPUS] {
+        debug_assert!(!self.has_nmi_shutdown && self.has_nmi_action());
+        self.begin_nmi_close();
+        self.has_nmi_shutdown = true;
+        core::array::from_fn(|cpu| {
+            self.local[cpu].is_enabled || self.local[cpu].has_nmi_preparation()
+        })
+    }
+
+    pub(super) fn release_nmi_shutdown(&mut self) {
+        debug_assert!(self.has_nmi_shutdown);
+        self.has_nmi_shutdown = false;
+        if !self.has_nmi_action() {
+            self.is_nmi_closing = false;
+        }
+    }
+
+    pub(super) fn prepare_local_nmi(
+        &mut self,
+        chip: &'static crate::PerCpuNmiChip,
+    ) -> Result<(), crate::IrqDescError> {
+        self.local[local::current_cpu()].prepare_nmi(self.desc, chip)
+    }
+
+    pub(super) fn teardown_local_nmi(&mut self) -> Result<(), crate::IrqDescError> {
+        self.local[local::current_cpu()].teardown_nmi(self.desc)
+    }
+
+    pub(super) fn has_local_nmi_preparation(&self) -> bool {
+        self.local
+            .iter()
+            .any(local::LocalControl::has_nmi_preparation)
+    }
+
+    pub(super) fn has_ready_local_nmi_preparation(&self) -> bool {
+        let local = &self.local[local::current_cpu()];
+        local.has_nmi_preparation() && !local.has_failed_nmi_preparation()
+    }
+
+    pub(super) fn has_nmi_action(&self) -> bool {
+        self.runtime.has_nmi_action
+    }
+
+    pub(super) fn publish_shared_action(
+        &mut self,
+        prepared: &mut PreparedAction,
+    ) -> Option<IrqActionToken> {
+        if self.affinity.has_failed_programming
+            || self.flow.is_none()
+            || self.is_retired
+            || self.has_nmi_shutdown
+        {
+            return None;
+        }
+        let token = self.runtime.publish_shared_action(prepared);
+        if token.is_some() {
+            self.has_action_history = true;
+        }
+        token
+    }
+
+    #[cfg(unittest)]
     pub(super) fn install_shared_action(
         &mut self,
         handler: crate::platform::Handler,
     ) -> Option<IrqActionToken> {
-        self.runtime.install_shared_action(handler)
-    }
-
-    pub(super) fn take_action(&mut self, token: IrqActionToken) -> Option<IrqAction> {
-        self.runtime.take_action(token)
+        let mut prepared = PreparedAction::shared(handler).ok()?;
+        self.publish_shared_action(&mut prepared)
     }
 
     pub(super) fn has_actions(&self) -> bool {
@@ -476,60 +660,245 @@ impl IrqStateDesc {
         self.runtime.action_count()
     }
 
-    pub(super) fn snapshot_actions(&mut self) -> IrqActionSnapshot {
-        let actions = self.runtime.actions.clone();
-        IrqActionSnapshot {
-            actions,
-            action_count: self.runtime.action_count,
+    /// Collects named actions under Line exclusion into preallocated storage.
+    pub(super) fn collect_action_names(&self, out: &mut Vec<&'static str>) {
+        self.runtime.actions.collect_names(out);
+    }
+
+    /// Returns whether any installed action refuses user-originated routing.
+    ///
+    /// Line exclusion must be held. The scan is control-plane only; dispatch
+    /// never evaluates owner policy.
+    pub(super) fn has_user_affinity_restriction(&self) -> bool {
+        self.runtime.actions.has_user_affinity_restriction()
+    }
+
+    /// Captures membership under Line exclusion for an admitted traversal.
+    ///
+    /// # Safety
+    /// Retain this Line until the snapshot's last access. Ordinary traversals
+    /// must retain running ownership; PerCpu traversals require source-owned
+    /// shutdown exclusion through their last access and original completion.
+    /// Capture under the same Line lock as withdrawal. No removed node may be
+    /// reclaimed before the corresponding execution lifetime ends.
+    pub(super) unsafe fn snapshot_actions<'admission>(&self) -> IrqActionSnapshot<'admission> {
+        // SAFETY: the caller supplies the original Line's execution lifetime;
+        // its lock serializes this head capture with membership changes.
+        unsafe { self.runtime.actions.snapshot() }
+    }
+
+    pub(super) fn prepare_auto_enable(&self) -> IrqPlatformPlan {
+        if self.flow == Some(crate::IrqFlow::PerCpu) {
+            let cpu = local::current_cpu();
+            return self.local[cpu].enable(self.desc, self.runtime.generation, cpu);
         }
+        let plan = self.runtime.prepare_auto_enable(self.desc);
+        self.with_flow_unmask(plan)
     }
 
-    pub(super) fn prepare_auto_enable(&mut self) -> IrqPlatformPlan {
-        self.runtime.prepare_auto_enable(self.desc)
-    }
-
-    pub(super) fn prepare_register_disabled(&mut self) -> IrqPlatformPlan {
+    pub(super) fn prepare_register_disabled(&self) -> IrqPlatformPlan {
+        if self.flow == Some(crate::IrqFlow::PerCpu) {
+            let cpu = local::current_cpu();
+            return self.local[cpu].register_disabled(self.desc, cpu);
+        }
         self.runtime.prepare_register_disabled(self.desc)
     }
 
-    pub(super) fn prepare_enable_irq(&mut self) -> IrqPlatformPlan {
-        self.runtime.prepare_enable_irq(self.desc, false)
+    pub(super) fn prepare_enable_irq(&self) -> IrqPlatformPlan {
+        if self.flow == Some(crate::IrqFlow::PerCpu) {
+            let cpu = local::current_cpu();
+            return self.local[cpu].enable(self.desc, self.runtime.generation, cpu);
+        }
+        let plan = self.runtime.prepare_enable_irq(self.desc, false);
+        self.with_flow_unmask(plan)
     }
 
-    pub(super) fn prepare_legacy_enable(&mut self) -> IrqPlatformPlan {
-        self.runtime.prepare_enable_irq(self.desc, true)
+    pub(super) fn prepare_legacy_enable(&self) -> IrqPlatformPlan {
+        if self.flow == Some(crate::IrqFlow::PerCpu) {
+            let cpu = local::current_cpu();
+            return self.local[cpu].enable(self.desc, self.runtime.generation, cpu);
+        }
+        let plan = self.runtime.prepare_enable_irq(self.desc, true);
+        self.with_flow_unmask(plan)
     }
 
-    pub(super) fn prepare_reconfigure_if_stale(&mut self) -> IrqPlatformPlan {
+    fn with_flow_unmask(&self, mut plan: IrqPlatformPlan) -> IrqPlatformPlan {
+        // Logical enable may already be set when a no-action arrival caused
+        // flow suppression. Eligibility, not a new enable write, restores it.
+        if plan.enable.unwrap_or(self.runtime.is_enabled)
+            && !self.affinity.has_failed_programming
+            && plan.disable_depth == 0
+            && self.has_actions()
+            && !self.is_teardown_in_progress()
+        {
+            plan.flow_unmask = self.flow.and_then(crate::IrqFlow::unmask);
+        }
+        plan
+    }
+
+    pub(super) fn prepare_reconfigure_if_stale(&self) -> IrqPlatformPlan {
+        if self.flow == Some(crate::IrqFlow::PerCpu) {
+            let cpu = local::current_cpu();
+            return self.local[cpu].reconfigure(self.desc, self.runtime.generation, cpu);
+        }
         self.runtime.prepare_reconfigure_if_stale(self.desc)
     }
 
-    pub(super) fn prepare_disable_irq_nosync(&mut self) -> IrqPlatformPlan {
+    pub(super) fn mark_configuration_failed(&mut self) {
+        if self.flow == Some(crate::IrqFlow::PerCpu) {
+            self.local[local::current_cpu()].has_failed_configuration = true;
+            return;
+        }
+        self.runtime.is_configuration_failed = true;
+    }
+
+    pub(super) fn needs_configuration_restore(&self) -> bool {
+        if self.flow == Some(crate::IrqFlow::PerCpu) {
+            let control = &self.local[local::current_cpu()];
+            return control.has_failed_configuration && control.is_enabled;
+        }
+        self.runtime.is_configuration_failed
+            && self.runtime.is_enabled
+            && self.runtime.disable_depth == 0
+    }
+
+    pub(super) fn prepare_disable_irq_nosync(&self) -> IrqPlatformPlan {
+        if self.flow == Some(crate::IrqFlow::PerCpu) {
+            let cpu = local::current_cpu();
+            return self.local[cpu].disable(self.desc, cpu);
+        }
         self.runtime.prepare_disable_irq_nosync(self.desc)
     }
 
-    pub(super) fn prepare_disable_if_no_actions(&mut self) -> Option<IrqPlatformPlan> {
+    pub(super) fn prepare_disable_if_no_actions(&self) -> Option<IrqPlatformPlan> {
+        if self.flow == Some(crate::IrqFlow::PerCpu) {
+            // PerCpu removal requires caller-completed shutdown on every CPU.
+            // It must not perform another local gate operation on the freeing CPU.
+            return None;
+        }
         self.runtime.prepare_disable_if_no_actions(self.desc)
     }
 
-    pub(super) fn begin_dispatch(&mut self) {
-        self.runtime.begin_dispatch();
+    /// Commits only after hardware apply returns, under the same Line guard
+    /// used to prepare the plan. Descriptor generation, enabled state and disable
+    /// depth must not change between prepare and commit. Action/teardown
+    /// ownership changes are separate and are not rolled back.
+    pub(super) fn commit_platform_plan(&mut self, plan: IrqPlatformPlan) {
+        if let Some(cpu) = plan.cpu {
+            debug_assert_eq!(cpu, local::current_cpu());
+            self.local[cpu].commit(plan, self.runtime.generation);
+            return;
+        }
+        if plan.configure {
+            self.runtime.configured_generation = Some(self.runtime.generation);
+            self.runtime.is_configuration_failed = false;
+        }
+        if let Some(enabled) = plan.enable {
+            self.runtime.is_enabled = enabled;
+        }
+        self.runtime.disable_depth = plan.disable_depth;
     }
 
-    pub(super) fn finish_dispatch(&mut self) -> Option<PollSet> {
-        self.runtime.finish_dispatch()
+    pub(super) fn begin_running_dispatch(&mut self) {
+        debug_assert!(!self.is_retired && !self.is_running);
+        if !self.has_active_execution() {
+            self.runtime.execution_idle.reinit();
+        }
+        self.is_running = true;
+    }
+
+    /// Caller has consumed every snapshot and completed the locked flow tail.
+    pub(super) fn finish_running_dispatch(&mut self) -> Option<DeferredWake> {
+        self.is_running = false;
+        self.is_replaying = false;
+        (!self.has_active_execution())
+            .then(|| self.runtime.execution_idle.complete_all_defer_wake())
+    }
+
+    /// Ordinary flow activity only; PerCpu teardown requires external exclusion.
+    pub(super) fn has_active_execution(&self) -> bool {
+        self.is_running
+    }
+
+    pub(super) fn can_run_actions(&self) -> bool {
+        self.flow.is_some()
+            && !self.affinity.has_failed_programming
+            && !self.is_retired
+            && !self.runtime.is_configuration_failed
+            && self.runtime.is_enabled
+            && self.runtime.disable_depth == 0
+            && self.has_actions()
+            && !self.is_teardown_in_progress()
+    }
+
+    pub(super) fn can_run_local_actions(&self) -> bool {
+        self.flow == Some(crate::IrqFlow::PerCpu)
+            && !self.is_retired
+            && self.local[local::current_cpu()].can_run()
+            && self.has_actions()
+            && !self.is_teardown_in_progress()
+    }
+
+    pub(super) fn has_enabled_local_cpu(&self) -> bool {
+        self.flow == Some(crate::IrqFlow::PerCpu) && self.local.iter().any(|cpu| cpu.is_enabled)
+    }
+
+    fn is_binding_in_use(&self) -> bool {
+        self.affinity.has_failed_programming
+            || self.has_actions()
+            || self.has_active_execution()
+            || self.is_replay_queued
+            || self.has_enabled_local_cpu()
+    }
+
+    fn select_binding_flow(&self, desc: IrqDesc) -> Result<crate::IrqFlow, IrqDescError> {
+        #[cfg(unittest)]
+        if let Some(flow) = self.test_flow {
+            return Ok(flow);
+        }
+        crate::IntrManagerIf::select_flow(desc)
+    }
+
+    pub(super) fn needs_replay(&self) -> bool {
+        matches!(self.flow, Some(flow) if flow != crate::IrqFlow::PerCpu)
+            && self.is_pending
+            && !self.is_running
+            && !self.is_replay_queued
+            && self.can_run_actions()
+    }
+
+    pub(super) fn unhandled_counts(&self) -> (u64, u64) {
+        self.runtime.unhandled.diagnostic_counts()
     }
 
     pub(super) fn record_unhandled_dispatch(&mut self) -> Option<UnhandledIrqReport> {
         self.runtime.unhandled.record()
     }
 
-    pub(super) fn in_flight(&self) -> usize {
-        self.runtime.in_flight()
+    /// Clears the consecutive-unhandled streak after a handled dispatch.
+    pub(super) fn reset_unhandled_dispatch(&mut self) {
+        self.runtime.unhandled.reset_streak()
     }
 
-    pub(super) fn in_flight_zero_completion(&self) -> Arc<Completion> {
-        self.runtime.in_flight_zero_completion()
+    #[cfg(unittest)]
+    pub(super) const fn unhandled_counts_for_tests(&self) -> (u64, u64, u64) {
+        self.runtime.unhandled.counts_for_tests()
+    }
+
+    #[cfg(unittest)]
+    pub(super) fn seed_unhandled_for_tests(&mut self, count: u64, suppressed: u64) {
+        self.runtime.unhandled.seed_for_tests(count, suppressed);
+    }
+
+    #[cfg(unittest)]
+    pub(super) fn seed_spurious_for_tests(&mut self, unhandled: u64, streak: u64) {
+        self.runtime
+            .unhandled
+            .seed_spurious_for_tests(unhandled, streak);
+    }
+
+    pub(super) fn execution_idle_completion(&self) -> Arc<Completion> {
+        self.runtime.execution_idle_completion()
     }
 
     pub(super) fn begin_teardown(&mut self) {
@@ -564,17 +933,240 @@ impl IrqStateDesc {
         self.runtime.is_msi()
     }
 
+    #[cfg_attr(
+        not(target_arch = "x86_64"),
+        expect(
+            clippy::allow_attributes,
+            reason = "CG-024-lint-exceptions: teardown queries are used only by the x86 MSI \
+                      backend"
+        )
+    )]
+    #[cfg_attr(
+        not(target_arch = "x86_64"),
+        allow(
+            dead_code,
+            reason = "CG-024-lint-exceptions: dead_code: MSI teardown queries are used only by \
+                      the x86 MSI backend"
+        )
+    )]
     pub(super) fn is_unused(&self) -> bool {
-        self.runtime.is_unused()
+        !self.is_managed
+            && !self.has_nmi_shutdown
+            && !self.is_running
+            && self.runtime.is_unused()
+            && !self.has_enabled_local_cpu()
+    }
+
+    pub(super) fn is_retired(&self) -> bool {
+        self.is_retired
+    }
+
+    pub(super) fn has_action_history(&self) -> bool {
+        self.has_action_history
+    }
+
+    /// Computes the first-action policy without publishing it.
+    ///
+    /// The caller commits the returned mask only after action publication
+    /// succeeds. Explicit requested values and source-managed defaults are
+    /// retained/left unknown.
+    pub(super) fn prepare_initial_affinity_policy(&self) -> Result<Option<KCpuMask>, IrqDescError> {
+        self.prepare_initial_affinity_policy_with(super::default_affinity::default_smp_affinity())
+    }
+
+    pub(super) fn prepare_initial_affinity_policy_with(
+        &self,
+        present: Option<KCpuMask>,
+    ) -> Result<Option<KCpuMask>, IrqDescError> {
+        if self.has_action_history || self.affinity.requested.is_some() {
+            return Ok(None);
+        }
+        match self.desc.affinity {
+            crate::IrqAffinity::Cpu(cpu) => {
+                if cpu >= kbuild_config::NR_CPUS {
+                    return Err(IrqDescError::InvalidCpu { cpu });
+                }
+                let mut mask = KCpuMask::new();
+                mask.set_logical(LogicalCpuId::new(cpu), true);
+                Ok(Some(mask))
+            }
+            crate::IrqAffinity::Any if self.is_ordinary_affinity_source() => {
+                present.map(Some).ok_or(IrqDescError::NotReady)
+            }
+            crate::IrqAffinity::Any => Ok(None),
+        }
+    }
+
+    pub(super) fn commit_initial_affinity_policy(&mut self, policy: Option<KCpuMask>) {
+        if let Some(policy) = policy
+            && self.affinity.requested.is_none()
+        {
+            self.affinity.requested = Some(policy);
+        }
+    }
+
+    fn is_ordinary_affinity_source(&self) -> bool {
+        self.flow.is_some()
+            && self.flow != Some(crate::IrqFlow::PerCpu)
+            && !self
+                .desc
+                .flags
+                .intersects(IrqFlags::MSI | IrqFlags::PER_CPU)
+            && !self.has_nmi_action()
+            && !self.has_nmi_shutdown
+    }
+
+    pub(super) fn register_retirement(&mut self, slot: Arc<RetirementSlot>) -> bool {
+        if self.is_retired {
+            return false;
+        }
+        self.retirement_slots.push_back(slot);
+        true
+    }
+
+    pub(super) fn remove_retirement(&mut self, slot: &Arc<RetirementSlot>) {
+        if self.is_retired {
+            return;
+        }
+        let target = Arc::as_ptr(slot);
+        let mut cursor = self.retirement_slots.cursor_mut();
+        cursor.move_next();
+        while let Some(ptr) = cursor.get_ptr() {
+            if ptr.as_ptr() == target.cast_mut() {
+                cursor.remove();
+                return;
+            }
+            cursor.move_next();
+        }
+    }
+
+    #[cfg(any(target_arch = "x86_64", unittest))]
+    pub(super) fn take_retirements(&mut self) -> LinkedList<RetirementAdapter> {
+        core::mem::replace(
+            &mut self.retirement_slots,
+            LinkedList::new(RetirementAdapter::NEW),
+        )
+    }
+
+    #[cfg(unittest)]
+    pub(super) fn set_retired_for_tests(&mut self) {
+        self.is_retired = true;
+    }
+
+    pub(super) fn affinity_chip(&self) -> Option<&'static crate::IrqAffinityChip> {
+        #[cfg(unittest)]
+        if let Some(chip) = self.test_affinity_chip {
+            return Some(chip);
+        }
+        crate::IntrManagerIf::immediate_affinity(self.desc)
+    }
+
+    pub(super) fn deferred_affinity_chip(&self) -> Option<&'static crate::IrqDeferredAffinityChip> {
+        #[cfg(unittest)]
+        if let Some(chip) = self.test_deferred_affinity {
+            return Some(chip);
+        }
+        crate::IntrManagerIf::deferred_affinity(self.desc)
+    }
+
+    /// Withdraws an accepted-but-not-effective request when the last action
+    /// leaves. The confirmed route becomes the requested policy; a hardware
+    /// failure stays latched and is not cleared by cancellation.
+    pub(super) fn cancel_pending_affinity(&mut self) {
+        if self.affinity.is_pending {
+            self.affinity.requested = self.affinity.effective;
+            self.affinity.is_pending = false;
+        }
+    }
+
+    pub(super) fn is_affinity_disabled(&self) -> bool {
+        self.runtime.disable_depth > 0 || !self.runtime.is_enabled
+    }
+
+    /// Trigger reconfiguration cannot repair a failed routing transaction.
+    #[cfg(unittest)]
+    pub(super) fn require_affinity_ready(&self) -> Result<(), IrqDescError> {
+        if self.affinity.has_failed_programming {
+            return Err(IrqDescError::ConfigurationFailed {
+                hwirq: self.desc.hwirq,
+            });
+        }
+        Ok(())
+    }
+
+    /// Like `require_affinity_ready`, but admits a masked deferred
+    /// retry so activation can run the controller's recovery transaction.
+    pub(super) fn require_affinity_activation_ready(&self) -> Result<(), IrqDescError> {
+        if self.affinity.has_failed_programming
+            && !(self.affinity.is_pending && self.is_affinity_disabled())
+        {
+            return Err(IrqDescError::ConfigurationFailed {
+                hwirq: self.desc.hwirq,
+            });
+        }
+        Ok(())
+    }
+
+    /// Pins directory membership for an admitted management transaction.
+    pub(super) fn begin_management(&mut self) {
+        debug_assert!(!self.is_retired, "management must validate Line lifetime");
+        debug_assert!(!self.is_managed, "management admission must be paired");
+        self.is_managed = true;
+    }
+
+    /// Releases admission; descriptor disposal remains a separate operation.
+    pub(super) fn end_management(&mut self) {
+        debug_assert!(self.is_managed, "management completion requires admission");
+        self.is_managed = false;
+    }
+
+    /// Ends an admitted transaction without changing directory membership.
+    /// Returns whether successful removal released a teardown credit. Survivor
+    /// removal need not acquire one; NMI and manually gated removal still do.
+    pub(super) fn finish_management(&mut self, has_removed_action: bool) -> bool {
+        let has_released_teardown = has_removed_action && self.is_teardown_in_progress();
+        if has_released_teardown {
+            self.finish_teardown();
+        }
+        self.end_management();
+        has_released_teardown
     }
 
     #[cfg(unittest)]
     pub(super) fn test_with_runtime(desc: IrqDesc, regular_action: Option<IrqAction>) -> Self {
-        let mut state = Self::new(desc);
+        let mut state = Self::test_new(desc);
         if let Some(action) = regular_action {
             assert!(state.install_regular_action(action));
         }
         state
+    }
+
+    #[cfg(unittest)]
+    pub(super) fn set_action_history_for_tests(&mut self) {
+        self.has_action_history = true;
+    }
+
+    #[cfg(unittest)]
+    pub(super) fn clear_action_history_for_tests(&mut self) {
+        self.has_action_history = false;
+    }
+
+    #[cfg(unittest)]
+    pub(super) fn test_new(desc: IrqDesc) -> Self {
+        static CHIP: crate::FasteoiChip = crate::FasteoiChip {
+            mask: |_| {},
+            unmask: |_| {},
+            resend: crate::FasteoiResend::Level,
+        };
+        let mut state = Self::new(desc);
+        state.set_flow_for_tests(crate::IrqFlow::Fasteoi(&CHIP));
+        state
+    }
+
+    #[cfg(unittest)]
+    pub(super) fn set_flow_for_tests(&mut self, flow: crate::IrqFlow) {
+        self.flow = Some(flow);
+        self.test_flow = Some(flow);
     }
 
     #[cfg(unittest)]
@@ -598,325 +1190,7 @@ impl IrqStateDesc {
     }
 
     #[cfg(unittest)]
-    pub(super) const fn in_flight_for_tests(&self) -> usize {
-        self.runtime.in_flight
-    }
-
-    #[cfg(unittest)]
     pub(super) const fn teardown_depth_for_tests(&self) -> usize {
         self.runtime.teardown_depth
     }
-}
-
-pub(super) struct IrqState {
-    /// Primary OS-visible IRQ namespace.
-    ///
-    /// `virq` is the stable key used by registration, unregister, descriptor
-    /// queries, and normal action dispatch.
-    pub(super) descs: BTreeMap<Virq, IrqStateDesc>,
-    /// Per-domain control-plane state.
-    ///
-    /// Each domain owns its mutable `hwirq -> virq` build table. This is not
-    /// the hardirq lookup structure. Whenever a new mapping is inserted, the
-    /// affected domain publishes an immutable reverse-map snapshot for
-    /// lock-free dispatch.
-    domain_states: BTreeMap<IrqDomainId, IrqDomainState>,
-    /// Reverse index for domain mappings keyed by OS-visible IRQ.
-    ///
-    /// This mirrors `domain_states` and makes the "one virq maps to at most
-    /// one domain-local hwirq" invariant explicit instead of proving it through
-    /// a full domain scan.
-    virq_to_mapping: BTreeMap<Virq, (IrqDomainId, Hwirq)>,
-    /// Next dynamically allocated OS-visible IRQ number.
-    ///
-    /// Caller-provided `virq` values occupy the explicit OS-visible namespace;
-    /// dynamically assigned descriptors start here so they do not collide with
-    /// ordinary low platform line numbers.
-    next_virq: Virq,
-}
-
-impl IrqState {
-    const fn new() -> Self {
-        Self {
-            descs: BTreeMap::new(),
-            domain_states: BTreeMap::new(),
-            virq_to_mapping: BTreeMap::new(),
-            next_virq: DYNAMIC_VIRQ_BASE,
-        }
-    }
-
-    fn alloc_virq(&mut self) -> Result<Virq, IrqDescError> {
-        loop {
-            let virq = self.next_virq;
-            self.next_virq = self
-                .next_virq
-                .checked_add(1)
-                .ok_or(IrqDescError::VirqExhausted { next: virq })?;
-            if !self.descs.contains_key(&virq) && self.mapping_for_virq(virq).is_none() {
-                return Ok(virq);
-            }
-        }
-    }
-
-    pub(super) fn try_resolve_desc(
-        &mut self,
-        mut desc: IrqDesc,
-    ) -> Result<ResolvedIrqDesc, IrqDescError> {
-        let (virq, mapping_to_insert) = if let Some(virq) = desc.logical_irq() {
-            if let Some(existing) = self.descs.get(&virq) {
-                existing.desc.try_merge(desc)?;
-            }
-            if let Some(domain) = desc.domain {
-                let existing_virq = self.domain_virq(domain, desc.hwirq);
-                if let Some(existing) = existing_virq
-                    && existing != virq
-                {
-                    return Err(IrqDescError::MappingConflict {
-                        domain,
-                        hwirq: desc.hwirq,
-                        existing,
-                        newer: virq,
-                    });
-                }
-                (
-                    virq,
-                    existing_virq
-                        .is_none()
-                        .then_some((domain, desc.hwirq, virq)),
-                )
-            } else {
-                (virq, None)
-            }
-        } else if let Some(domain) = desc.domain {
-            if let Some(virq) = self.domain_virq(domain, desc.hwirq) {
-                (virq, None)
-            } else {
-                let virq = self.alloc_virq()?;
-                (virq, Some((domain, desc.hwirq, virq)))
-            }
-        } else {
-            (desc.hwirq, None)
-        };
-        desc = desc.with_virq(virq);
-        let stored_desc = if let Some(existing) = self.descs.get(&virq) {
-            existing.desc.try_merge(desc)?
-        } else {
-            desc
-        };
-        let mut snapshot_domain_to_publish = None;
-        if let Some((domain, hwirq, virq)) = mapping_to_insert {
-            if let Some((existing_domain, existing_hwirq)) = self.mapping_for_virq(virq) {
-                return Err(IrqDescError::VirqMappingConflict {
-                    virq,
-                    existing_domain,
-                    existing_hwirq,
-                    newer_domain: domain,
-                    newer_hwirq: hwirq,
-                });
-            }
-            let inserted = self.domain_state_mut(domain).insert_mapping(hwirq, virq);
-            debug_assert!(inserted, "domain mapping insertion was prevalidated");
-            if inserted {
-                let old_mapping = self.virq_to_mapping.insert(virq, (domain, hwirq));
-                debug_assert_eq!(old_mapping, None, "virq mapping insertion was prevalidated");
-                snapshot_domain_to_publish = Some(domain);
-            }
-        }
-        self.descs
-            .entry(virq)
-            .and_modify(|state| state.update_desc(stored_desc))
-            .or_insert_with(|| IrqStateDesc::new(stored_desc));
-        Ok(ResolvedIrqDesc::new(
-            stored_desc,
-            snapshot_domain_to_publish,
-        ))
-    }
-
-    pub(super) fn try_resolve_spec(
-        &mut self,
-        spec: IrqSpec,
-    ) -> Result<ResolvedIrqDesc, IrqDescError> {
-        match spec {
-            IrqSpec::PlainVirq(virq) => {
-                Ok(ResolvedIrqDesc::new(self.resolve_plain_virq(virq), None))
-            }
-            IrqSpec::Desc(desc) => self.try_resolve_desc(desc),
-        }
-    }
-
-    pub(super) fn lookup_virq(&self, spec: IrqSpec) -> Option<Virq> {
-        match spec {
-            IrqSpec::PlainVirq(virq) => Some(virq),
-            IrqSpec::Desc(desc) => desc.logical_irq().or_else(|| {
-                desc.domain
-                    .and_then(|domain| self.domain_virq(domain, desc.hwirq))
-            }),
-        }
-    }
-
-    #[cfg(unittest)]
-    pub(super) fn translated_hwirq(&self, domain: IrqDomainId, hwirq: Hwirq) -> Option<Virq> {
-        self.domain_virq(domain, hwirq)
-    }
-
-    #[cfg(unittest)]
-    pub(super) fn set_next_virq_for_tests(&mut self, next_virq: Virq) {
-        self.next_virq = next_virq;
-    }
-
-    #[cfg(unittest)]
-    pub(super) const fn next_virq_for_tests(&self) -> Virq {
-        self.next_virq
-    }
-
-    pub(super) fn stored_desc(&self, virq: Virq) -> Option<IrqDesc> {
-        self.descs.get(&virq).map(|state| state.desc)
-    }
-
-    fn resolve_plain_virq(&mut self, virq: Virq) -> IrqDesc {
-        if let Some(existing) = self.stored_desc(virq) {
-            return existing;
-        }
-        let desc = IrqDesc::from_virq(virq);
-        self.descs
-            .entry(virq)
-            .or_insert_with(|| IrqStateDesc::new(desc));
-        desc
-    }
-
-    fn domain_virq(&self, domain: IrqDomainId, hwirq: Hwirq) -> Option<Virq> {
-        self.domain_states
-            .get(&domain)
-            .and_then(|state| state.virq_for_hwirq(hwirq))
-    }
-
-    fn mapping_for_virq(&self, virq: Virq) -> Option<(IrqDomainId, Hwirq)> {
-        self.virq_to_mapping.get(&virq).copied()
-    }
-
-    fn domain_state_mut(&mut self, domain: IrqDomainId) -> &mut IrqDomainState {
-        self.domain_states
-            .entry(domain)
-            .or_insert_with(IrqDomainState::new)
-    }
-
-    fn domain_mapping_entries(
-        &self,
-        domain_id: IrqDomainId,
-    ) -> impl Iterator<Item = (Hwirq, Virq)> + '_ {
-        self.domain_states
-            .get(&domain_id)
-            .into_iter()
-            .flat_map(IrqDomainState::entries)
-    }
-
-    pub(super) fn remove_if_unused(&mut self, virq: Virq) -> Option<IrqDesc> {
-        self.remove_if_unused_inner(virq, false)
-    }
-
-    fn remove_if_unused_inner(&mut self, virq: Virq, remove_msi: bool) -> Option<IrqDesc> {
-        let entry = self.descs.get(&virq)?;
-        if entry.desc.flags.contains(IrqFlags::MSI) && !remove_msi {
-            return None;
-        }
-        if !entry.is_unused() {
-            return None;
-        }
-        let desc = entry.desc;
-        if remove_msi
-            && let Some(domain) = desc.domain
-            && let Some(domain_state) = self.domain_states.get_mut(&domain)
-        {
-            if domain_state.remove_mapping(desc.hwirq) {
-                self.virq_to_mapping.remove(&virq);
-            }
-            if domain_state.is_empty() {
-                self.domain_states.remove(&domain);
-            }
-        }
-        self.descs.remove(&virq);
-        Some(desc)
-    }
-
-    pub(super) fn remove_if_unused_with_desc(&mut self, virq: Virq) -> Option<IrqDesc> {
-        self.remove_if_unused_inner(virq, false)
-    }
-
-    #[cfg(any(target_arch = "x86_64", unittest))]
-    pub(super) fn remove_msi_if_unused(&mut self, virq: Virq) -> Option<Hwirq> {
-        let entry = self.descs.get(&virq)?;
-        if !entry.desc.flags.contains(IrqFlags::MSI) {
-            return None;
-        }
-        let domain = entry.desc.domain;
-        let desc = self.remove_if_unused_inner(virq, true)?;
-        if let Some(domain) = domain {
-            let published =
-                crate::domain::publish_snapshot(domain, self.domain_mapping_entries(domain));
-            if !published {
-                warn!(
-                    "remove_msi_if_unused: unregistered irq domain {domain:?}; removed MSI \
-                     mapping will not be reflected on the data path"
-                );
-            }
-        }
-        Some(desc.hwirq)
-    }
-
-    #[cfg(target_arch = "x86_64")]
-    pub(super) fn is_unused(&self, virq: Virq) -> bool {
-        self.descs.get(&virq).is_some_and(IrqStateDesc::is_unused)
-    }
-
-    #[cfg(target_arch = "x86_64")]
-    pub(super) fn is_msi(&self, virq: Virq) -> bool {
-        self.descs.get(&virq).is_some_and(IrqStateDesc::is_msi)
-    }
-}
-
-pub(super) fn try_resolve_and_publish(
-    state: &mut IrqState,
-    spec: IrqSpec,
-) -> Result<IrqDesc, IrqDescError> {
-    let domain_id = match spec {
-        IrqSpec::PlainVirq(_) => None,
-        IrqSpec::Desc(desc) => desc.domain,
-    };
-    if let Some(domain_id) = domain_id
-        && crate::domain::domain(domain_id).is_none()
-    {
-        return Err(IrqDescError::UnknownDomain { domain: domain_id });
-    }
-    let resolved = state.try_resolve_spec(spec)?;
-    if let Some(domain_id) = resolved.snapshot_domain_to_publish() {
-        let published =
-            crate::domain::publish_snapshot(domain_id, state.domain_mapping_entries(domain_id));
-        debug_assert!(published);
-    }
-    Ok(resolved.into_desc())
-}
-
-#[cfg(target_arch = "x86_64")]
-pub(crate) fn free_msi_if_unused(
-    virq: Virq,
-    free_backend_vector_fn: impl FnOnce(Hwirq) -> bool,
-) -> bool {
-    let mut state = IRQ_STATE.lock();
-    let Some(desc) = state.stored_desc(virq) else {
-        return false;
-    };
-    if !state.is_msi(virq) {
-        return false;
-    }
-    if !state.is_unused(virq) {
-        warn!("refusing to free MSI IRQ {virq} while it is still in use");
-        return false;
-    }
-
-    let hwirq = desc.hwirq;
-    if !free_backend_vector_fn(hwirq) {
-        return false;
-    }
-
-    state.remove_msi_if_unused(virq).is_some()
 }

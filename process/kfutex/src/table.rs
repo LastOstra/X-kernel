@@ -26,22 +26,43 @@ use crate::{
 const BUCKET_COUNT: usize = 256;
 const HASH_MIX: u64 = 0x9e37_79b9_7f4a_7c15;
 
+#[path = "pi.rs"]
+mod pi;
+pub use pi::PiFutexContext;
+
+struct BucketState {
+    waiters: VecDeque<Arc<FutexWaiter>>,
+    pi: pi::PiStates,
+}
+
+impl BucketState {
+    fn require_non_pi(&self, key: FutexKey) -> KResult<()> {
+        if self.pi.contains_key(&key.pi_index()) {
+            return Err(KError::InvalidInput);
+        }
+        Ok(())
+    }
+}
+
 struct FutexBucket {
-    waiters: SpinNoPreempt<VecDeque<Arc<FutexWaiter>>>,
+    state: SpinNoPreempt<BucketState>,
 }
 
 impl FutexBucket {
     fn new() -> Self {
         Self {
-            waiters: SpinNoPreempt::new(VecDeque::with_capacity(8)),
+            state: SpinNoPreempt::new(BucketState {
+                waiters: VecDeque::with_capacity(8),
+                pi: Default::default(),
+            }),
         }
     }
 }
 
 /// Global futex waiter table.
 ///
-/// Buckets live for the lifetime of the kernel. Only waiters are allocated,
-/// so empty futex keys do not leave reclaimable table entries behind.
+/// Buckets live for the lifetime of the kernel. Ordinary waiters and PI states
+/// have separate lifetimes; free PI states are retired after their last call.
 pub(crate) struct FutexTable {
     buckets: [FutexBucket; BUCKET_COUNT],
     hash_seed: u64,
@@ -113,14 +134,20 @@ impl FutexTable {
 
     /// Wakes at most `count` waiters matching `key` and `mask`.
     pub(crate) fn wake(&self, key: FutexKey, count: usize, mask: u32) -> usize {
+        self.wake_checked(key, count, mask).unwrap_or(0)
+    }
+
+    fn wake_checked(&self, key: FutexKey, count: usize, mask: u32) -> KResult<usize> {
         if count == 0 {
-            return 0;
+            return Ok(0);
         }
 
         let bucket_id = self.bucket_id(key);
         let mut selected = 0;
         {
-            let queue = self.bucket(bucket_id).waiters.lock();
+            let bucket = self.bucket(bucket_id).state.lock();
+            bucket.require_non_pi(key)?;
+            let queue = &bucket.waiters;
             for waiter in queue.iter() {
                 let (waiter_key, ..) = waiter.route_unlocked();
                 if selected < count
@@ -133,7 +160,7 @@ impl FutexTable {
             }
         }
         self.drain_inactive(bucket_id);
-        selected
+        Ok(selected)
     }
 
     /// Applies an atomic operation to `uaddr2`, wakes `source_count` waiters,
@@ -147,46 +174,75 @@ impl FutexTable {
         target_count: usize,
         operation: FutexWakeOp,
     ) -> KResult<usize> {
-        // Fault the word in before taking bucket locks. The locked CAS remains
-        // nofault so it cannot sleep while the futex ordering locks are held.
-        atomic_load_u32(uaddr2).map_err(KError::from)?;
-
         let source_id = self.bucket_id(source);
         let target_id = self.bucket_id(target);
-        let result = if source_id == target_id {
-            let mut queue = self.bucket(source_id).waiters.lock();
-            let old = Self::apply_wake_op_locked(uaddr2, operation)?;
-            let mut count = Self::mark_wake_locked(&mut queue, source, source_count, u32::MAX);
-            if operation.compare(old) {
-                count += Self::mark_wake_locked(&mut queue, target, target_count, u32::MAX);
-            }
-            count
-        } else if source_id.0 < target_id.0 {
-            let mut source_queue = self.bucket(source_id).waiters.lock();
-            let mut target_queue = self.bucket(target_id).waiters.lock();
-            let old = Self::apply_wake_op_locked(uaddr2, operation)?;
-            let mut count =
-                Self::mark_wake_locked(&mut source_queue, source, source_count, u32::MAX);
-            if operation.compare(old) {
-                count += Self::mark_wake_locked(&mut target_queue, target, target_count, u32::MAX);
-            }
-            count
-        } else {
-            let mut target_queue = self.bucket(target_id).waiters.lock();
-            let mut source_queue = self.bucket(source_id).waiters.lock();
-            let old = Self::apply_wake_op_locked(uaddr2, operation)?;
-            let mut count =
-                Self::mark_wake_locked(&mut source_queue, source, source_count, u32::MAX);
-            if operation.compare(old) {
-                count += Self::mark_wake_locked(&mut target_queue, target, target_count, u32::MAX);
-            }
-            count
-        };
-
+        let count = self.wake_op_attempt(
+            source,
+            target,
+            uaddr2,
+            source_count,
+            target_count,
+            operation,
+        )?;
+        // A nofault fault returns before this point, with both bucket locks
+        // already dropped and no waiter marked. The syscall fault-in path
+        // re-resolves keys before calling again.
         self.drain_inactive(source_id);
         if target_id != source_id {
             self.drain_inactive(target_id);
         }
+        Ok(count)
+    }
+
+    fn wake_op_attempt(
+        &self,
+        source: FutexKey,
+        target: FutexKey,
+        uaddr2: usize,
+        source_count: usize,
+        target_count: usize,
+        operation: FutexWakeOp,
+    ) -> KResult<usize> {
+        let source_id = self.bucket_id(source);
+        let target_id = self.bucket_id(target);
+        let result = if source_id == target_id {
+            let mut bucket = self.bucket(source_id).state.lock();
+            bucket.require_non_pi(source)?;
+            bucket.require_non_pi(target)?;
+            let queue = &mut bucket.waiters;
+            let old = Self::apply_wake_op_locked(uaddr2, operation)?;
+            let mut count = Self::mark_wake_locked(queue, source, source_count, u32::MAX);
+            if operation.compare(old) {
+                count += Self::mark_wake_locked(queue, target, target_count, u32::MAX);
+            }
+            count
+        } else if source_id.0 < target_id.0 {
+            let mut source_bucket = self.bucket(source_id).state.lock();
+            let mut target_bucket = self.bucket(target_id).state.lock();
+            source_bucket.require_non_pi(source)?;
+            target_bucket.require_non_pi(target)?;
+            let source_queue = &mut source_bucket.waiters;
+            let target_queue = &mut target_bucket.waiters;
+            let old = Self::apply_wake_op_locked(uaddr2, operation)?;
+            let mut count = Self::mark_wake_locked(source_queue, source, source_count, u32::MAX);
+            if operation.compare(old) {
+                count += Self::mark_wake_locked(target_queue, target, target_count, u32::MAX);
+            }
+            count
+        } else {
+            let mut target_bucket = self.bucket(target_id).state.lock();
+            let mut source_bucket = self.bucket(source_id).state.lock();
+            source_bucket.require_non_pi(source)?;
+            target_bucket.require_non_pi(target)?;
+            let source_queue = &mut source_bucket.waiters;
+            let target_queue = &mut target_bucket.waiters;
+            let old = Self::apply_wake_op_locked(uaddr2, operation)?;
+            let mut count = Self::mark_wake_locked(source_queue, source, source_count, u32::MAX);
+            if operation.compare(old) {
+                count += Self::mark_wake_locked(target_queue, target, target_count, u32::MAX);
+            }
+            count
+        };
         Ok(result)
     }
 
@@ -214,27 +270,27 @@ impl FutexTable {
         let source_id = self.bucket_id(source);
         let target_id = self.bucket_id(target);
         let result = if source_id == target_id {
-            let mut queue = self.bucket(source_id).waiters.lock();
+            let mut bucket = self.bucket(source_id).state.lock();
+            bucket.require_non_pi(source)?;
+            bucket.require_non_pi(target)?;
+            let queue = &mut bucket.waiters;
             if let Some((uaddr, expected)) = compare {
                 Self::compare_locked(uaddr, expected)?;
             }
-            Self::requeue_same_bucket(
-                &mut queue,
-                source,
-                target,
-                target_id,
-                wake_count,
-                requeue_count,
-            )
+            Self::requeue_same_bucket(queue, source, target, target_id, wake_count, requeue_count)
         } else if source_id.0 < target_id.0 {
-            let mut source_queue = self.bucket(source_id).waiters.lock();
-            let mut target_queue = self.bucket(target_id).waiters.lock();
+            let mut source_bucket = self.bucket(source_id).state.lock();
+            let mut target_bucket = self.bucket(target_id).state.lock();
+            source_bucket.require_non_pi(source)?;
+            target_bucket.require_non_pi(target)?;
+            let source_queue = &mut source_bucket.waiters;
+            let target_queue = &mut target_bucket.waiters;
             if let Some((uaddr, expected)) = compare {
                 Self::compare_locked(uaddr, expected)?;
             }
             Self::requeue_distinct_buckets(
-                &mut source_queue,
-                &mut target_queue,
+                source_queue,
+                target_queue,
                 source,
                 target,
                 target_id,
@@ -242,14 +298,18 @@ impl FutexTable {
                 requeue_count,
             )
         } else {
-            let mut target_queue = self.bucket(target_id).waiters.lock();
-            let mut source_queue = self.bucket(source_id).waiters.lock();
+            let mut target_bucket = self.bucket(target_id).state.lock();
+            let mut source_bucket = self.bucket(source_id).state.lock();
+            source_bucket.require_non_pi(source)?;
+            target_bucket.require_non_pi(target)?;
+            let source_queue = &mut source_bucket.waiters;
+            let target_queue = &mut target_bucket.waiters;
             if let Some((uaddr, expected)) = compare {
                 Self::compare_locked(uaddr, expected)?;
             }
             Self::requeue_distinct_buckets(
-                &mut source_queue,
-                &mut target_queue,
+                source_queue,
+                target_queue,
                 source,
                 target,
                 target_id,
@@ -271,15 +331,17 @@ impl FutexTable {
     }
 
     fn apply_wake_op_locked(uaddr: usize, operation: FutexWakeOp) -> KResult<u32> {
-        loop {
-            let old = kuaccess::atomic_load_u32_nofault(uaddr).map_err(KError::from)?;
-            let new = operation.apply(old);
-            let (exchanged, _) =
-                atomic_cmpxchg_u32_nofault(uaddr, old, new).map_err(KError::from)?;
-            if exchanged {
-                return Ok(old);
-            }
-            core::hint::spin_loop();
+        // One attempt while the bucket locks are held. A changed word is
+        // `EAGAIN` so the caller can drop those locks and retry. The
+        // architecture compare-exchange already retries a failed exclusive
+        // store; this does not spin on a userspace race.
+        let old = kuaccess::atomic_load_u32_nofault(uaddr).map_err(KError::from)?;
+        let new = operation.apply(old);
+        let (exchanged, _) = atomic_cmpxchg_u32_nofault(uaddr, old, new).map_err(KError::from)?;
+        if exchanged {
+            Ok(old)
+        } else {
+            Err(KError::WouldBlock)
         }
     }
 
@@ -391,13 +453,14 @@ impl FutexTable {
                 return true;
             }
             let (_, bucket_id, generation) = waiter.route();
-            let mut queue = self.bucket(bucket_id).waiters.lock();
+            let mut bucket = self.bucket(bucket_id).state.lock();
+            let queue = &mut bucket.waiters;
             // Must use the locked snapshot: this bucket may be stale if the
             // waiter was already requeued elsewhere, so bucket-lock exclusion
             // alone does not cover `requeue_to` writers.
             let (_, current_bucket, current_generation) = waiter.route();
             if bucket_id != current_bucket || generation != current_generation {
-                drop(queue);
+                drop(bucket);
                 continue;
             }
             if waiter.try_cancel() {
@@ -411,11 +474,14 @@ impl FutexTable {
     ///
     /// Runs in a single O(n) pass under the bucket lock, then invokes wakers
     /// after the lock is released (scheduler work must not run while holding
-    /// a non-preemptible bucket lock).
+    /// a non-preemptible bucket lock). A batch with at most one wake needs no
+    /// temporary heap allocation.
     fn drain_inactive(&self, bucket_id: BucketId) {
-        let mut to_wake = Vec::new();
+        let mut first_wake = None;
+        let mut remaining_wakes = Vec::new();
         {
-            let mut queue = self.bucket(bucket_id).waiters.lock();
+            let mut bucket = self.bucket(bucket_id).state.lock();
+            let queue = &mut bucket.waiters;
             let len = queue.len();
             for _ in 0..len {
                 #[expect(
@@ -430,14 +496,20 @@ impl FutexTable {
                 if waiter.is_queued() {
                     queue.push_back(waiter);
                 } else if waiter.is_woken() {
-                    to_wake.push(waiter);
+                    // Most futex handoffs wake one waiter; keep that case off
+                    // the allocator while retaining batch wake order.
+                    if first_wake.is_none() {
+                        first_wake = Some(waiter);
+                    } else {
+                        remaining_wakes.push(waiter);
+                    }
                 }
                 // Cancelled waiters are dropped here.
             }
         }
         // Futex wake implies the waker often sleeps next (Linux WF_SYNC).
         ktask::with_wake_sync(|| {
-            for waiter in to_wake {
+            for waiter in first_wake.into_iter().chain(remaining_wakes) {
                 waiter.wake_task();
             }
         });
@@ -447,7 +519,11 @@ impl FutexTable {
     pub(crate) fn enqueue_waiter_for_test(&self, key: FutexKey, waiter: Arc<FutexWaiter>) {
         let bucket_id = self.bucket_id(key);
         waiter.mark_queued();
-        self.bucket(bucket_id).waiters.lock().push_back(waiter);
+        self.bucket(bucket_id)
+            .state
+            .lock()
+            .waiters
+            .push_back(waiter);
     }
 
     #[cfg(unittest)]
@@ -494,12 +570,16 @@ impl Future for FutexWaitFuture {
             cx.waker().clone(),
         ));
         {
-            let mut queue = self.table.bucket(self.bucket).waiters.lock();
+            let mut bucket = self.table.bucket(self.bucket).state.lock();
+            if let Err(error) = bucket.require_non_pi(self.key) {
+                return Poll::Ready(Err(error));
+            }
+            let queue = &mut bucket.waiters;
             match atomic_u32_eq_nofault(self.uaddr, self.expected) {
                 Ok(true) => {}
                 Ok(false) => return Poll::Ready(Ok(false)),
                 Err(_) => {
-                    drop(queue);
+                    drop(bucket);
                     cx.waker().wake_by_ref();
                     return Poll::Pending;
                 }
@@ -601,6 +681,14 @@ impl GlobalFutexTable {
         FUTEX_TABLE.wake(key, count, mask)
     }
 
+    /// Wakes ordinary waiters, rejecting a key occupied by PI state.
+    ///
+    /// # Errors
+    /// Returns `InvalidInput` for a PI key.
+    pub fn wake_checked(self, key: FutexKey, count: usize, mask: u32) -> KResult<usize> {
+        FUTEX_TABLE.wake_checked(key, count, mask)
+    }
+
     /// Applies an atomic operation to `uaddr2`, wakes `source_count` waiters,
     /// and conditionally wakes `target_count` waiters when the operation's
     /// comparison holds on the old value.
@@ -611,7 +699,12 @@ impl GlobalFutexTable {
     ///
     /// # Errors
     ///
-    /// Returns `EFAULT` when `uaddr2` is not accessible.
+    /// Returns `EFAULT` when the nofault store faults. The caller must drop
+    /// any non-sleepable lock, fault the word in for write, and — for a
+    /// non-private operation — resolve both keys again before retrying.
+    /// Returns `EAGAIN` when the word changed before the store; retry without
+    /// a write fault-in. A mapping that does not allow writes fails the
+    /// fault-in and must not be retried.
     pub fn wake_op(
         self,
         source: FutexKey,
@@ -662,93 +755,4 @@ pub fn global_table() -> GlobalFutexTable {
     GlobalFutexTable
 }
 
-#[unittest::mod_test]
-mod tests {
-    use alloc::sync::Arc;
-    use core::task::Waker;
-
-    use unittest::def_test;
-
-    use super::FutexTable;
-    use crate::{FutexKey, waiter::FutexWaiter};
-
-    fn queued_waiter(key: FutexKey, table: &FutexTable) -> Arc<FutexWaiter> {
-        let bucket = table.bucket_id(key);
-        Arc::new(FutexWaiter::new(
-            key,
-            bucket,
-            u32::MAX,
-            Waker::noop().clone(),
-        ))
-    }
-
-    #[def_test]
-    fn requeue_same_key_wakes_and_keeps_waiters() {
-        let table = FutexTable::new();
-        let key = FutexKey::private_for_test(1, 0x1000);
-        let first = queued_waiter(key, &table);
-        let second = queued_waiter(key, &table);
-        table.enqueue_waiter_for_test(key, first.clone());
-        table.enqueue_waiter_for_test(key, second.clone());
-
-        let count = table
-            .requeue(key, key, 1, 1, None)
-            .expect("same-key requeue is valid");
-        assert_eq!(count, 2);
-        assert!(first.is_woken() ^ second.is_woken());
-        let kept = if first.is_woken() { &second } else { &first };
-        assert_eq!(kept.route().0, key);
-        assert!(kept.is_queued());
-    }
-
-    #[def_test]
-    fn requeue_wakes_one_and_moves_one() {
-        let table = FutexTable::new();
-        let source = FutexKey::private_for_test(10, 0x1000);
-        let target = FutexKey::private_for_test(10, 0x2000);
-        let first = queued_waiter(source, &table);
-        let second = queued_waiter(source, &table);
-        table.enqueue_waiter_for_test(source, first.clone());
-        table.enqueue_waiter_for_test(source, second.clone());
-
-        let count = table
-            .requeue(source, target, 1, 1, None)
-            .expect("requeue waiters");
-        assert_eq!(count, 2);
-        assert!(first.is_woken() ^ second.is_woken());
-        let moved = if first.is_woken() { &second } else { &first };
-        assert_eq!(moved.route().0, target);
-        assert!(moved.is_queued());
-    }
-
-    #[def_test]
-    fn cancel_removes_requeued_waiter() {
-        let table = FutexTable::new();
-        let source = FutexKey::private_for_test(11, 0x3000);
-        let target = FutexKey::private_for_test(11, 0x4000);
-        let waiter = queued_waiter(source, &table);
-        table.enqueue_waiter_for_test(source, waiter.clone());
-
-        table
-            .requeue(source, target, 0, 1, None)
-            .expect("requeue waiter to target");
-        assert_eq!(waiter.route().0, target);
-        assert!(waiter.is_queued());
-
-        assert!(table.cancel_waiter_for_test(&waiter));
-        assert!(!waiter.is_queued());
-        assert!(!waiter.try_cancel());
-    }
-
-    #[def_test]
-    fn wake_wins_over_late_cancellation() {
-        let table = FutexTable::new();
-        let key = FutexKey::private_for_test(12, 0x5000);
-        let waiter = queued_waiter(key, &table);
-        table.enqueue_waiter_for_test(key, waiter.clone());
-
-        assert_eq!(table.wake(key, 1, u32::MAX), 1);
-        assert!(!table.cancel_waiter_for_test(&waiter));
-        assert!(waiter.is_woken());
-    }
-}
+unittest::path_mod_test!(tests, "../ut-tests/table.rs");

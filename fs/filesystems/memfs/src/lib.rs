@@ -8,15 +8,19 @@
 
 extern crate alloc;
 
+mod quota;
+
 pub mod ramfs;
 pub mod shmem;
 
 use alloc::{borrow::ToOwned, string::String, sync::Arc};
-use core::{borrow::Borrow, cmp::Ordering};
+use core::{borrow::Borrow, cmp::Ordering, ops::ControlFlow};
 
 use hashbrown::HashMap;
-use iov_iter::{IovIterDest, IovIterSource};
+use iov_iter::{IovIterDest, IovIterSource, iov_iter_kvec_dest, iov_iter_kvec_source};
+use kalloc::global_allocator;
 use kcred::Cred;
+use kerrno::{KError, KResult};
 use ksync::Mutex;
 use ktime_types::SystemTime;
 #[cfg(unittest)]
@@ -27,13 +31,22 @@ use kvfs::{
     InodeOperations, InodeSymlinkOperations, Kiocb, LockedDentry, Metadata, MetadataUpdate,
     NodeFlags, NodePermission, NodeType, StatFs, SuperBlock, SuperBlockFlags, SuperBlockOperations,
     Umode, VfsError, VfsFile, VfsInode, VfsInodeInit, VfsResult, WriteBeginRequest,
-    WriteEndRequest, get_tree_nodev, inode_init_owner,
+    WriteEndRequest, WriteReservation, get_tree_nodev, inode_init_owner,
     libfs::{simple_getattr, simple_rename, simple_statfs, simple_write_end},
 };
-use pagecache::Folio;
+use pagecache::{CacheResidency, FolioRead};
+use quota::TmpfsAccounting;
 use slab::Slab;
 
+static ZERO_PAGE: [u8; memaddr::PAGE_SIZE_4K] = [0; memaddr::PAGE_SIZE_4K];
+
 pub(crate) const RAMFS_MAGIC: u32 = 0x8584_58f6;
+/// `MQUEUE_MAGIC` (`#define MQUEUE_MAGIC` in `ipc/mqueue.c` — a source-local
+/// define, not part of `uapi/linux/magic.h`): the `f_type` a POSIX
+/// message-queue mount reports, which is how user space distinguishes
+/// `/dev/mqueue` from ramfs. No line number is cited because it moves between
+/// kernel versions.
+pub(crate) const MQUEUE_MAGIC: u32 = 0x1980_0202;
 pub(crate) const TMPFS_MAGIC: u32 = 0x0102_1994;
 
 fn tmpfs_get_tree(
@@ -41,21 +54,176 @@ fn tmpfs_get_tree(
     _lookup_root: &kvfs::Path,
     _lookup_pwd: &kvfs::Path,
 ) -> VfsResult<Arc<SuperBlock>> {
-    get_tree_nodev(context, |file_system_type, flags| {
-        Ok(shmem::new_tmpfs_with_type(file_system_type, flags))
+    let options = *context.private::<shmem::TmpfsContextOptions>()?;
+    let mount_options = options.mount_options();
+    get_tree_nodev(context, move |file_system_type, flags| {
+        shmem::new_tmpfs_with_type_and_mount_options(file_system_type, flags, mount_options)
     })
 }
 
-static TMPFS_CONTEXT_OPERATIONS: FsContextOperations = FsContextOperations::new(tmpfs_get_tree);
+fn tmpfs_reconfigure(context: &mut FsContext<'_>) -> VfsResult<()> {
+    let options = *context.private::<shmem::TmpfsContextOptions>()?;
+    let super_block = context.super_block()?;
+    let fs = super_block.private::<Arc<MemoryFs>>()?;
+    context.commit_reconfigure(|| {
+        if let Some(accounting) = fs.accounting.as_ref() {
+            accounting.reconfigure(
+                options.reconfigure_page_limit(),
+                options.reconfigure_inode_limit(),
+            )?;
+        }
+        Ok(())
+    })
+}
+
+static TMPFS_CONTEXT_OPERATIONS: FsContextOperations =
+    FsContextOperations::with_reconfigure(tmpfs_get_tree, tmpfs_reconfigure);
 
 fn init_tmpfs_context(context: &mut FsContext<'_>) -> VfsResult<()> {
+    let total_pages = global_allocator().total_pages();
     context.set_operations(&TMPFS_CONTEXT_OPERATIONS);
+    context.set_private(shmem::parse_tmpfs_context_options(
+        context.data(),
+        total_pages,
+    )?)?;
     Ok(())
 }
 
 /// Registered tmpfs filesystem type.
-pub static TMPFS_TYPE: FileSystemType = FileSystemType::nodev("tmpfs", init_tmpfs_context);
+pub static TMPFS_TYPE: FileSystemType = FileSystemType::nodev_userns("tmpfs", init_tmpfs_context);
 
+fn mqueue_get_tree(
+    context: &mut FsContext<'_>,
+    _lookup_root: &kvfs::Path,
+    _lookup_pwd: &kvfs::Path,
+) -> VfsResult<Arc<SuperBlock>> {
+    get_tree_nodev(context, mqueue_tree_for_ipc_namespace)
+}
+
+ksync::static_lock! {
+/// Trees of the mqueue filesystems, keyed by the owning IPC namespace id.
+///
+/// POSIX mqueue mounts inside one IPC namespace must present one shared queue
+/// set (Linux keys the superblock on the namespace). Queues are stored as the
+/// directory children of this tree once `mq_open` exists; sharing the tree is
+/// what makes re-mounts inside the same namespace consistent today.
+///
+/// Entries are strong and each tree is pinned active
+/// (`SuperBlock::pin_active`), the role Linux's internal mount `ns->mq_mnt`
+/// plays: the shared tree survives the umount of every user mount and dies
+/// with its IPC namespace — [`kns::register_ipc_ns_drop_hook`] releases the
+/// pin (and with it this entry) when the namespace's last reference goes
+/// away.
+static MQUEUE_TREES: Mutex<alloc::collections::BTreeMap<u64, alloc::sync::Arc<SuperBlock>>> =
+    Mutex::new(alloc::collections::BTreeMap::new());
+}
+
+/// Returns the mqueue superblock of the calling task's IPC namespace,
+/// creating it on first mount.
+///
+/// Without a resolvable current IPC namespace the mount gets an unrecorded
+/// private tree: functional, and never shared with other callers.
+/// Cached construction uses NOWAIT under MQUEUE_TREES; private construction
+/// uses KERNEL in reclaim-compatible task context. NoMemory leaves the cache
+/// unchanged and propagates before pinning or registering the namespace hook.
+fn mqueue_tree_for_ipc_namespace(
+    file_system_type: &'static FileSystemType,
+    flags: SuperBlockFlags,
+) -> VfsResult<Arc<SuperBlock>> {
+    // Without a resolvable IPC namespace the mount gets its own private
+    // tree that is NOT recorded in the shared table — a sentinel key would
+    // glue unrelated callers onto one pseudo-namespace.
+    let Some(namespace) = kprocess::Process::current_ipc_ns().ok() else {
+        return new_mqueue_with_type(file_system_type, flags, kalloc_types::AllocFlags::KERNEL);
+    };
+    let namespace_id = namespace.id();
+    // The namespace is held alive
+    // across the whole critical section, so its death hook cannot fire in
+    // here.
+    let mut trees = MQUEUE_TREES.lock();
+    if let Some(cached) = trees.get(&namespace_id.as_u64()) {
+        return Ok(cached.clone());
+    }
+    let super_block =
+        new_mqueue_with_type(file_system_type, flags, kalloc_types::AllocFlags::NOWAIT)?;
+    // The first mount of a namespace pins the tree active for the
+    // namespace's own lifetime (Linux `ns->mq_mnt`): queues survive an
+    // umount, and the drop hook releases the pin — killing the tree — when
+    // the namespace's last reference goes away. The registration races with
+    // nothing: the entry exists only after this point.
+    super_block.pin_active();
+    let key = namespace_id.as_u64();
+    // An existing hook means the tree was created earlier and this is a
+    // concurrent second first-mount; either way exactly one hook per
+    // namespace is registered.
+    let _ = kns::register_ipc_ns_drop_hook(
+        namespace_id,
+        Arc::new(move || {
+            if let Some(pinned) = MQUEUE_TREES.lock().remove(&key) {
+                pinned.unpin_active();
+            }
+        }),
+    );
+    trees.insert(namespace_id.as_u64(), super_block.clone());
+    Ok(super_block)
+}
+
+/// Creates one POSIX message-queue tree.
+///
+/// Two details differ from a plain ramfs root:
+///
+/// - The root directory is `S_IFDIR | S_ISVTX | S_IRWXUGO` (01777) with the
+///   sticky bit set (`ipc/mqueue.c`), not 0755: container tooling mounts
+///   `/dev/mqueue` and compares that mode, and the sticky bit is what lets any
+///   task create its own queues there.
+/// - `RDONLY` is dropped from the superblock flags. A shared tree is created
+///   by whichever mount happens first, and baking that mount's `-o ro` into
+///   the tree would silently freeze the write policy of every later mount of
+///   the same namespace. Linux keeps the namespace's mqueue superblock
+///   writable and carries `MS_RDONLY` as a per-mount flag, and so does this
+///   kernel: `Path::is_effectively_readonly()` checks the mount flag as well,
+///   so a read-only mount stays read-only while its tree does not impose that
+///   on its siblings.
+fn new_mqueue_with_type(
+    file_system_type: &'static FileSystemType,
+    flags: SuperBlockFlags,
+    allocation_flags: kalloc_types::AllocFlags,
+) -> VfsResult<Arc<SuperBlock>> {
+    let super_block = MemoryFs::new_with_name_superblock_flags_root_metadata_and_accounting(
+        file_system_type,
+        MQUEUE_MAGIC,
+        flags - SuperBlockFlags::RDONLY,
+        NodePermission::from_bits_truncate(0o1777),
+        (0, 0),
+        None,
+        allocation_flags,
+    )?;
+    // Until queues exist the provider presents an empty read-only directory:
+    // the sealed root rejects create/mkdir/mknod/symlink with `EPERM`, so the
+    // generic memfs mutators never run on `/dev/mqueue`. Sealed before the
+    // superblock escapes `get_tree`, so no mount can observe it unsealed.
+    let root_inode = super_block.root_dir().inode_ref();
+    if let Some(node) = root_inode.private_data_get::<MemoryNode>() {
+        node.inode.seal();
+    }
+    Ok(super_block)
+}
+
+static MQUEUE_CONTEXT_OPERATIONS: FsContextOperations = FsContextOperations::new(mqueue_get_tree);
+
+fn init_mqueue_context(context: &mut FsContext<'_>) -> VfsResult<()> {
+    context.set_operations(&MQUEUE_CONTEXT_OPERATIONS);
+    Ok(())
+}
+
+/// Registered mqueue filesystem type.
+///
+/// POSIX message queue nodes are not implemented yet; every mount presents an
+/// empty directory tree shared across the mounts of the same IPC namespace
+/// ([`mqueue_tree_for_ipc_namespace`]), which is what container rootfs setup
+/// (`/dev/mqueue`) requires to succeed.
+pub static MQUEUE_TYPE: FileSystemType =
+    FileSystemType::nodev_userns("mqueue", init_mqueue_context);
 #[macros::register_init]
 fn init_memory_filesystems() {
     #[expect(
@@ -71,9 +239,15 @@ fn init_memory_filesystems() {
                   registered once by its unique linker initialization entry"
     )]
     kvfs::register_filesystem(&TMPFS_TYPE).expect("tmpfs filesystem type must register once");
+    #[expect(
+        clippy::expect_used,
+        reason = "CG-021-no-panic-on-reachable-failure: Each statically named filesystem is \
+                  registered once by its unique linker initialization entry"
+    )]
+    kvfs::register_filesystem(&MQUEUE_TYPE).expect("mqueue filesystem type must register once");
 }
 
-#[derive(PartialEq, Eq, Hash, Clone)]
+#[derive(Clone, Eq, Hash, PartialEq)]
 struct FileName(String);
 
 impl PartialOrd for FileName {
@@ -113,24 +287,37 @@ impl Borrow<str> for FileName {
 /// A simple in-memory filesystem that supports basic file operations.
 pub struct MemoryFs {
     fs_type: u32,
-    inodes: Mutex<Slab<Arc<Inode>>>,
+    inode_numbers: Mutex<Slab<()>>,
+    accounting: Option<Arc<TmpfsAccounting>>,
 }
 
 static MEMFS_TYPE: FileSystemType = FileSystemType::internal("memfs");
 
 impl MemoryFs {
     /// Creates an in-memory superblock.
+    ///
+    /// Requires sleepable task context with IRQs/preemption enabled, outside
+    /// non-sleepable RCU and without locks required by reclaim, I/O or filesystem
+    /// callbacks. Returns `NoMemory` if the private owner cannot be allocated;
+    /// nested allocations retain their previous behavior.
     #[expect(
         clippy::new_ret_no_self,
         reason = "CG-024-lint-exceptions: clippy::new_ret_no_self: MemFs construction returns the \
                   mounted SuperBlock that owns the filesystem"
     )]
-    pub fn new() -> Arc<SuperBlock> {
+    pub fn new() -> VfsResult<Arc<SuperBlock>> {
         Self::new_with_superblock_flags(SuperBlockFlags::empty())
     }
 
     /// Creates an in-memory superblock with explicit VFS-wide flags.
-    pub fn new_with_superblock_flags(superblock_flags: SuperBlockFlags) -> Arc<SuperBlock> {
+    ///
+    /// Requires sleepable task context with IRQs/preemption enabled, outside
+    /// non-sleepable RCU and without locks required by reclaim, I/O or filesystem
+    /// callbacks. Returns `NoMemory` if the private owner cannot be allocated;
+    /// nested allocations retain their previous behavior.
+    pub fn new_with_superblock_flags(
+        superblock_flags: SuperBlockFlags,
+    ) -> VfsResult<Arc<SuperBlock>> {
         Self::new_with_name_superblock_flags_and_root_mode(
             &MEMFS_TYPE,
             RAMFS_MAGIC,
@@ -144,36 +331,74 @@ impl MemoryFs {
         fs_type: u32,
         superblock_flags: SuperBlockFlags,
         root_mode: NodePermission,
-    ) -> Arc<SuperBlock> {
+    ) -> VfsResult<Arc<SuperBlock>> {
+        Self::new_with_name_superblock_flags_root_metadata_and_accounting(
+            file_system_type,
+            fs_type,
+            superblock_flags,
+            root_mode,
+            (0, 0),
+            None,
+            kalloc_types::AllocFlags::KERNEL,
+        )
+    }
+
+    pub(crate) fn new_with_name_superblock_flags_root_metadata_and_accounting(
+        file_system_type: &'static FileSystemType,
+        fs_type: u32,
+        superblock_flags: SuperBlockFlags,
+        root_mode: NodePermission,
+        root_owner: (u32, u32),
+        accounting: Option<Arc<TmpfsAccounting>>,
+        allocation_flags: kalloc_types::AllocFlags,
+    ) -> VfsResult<Arc<SuperBlock>> {
+        let (root_uid, root_gid) = root_owner;
         let fs = Arc::new(Self {
             fs_type,
-            inodes: Mutex::new(Slab::new()),
+            inode_numbers: Mutex::new(Slab::new()),
+            accounting,
         });
-        SuperBlock::new_with_flags_and_private(
+        Ok(SuperBlock::new_with_flags_and_private(
             file_system_type,
             &MEMORY_SUPER_OPERATIONS,
-            fs.clone(),
+            kalloc_types::KBox::new_with_flags(fs.clone(), allocation_flags)?,
             superblock_flags,
             memaddr::PAGE_SIZE_4K as u64,
             kvfs::MAX_LFS_FILESIZE,
             |super_block| {
+                #[expect(
+                    clippy::expect_used,
+                    reason = "CG-021-no-panic-on-reachable-failure: A fresh filesystem has no \
+                              charged inodes and its validated limit is either unlimited or at \
+                              least one, so it always admits the root"
+                )]
                 let root_ino = Inode::new(
                     &fs,
                     None,
                     NodeType::Directory,
                     root_mode,
-                    0,
-                    0,
+                    root_uid,
+                    root_gid,
                     DeviceId::default(),
-                );
-                let root_inode = MemoryNode::vfs_inode_from_inode(super_block, &fs, root_ino);
+                )
+                .expect("a fresh filesystem admits its root inode");
+                let root_inode = MemoryNode::vfs_inode_from_inode(super_block, root_ino);
                 Dentry::new_dir_from_inode(root_inode, None, String::new())
             },
-        )
+        ))
     }
 
-    fn get(&self, ino: u64) -> Arc<Inode> {
-        self.inodes.lock()[ino as usize - 1].clone()
+    fn reserve_inode(&self) -> VfsResult<()> {
+        if let Some(accounting) = self.accounting.as_ref() {
+            accounting.reserve_inode()?;
+        }
+        Ok(())
+    }
+
+    fn free_inode(&self) {
+        if let Some(accounting) = self.accounting.as_ref() {
+            accounting.free_inode();
+        }
     }
 }
 
@@ -186,21 +411,15 @@ impl SuperBlockOperations for MemorySuperOperations {
         kvfs::TimestampLimits::NANOSECOND
     }
 
-    fn statfs(&self, super_block: &SuperBlock) -> VfsResult<StatFs> {
+    fn statfs(&self, super_block: &SuperBlock, _dentry: &kvfs::Dentry) -> VfsResult<StatFs> {
         let fs = super_block.private::<Arc<MemoryFs>>()?;
         let mut stat = simple_statfs(fs.fs_type);
         stat.block_size =
             u32::try_from(super_block.block_size()).map_err(|_| VfsError::InvalidInput)?;
+        if let Some(quota) = fs.accounting.as_ref() {
+            quota.statfs(&mut stat);
+        }
         Ok(stat)
-    }
-}
-
-fn release_inode(fs: &MemoryFs, inode: &Arc<Inode>, nlink: u64) {
-    let mut inodes = fs.inodes.lock();
-    let mut metadata = inode.metadata.lock();
-    metadata.nlink -= nlink;
-    if metadata.nlink == 0 && Arc::strong_count(inode) == 2 {
-        inodes.remove(metadata.inode as usize - 1);
     }
 }
 
@@ -227,24 +446,30 @@ enum InodePrivate {
 }
 
 struct Inode {
+    fs: Arc<MemoryFs>,
     ino: u64,
     metadata: Mutex<Metadata>,
     content: Option<InodeContent>,
     private: Mutex<InodePrivate>,
+    /// Set on roots whose filesystem contracts child creation away (the
+    /// mqueue provider presents an empty read-only directory until queues
+    /// exist); child-creating operations answer `EPERM`.
+    sealed: core::sync::atomic::AtomicBool,
 }
 
 impl Inode {
     pub(crate) fn new(
         fs: &Arc<MemoryFs>,
-        parent: Option<u64>,
+        parent: Option<&Arc<Inode>>,
         node_type: NodeType,
         permission: NodePermission,
         uid: u32,
         gid: u32,
         rdev: DeviceId,
-    ) -> Arc<Inode> {
-        let mut inodes = fs.inodes.lock();
-        let entry = inodes.vacant_entry();
+    ) -> VfsResult<Arc<Inode>> {
+        fs.reserve_inode()?;
+        let mut inode_numbers = fs.inode_numbers.lock();
+        let entry = inode_numbers.vacant_entry();
         let ino = entry.key() as u64 + 1;
         let metadata = Metadata {
             device: 0,
@@ -254,7 +479,12 @@ impl Inode {
             uid,
             gid,
             size: 0,
-            block_size: 0,
+            // The inode I/O block size is the superblock block size (PAGE_SIZE_4K,
+            // installed in new_with_name_superblock_flags_root_metadata_and_accounting),
+            // mirroring Linux tmpfs where inode->i_blkbits = sb->s_blocksize_bits.
+            // Leaving this 0 collapsed st_blksize to 1 through inode_blkbits() and
+            // forced byte-at-a-time userspace reads (e.g. GNU cmp on /tmp).
+            block_size: memaddr::PAGE_SIZE_4K as u64,
             blocks: 0,
             rdev,
             atime: SystemTime::UNIX_EPOCH,
@@ -269,22 +499,31 @@ impl Inode {
             _ => None,
         };
         let result = Arc::new(Self {
+            fs: fs.clone(),
             ino,
             metadata: Mutex::new(metadata),
             content,
             private: Mutex::default(),
+            sealed: core::sync::atomic::AtomicBool::new(false),
         });
-        entry.insert(result.clone());
-        drop(inodes);
+        entry.insert(());
+        drop(inode_numbers);
         if let Some(InodeContent::Dir(dir)) = &result.content {
             let mut entries = dir.entries.lock();
-            entries.insert(".".into(), InodeRef::new(fs.clone(), ino));
+            entries.insert(".".into(), InodeRef::new(result.clone()));
             entries.insert(
                 "..".into(),
-                InodeRef::new(fs.clone(), parent.unwrap_or(ino)),
+                InodeRef::new(parent.unwrap_or(&result).clone()),
             );
         }
-        result
+        Ok(result)
+    }
+
+    /// Seals the inode against child-creating operations — the mqueue
+    /// root's contract while queues do not exist.
+    pub(crate) fn seal(&self) {
+        self.sealed
+            .store(true, core::sync::atomic::Ordering::Relaxed);
     }
 
     fn as_file(&self) -> VfsResult<&FileContent> {
@@ -322,41 +561,55 @@ impl Inode {
     }
 }
 
+impl Drop for Inode {
+    fn drop(&mut self) {
+        // Namespace entries and VFS operation objects own the backing inode.
+        // Keep its number reserved until their final reference is released.
+        self.fs.inode_numbers.lock().remove(self.ino as usize - 1);
+        self.fs.free_inode();
+    }
+}
+
+/// Owns one directory entry's link; any additional-link charge must be reserved
+/// before construction. Temporary inode references must use `Arc<Inode>`.
 struct InodeRef {
-    fs: Arc<MemoryFs>,
-    ino: u64,
+    inode: Arc<Inode>,
 }
 
 impl InodeRef {
-    pub(crate) fn new(fs: Arc<MemoryFs>, ino: u64) -> Self {
-        fs.get(ino).metadata.lock().nlink += 1;
-        Self { fs, ino }
+    pub(crate) fn new(inode: Arc<Inode>) -> Self {
+        inode.metadata.lock().nlink += 1;
+        Self { inode }
     }
 
     fn get(&self) -> Arc<Inode> {
-        self.fs.get(self.ino)
+        self.inode.clone()
     }
 }
 
 impl Drop for InodeRef {
     fn drop(&mut self) {
-        release_inode(&self.fs, &self.get(), 1);
+        let mut metadata = self.inode.metadata.lock();
+        // The first name shares the inode's allocation charge. Extra names
+        // carry separate charges; directory `.` and `..` links never do.
+        if metadata.nlink > 1 && metadata.mode.node_type() != NodeType::Directory {
+            self.inode.fs.free_inode();
+        }
+        metadata.nlink -= 1;
     }
 }
 
 struct MemoryNode {
-    fs: Arc<MemoryFs>,
     inode: Arc<Inode>,
 }
 
 impl MemoryNode {
-    pub(crate) fn new(fs: Arc<MemoryFs>, inode: Arc<Inode>) -> Arc<Self> {
-        Arc::new(Self { fs, inode })
+    pub(crate) fn new(inode: Arc<Inode>) -> Arc<Self> {
+        Arc::new(Self { inode })
     }
 
     fn vfs_inode_from_inode(
         super_block: &Arc<SuperBlock>,
-        fs: &Arc<MemoryFs>,
         inode: Arc<Inode>,
     ) -> Arc<kvfs::VfsInode> {
         let metadata = inode.metadata.lock();
@@ -365,40 +618,37 @@ impl MemoryNode {
         drop(metadata);
         super_block.get_or_init_inode(init.inode_number(), || match node_type {
             NodeType::Directory => VfsInode::new_openable_dir_with_flags(
-                MemoryNode::new(fs.clone(), inode),
+                MemoryNode::new(inode),
                 NodeFlags::empty(),
                 init,
             ),
             NodeType::RegularFile => VfsInode::new_file_with_address_space_and_flags(
-                MemoryNode::new(fs.clone(), inode),
+                MemoryNode::new(inode),
                 NodeFlags::ALWAYS_CACHE,
                 &MEMORY_ADDRESS_SPACE_OPERATIONS,
                 init,
             ),
             NodeType::Symlink => VfsInode::new_symlink_with_address_space_and_flags(
-                MemoryNode::new(fs.clone(), inode),
+                MemoryNode::new(inode),
                 NodeFlags::empty(),
                 &MEMORY_ADDRESS_SPACE_OPERATIONS,
                 init,
             ),
-            _ => {
-                VfsInode::new_special(MemoryNode::new(fs.clone(), inode), NodeFlags::empty(), init)
-            }
+            _ => VfsInode::new_special(MemoryNode::new(inode), NodeFlags::empty(), init),
         })
     }
 
-    fn ramfs_get_inode(
+    fn get_inode(
         &self,
-        parent: Option<u64>,
         dir: &kvfs::VfsInode,
         mode: kvfs::Umode,
         device: DeviceId,
         cred: &Cred,
-    ) -> Arc<Inode> {
+    ) -> VfsResult<Arc<Inode>> {
         let (mode, uid, gid) = inode_init_owner(dir, mode, cred);
         Inode::new(
-            &self.fs,
-            parent,
+            &self.inode.fs,
+            Some(&self.inode),
             mode.node_type(),
             mode.permission(),
             uid,
@@ -407,7 +657,7 @@ impl MemoryNode {
         )
     }
 
-    fn ramfs_mknod(
+    fn create_node(
         &self,
         dir_inode: &kvfs::VfsInode,
         dentry: &LockedDentry<'_>,
@@ -415,6 +665,15 @@ impl MemoryNode {
         device: DeviceId,
         cred: &Cred,
     ) -> VfsResult<()> {
+        if self
+            .inode
+            .sealed
+            .load(core::sync::atomic::Ordering::Relaxed)
+        {
+            // The mqueue root's contract: no child creation until queues
+            // exist (Linux's mqueuefs supports them through its own ops).
+            return Err(VfsError::OperationNotPermitted);
+        }
         let super_block = dir_inode.super_block()?;
         let name = dentry.name();
         let content = self.inode.as_dir()?;
@@ -423,11 +682,18 @@ impl MemoryNode {
         if entries.contains_key(name) {
             return Err(VfsError::AlreadyExists);
         }
-        let inode = self.ramfs_get_inode(Some(self.inode.ino), dir_inode, mode, device, cred);
-        entries.insert(name.into(), InodeRef::new(self.fs.clone(), inode.ino));
+        let inode = self.get_inode(dir_inode, mode, device, cred)?;
+        entries.insert(name.into(), InodeRef::new(inode.clone()));
         drop(entries);
-        let inode = Self::vfs_inode_from_inode(&super_block, &self.fs, inode);
-        dentry.instantiate(inode)
+        let inode = Self::vfs_inode_from_inode(&super_block, inode);
+        // VFS keeps the dentry negative under the parent namespace lock, and
+        // this fresh inode has no directory alias. Errors would violate that
+        // publication contract; retain defensive rollback.
+        if let Err(error) = dentry.instantiate(inode.clone()) {
+            content.entries.lock().remove(name);
+            return Err(error);
+        }
+        Ok(())
     }
 
     fn remove_dir_links(inode: &Arc<Inode>) {
@@ -436,11 +702,11 @@ impl MemoryNode {
         }
     }
 
-    fn reparent_dir(&self, inode: &Arc<Inode>, new_parent: u64) {
+    fn reparent_dir(inode: &Arc<Inode>, new_parent: &Arc<Inode>) {
         if let Some(InodeContent::Dir(dir)) = &inode.content {
             dir.entries
                 .lock()
-                .insert("..".into(), InodeRef::new(self.fs.clone(), new_parent));
+                .insert("..".into(), InodeRef::new(new_parent.clone()));
         }
     }
 
@@ -450,6 +716,14 @@ impl MemoryNode {
 }
 
 impl InodeOperations for MemoryNode {
+    fn cache_residency(&self) -> Option<Arc<dyn CacheResidency>> {
+        self.inode
+            .fs
+            .accounting
+            .as_ref()
+            .map(|quota| quota.clone() as Arc<dyn CacheResidency>)
+    }
+
     fn set_len(&self, vfs_inode: &VfsInode, len: u64) -> VfsResult<()> {
         self.inode.as_file()?;
         self.inode.metadata.lock().size = len;
@@ -549,7 +823,7 @@ impl InodeDirOperations for MemoryNode {
         };
         let inode = entry.get();
         drop(entries);
-        let inode = Self::vfs_inode_from_inode(&super_block, &self.fs, inode);
+        let inode = Self::vfs_inode_from_inode(&super_block, inode);
         dentry.instantiate_or_alias(inode)
     }
 
@@ -563,7 +837,7 @@ impl InodeDirOperations for MemoryNode {
         cred: &Cred,
     ) -> VfsResult<()> {
         let mode = mode.with_node_type(NodeType::RegularFile);
-        self.ramfs_mknod(dir, dentry, mode, DeviceId::default(), cred)
+        self.create_node(dir, dentry, mode, DeviceId::default(), cred)
     }
 
     fn mkdir(
@@ -575,7 +849,7 @@ impl InodeDirOperations for MemoryNode {
         cred: &Cred,
     ) -> VfsResult<()> {
         let mode = mode.with_node_type(NodeType::Directory);
-        self.ramfs_mknod(dir_inode, dentry, mode, DeviceId::default(), cred)?;
+        self.create_node(dir_inode, dentry, mode, DeviceId::default(), cred)?;
         dir_inode.increment_link_count();
         Ok(())
     }
@@ -589,7 +863,7 @@ impl InodeDirOperations for MemoryNode {
         device: DeviceId,
         cred: &Cred,
     ) -> VfsResult<()> {
-        self.ramfs_mknod(dir, dentry, mode, device, cred)
+        self.create_node(dir, dentry, mode, device, cred)
     }
 
     fn symlink(
@@ -600,6 +874,13 @@ impl InodeDirOperations for MemoryNode {
         target: &str,
         cred: &Cred,
     ) -> VfsResult<()> {
+        if self
+            .inode
+            .sealed
+            .load(core::sync::atomic::Ordering::Relaxed)
+        {
+            return Err(VfsError::OperationNotPermitted);
+        }
         let super_block = dir_inode.super_block()?;
         let name = dentry.name();
         let content = self.inode.as_dir()?;
@@ -614,21 +895,27 @@ impl InodeDirOperations for MemoryNode {
             cred,
         );
         let inode = Inode::new(
-            &self.fs,
-            Some(self.inode.ino),
+            &self.inode.fs,
+            Some(&self.inode),
             mode.node_type(),
             mode.permission(),
             uid,
             gid,
             DeviceId::default(),
-        );
+        )?;
         let file = inode.as_file()?;
         *file.symlink.lock() = Some(target.to_owned());
         inode.metadata.lock().size = target.len() as u64;
-        entries.insert(name.into(), InodeRef::new(self.fs.clone(), inode.ino));
+        entries.insert(name.into(), InodeRef::new(inode.clone()));
         drop(entries);
-        let inode = Self::vfs_inode_from_inode(&super_block, &self.fs, inode);
-        dentry.instantiate(inode)
+        let inode = Self::vfs_inode_from_inode(&super_block, inode);
+        // VFS keeps the dentry negative under the parent namespace lock, and
+        // symlinks allow multiple aliases. Rollback only guards contract errors.
+        if let Err(error) = dentry.instantiate(inode.clone()) {
+            content.entries.lock().remove(name);
+            return Err(error);
+        }
+        Ok(())
     }
 
     fn link(
@@ -648,11 +935,23 @@ impl InodeDirOperations for MemoryNode {
             return Err(VfsError::AlreadyExists);
         }
         let inode = target.inode.clone();
-        entries.insert(name.into(), InodeRef::new(self.fs.clone(), inode.ino));
+        // VFS has already rejected directory sources. The inode's allocation
+        // pays for its first name; only additional links need another unit.
+        if inode.metadata.lock().nlink != 0 {
+            self.inode.fs.reserve_inode()?;
+        }
+        entries.insert(name.into(), InodeRef::new(inode.clone()));
         target_dentry.increment_link_count();
         drop(entries);
-        let inode = Self::vfs_inode_from_inode(&super_block, &self.fs, inode);
-        dentry.instantiate(inode)
+        let inode = Self::vfs_inode_from_inode(&super_block, inode);
+        // VFS keeps the destination negative under the parent namespace lock
+        // and rejects directory sources. Rollback only guards contract errors.
+        if let Err(error) = dentry.instantiate(inode) {
+            target_dentry.decrement_link_count();
+            content.entries.lock().remove(name);
+            return Err(error);
+        }
+        Ok(())
     }
 
     fn unlink(&self, dir_inode: &kvfs::VfsInode, dentry: &LockedDentry<'_>) -> VfsResult<()> {
@@ -721,7 +1020,7 @@ impl InodeDirOperations for MemoryNode {
         if moved_inode.metadata.lock().mode.node_type() == NodeType::Directory
             && old_dir.inode() != dst_dir.inode()
         {
-            self.reparent_dir(&moved_inode, dst_node.inode.ino);
+            Self::reparent_dir(&moved_inode, &dst_node.inode);
         }
         dst_node
             .inode
@@ -733,8 +1032,96 @@ impl InodeDirOperations for MemoryNode {
     }
 }
 
+// Both ordinary reads and native copies use this filesystem-owned algorithm:
+// holes supply zeroes without creating source pages or changing the quota.
+fn read_memory_file(iocb: &mut Kiocb<'_>, iter: &mut IovIterDest<'_>) -> VfsResult<usize> {
+    let inode = iocb.file().inode();
+    let mapping = iocb.file().mapping();
+    let mut offset = iocb.ki_pos();
+    let mut total = 0;
+    while iter.count() != 0 {
+        let file_len = inode.size();
+        if offset >= file_len {
+            break;
+        }
+        let page_offset = (offset % memaddr::PAGE_SIZE_4K as u64) as usize;
+        let count = (file_len - offset)
+            .min(iter.count() as u64)
+            .saturating_add(page_offset as u64)
+            .div_ceil(memaddr::PAGE_SIZE_4K as u64)
+            .min(pagecache::FolioBatch::CAPACITY as u64) as usize;
+        let mut is_done = false;
+        let result = mapping.visit_resident_folios(
+            offset / memaddr::PAGE_SIZE_4K as u64,
+            count,
+            |index, folio| {
+                debug_assert_eq!(index, offset / memaddr::PAGE_SIZE_4K as u64);
+                let page_offset = (offset % memaddr::PAGE_SIZE_4K as u64) as usize;
+                let step = inode
+                    .size()
+                    .saturating_sub(offset)
+                    .min((memaddr::PAGE_SIZE_4K - page_offset) as u64)
+                    as usize;
+                let copied = match folio {
+                    Some(folio) => {
+                        iter.copy_to_iter(&folio.data()[page_offset..page_offset + step])?
+                    }
+                    None => iter.copy_to_iter(&ZERO_PAGE[..step])?,
+                };
+                offset += copied as u64;
+                total += copied;
+                is_done = copied < memaddr::PAGE_SIZE_4K - page_offset || iter.count() == 0;
+                Ok(if is_done {
+                    ControlFlow::Break(())
+                } else {
+                    ControlFlow::Continue(())
+                })
+            },
+        );
+        match result {
+            Err(error) if total == 0 => return Err(error),
+            Err(_) => break,
+            Ok(_) if is_done => break,
+            Ok(_) => {}
+        }
+    }
+    iocb.advance(total);
+    Ok(total)
+}
+
+/// The memfs native chunk copy: reads source data through the sparse memfs
+/// reader and writes it into `output` storage. Both
+/// sides are already memfs inodes — the caller downcasts before coming here
+/// — so the copy never touches the generic buffered pump.
+fn move_copy_chunk(
+    input: &VfsFile,
+    input_pos: u64,
+    output: &VfsFile,
+    output_pos: u64,
+    len: usize,
+) -> KResult<usize> {
+    let mut buf = alloc::vec![0u8; len];
+    let read = {
+        let mut iocb = Kiocb::new(input, input_pos);
+        let mut iter = iov_iter_kvec_dest(&mut buf);
+        read_memory_file(&mut iocb, &mut iter)?
+    };
+    if read == 0 {
+        return Ok(0);
+    }
+    let mut iocb = Kiocb::new(output, output_pos);
+    let mut iter = iov_iter_kvec_source(&buf[..read]);
+    let written = iocb.generic_file_write_iter(&mut iter)?;
+    Ok(written)
+}
+
 impl FileOperations for MemoryNode {
-    fn fsync(&self, _file: &VfsFile, _data_only: bool) -> VfsResult<()> {
+    fn fsync(
+        &self,
+        _file: &VfsFile,
+        _range: core::ops::Range<u64>,
+        _data_only: bool,
+    ) -> VfsResult<()> {
         // Memory-backed files and directories have no persistent writeback.
         // Special inodes install their own operation tables during VFS open.
         Ok(())
@@ -753,6 +1140,27 @@ impl FileOperations for MemoryNode {
             self.inode.content.as_ref(),
             Some(InodeContent::File(_)) | Some(InodeContent::Dir(_))
         )
+    }
+
+    fn copy_chunk_from(
+        &self,
+        input: &VfsFile,
+        input_pos: u64,
+        output: &VfsFile,
+        output_pos: u64,
+        len: usize,
+    ) -> Option<KResult<usize>> {
+        // The memfs implementation serves memfs storage only; any other
+        // input store is refused here, not by a VFS identity check. The
+        // judgement precedes the empty-range early return so the VFS
+        // admission probe sees the refusal too.
+        if input.path().inode().downcast::<MemoryNode>().is_err() {
+            return Some(Err(KError::CrossesDevices));
+        }
+        if len == 0 {
+            return Some(Ok(0));
+        }
+        Some(move_copy_chunk(input, input_pos, output, output_pos, len))
     }
 
     fn supports_write(&self) -> bool {
@@ -782,7 +1190,7 @@ impl FileOperations for MemoryNode {
             iocb.advance(copied);
             return Ok(copied);
         }
-        iocb.generic_file_read_iter(iter)
+        read_memory_file(iocb, iter)
     }
 
     fn write(&self, _file: &VfsFile, _buf: &[u8], _offset: u64) -> VfsResult<usize> {
@@ -816,7 +1224,7 @@ impl FileDirOperations for MemoryNode {
         {
             if !ctx.emit(
                 &name.0,
-                entry.ino,
+                entry.inode.ino,
                 entry.get().metadata.lock().mode.node_type(),
                 i as u64 + 1,
             ) {
@@ -833,10 +1241,10 @@ struct MemoryAddressSpaceOperations;
 static MEMORY_ADDRESS_SPACE_OPERATIONS: MemoryAddressSpaceOperations = MemoryAddressSpaceOperations;
 
 impl AddressSpaceOperations for MemoryAddressSpaceOperations {
-    fn read_folio(&self, _mapping: &AddressSpace, folio: &mut Folio) -> VfsResult<()> {
+    fn read_folio(&self, _mapping: &AddressSpace, mut folio: FolioRead) -> VfsResult<()> {
         let data = folio.data();
         data.fill(0);
-        Ok(())
+        folio.complete(Ok(()))
     }
 
     fn writepages(
@@ -847,13 +1255,22 @@ impl AddressSpaceOperations for MemoryAddressSpaceOperations {
         Ok(())
     }
 
-    fn write_begin(&self, mapping: &AddressSpace, _request: WriteBeginRequest) -> VfsResult<()> {
+    fn write_begin(
+        &self,
+        mapping: &AddressSpace,
+        _request: WriteBeginRequest,
+    ) -> VfsResult<WriteReservation> {
         let vfs_inode = mapping.inode().ok_or(VfsError::InvalidInput)?;
         vfs_inode.private::<MemoryNode>()?.inode.as_file()?;
-        Ok(())
+        Ok(WriteReservation::new())
     }
 
-    fn write_end(&self, mapping: &AddressSpace, request: WriteEndRequest) -> VfsResult<usize> {
+    fn write_end(
+        &self,
+        mapping: &AddressSpace,
+        request: WriteEndRequest,
+        _reservation: &WriteReservation,
+    ) -> VfsResult<usize> {
         let copied = simple_write_end(mapping, request)?;
         if copied != 0 {
             let inode = mapping.inode().ok_or(VfsError::InvalidInput)?;
@@ -863,177 +1280,13 @@ impl AddressSpaceOperations for MemoryAddressSpaceOperations {
     }
 }
 
-#[unittest::mod_test]
-mod tests {
-    use linux_raw_sys::general::{O_CREAT, O_EXCL, O_WRONLY};
-    use unittest::{assert, assert_eq, def_test};
-
-    use super::*;
-
-    #[def_test]
-    fn memory_filesystems_report_page_sized_blocks() {
-        let fs = MemoryFs::new();
-
-        assert_eq!(fs.block_size(), memaddr::PAGE_SIZE_4K as u64);
-        assert_eq!(fs.stat().unwrap().block_size, memaddr::PAGE_SIZE_4K as u32);
-    }
-
-    #[def_test]
-    fn tmpfs_readonly_policy_can_be_reconfigured() {
-        let fs = shmem::new_tmpfs(SuperBlockFlags::RDONLY);
-        let cred = kcred::initial_cred();
-
-        assert!(fs.flags().contains(SuperBlockFlags::RDONLY));
-        let mut writable = FsContext::new_reconfigure(
-            fs.as_ref(),
-            None,
-            None,
-            SuperBlockFlags::empty(),
-            SuperBlockFlags::RDONLY,
-            &cred,
-        )
-        .unwrap();
-        fs.reconfigure(&mut writable).unwrap();
-        assert!(!fs.flags().contains(SuperBlockFlags::RDONLY));
-        let mut readonly = FsContext::new_reconfigure(
-            fs.as_ref(),
-            None,
-            None,
-            SuperBlockFlags::RDONLY,
-            SuperBlockFlags::RDONLY,
-            &cred,
-        )
-        .unwrap();
-        fs.reconfigure(&mut readonly).unwrap();
-        assert!(fs.flags().contains(SuperBlockFlags::RDONLY));
-    }
-
-    #[def_test]
-    fn tmpfs_write_end_updates_vfs_inode_size() {
-        let fs = shmem::new_tmpfs(SuperBlockFlags::empty());
-        let root = kvfs::Path::new(kvfs::Mount::new_root(&fs), fs.root_dir());
-        let file = kvfs::Filename::new("tmp")
-            .open_with_flags_at(
-                &root,
-                &root,
-                O_WRONLY | O_CREAT | O_EXCL,
-                NodePermission::from_bits_truncate(0o600),
-                NodePermission::empty(),
-                kcred::initial_cred(),
-            )
-            .unwrap();
-        let mut pos = 0;
-
-        assert_eq!(file.write_from(b"hello", &mut pos).unwrap(), 5);
-        assert_eq!(file.path().getattr().unwrap().size, 5);
-        assert_eq!(file.inode().size(), 5);
-    }
-
-    #[def_test]
-    fn tmpfs_fsync_preserves_file_contents_and_accepts_directories() {
-        let fs = shmem::new_tmpfs(SuperBlockFlags::empty());
-        let root = Mount::new_root(&fs).root_path();
-        let file = kvfs::Filename::new("sync")
-            .open_with_flags_at(
-                &root,
-                &root,
-                linux_raw_sys::general::O_RDWR | O_CREAT | O_EXCL,
-                NodePermission::from_bits_truncate(0o600),
-                NodePermission::empty(),
-                kcred::initial_cred(),
-            )
-            .unwrap();
-        assert_eq!(file.write(b"sync-data"), Ok(9));
-        for data_only in [false, true] {
-            assert_eq!(file.fsync(data_only), Ok(()));
-        }
-        let mut contents = [0; 9];
-        assert_eq!(file.read_from(&mut contents, &mut 0), Ok(9));
-        assert_eq!(&contents, b"sync-data");
-
-        let directory = kvfs::dentry_open(
-            root,
-            linux_raw_sys::general::O_RDONLY | linux_raw_sys::general::O_DIRECTORY,
-            kcred::initial_cred(),
-        )
-        .unwrap();
-        for data_only in [false, true] {
-            assert_eq!(directory.fsync(data_only), Ok(()));
-        }
-    }
-
-    #[def_test]
-    fn created_inode_uses_fs_ids_and_inherits_setgid_directory() {
-        let fs = MemoryFs::new();
-        let root = kvfs::Path::new(kvfs::Mount::new_root(&fs), fs.root_dir());
-        root.chmod(
-            NodePermission::from_bits_truncate(0o777),
-            &kcred::initial_cred(),
-        )
-        .unwrap();
-
-        let mut cred = Cred::root();
-        cred.set_resgid(Some(100), Some(200), Some(300)).unwrap();
-        assert_eq!(cred.set_fsgid(300), 200);
-        cred.set_resuid(Some(1000), Some(2000), Some(3000)).unwrap();
-        assert_eq!(cred.set_fsuid(3000), 2000);
-
-        let file = root
-            .create("owned", NodePermission::from_bits_truncate(0o600), &cred)
-            .unwrap();
-        let file_metadata = file.metadata();
-        assert_eq!(file_metadata.uid, 3000);
-        assert_eq!(file_metadata.gid, 300);
-
-        root.chown(None, Some(4242), &kcred::initial_cred())
-            .unwrap();
-        root.chmod(
-            NodePermission::from_bits_truncate(0o2777),
-            &kcred::initial_cred(),
-        )
-        .unwrap();
-        let dir = root
-            .mkdir(
-                "inherited",
-                NodePermission::from_bits_truncate(0o755),
-                &cred,
-            )
-            .unwrap();
-        let dir_metadata = dir.metadata();
-        assert_eq!(dir_metadata.uid, 3000);
-        assert_eq!(dir_metadata.gid, 4242);
-        assert!(
-            dir_metadata
-                .mode
-                .permission()
-                .contains(NodePermission::SET_GID)
-        );
-    }
-
-    #[def_test]
-    fn rename_rejects_nonempty_directory_after_child_handle_is_dropped() {
-        let fs = MemoryFs::new();
-        let root = kvfs::Path::new(kvfs::Mount::new_root(&fs), fs.root_dir());
-        let permission = NodePermission::from_bits_truncate(0o755);
-        let cred = kcred::initial_cred();
-        let source = root.mkdir("source", permission, &cred).unwrap();
-        let target = root.mkdir("target", permission, &cred).unwrap();
-        let child = target.create("child", permission, &cred).unwrap();
-        drop(child);
-        drop(source);
-
-        assert_eq!(
-            root.rename("source", &root, "target", kvfs::RenameFlags::empty(), &cred,),
-            Err(VfsError::DirectoryNotEmpty)
-        );
-    }
-}
+unittest::path_mod_test!(tests, "../ut-tests/lib.rs");
+unittest::path_mod_test!(inode_quota_tests, "../ut-tests/inode_quota.rs");
 
 impl Drop for MemoryNode {
     fn drop(&mut self) {
         if let Some(InodeContent::Dir(dir)) = &self.inode.content {
             dir.entries.lock().clear();
         }
-        release_inode(&self.fs, &self.inode, 0);
     }
 }

@@ -24,26 +24,59 @@ pub(super) fn collect_initialized_regions(
     ram_regions: &mut RamRegions,
     reserved_regions: &mut ReservedRegions,
 ) {
-    let (regions, count) = of::read_memory_regions::<MAX_MEMORY_RAM_REGIONS>();
-    for region in &regions[..count] {
+    let Some(tree) = rs_fdtree::boot::fdt() else {
+        return;
+    };
+    let mut ram_count = 0;
+    for region in tree.memory_regions() {
         if region.size == 0 {
             continue;
         }
-        ram_regions
+        if ram_count == MAX_MEMORY_RAM_REGIONS {
+            break;
+        }
+        if ram_regions
             .push((region.starting_address as usize, region.size))
-            .expect("too many device tree RAM regions");
+            .is_err()
+        {
+            break;
+        }
+        ram_count += 1;
     }
     sort_and_merge_ranges(ram_regions);
 
-    let (reserved, count) = of::read_named_reserved_memory_regions::<MAX_MEMORY_RESERVED_REGIONS>();
-    for region in &reserved[..count] {
+    let mut reserved_count = 0;
+    for region in tree.mem_reservations() {
+        if region.size == 0 {
+            continue;
+        }
+        if reserved_count == MAX_MEMORY_RESERVED_REGIONS {
+            return;
+        }
         push_reserved_non_overlapping(
             reserved_regions,
             firmware_reserved_region_named(
-                region.region.starting_address as usize,
-                region.region.size,
-                region.name,
+                region.starting_address as usize,
+                region.size,
+                "dtb memreserve",
             ),
         );
+        reserved_count += 1;
+    }
+    for node in tree.reserved_memory_nodes() {
+        let name = node.compatible().unwrap_or(node.name);
+        for region in node.reg().into_iter().flatten() {
+            if region.size == 0 {
+                continue;
+            }
+            if reserved_count == MAX_MEMORY_RESERVED_REGIONS {
+                return;
+            }
+            push_reserved_non_overlapping(
+                reserved_regions,
+                firmware_reserved_region_named(region.starting_address as usize, region.size, name),
+            );
+            reserved_count += 1;
+        }
     }
 }

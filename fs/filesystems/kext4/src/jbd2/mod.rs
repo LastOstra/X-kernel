@@ -10,8 +10,8 @@ mod superblock;
 mod transaction;
 
 pub(crate) use commit::{
-    JournalBlockWriter, JournalCommitBlock, JournalPersistedCommit, finish_journal_checkpoint,
-    persist_journal_commit,
+    JournalBlockWriter, JournalCommitBlock, JournalPersistedCommit,
+    finish_journal_checkpoint_batch, persist_journal_commit,
 };
 pub(crate) use log::{
     JournalBlockReader, JournalLogScan, JournalTransaction, JournalTransactionState, scan_journal,
@@ -25,4 +25,5 @@ pub(crate) use superblock::{
 };
 pub(crate) use transaction::{
     JournalCredits, JournalHandle, JournalTransactions, RuntimeTransaction,
+    transaction_is_same_or_older,
 };

@@ -9,7 +9,7 @@ direct user, device, network or file-data inputs. CPU IDs, limits, intervals,
 source adapters and executions come from trusted kernel callers.
 
 The crate trusts `kspin` locking/pinning, `intrusive-collections` list ownership,
-`kpoll` completion and `ktask` task waits, affinity, exit publication and timers.
+`kcompletion` completion and `ktask` task waits, affinity, exit publication and timers.
 It trusts the immutable boot CPU map, `khal` identity/time, and `kirq` context.
 BH notification depends on `kipi` and `kirq` retaining notifications without
 allocation, sleep or inline business callbacks. System integration must initialize
@@ -22,7 +22,7 @@ must preserve acquired execution lifetime independently of source inspection.
 | --- | --- |
 | `PartitionSource::state`, `links`, `owner` | Unique Weak dispatcher identity; its lock protects state and membership |
 | `PartitionDispatch::sources` | Arc-owned intrusive nodes under SpinNoIrq; source release outside locks |
-| `SourceDetachment::state`, `completion` | Protected outstanding-inspection count and detachment marker; completion is observe/register-only to callers |
+| `SourceDetachment::state`, `completion` | Protected outstanding-inspection count and detachment marker; completion is observe/wait-only to callers |
 | `NormalWorkers::pool`, `wakers`, `manager_waker`, `stop_requested` | Worker lock; demand/park decisions also hold dispatch lock |
 | `WorkerManager::tasks` | Exclusive manager mutation; release only after published task exit |
 | `NormalServices::runtimes` | Complete boot coverage, retained until explicit joined stop |
@@ -33,6 +33,7 @@ must preserve acquired execution lifetime independently of source inspection.
 
 | Site | Operation and required invariant |
 | --- | --- |
+| `src/normal.rs`: `empty_slots<T>` | `assume_init` transfers `KBox<[MaybeUninit<Option<T>>]>` to `KBox<[Option<T>]>`; every slot is written with `None` before transfer, with no callback or fallible operation after reservation |
 | `src/dispatch.rs`: Sync for PartitionSource<S> | S: Send + Sync; all private mutable state/list access uses its unique owner lock; payload is shared |
 | `notify`, `detach` | UnsafeCell mutable access after Weak owner identity check; no reference escapes the lock |
 | `detach` | cursor_mut_from_ptr uses Arc-derived pointer; protected Queued state proves exact-list membership and Arc retains storage |
@@ -72,7 +73,27 @@ Recoverable startup/context/CPU errors use `NormalRuntimeError` and
 `BottomHalfPrepareError`. BH execution rejects with `BottomHalfRunError`
 before acquiring work. Invalid source ownership and impossible state/count
 transitions panic; adapter, callback and Waker panics are not recovered.
-Allocation follows kernel policy; this crate does not supply recoverable OOM handling.
+Fixed-table and manager entry allocation use KERNEL in sleepable context without service or
+reclaim-dependent caller locks. NoMemory returns before task activation and
+worker reservation. The unpublished empty manager, startup wake and service
+owners are dropped; previously started CPU runtimes are stopped and joined.
+Other allocations still follow their existing infallible policy. In particular,
+dynamic worker entry allocation is not yet fallible: losing a reserved worker
+without a progress protocol would strand demand or the startup readiness wait.
+
+Tests inject entry preparation failure, check that the unpublished service is
+released, and start a fresh runtime afterwards. Collection tests inject NoMemory
+at every startup prefix and check release after joined rollback. These tests
+do not force allocator-wide OOM or claim whole-startup OOM safety.
+Fixed-table tests reject overflowing capacity before entry preparation, reject
+invalid flags, and verify that empty optional slots release subsequently installed
+waker owners exactly once without invoking them. They do not inject allocator
+failure at every individual table reservation.
+
+The private empty-slot initializer writes None to every MaybeUninit element before
+assume_init. It invokes no callbacks and cannot fail after storage reservation.
+Unpublished table owners drop on subsequent preparation errors; task slots are
+still empty, so cleanup neither joins tasks nor invokes worker lifecycle actions.
 
 | Failure mode | Local/system effect | Control |
 | --- | --- | --- |
@@ -88,10 +109,51 @@ Payloads are opaque trusted kernel data; this crate does not parse or log user
 content. Hostile callbacks and producer teardown misuse are outside the safe
 service-progress contract. CPU hotplug, forced cancellation, panic unwind recovery,
 reclaim-rescuer guarantees and wall-clock bounds are not supported.
-Published task exit is not evidence of final scheduler-GC stack release.
+Published task exit is not evidence of final DeferredArc worker stack release.
 
 Audit source ownership, every state/list transition, closure/count conservation,
 dispatch-before-worker lock order, unlocked wake/destruction, startup rollback
 and task/timer drain together. Tests cover both pure transitions and real task
 lifecycle; system readiness, concrete work lifetime and real IRQ no-allocation
 acceptance remain integration tests rather than claims of this standalone crate.
+
+Source-detachment publication uses an Arc-owning DeferredWake from kcompletion.
+Its receipt stays alive until the deferred task wake runs outside the control lock.
+Callers may only observe or wait on the permanent receipt, never complete or reinit
+it. CompletionWait validates task context without registration or waiter allocation;
+source and receipt allocation at setup remains necessary.
+
+## Cooperative service policy
+
+The opt-in policy is immutable and belongs to an entire dedicated service set.
+Default services retain KeepRunning, so this change does not implicitly freeze
+workers required by PM/RTC/recovery. A caller choosing Cooperative must audit
+all bound sources and exclude callback dependency cycles with frozen tasks.
+Freezing a shared PM dependency is still a configuration deadlock and is bounded
+only during the existing task-freeze preparation, not during arbitrary recovery.
+
+Worker checkpoints hold no dispatch/pool lock, source inspection or acquired
+execution. Callback and terminal-resource cleanup return before acknowledgment.
+Manager checkpoints hold no pool lock or in-progress task operation. Idle waits
+use the task subsystem's opt-in publication/blocking handshake; ordinary work,
+retirement and timer wakes cannot bypass a confirmed freeze. Frozen tasks retain
+pending demand and stop state. Thaw precedes provider stop/join; queue teardown
+and producer exclusion remain independent integration responsibilities.
+
+No new unsafe block or raw pointer is introduced. Unit fixtures cover an idle
+worker, a blocked claimed callback that must not confirm, deferred demand,
+repeated freezing, manager stop deferred until thaw, and unchanged default
+policy. They use scoped task/provider owners and join workers/managers; the
+existing boot scheduler/timer facilities remain permanently installed.
+
+SMP cooperative task freezing uses ktask's dedicated Frozen state and
+incoming-stack confirmation; a work notification cannot release the task.
+Round identity and release-before-park are owned by ktask. Callback dependencies,
+service separation for recovery, and stop-after-thaw remain caller obligations.
+This does not add CPU parking, interrupt exclusion or a physical sleep backend.
+
+The manager stop regression starts an independent joined stop caller, observes
+its published stop request and blocked wait while the manager remains Frozen,
+then checks completion only after thaw. The default-policy rejection probe uses
+the actual default constructor and a positive five-second freeze budget so a zero deadline cannot mask accidental
+cooperative opt-in. Public joined-stop APIs explicitly require thaw-before-join.

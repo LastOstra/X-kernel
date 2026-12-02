@@ -11,7 +11,7 @@ use core::mem::replace;
 ///
 /// It maintains a fixed-capacity storage and uses doubly-linked list indices
 /// to track the usage order from MRU to LRU.
-#[derive(Debug, Clone)]
+#[derive(Clone, Debug)]
 pub(super) struct LruCache<V, const CAP: usize> {
     storage: Vec<CacheNode<V>>,
     mru_idx: u16,
@@ -19,7 +19,7 @@ pub(super) struct LruCache<V, const CAP: usize> {
 }
 
 /// Internal node for the LRU cache linked list.
-#[derive(Debug, Clone)]
+#[derive(Clone, Debug)]
 struct CacheNode<V> {
     payload: V,
     prev: u16,
@@ -94,6 +94,7 @@ impl<V, const CAP: usize> LruCache<V, CAP> {
     }
 
     /// Returns an iterator over the cache items, ordered from MRU to LRU.
+    #[cfg(unittest)]
     pub(super) fn items(&self) -> LruIter<'_, V, CAP> {
         LruIter::<V, CAP> {
             cache: self,
@@ -149,11 +150,13 @@ impl<V, const CAP: usize> LruCache<V, CAP> {
 }
 
 /// Iterator over the `LruCache` items, from MRU to LRU.
+#[cfg(unittest)]
 pub(super) struct LruIter<'a, V, const CAP: usize> {
     cache: &'a LruCache<V, CAP>,
     pos: u16,
 }
 
+#[cfg(unittest)]
 impl<'a, V, const CAP: usize> Iterator for LruIter<'a, V, CAP> {
     type Item = &'a V;
 
@@ -178,63 +181,4 @@ impl<'a, V, const CAP: usize> Iterator for LruIter<'a, V, CAP> {
     }
 }
 
-#[unittest::mod_test]
-mod tests {
-    use unittest::def_test;
-
-    use super::LruCache;
-
-    #[def_test]
-    fn test_lru_put_evict() {
-        let mut cache: LruCache<u32, 2> = LruCache::new();
-        assert_eq!(cache.put(1), None);
-        assert_eq!(cache.put(2), None);
-        assert_eq!(cache.put(3), Some(1));
-        assert_eq!(cache.peek_mru().copied(), Some(3));
-    }
-
-    #[def_test]
-    fn test_lru_access_promote() {
-        let mut cache: LruCache<u32, 3> = LruCache::new();
-        cache.put(1);
-        cache.put(2);
-        cache.put(3);
-        assert!(cache.access(|v| *v == 1));
-        let items: alloc::vec::Vec<u32> = cache.items().copied().collect();
-        assert_eq!(items.first().copied(), Some(1));
-    }
-
-    #[def_test]
-    fn test_lru_flush() {
-        let mut cache: LruCache<u32, 2> = LruCache::new();
-        cache.put(10);
-        cache.put(20);
-        cache.flush();
-        assert!(cache.peek_mru().is_none());
-        assert_eq!(cache.items().count(), 0);
-    }
-
-    #[def_test]
-    fn test_lru_access_miss_and_iteration_order() {
-        let mut cache: LruCache<u32, 3> = LruCache::new();
-        cache.put(1);
-        cache.put(2);
-        cache.put(3);
-
-        assert!(!cache.access(|v| *v == 99));
-        let items: alloc::vec::Vec<u32> = cache.items().copied().collect();
-        assert_eq!(items, alloc::vec![3, 2, 1]);
-    }
-
-    #[def_test]
-    fn test_lru_put_reuses_lru_slot_after_promotion() {
-        let mut cache: LruCache<u32, 2> = LruCache::new();
-        cache.put(1);
-        cache.put(2);
-        assert!(cache.access(|v| *v == 1));
-
-        assert_eq!(cache.put(3), Some(2));
-        let items: alloc::vec::Vec<u32> = cache.items().copied().collect();
-        assert_eq!(items, alloc::vec![3, 1]);
-    }
-}
+unittest::path_mod_test!(tests, "../ut-tests/lru_cache.rs");

@@ -3,10 +3,9 @@
 // See LICENSES for license details.
 
 //! Unix datagram socket transport.
-use alloc::{boxed::Box, sync::Arc, vec::Vec};
+use alloc::{sync::Arc, vec::Vec};
 
 use async_channel::TryRecvError;
-use async_trait::async_trait;
 use kerrno::{KError, KResult};
 use kio::{IoBufMut, Read, Write};
 use kpoll::{IoEvents, PollContext, PollRegisterError, PollSet, Pollable};
@@ -15,19 +14,23 @@ use ksync::{Mutex, RwLock};
 use crate::{
     AncillaryData, ConnectOptions, RecvFlags, RecvOptions, SendOptions, SocketAddrEx,
     general::GeneralOptions,
-    options::{Configurable, GetSocketOption, OptionHandled, SetSocketOption, UnixCredentials},
+    options::{Configurable, GetSocketOption, OptionHandled, PeerCredentials, SetSocketOption},
     unix::{UnixAddr, UnixTransport, UnixTransportOps, lookup_bind_entry},
 };
 
-struct Datagram {
-    data: Vec<u8>,
-    ancillary: Vec<AncillaryData>,
-    sender: UnixAddr,
+pub(crate) struct Datagram {
+    pub(crate) data: Vec<u8>,
+    pub(crate) ancillary: Vec<AncillaryData>,
+    pub(crate) sender: UnixAddr,
+    pub(crate) sender_credentials: Option<crate::SenderCredentials>,
 }
 
-struct Channel {
-    tx: async_channel::Sender<Datagram>,
-    poll: Arc<PollSet>,
+pub(crate) struct Channel {
+    pub(crate) tx: async_channel::Sender<Datagram>,
+    pub(crate) poll: Arc<PollSet>,
+    /// Established only for socketpair peers; datagram `bind` and `connect`
+    /// leave Linux `sk_peer_pid` unset.
+    pub(crate) peer_credentials: PeerCredentials,
 }
 
 pub(crate) struct Bind {
@@ -40,6 +43,7 @@ impl Bind {
         Channel {
             tx,
             poll: self.poll.clone(),
+            peer_credentials: PeerCredentials::none(),
         }
     }
 }
@@ -51,10 +55,20 @@ pub struct DgramTransport {
     bind_slot: Mutex<Option<Arc<Mutex<Option<Bind>>>>>,
     poll_state: Arc<PollSet>,
     options: GeneralOptions,
-    pid: u32,
 }
+impl Default for DgramTransport {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl DgramTransport {
-    pub fn new(pid: u32) -> Self {
+    /// Returns InvalidInput when polled: datagram sockets cannot accept.
+    pub async fn accept(&self, _nonblocking: bool) -> KResult<(UnixTransport, UnixAddr)> {
+        Err(KError::InvalidInput)
+    }
+
+    pub fn new() -> Self {
         DgramTransport {
             rx: Mutex::new(None),
             peer: RwLock::new(None),
@@ -62,15 +76,10 @@ impl DgramTransport {
             bind_slot: Mutex::new(None),
             poll_state: Arc::default(),
             options: GeneralOptions::default(),
-            pid,
         }
     }
 
-    fn new_connected(
-        rx: (async_channel::Receiver<Datagram>, Arc<PollSet>),
-        peer: Channel,
-        pid: u32,
-    ) -> Self {
+    fn new_connected(rx: (async_channel::Receiver<Datagram>, Arc<PollSet>), peer: Channel) -> Self {
         DgramTransport {
             rx: Mutex::new(Some(rx)),
             peer: RwLock::new(Some(peer)),
@@ -78,11 +87,12 @@ impl DgramTransport {
             bind_slot: Mutex::new(None),
             poll_state: Arc::default(),
             options: GeneralOptions::default(),
-            pid,
         }
     }
 
-    pub fn new_pair(pid: u32) -> (Self, Self) {
+    /// Creates a connected datagram pair whose endpoints both report the
+    /// creator's peer credentials, matching Linux socketpair.
+    pub fn new_pair(credentials: PeerCredentials) -> (Self, Self) {
         let (tx1, rx1) = async_channel::unbounded();
         let (tx2, rx2) = async_channel::unbounded();
         let poll1 = Arc::new(PollSet::new());
@@ -92,16 +102,16 @@ impl DgramTransport {
             Channel {
                 tx: tx2,
                 poll: poll2.clone(),
+                peer_credentials: credentials.clone(),
             },
-            pid,
         );
         let transport2 = DgramTransport::new_connected(
             (rx2, poll2.clone()),
             Channel {
                 tx: tx1,
                 poll: poll1.clone(),
+                peer_credentials: credentials,
             },
-            pid,
         );
         (transport1, transport2)
     }
@@ -118,10 +128,12 @@ impl Configurable for DgramTransport {
         match opt {
             O::PassCredentials(_) => {}
             O::PeerCredentials(cred) => {
-                // Datagram sockets are stateless and do not have a peer, so we
-                // return the credentials of the process that created the
-                // socket.
-                **cred = UnixCredentials::new(self.pid);
+                **cred = self
+                    .peer
+                    .read()
+                    .as_ref()
+                    .map(|channel| channel.peer_credentials.clone())
+                    .unwrap_or_default();
             }
             _ => return Ok(OptionHandled::No),
         }
@@ -142,8 +154,15 @@ impl Configurable for DgramTransport {
         Ok(OptionHandled::Yes)
     }
 }
-#[async_trait]
 impl UnixTransportOps for DgramTransport {
+    // No `queue_lengths`: `unix_inq_len` reports the head datagram's length for
+    // SOCK_DGRAM, but this transport keeps its messages in an
+    // `async_channel::Receiver`, which has no peek, so the length is not
+    // readable without consuming the message the caller has not asked for. The
+    // ioctl answers ENOTTY instead of a zero that a caller would read as an
+    // empty queue; reaching the head length needs a peekable queue, which is a
+    // separate change (see `docs/design.md`).
+
     fn bind(&self, slot: &super::BindEntry, local_addr: &UnixAddr) -> KResult {
         let bind_slot_handle = slot.dgram.clone();
         let mut slot = slot.dgram.lock();
@@ -173,6 +192,7 @@ impl UnixTransportOps for DgramTransport {
         slot: &super::BindEntry,
         _local_addr: &UnixAddr,
         _options: ConnectOptions,
+        _credentials: &PeerCredentials,
     ) -> KResult {
         let mut guard = self.peer.write();
         if guard.is_some() {
@@ -189,10 +209,6 @@ impl UnixTransportOps for DgramTransport {
         Ok(())
     }
 
-    async fn accept(&self, _nonblocking: bool) -> KResult<(UnixTransport, UnixAddr)> {
-        Err(KError::InvalidInput)
-    }
-
     fn send(&self, mut src: impl Read, options: SendOptions) -> KResult<usize> {
         let mut message = Vec::new();
         src.read_to_end(&mut message)?;
@@ -201,6 +217,7 @@ impl UnixTransportOps for DgramTransport {
             data: message,
             ancillary: options.ancillary,
             sender: self.local_addr.read().clone(),
+            sender_credentials: options.sender_credentials,
         };
 
         let connected = self.peer.read();
@@ -226,43 +243,70 @@ impl UnixTransportOps for DgramTransport {
     }
 
     fn recv(&self, mut dst: impl Write + IoBufMut, mut options: RecvOptions) -> KResult<usize> {
-        self.options.recv_poller(self, move || {
-            let mut guard = self.rx.lock();
-            let Some((rx, _)) = guard.as_mut() else {
-                return Err(KError::NotConnected);
-            };
+        self.options
+            .recv_poller_with_nonblocking(self, options.flags.nonblocking(), move || {
+                let mut guard = self.rx.lock();
+                let Some((rx, _)) = guard.as_mut() else {
+                    return Err(KError::NotConnected);
+                };
 
-            let Datagram {
-                data,
-                ancillary,
-                sender,
-            } = match rx.try_recv() {
-                Ok(packet) => packet,
-                Err(TryRecvError::Empty) => {
-                    return Err(KError::WouldBlock);
+                let Datagram {
+                    data,
+                    ancillary,
+                    sender,
+                    sender_credentials,
+                } = match rx.try_recv() {
+                    Ok(packet) => packet,
+                    Err(TryRecvError::Empty) => {
+                        return Err(KError::WouldBlock);
+                    }
+                    Err(TryRecvError::Closed) => {
+                        return Ok(0);
+                    }
+                };
+                let count = dst.write(&data)?;
+                if count < data.len() {
+                    warn!("UDP message truncated: {} -> {} bytes", data.len(), count);
                 }
-                Err(TryRecvError::Closed) => {
-                    return Ok(0);
+
+                if let Some(from) = options.from.as_mut() {
+                    **from = SocketAddrEx::Unix(sender);
                 }
-            };
-            let count = dst.write(&data)?;
-            if count < data.len() {
-                warn!("UDP message truncated: {} -> {} bytes", data.len(), count);
-            }
+                match options.ancillary.as_mut() {
+                    Some(dst) => {
+                        // Deliver identity before passed files so a short control
+                        // buffer cannot spend the credential space on descriptors.
+                        if self.options.pass_credentials()
+                            && let Some(credentials) = sender_credentials
+                        {
+                            dst.push(Arc::new(crate::KernelAncillaryData::Credentials(
+                                credentials,
+                            )));
+                        }
+                        dst.extend(ancillary);
+                    }
+                    // The receive gave no control buffer: the datagram is consumed
+                    // either way, but its control data cannot be delivered. Report
+                    // the loss so the caller sets `MSG_CTRUNC`, like Linux
+                    // `__scm_recv_common`, which also covers `SO_PASSCRED` sender
+                    // credentials and not only passed file descriptions.
+                    None => {
+                        let exposes_credentials =
+                            self.options.pass_credentials() && sender_credentials.is_some();
+                        if (!ancillary.is_empty() || exposes_credentials)
+                            && let Some(discarded) = options.ancillary_discarded.as_deref_mut()
+                        {
+                            *discarded = true;
+                        }
+                    }
+                }
 
-            if let Some(from) = options.from.as_mut() {
-                **from = SocketAddrEx::Unix(sender);
-            }
-            if let Some(dst) = options.ancillary.as_mut() {
-                dst.extend(ancillary);
-            }
-
-            Ok(if options.flags.contains(RecvFlags::TRUNCATE) {
-                data.len()
-            } else {
-                count
+                Ok(if options.flags.contains(RecvFlags::TRUNCATE) {
+                    data.len()
+                } else {
+                    count
+                })
             })
-        })
     }
 }
 
@@ -299,3 +343,5 @@ impl Drop for DgramTransport {
         }
     }
 }
+
+unittest::path_mod_test!(tests, "../../ut-tests/unix/dgram/tests.rs");

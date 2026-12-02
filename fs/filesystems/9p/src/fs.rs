@@ -4,7 +4,7 @@
 
 //! 9P filesystem mount and superblock operations.
 
-use alloc::{boxed::Box, string::String, sync::Arc};
+use alloc::{string::String, sync::Arc};
 
 use kvfs::{
     Dentry, FileSystemType, StatFs, SuperBlock, SuperBlockFlags, SuperBlockOperations, VfsError,
@@ -23,8 +23,13 @@ struct V9fsSession {
 
 /// Mounts a 9P2000.L filesystem over an already connected transport.
 ///
-/// Transport discovery remains outside v9fs. The returned superblock owns the
-/// negotiated client through its private session state, while inodes and open
+/// Transport discovery remains outside v9fs.
+/// The caller supplies a prepared KBox transport; this function transfers it
+/// to the client without another transport-owner allocation.
+/// Requires reclaim-safe sleepable task context without transport, reclaim,
+/// I/O or filesystem locks held, with IRQs/preemption enabled and outside
+/// non-sleepable RCU. Private-owner allocation uses KERNEL and may return NoMemory.
+/// The negotiated client is retained through private session state; inodes and open
 /// files retain only the fids needed for their own lifetimes.
 ///
 /// # Errors
@@ -34,7 +39,7 @@ struct V9fsSession {
 pub fn mount(
     file_system_type: &'static FileSystemType,
     superblock_flags: SuperBlockFlags,
-    transport: Box<dyn P9Transport>,
+    transport: kalloc_types::KBox<dyn P9Transport>,
 ) -> VfsResult<Arc<SuperBlock>> {
     let client = P9Client::new(transport);
     let root_fid = client.negotiate()?;
@@ -49,7 +54,7 @@ pub fn mount(
     Ok(SuperBlock::new_with_flags_and_private(
         file_system_type,
         &V9FS_SUPER_OPERATIONS,
-        session,
+        kalloc_types::KBox::new(session)?,
         superblock_flags,
         block_size,
         kvfs::MAX_LFS_FILESIZE,
@@ -78,7 +83,7 @@ impl SuperBlockOperations for V9fsSuperOperations {
         kvfs::TimestampLimits::new(1, 0, session.client.timestamp_max_seconds())
     }
 
-    fn statfs(&self, super_block: &SuperBlock) -> VfsResult<StatFs> {
+    fn statfs(&self, super_block: &SuperBlock, _dentry: &kvfs::Dentry) -> VfsResult<StatFs> {
         let root = super_block.root_dir();
         let inode = root.downcast::<V9fsInode>()?;
         let stats = match inode.statfs() {

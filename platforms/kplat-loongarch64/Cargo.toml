@@ -9,14 +9,16 @@ homepage.workspace = true
 repository.workspace = true
 
 [package.metadata.cargo-shear]
-ignored = ["kcpu", "kspin"]
+# kcpu is selected by fp-simd without a direct reference in every configuration.
+ignored = ["kcpu"]
 
 [features]
 fp-simd = ["kcpu/fp-simd", "kernel_boot/fp-simd"]
 rtc = ["rtc_driver/ls7a"]
-smp = ["kplat/smp", "kspin/smp"]
+smp = []
 
 [dependencies]
+kiface-time-api.workspace = true
 console_driver = { workspace = true, features = ["ns16550-mmio"] }
 kspin = { workspace = true }
 lazyinit = "0.2"
@@ -25,7 +27,7 @@ log = "0.4"
 kcpu = { workspace = true }
 karch = { workspace = true }
 kaddr_layout = { workspace = true }
-of = { workspace = true }
+fwnode.workspace = true
 khal = { workspace = true }
 ktime_types = { workspace = true }
 ktime = { workspace = true }
@@ -38,6 +40,7 @@ kbuild_config = { workspace = true }
 kernel_boot = { workspace = true }
 memspace = { workspace = true }
 rtc_driver = { workspace = true }
+timer_driver = { workspace = true }
 unittest = { workspace = true }
 
 [target.'cfg(target_arch = "loongarch64")'.dependencies]

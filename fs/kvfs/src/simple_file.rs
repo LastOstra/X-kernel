@@ -13,10 +13,12 @@ use alloc::{
 
 use inherit_methods_macro::inherit_methods;
 use iov_iter::IovIterSource;
+use kpoll::{IoEvents, PollContext, PollRegisterError};
 
 use crate::{
     FileOperations, InodeOperations, Kiocb, Metadata, MetadataUpdate, NodeFlags, NodePermission,
     NodeType, VfsError, VfsFile, VfsInode, VfsInodeInit, VfsResult,
+    command::{self, CompleteCommandOptions, EmptyCommandPolicy},
     simple_fs::{SimpleFs, SimpleFsNode},
 };
 
@@ -25,7 +27,26 @@ pub trait SimpleFileOps: Send + Sync + 'static {
     /// Reads all content in the file.
     fn read_all(&self) -> VfsResult<Cow<'_, [u8]>>;
 
+    /// Validates one open after VFS permission checks and before file state is
+    /// installed. The default preserves existing helper users.
+    fn validate_open(&self) -> VfsResult<()> {
+        Ok(())
+    }
+
+    /// Validates one open that requests write access.
+    ///
+    /// The default preserves existing helper users; `SetgroupsFile` uses it
+    /// for Linux's open-for-write capability check without denying read opens.
+    fn validate_open_for_write(&self) -> VfsResult<()> {
+        Ok(())
+    }
+
     /// Handles one scalar write; read-only files reject it by default.
+    ///
+    /// `CommandFile` invokes this callback after complete command copying and
+    /// possibly while the VFS position mutex is held. The callback must not
+    /// recursively perform I/O, seek, or another write on the same open
+    /// description.
     fn write(&self, _file: &VfsFile, _data: &[u8], _offset: u64) -> VfsResult<usize> {
         Err(VfsError::BadFileDescriptor)
     }
@@ -86,29 +107,17 @@ where
     fn write_iter(&self, iocb: &mut Kiocb<'_>, iter: &mut IovIterSource<'_>) -> VfsResult<usize> {
         const MAX_COMMAND_SIZE: usize = 4096;
         let count = iter.count();
-        if count == 0 {
+        let Some(command) = command::copy_complete_command(
+            iter,
+            CompleteCommandOptions {
+                max_bytes: MAX_COMMAND_SIZE,
+                empty: EmptyCommandPolicy::NoOp,
+            },
+        )?
+        else {
             return Ok(0);
-        }
-        if count > MAX_COMMAND_SIZE {
-            return Err(VfsError::FileTooLarge);
-        }
-        let mut command = alloc::vec![0; count];
-        let mut copied = 0;
-        while copied < count {
-            let read = match iter.copy_from_iter(&mut command[copied..]) {
-                Ok(read) => read,
-                Err(error) => {
-                    iter.revert(copied)?;
-                    return Err(error);
-                }
-            };
-            if read == 0 {
-                iter.revert(copied)?;
-                return Err(VfsError::BadAddress);
-            }
-            copied += read;
-        }
-        let written = match self.write(iocb.file(), &command, iocb.ki_pos()) {
+        };
+        let written = match self.write(iocb.file(), &command, 0) {
             Ok(written) => written,
             Err(error) => {
                 iter.revert(count)?;
@@ -159,8 +168,20 @@ impl SimpleFile {
         ops: Arc<dyn SimpleFileOps>,
         file_operations: Arc<dyn FileOperations>,
     ) -> Arc<Self> {
+        Self::new_with_options_owner(fs, ty, permission, 0, 0, ops, file_operations)
+    }
+
+    fn new_with_options_owner(
+        fs: Arc<SimpleFs>,
+        ty: NodeType,
+        permission: NodePermission,
+        uid: u32,
+        gid: u32,
+        ops: Arc<dyn SimpleFileOps>,
+        file_operations: Arc<dyn FileOperations>,
+    ) -> Arc<Self> {
         Arc::new(Self {
-            node: SimpleFsNode::new(fs, ty, permission),
+            node: SimpleFsNode::new_with_owner(fs, ty, permission, uid, gid),
             ops,
             file_operations,
         })
@@ -193,6 +214,46 @@ impl SimpleFile {
             NodePermission::default(),
             ops.clone(),
             Arc::new(SnapshotFileOperations(ops)),
+        )
+    }
+
+    /// Creates a per-open snapshot file with explicit mode and owner.
+    pub fn new_snapshot_with_owner(
+        fs: Arc<SimpleFs>,
+        permission: NodePermission,
+        uid: u32,
+        gid: u32,
+        ops: impl SimpleFileOps,
+    ) -> Arc<Self> {
+        let ops: Arc<dyn SimpleFileOps> = Arc::new(ops);
+        Self::new_with_options_owner(
+            fs,
+            NodeType::RegularFile,
+            permission,
+            uid,
+            gid,
+            ops.clone(),
+            Arc::new(SnapshotFileOperations(ops)),
+        )
+    }
+
+    /// Creates a regular file with explicit mode and global owner.
+    pub fn new_regular_with_owner(
+        fs: Arc<SimpleFs>,
+        permission: NodePermission,
+        uid: u32,
+        gid: u32,
+        ops: impl SimpleFileOps,
+    ) -> Arc<Self> {
+        let ops: Arc<dyn SimpleFileOps> = Arc::new(ops);
+        Self::new_with_options_owner(
+            fs,
+            NodeType::RegularFile,
+            permission,
+            uid,
+            gid,
+            ops.clone(),
+            Arc::new(GeneratedFileOperations(ops)),
         )
     }
 
@@ -282,6 +343,10 @@ impl crate::InodeSymlinkOperations for SimpleFile {
 
 impl FileOperations for SimpleFile {
     fn open(self: Arc<Self>, inode: &VfsInode, file: &mut crate::VfsFileBuilder) -> VfsResult<()> {
+        self.ops.validate_open()?;
+        if file.mode().contains(crate::FMode::WRITE) {
+            self.ops.validate_open_for_write()?;
+        }
         self.file_operations.clone().open(inode, file)
     }
 
@@ -301,12 +366,37 @@ impl FileOperations for SimpleFile {
         self.file_operations.read(file, buf, offset)
     }
 
+    fn read_iter(
+        &self,
+        iocb: &mut Kiocb<'_>,
+        iter: &mut iov_iter::IovIterDest<'_>,
+    ) -> VfsResult<usize> {
+        self.file_operations.read_iter(iocb, iter)
+    }
+
     fn write(&self, file: &VfsFile, buf: &[u8], offset: u64) -> VfsResult<usize> {
         self.file_operations.write(file, buf, offset)
     }
 
     fn write_iter(&self, iocb: &mut Kiocb<'_>, iter: &mut IovIterSource<'_>) -> VfsResult<usize> {
         self.file_operations.write_iter(iocb, iter)
+    }
+
+    /// Forwards the poll operation to the generated/snapshot file operations,
+    /// which is where the Linux fallback documented there lives. The inode
+    /// carries this wrapper as its fops, so without the forwarding the
+    /// capability would exist one level down and never be seen.
+    fn poll(&self, file: &VfsFile) -> Option<IoEvents> {
+        self.file_operations.poll(file)
+    }
+
+    fn register_poll(
+        &self,
+        file: &VfsFile,
+        context: &mut PollContext<'_>,
+        events: IoEvents,
+    ) -> Result<(), PollRegisterError> {
+        self.file_operations.register_poll(file, context, events)
     }
 }
 
@@ -317,6 +407,19 @@ impl FileOperations for GeneratedFileOperations {
 
     fn supports_write(&self) -> bool {
         true
+    }
+
+    /// Implements the poll operation these files' Linux fops always carry.
+    ///
+    /// The files built here are the attribute/diagnostic files of `/proc`,
+    /// `/sys` and cgroup v2. Linux serves all three through an fops that
+    /// provides `poll` even when the entry has no handler of its own:
+    /// `proc_reg_file_ops` (`proc_reg_poll`) and `kernfs_file_fops`
+    /// (`kernfs_fop_poll`) both fall back to `DEFAULT_POLLMASK`. Reporting that
+    /// same fallback is what keeps `epoll_ctl` accepting these files, since
+    /// `file_can_poll` only asks whether the fops provides a handler at all.
+    fn poll(&self, _file: &VfsFile) -> Option<IoEvents> {
+        Some(IoEvents::IN | IoEvents::OUT)
     }
 
     fn read(&self, _file: &VfsFile, buf: &mut [u8], offset: u64) -> VfsResult<usize> {
@@ -336,15 +439,22 @@ impl FileOperations for GeneratedFileOperations {
 impl FileOperations for SnapshotFileOperations {
     fn open(self: Arc<Self>, _inode: &VfsInode, file: &mut crate::VfsFileBuilder) -> VfsResult<()> {
         if file.mode().contains(crate::FMode::READ) {
-            file.set_private_data(Arc::new(SimpleFileSnapshot(
-                self.0.read_all()?.into_owned(),
-            )));
+            file.set_private_data(Arc::new(SimpleFileSnapshot(materialize_content(
+                self.0.read_all()?,
+            )?)));
         }
         Ok(())
     }
 
     fn supports_read(&self) -> bool {
         true
+    }
+
+    /// Same poll operation as [`GeneratedFileOperations`]: the snapshot form is
+    /// the read-only shape of the same `/proc` and `/sys` files, whose Linux
+    /// fops provide `poll` and fall back to `DEFAULT_POLLMASK`.
+    fn poll(&self, _file: &VfsFile) -> Option<IoEvents> {
+        Some(IoEvents::IN | IoEvents::OUT)
     }
 
     fn read(&self, file: &VfsFile, buf: &mut [u8], offset: u64) -> VfsResult<usize> {
@@ -378,6 +488,20 @@ impl FileOperations for SnapshotFileOperations {
     }
 }
 
+fn materialize_content(content: Cow<'_, [u8]>) -> VfsResult<Vec<u8>> {
+    match content {
+        Cow::Owned(bytes) => Ok(bytes),
+        Cow::Borrowed(bytes) => {
+            let mut owned = Vec::new();
+            owned
+                .try_reserve_exact(bytes.len())
+                .map_err(|_| VfsError::NoMemory)?;
+            owned.extend_from_slice(bytes);
+            Ok(owned)
+        }
+    }
+}
+
 fn read_generated_bytes(data: &[u8], buf: &mut [u8], offset: u64) -> VfsResult<usize> {
     if offset >= data.len() as u64 {
         return Ok(0);
@@ -388,184 +512,4 @@ fn read_generated_bytes(data: &[u8], buf: &mut [u8], offset: u64) -> VfsResult<u
     Ok(read)
 }
 
-#[unittest::mod_test]
-mod tests {
-    use alloc::{sync::Arc, vec, vec::Vec};
-
-    use unittest::{assert_eq, def_test};
-
-    use super::*;
-    use crate::{DirMapping, FileSystemType, Filename, Mount, NodePermission, SimpleDir, SimpleFs};
-
-    static TEST_FILE_SYSTEM_TYPE: FileSystemType = FileSystemType::internal("simple-file-test");
-
-    #[def_test]
-    fn command_file_read_rejects_missing_content() {
-        let missing = CommandFile::new(|_| Ok(None::<Vec<u8>>));
-        assert_eq!(missing.read_all(), Err(VfsError::InvalidData));
-        let failed = CommandFile::new(|_| Err::<Option<Vec<u8>>, _>(VfsError::PermissionDenied));
-        assert_eq!(failed.read_all(), Err(VfsError::PermissionDenied));
-        let empty = CommandFile::new(|_| Ok(Some(Vec::<u8>::new())));
-        assert_eq!(empty.read_all(), Ok(Cow::Owned(Vec::new())));
-    }
-
-    #[def_test]
-    fn snapshot_partial_reads_are_stable_across_source_changes() {
-        let source = Arc::new(crate::Mutex::new(b"abcdefgh".to_vec()));
-        let observed = source.clone();
-        let generations = Arc::new(crate::Mutex::new(0usize));
-        let generated = generations.clone();
-        let super_block = SimpleFs::new_with(&TEST_FILE_SYSTEM_TYPE, 0, move |fs| {
-            let mut root = DirMapping::new();
-            root.add(
-                "snapshot",
-                SimpleFile::new_snapshot(fs.clone(), move || {
-                    *generated.lock() += 1;
-                    Ok(observed.lock().clone())
-                }),
-            );
-            SimpleDir::new_maker(fs, Arc::new(root))
-        });
-        let root = Mount::new_root(&super_block).root_path();
-        let open = |flags| {
-            Filename::new("/snapshot")
-                .open_with_flags_at(
-                    &root,
-                    &root,
-                    flags,
-                    NodePermission::empty(),
-                    NodePermission::empty(),
-                    kcred::initial_cred(),
-                )
-                .unwrap()
-        };
-        let first = open(linux_raw_sys::general::O_RDONLY);
-        let mut prefix = [0; 3];
-        assert_eq!(first.read(&mut prefix), Ok(3));
-        assert_eq!(&prefix, b"abc");
-        *source.lock() = b"CHANGED-LONG".to_vec();
-        let mut tail = [0; 5];
-        assert_eq!(first.read(&mut tail), Ok(5));
-        assert_eq!(&tail, b"defgh");
-        let mut next = [0; 12];
-        assert_eq!(
-            open(linux_raw_sys::general::O_RDONLY).read(&mut next),
-            Ok(12)
-        );
-        assert_eq!(&next, b"CHANGED-LONG");
-        assert_eq!(first.llseek(0, crate::file::SEEK_END), Ok(8));
-        assert_eq!(first.read(&mut next), Ok(0));
-        assert_eq!(first.llseek(-2, crate::file::SEEK_END), Ok(6));
-        assert_eq!(first.read(&mut next), Ok(2));
-        assert_eq!(&next[..2], b"gh");
-        assert_eq!(
-            first.llseek(-9, crate::file::SEEK_END),
-            Err(VfsError::InvalidInput)
-        );
-        assert_eq!(first.llseek(0, crate::file::SEEK_CUR), Ok(8));
-        assert_eq!(
-            first.llseek(i64::MAX, crate::file::SEEK_END),
-            Err(VfsError::InvalidInput)
-        );
-        assert_eq!(first.llseek(0, -1), Err(VfsError::InvalidInput));
-        assert_eq!(first.llseek(0, crate::file::SEEK_CUR), Ok(8));
-        assert_eq!(first.llseek(0, crate::file::SEEK_SET), Ok(0));
-        assert_eq!(
-            open(linux_raw_sys::general::O_RDONLY).llseek(0, crate::file::SEEK_END),
-            Ok(12)
-        );
-        assert_eq!(first.write(b"x"), Err(VfsError::BadFileDescriptor));
-        assert_eq!(*generations.lock(), 3);
-        let write_opened = open(linux_raw_sys::general::O_WRONLY);
-        assert_eq!(*generations.lock(), 3);
-        assert_eq!(
-            write_opened
-                .private_data_get::<SimpleFileSnapshot>()
-                .is_none(),
-            true
-        );
-        assert_eq!(write_opened.llseek(3, crate::file::SEEK_SET), Ok(3));
-        assert_eq!(write_opened.llseek(2, crate::file::SEEK_CUR), Ok(5));
-        assert_eq!(write_opened.llseek(-1, crate::file::SEEK_CUR), Ok(4));
-        assert_eq!(
-            write_opened.llseek(-5, crate::file::SEEK_CUR),
-            Err(VfsError::InvalidInput)
-        );
-        assert_eq!(
-            write_opened.llseek(0, crate::file::SEEK_END),
-            Err(VfsError::InvalidData)
-        );
-        assert_eq!(write_opened.llseek(0, crate::file::SEEK_CUR), Ok(4));
-        assert_eq!(*generations.lock(), 3);
-        assert_eq!(write_opened.write(b"x"), Err(VfsError::InvalidInput));
-        assert_eq!(*source.lock(), b"CHANGED-LONG".to_vec());
-        let read_write = open(linux_raw_sys::general::O_RDWR);
-        assert_eq!(*generations.lock(), 4);
-        assert_eq!(read_write.read(&mut next), Ok(12));
-        assert_eq!(&next, b"CHANGED-LONG");
-        assert_eq!(read_write.write(b"x"), Err(VfsError::InvalidInput));
-        source.lock().clear();
-        let empty = open(linux_raw_sys::general::O_RDONLY);
-        assert_eq!(empty.llseek(0, crate::file::SEEK_END), Ok(0));
-        assert_eq!(empty.read(&mut next), Ok(0));
-        assert_eq!(empty.llseek(2, crate::file::SEEK_SET), Ok(2));
-        assert_eq!(empty.read(&mut next), Ok(0));
-        assert_eq!(first.llseek(0, crate::file::SEEK_END), Ok(8));
-    }
-
-    #[def_test]
-    fn command_file_consumes_each_write_independently_of_offset() {
-        let commands = Arc::new(crate::Mutex::new(Vec::<Vec<u8>>::new()));
-        let observed = commands.clone();
-        let super_block = SimpleFs::new_with(&TEST_FILE_SYSTEM_TYPE, 0, move |fs| {
-            let mut root = DirMapping::new();
-            root.add(
-                "command",
-                SimpleFile::new_regular_with_permission(
-                    fs.clone(),
-                    NodePermission::from_bits_truncate(0o222),
-                    CommandFile::new(move |operation| match operation {
-                        SimpleFileOperation::Read => Ok(Some(Vec::new())),
-                        SimpleFileOperation::Write { data, .. } => {
-                            observed.lock().push(data.to_vec());
-                            Ok(None)
-                        }
-                    }),
-                ),
-            );
-            SimpleDir::new_maker(fs, Arc::new(root))
-        });
-        let root = Mount::new_root(&super_block).root_path();
-        let file = Filename::new("/command")
-            .open_with_flags_at(
-                &root,
-                &root,
-                linux_raw_sys::general::O_WRONLY,
-                NodePermission::empty(),
-                NodePermission::empty(),
-                kcred::initial_cred(),
-            )
-            .unwrap();
-
-        assert_eq!(file.write(b"first"), Ok(5));
-        assert_eq!(file.position(), 5);
-        assert_eq!(file.inode().size(), 0);
-        assert_eq!(file.write(b""), Ok(0));
-        assert_eq!(file.write(b"second"), Ok(6));
-        let mut positioned_offset = 123;
-        assert_eq!(
-            file.write_from(b"positioned", &mut positioned_offset),
-            Ok(10)
-        );
-        assert_eq!(positioned_offset, 133);
-        assert_eq!(file.inode().size(), 0);
-        assert_eq!(
-            *commands.lock(),
-            vec![
-                b"first".to_vec(),
-                b"second".to_vec(),
-                b"positioned".to_vec()
-            ]
-        );
-    }
-}
+unittest::path_mod_test!(tests, "../ut-tests/simple_file.rs");

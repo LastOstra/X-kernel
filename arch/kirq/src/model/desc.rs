@@ -5,52 +5,14 @@
 //! OS-visible IRQ descriptors.
 
 use bitflags::bitflags;
-
-/// Interrupt trigger mode understood by the generic IRQ core.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum IrqTrigger {
-    EdgeRising,
-    EdgeFalling,
-    LevelHigh,
-    LevelLow,
-    /// Trigger mode not described by firmware; carries preserved raw flag bits.
-    Unknown(u32),
-}
-
-/// Interrupt controller family for IRQ descriptor normalization.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum IrqController {
-    Gic,
-    Plic,
-    IoApic,
-    Msi,
-    LoongArchExtioi,
-    /// Controller not described by firmware or currently unknown.
-    Unknown,
-}
-
-/// Opaque identifier for an IRQ domain managed by the kernel IRQ core.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-pub struct IrqDomainId(u32);
-
-impl IrqDomainId {
-    /// Creates an IRQ domain identifier from its stable numeric id.
-    pub const fn new(id: u32) -> Self {
-        Self(id)
-    }
-
-    /// Returns the stable numeric id.
-    pub const fn as_u32(self) -> u32 {
-        self.0
-    }
-}
+pub use irq_types::{IrqController, IrqDomainId, IrqTrigger};
 
 /// Outcome reported by an IRQ handler.
 ///
 /// The source bitmap is interpreted by higher layers such as the devres-backed
 /// driver framework. `kirq` only uses `handled()` to distinguish claimed work
 /// from a shared-line miss.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct IrqEvent {
     handled: bool,
     sources: u8,
@@ -104,10 +66,10 @@ impl IrqEvent {
 
 /// A kernel IRQ handler.
 ///
-/// Handlers run in interrupt context and must not sleep. Normal IRQ handlers
-/// receive the resolved OS-visible [`Virq`]. Pseudo-NMI handlers reuse this
-/// trait and receive the raw hwirq because the NMI table is keyed outside the
-/// normal IRQ descriptor namespace. Any `Fn(Virq) -> IrqEvent + Send + Sync`
+/// Handlers run in interrupt context and must not sleep. Both normal IRQ and
+/// NMI handlers receive the retained Line's resolved OS-visible [`Virq`], not
+/// the domain-local hardware number. Normal IRQ dispatch never invokes an
+/// NMI-owned handler. Any `Fn(Virq) -> IrqEvent + Send + Sync`
 /// implements this trait.
 pub trait IrqHandler: Send + Sync {
     /// Service a fired interrupt and report whether it was handled.
@@ -130,7 +92,7 @@ pub type Virq = usize;
 pub type Hwirq = usize;
 
 /// Firmware or platform source that described an interrupt resource.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum IrqSource {
     DeviceTree,
     Acpi,
@@ -138,13 +100,17 @@ pub enum IrqSource {
     Unknown,
 }
 
+/// Domain reserved for the first firmware-registered GIC instance.
 pub const GIC_ROOT_DOMAIN: IrqDomainId = IrqDomainId::new(1);
+/// Domain reserved for the first firmware-registered PLIC instance.
 pub const PLIC_ROOT_DOMAIN: IrqDomainId = IrqDomainId::new(2);
+/// Domain owned by the IO-APIC controller.
 pub const IO_APIC_DOMAIN: IrqDomainId = IrqDomainId::new(3);
+/// Domain owned by the MSI controller.
 pub const MSI_DOMAIN: IrqDomainId = IrqDomainId::new(4);
 
 /// Signal polarity described for an interrupt resource.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum IrqPolarity {
     High,
     Low,
@@ -173,7 +139,7 @@ bitflags! {
 }
 
 /// CPU targeting policy attached to an IRQ resource.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum IrqAffinity {
     Any,
     Cpu(usize),
@@ -181,7 +147,7 @@ pub enum IrqAffinity {
 
 /// Normalized interrupt resource description passed between firmware parsing,
 /// platform wiring and higher-level IRQ setup code.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct IrqDesc {
     pub virq: Option<Virq>,
     pub hwirq: Hwirq,
@@ -194,15 +160,69 @@ pub struct IrqDesc {
     pub flags: IrqFlags,
 }
 
-/// Descriptor merge, mapping, or lifecycle error detected by the IRQ core.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// Descriptor, mapping, controller configuration, or IRQ lifecycle error.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum IrqDescError {
+    /// Preparing unpublished mapping or action storage failed before publication.
+    NoMemory,
+    /// The runtime CPU map needed for an initial ordinary affinity policy is not ready.
+    ///
+    /// No action, history or policy was published.
+    NotReady,
+    /// A fixed owner affinity names a logical CPU outside the representable range.
+    InvalidCpu { cpu: usize },
+    /// The hardware number is outside the domain's supported reverse-map range.
+    InvalidHwirq { hwirq: Hwirq },
+    /// The hardware number is outside the domain's declared HwirqSpace.
+    HwirqOutsideDomain { domain: IrqDomainId, hwirq: Hwirq },
+    /// The hardware number belongs to an ancestor domain's HwirqSpace.
+    CrossLayerHwirqConflict {
+        domain: IrqDomainId,
+        parent: IrqDomainId,
+        hwirq: Hwirq,
+    },
+    /// The domain parent chain contains a cycle.
+    ParentCycle {
+        domain: IrqDomainId,
+        parent: IrqDomainId,
+    },
+    /// Controller configuration did not complete or its readback did not match.
+    /// Hardware may have changed; this error does not imply rollback or drain.
+    /// Also reports an unrecovered routing fault from enable; trigger-only
+    /// configuration cannot repair that fault.
+    ConfigurationFailed { hwirq: Hwirq },
+    /// The source configuration or a live binding change is not supported.
+    UnsupportedFlow { hwirq: Hwirq },
     /// Two descriptors for the same logical IRQ name different hardware IRQs.
     HwirqConflict { existing: Hwirq, newer: Hwirq },
     /// Two descriptors name incompatible IRQ domains.
     DomainConflict {
         existing: Option<IrqDomainId>,
         newer: Option<IrqDomainId>,
+    },
+    /// Two descriptors name different concrete trigger modes.
+    ///
+    /// An unknown trigger adopts the concrete mode, but two concrete modes
+    /// never overwrite each other.
+    TriggerConflict {
+        existing: IrqTrigger,
+        newer: IrqTrigger,
+    },
+    /// Two descriptors name different concrete signal polarities.
+    ///
+    /// An unknown polarity adopts the concrete value, but two concrete values
+    /// never overwrite each other.
+    PolarityConflict {
+        existing: IrqPolarity,
+        newer: IrqPolarity,
+    },
+    /// Two descriptors name different concrete controller families.
+    ///
+    /// An unknown controller adopts the concrete family, but two concrete
+    /// families never overwrite each other.
+    ControllerConflict {
+        existing: IrqController,
+        newer: IrqController,
     },
     /// Two descriptors name incompatible logical IRQs.
     VirqConflict {
@@ -234,13 +254,10 @@ pub enum IrqDescError {
     TeardownInProgress { virq: Virq },
     /// The operation requires at least one registered IRQ action on the line.
     NoIrqAction { virq: Virq },
-    /// The operation cannot run from hardirq, softirq, or BH-disabled context.
+    /// The operation requires sleepable task context with IRQs enabled.
     InvalidContext { operation: &'static str },
-    /// The scheduler wait provider could not register or block for IRQ sync.
-    SyncWaitFailed {
-        operation: &'static str,
-        error: kpoll::PollRegisterError,
-    },
+    /// A registered action display name violates the static name contract.
+    InvalidActionName,
 }
 
 impl IrqDesc {
@@ -351,25 +368,40 @@ impl IrqDesc {
                 newer: newer.virq,
             });
         }
+        let trigger = match (self.trigger, newer.trigger) {
+            (_, IrqTrigger::Unknown(_)) => self.trigger,
+            (IrqTrigger::Unknown(_), concrete) => concrete,
+            (existing, concrete) if existing == concrete => existing,
+            (existing, newer) => {
+                return Err(IrqDescError::TriggerConflict { existing, newer });
+            }
+        };
+        let polarity = match (self.polarity, newer.polarity) {
+            (_, IrqPolarity::Unknown) => self.polarity,
+            (IrqPolarity::Unknown, concrete) => concrete,
+            (existing, concrete) if existing == concrete => existing,
+            (existing, newer) => {
+                return Err(IrqDescError::PolarityConflict { existing, newer });
+            }
+        };
+        let controller = match (self.controller, newer.controller) {
+            (_, IrqController::Unknown) => self.controller,
+            (IrqController::Unknown, concrete) => concrete,
+            (existing, concrete) if existing == concrete => existing,
+            (existing, newer) => {
+                return Err(IrqDescError::ControllerConflict { existing, newer });
+            }
+        };
         Ok(Self {
             virq: newer.virq.or(self.virq),
             hwirq: self.hwirq,
-            trigger: match newer.trigger {
-                IrqTrigger::Unknown(_) => self.trigger,
-                _ => newer.trigger,
-            },
-            polarity: match newer.polarity {
-                IrqPolarity::Unknown => self.polarity,
-                _ => newer.polarity,
-            },
+            trigger,
+            polarity,
             source: match newer.source {
                 IrqSource::Unknown => self.source,
                 _ => newer.source,
             },
-            controller: match newer.controller {
-                IrqController::Unknown => self.controller,
-                _ => newer.controller,
-            },
+            controller,
             domain: newer.domain.or(self.domain),
             affinity: match newer.affinity {
                 IrqAffinity::Any => self.affinity,
@@ -413,7 +445,7 @@ pub const fn io_apic_irq_desc(hwirq: Hwirq) -> IrqDesc {
 /// trigger, polarity, affinity, or flag state. Keeping these cases separate
 /// prevents the IRQ core from inferring caller intent from default
 /// `IrqDesc` fields.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum IrqSpec {
     /// Use an already known OS-visible IRQ number.
     PlainVirq(Virq),

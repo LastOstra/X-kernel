@@ -3,7 +3,7 @@
 ## Scope
 
 This analysis covers the entire crate — `src/lib.rs` (the
-`DisplayDevice` trait and scanout value types) plus `src/tests.rs`,
+`DisplayDevice` trait and scanout value types) plus `ut-tests/`,
 which is test-only. The crate holds no state and no unsafe code; the
 security-relevant content is the scanout resource contract and the
 obligations it places on callers and drivers.
@@ -26,6 +26,10 @@ implementers, recorded below for driver audits.
   it is owned by callers and drivers, not by this crate.
 - No user-space input reaches this crate.
 
+- dma-buf sharing is not part of this crate: the object, its descriptor and
+  the physical window an importer maps are owned by `io/dmabuf`, which carries
+  the lifetime and trust-boundary analysis for them.
+
 ## Unsafe Code
 
 None. The crate contains no `unsafe`, no FFI, and no inline assembly.
@@ -37,12 +41,16 @@ None. The crate contains no `unsafe`, no FFI, and no inline assembly.
 - A scanout resource id is driver-scoped; `destroy_scanout_resource` on
   an unknown id returns an error rather than affecting other resources.
 - `flush` is repeatable and side-effect-free beyond presenting pixels.
+- `refresh_info` is a read: it may acknowledge a host event and update the
+  cached size, but it never binds, rebinds, or frees a scanout resource.
+  A size change is only observable to userspace after a later present or
+  mode set, so a refresh cannot move the pixels under a scanning host.
 
 ## Threat Analysis
 
 | ID | Threat | Impact | Trigger | Existing control |
 |----|--------|--------|---------|------------------|
-| T-01 | Guest memory described to the host while unmapped or reused | High — device writes into unrelated kernel memory | Caller frees/reuses the backing page while the resource lives | Contract: the caller keeps the backing alive for the resource lifetime (fbdevice holds its `GlobalPage` forever); enforcement by driver/caller review. Core residual risk of the scanout model. |
+| T-01 | Guest memory described to the host while unmapped or reused | High — device writes into unrelated kernel memory | Caller frees/reuses the backing page while the resource lives | Contract: the caller keeps the backing alive for the resource lifetime (fbdevice holds its `PageRef` forever); enforcement by driver/caller review. Core residual risk of the scanout model. |
 | T-02 | Driver programming hardware with an out-of-bounds rect | Medium — scanout reads outside the resource | Malformed `ScanoutRect` | Trait-level obligation: drivers must validate rects; the contract type cannot enforce it. |
 | T-03 | Host reads stale kernel data from the shared buffer | Medium — kernel data disclosure through the display | Buffer not zeroed before binding | Callers zero the shadow before publishing (fbdevice does); recorded as a caller obligation. |
 

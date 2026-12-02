@@ -31,13 +31,6 @@ pub type SoftirqAction = fn();
 /// task layer owns the sleepable daemon task that drains deferred work.
 #[kiface::interface]
 pub trait SoftirqDaemonIf {
-    /// Reports a pending scheduling request for the current task.
-    ///
-    /// Called with local IRQs disabled and the CPU pinned. This query must not
-    /// schedule, block, or consume the request. Return false before task setup
-    /// and when kernel preemption is disabled by configuration.
-    fn needs_resched() -> bool;
-
     /// Wakes the daemon serving the current CPU's pending softirq state.
     ///
     /// Implementations must be callable from IRQ-disabled context.
@@ -57,8 +50,8 @@ pub fn init() -> bool {
 }
 
 /// Fixed softirq vector identifiers.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
 #[repr(usize)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum SoftirqVec {
     /// High-priority bottom-half work.
     High    = 0,
@@ -120,6 +113,12 @@ const SOFTIRQ_VALID_MASK: usize = (1usize << SoftirqVec::COUNT) - 1;
 
 cpu_slot! {
     static SOFTIRQ_PENDING: core::sync::atomic::AtomicUsize =
+        core::sync::atomic::AtomicUsize::new(0);
+}
+
+cpu_slot! {
+    // Placement hints are independent of the pending bits that own the work.
+    static SOFTIRQ_DEFERRED: core::sync::atomic::AtomicUsize =
         core::sync::atomic::AtomicUsize::new(0);
 }
 
@@ -224,7 +223,7 @@ pub enum SoftirqRunResult {
     NoPending,
     /// At least one softirq action ran.
     Ran,
-    /// Pending work remains due to context, a scheduling request, or the restart limit.
+    /// Pending work remains due to context, daemon placement, rescheduling, or the restart limit.
     Deferred,
 }
 
@@ -289,6 +288,22 @@ pub fn raise_softirq(vec: SoftirqVec) {
     }
 }
 
+/// Raises work for the current CPU's softirq daemon instead of another inline pass.
+///
+/// An action can use this after exhausting its processing budget. IRQ-tail and
+/// BH-enable drains retain this vector for the daemon; other vectors can still
+/// run inline. Explicit task-context drains service it under the same non-sleeping
+/// softirq contract. This is placement control, not a latency guarantee.
+/// Valid in the contexts supported by [`raise_softirq`], excluding NMI.
+pub fn raise_softirq_deferred(vec: SoftirqVec) {
+    let guard = NoPreemptIrqSave::new();
+    SOFTIRQ_DEFERRED
+        .current(&guard)
+        .fetch_or(vec.bit(), Ordering::Release);
+    let _ = mark_softirq_pending(&guard, vec);
+    wake_softirqd_if_needed(&guard);
+}
+
 /// Raises a softirq on the current CPU when local IRQs are already disabled.
 ///
 /// The function still pins the current CPU before touching per-CPU state.
@@ -316,27 +331,40 @@ pub fn raise_softirq_irqoff(vec: SoftirqVec) {
 
 /// Returns the current CPU's pending softirq bit mask.
 pub fn local_softirq_pending() -> usize {
-    let guard = NoPreemptIrqSave::new();
-    SOFTIRQ_PENDING.current(&guard).load(Ordering::Acquire) & SOFTIRQ_VALID_MASK
+    SOFTIRQ_PENDING
+        .with_current_irq_disabled(|pending| pending.load(Ordering::Acquire) & SOFTIRQ_VALID_MASK)
 }
 
-/// Runs pending softirqs on the current CPU when context permits it.
+/// Explicitly drains current-CPU softirqs from task context when permitted.
+///
+/// This services vectors requested for the daemon as well as ordinary vectors.
+/// IRQ-tail and BH-enable paths use the inline runner instead. Actions retain
+/// their non-sleeping execution contract and the existing restart/reschedule bounds.
 pub fn run_pending_softirqs() -> SoftirqRunResult {
     let _guard = NoPreemptIrqSave::new();
-    run_pending_softirqs_irqoff()
+    run_pending_softirqs_with_policy(kiface_task_api::TaskPreemptionIf::needs_resched, false)
 }
 
 /// Runs pending softirqs with local IRQs already disabled.
 ///
 /// The function is public within the crate for IRQ-tail and BH-enable paths.
 pub(crate) fn run_pending_softirqs_irqoff() -> SoftirqRunResult {
-    run_pending_softirqs_irqoff_with_resched(SoftirqDaemonIf::needs_resched)
+    run_pending_softirqs_irqoff_with_resched(kiface_task_api::TaskPreemptionIf::needs_resched)
 }
 
 fn run_pending_softirqs_irqoff_with_resched(needs_resched: impl Fn() -> bool) -> SoftirqRunResult {
+    run_pending_softirqs_with_policy(needs_resched, true)
+}
+
+fn run_pending_softirqs_with_policy(
+    needs_resched: impl Fn() -> bool,
+    is_inline: bool,
+) -> SoftirqRunResult {
     let guard = NoPreempt::new();
     let pending_slot = SOFTIRQ_PENDING.current(&guard);
+    let deferred_slot = SOFTIRQ_DEFERRED.current(&guard);
     if pending_slot.load(Ordering::Acquire) & SOFTIRQ_VALID_MASK == 0 {
+        deferred_slot.store(0, Ordering::Release);
         return SoftirqRunResult::NoPending;
     }
     if !can_run_softirqs() {
@@ -348,8 +376,20 @@ fn run_pending_softirqs_irqoff_with_resched(needs_resched: impl Fn() -> bool) ->
     let mut ran_any = false;
 
     loop {
-        let pending = pending_slot.swap(0, Ordering::Acquire) & SOFTIRQ_VALID_MASK;
+        let deferred = if is_inline {
+            deferred_slot.load(Ordering::Acquire)
+        } else {
+            0
+        };
+        // Keep deferred bits published while atomically claiming eligible vectors.
+        let pending =
+            pending_slot.fetch_and(deferred, Ordering::AcqRel) & !deferred & SOFTIRQ_VALID_MASK;
         if pending == 0 {
+            if pending_slot.load(Ordering::Acquire) & SOFTIRQ_VALID_MASK != 0 {
+                wake_softirqd(&guard);
+                return SoftirqRunResult::Deferred;
+            }
+            deferred_slot.store(0, Ordering::Release);
             return if ran_any {
                 SoftirqRunResult::Ran
             } else {
@@ -362,6 +402,8 @@ fn run_pending_softirqs_irqoff_with_resched(needs_resched: impl Fn() -> bool) ->
 
         restarts_left -= 1;
         let remaining = pending_slot.load(Ordering::Acquire) & SOFTIRQ_VALID_MASK;
+        // IRQs are masked again; only still-pending vectors retain placement hints.
+        deferred_slot.fetch_and(remaining, Ordering::AcqRel);
         if remaining == 0 {
             return SoftirqRunResult::Ran;
         }
@@ -428,66 +470,12 @@ pub fn clear_softirq_pending_for_tests(vec: SoftirqVec) {
     SOFTIRQ_PENDING
         .current(&guard)
         .fetch_and(!vec.bit(), Ordering::Release);
+    SOFTIRQ_DEFERRED
+        .current(&guard)
+        .fetch_and(!vec.bit(), Ordering::Release);
 }
 
-#[unittest::mod_test]
-pub mod test_support {
-    use super::{
-        SoftirqAction, SoftirqVec, clear_softirq_diagnostics, clear_softirq_pending_for_tests,
-        replace_softirq_action_for_tests, set_softirq_daemon_wake_enabled_for_tests,
-    };
-
-    pub struct ScopedSoftirqAction {
-        vec: SoftirqVec,
-        previous: Option<SoftirqAction>,
-    }
-
-    impl ScopedSoftirqAction {
-        pub fn install(vec: SoftirqVec, action: SoftirqAction) -> Self {
-            Self::replace(vec, Some(action))
-        }
-
-        pub fn clear(vec: SoftirqVec) -> Self {
-            Self::replace(vec, None)
-        }
-
-        fn replace(vec: SoftirqVec, action: Option<SoftirqAction>) -> Self {
-            clear_softirq_pending_for_tests(vec);
-            let previous = replace_softirq_action_for_tests(vec, action);
-            Self { vec, previous }
-        }
-    }
-
-    impl Drop for ScopedSoftirqAction {
-        fn drop(&mut self) {
-            clear_softirq_pending_for_tests(self.vec);
-            let _ = replace_softirq_action_for_tests(self.vec, self.previous);
-        }
-    }
-
-    pub struct ScopedDaemonWakeGate {
-        previous: bool,
-    }
-
-    impl ScopedDaemonWakeGate {
-        pub fn disabled() -> Self {
-            Self {
-                previous: set_softirq_daemon_wake_enabled_for_tests(false),
-            }
-        }
-    }
-
-    impl Drop for ScopedDaemonWakeGate {
-        fn drop(&mut self) {
-            let _ = set_softirq_daemon_wake_enabled_for_tests(self.previous);
-        }
-    }
-
-    pub fn begin_softirq_test() -> ScopedDaemonWakeGate {
-        clear_softirq_diagnostics();
-        ScopedDaemonWakeGate::disabled()
-    }
-}
+unittest::path_mod_test!(pub mod test_support, "../../ut-tests/bottom_half_softirq_test_support.rs");
 
 fn run_hardirq_exit_softirqs(_ctx: DeferredRunContext) {
     let _ = run_pending_softirqs_irqoff();
@@ -681,377 +669,4 @@ fn record_irqoff_misuse_warning(pin: &impl CpuPin) -> usize {
     }
 }
 
-#[unittest::mod_test]
-pub mod tests_softirq {
-    use core::sync::atomic::{AtomicUsize, Ordering};
-
-    use unittest::{assert, assert_eq, def_test};
-
-    use super::{
-        SoftirqDiagnostics, SoftirqRunResult, SoftirqVec, clear_softirq_diagnostics,
-        local_softirq_pending, raise_softirq, raise_softirq_irqoff, run_pending_softirqs,
-        softirq_diagnostics,
-        test_support::{ScopedSoftirqAction, begin_softirq_test},
-    };
-    use crate::context::{
-        HardIrqContextGuard, SoftIrqContextGuard, clear_irq_context_diagnostics,
-        irq_context_diagnostics, irq_context_snapshot, local_bh_disable,
-    };
-
-    static ORDER_SEQ: AtomicUsize = AtomicUsize::new(1);
-    static HIGH_ORDER: AtomicUsize = AtomicUsize::new(0);
-    static TIMER_ORDER: AtomicUsize = AtomicUsize::new(0);
-    static RERAISE_CALLS: AtomicUsize = AtomicUsize::new(0);
-    static LIMIT_CALLS: AtomicUsize = AtomicUsize::new(0);
-    static ACTION_IRQ_ENABLED: AtomicUsize = AtomicUsize::new(0);
-
-    fn run_with_resched(needs_resched: impl Fn() -> bool) -> SoftirqRunResult {
-        let _guard = kspin::NoPreemptIrqSave::new();
-        super::run_pending_softirqs_irqoff_with_resched(needs_resched)
-    }
-
-    fn record_order(slot: &AtomicUsize) {
-        if slot.load(Ordering::Relaxed) == 0 {
-            let order = ORDER_SEQ.fetch_add(1, Ordering::Relaxed);
-            // A competing callback may have published the first observation; keep it.
-            let _ = slot.compare_exchange(0, order, Ordering::Relaxed, Ordering::Relaxed);
-        }
-    }
-
-    fn high_action() {
-        record_order(&HIGH_ORDER);
-    }
-
-    /// Group registration either installs both entries or preserves every slot.
-    ///
-    /// # Panics
-    /// Panics on partial publication, replacement or missing installed actions.
-    #[def_test(serial)]
-    fn test_softirq_group_registration_is_all_or_nothing() {
-        let _wake_gate = begin_softirq_test();
-        let _first = ScopedSoftirqAction::clear(SoftirqVec::IrqPoll);
-        let _second = ScopedSoftirqAction::install(SoftirqVec::Rcu, timer_action);
-        let entries: [(SoftirqVec, super::SoftirqAction); 2] = [
-            (SoftirqVec::IrqPoll, high_action),
-            (SoftirqVec::Rcu, high_action),
-        ];
-        assert!(!super::open_softirqs(&entries));
-        assert!(!super::is_softirq_open(SoftirqVec::IrqPoll));
-        assert!(super::softirq_action_matches_for_tests(
-            SoftirqVec::Rcu,
-            timer_action
-        ));
-        {
-            let _empty = ScopedSoftirqAction::clear(SoftirqVec::Rcu);
-            assert!(super::open_softirqs(&entries));
-            for (vec, action) in entries {
-                assert!(super::softirq_action_matches_for_tests(vec, action));
-            }
-            assert!(!super::open_softirqs(&entries));
-        }
-    }
-
-    /// Duplicate and oversized groups reject unchanged; empty input is a no-op.
-    ///
-    /// # Panics
-    /// Panics if invalid input installs an action or empty input fails.
-    #[def_test(serial)]
-    fn test_softirq_group_registration_validates_before_publication() {
-        let _wake_gate = begin_softirq_test();
-        let _empty = ScopedSoftirqAction::clear(SoftirqVec::IrqPoll);
-        assert!(super::open_softirqs(&[]));
-        let entry = (SoftirqVec::IrqPoll, high_action as super::SoftirqAction);
-        assert!(!super::open_softirqs(&[entry, entry]));
-        assert!(!super::is_softirq_open(SoftirqVec::IrqPoll));
-        assert!(!super::open_softirqs(&[entry; SoftirqVec::COUNT + 1]));
-        assert!(!super::is_softirq_open(SoftirqVec::IrqPoll));
-    }
-
-    fn timer_action() {
-        record_order(&TIMER_ORDER);
-    }
-
-    fn record_local_irq_state_action() {
-        ACTION_IRQ_ENABLED.store(karch::local_irq_enabled() as usize, Ordering::Relaxed);
-    }
-
-    fn reraise_action() {
-        let calls = RERAISE_CALLS.fetch_add(1, Ordering::Relaxed);
-        if calls == 0 {
-            raise_softirq(SoftirqVec::Rcu);
-        }
-    }
-
-    fn always_reraise_action() {
-        LIMIT_CALLS.fetch_add(1, Ordering::Relaxed);
-        raise_softirq(SoftirqVec::Sched);
-    }
-
-    fn leak_softirq_context_action() {
-        let guard = SoftIrqContextGuard::enter();
-        core::mem::forget(guard);
-    }
-
-    #[def_test(serial)]
-    fn test_softirq_runs_in_vector_order() {
-        // Publish the complete batch before any IRQ-tail runner can take it.
-        let _irq = kspin::NoPreemptIrqSave::new();
-        let _wake_gate = begin_softirq_test();
-        ORDER_SEQ.store(1, Ordering::Relaxed);
-        HIGH_ORDER.store(0, Ordering::Relaxed);
-        TIMER_ORDER.store(0, Ordering::Relaxed);
-        let _high = ScopedSoftirqAction::install(SoftirqVec::High, high_action);
-        let _timer = ScopedSoftirqAction::install(SoftirqVec::Timer, timer_action);
-
-        raise_softirq(SoftirqVec::Timer);
-        raise_softirq(SoftirqVec::High);
-
-        assert_eq!(run_pending_softirqs(), SoftirqRunResult::Ran);
-        assert!(HIGH_ORDER.load(Ordering::Relaxed) < TIMER_ORDER.load(Ordering::Relaxed));
-    }
-
-    #[def_test(serial)]
-    fn test_local_bh_guard_defers_until_outer_drop() {
-        let _wake_gate = begin_softirq_test();
-        HIGH_ORDER.store(0, Ordering::Relaxed);
-        let _high = ScopedSoftirqAction::install(SoftirqVec::High, high_action);
-
-        {
-            let _outer = local_bh_disable();
-            {
-                let _inner = local_bh_disable();
-                raise_softirq(SoftirqVec::High);
-                assert_eq!(HIGH_ORDER.load(Ordering::Relaxed), 0);
-            }
-            assert_eq!(HIGH_ORDER.load(Ordering::Relaxed), 0);
-        }
-
-        assert!(HIGH_ORDER.load(Ordering::Relaxed) != 0);
-        assert_eq!(local_softirq_pending(), 0);
-    }
-
-    #[def_test(serial)]
-    fn test_task_context_raise_requests_softirq_daemon_wake() {
-        // Keep the publication and exact wake counters in one local test window.
-        let _irq = kspin::NoPreemptIrqSave::new();
-        let _wake_gate = begin_softirq_test();
-        let _timer = ScopedSoftirqAction::clear(SoftirqVec::Timer);
-
-        raise_softirq(SoftirqVec::Timer);
-
-        let diagnostics = softirq_diagnostics();
-        assert_eq!(diagnostics.daemon_wake_requests, 1);
-        assert_eq!(diagnostics.daemon_wake_suppressed_context, 0);
-    }
-
-    #[def_test(serial)]
-    fn test_softirq_action_runs_with_local_irq_enabled() {
-        // Exclude automatic drains before our explicit pass. The dispatcher
-        // itself must enable IRQs inside the action despite this outer guard.
-        let _irq = kspin::NoPreemptIrqSave::new();
-        let _wake_gate = begin_softirq_test();
-        ACTION_IRQ_ENABLED.store(0, Ordering::Relaxed);
-        let _block = ScopedSoftirqAction::install(SoftirqVec::Block, record_local_irq_state_action);
-
-        raise_softirq(SoftirqVec::Block);
-
-        assert_eq!(run_pending_softirqs(), SoftirqRunResult::Ran);
-        assert_eq!(ACTION_IRQ_ENABLED.load(Ordering::Relaxed), 1);
-        assert_eq!(local_softirq_pending(), 0);
-    }
-
-    #[def_test(serial)]
-    fn test_softirq_reraise_is_not_lost() {
-        // The daemon gate alone does not stop real IRQ tails from consuming
-        // pending work before the explicit pass. Keep setup and inspection pinned
-        // and IRQ-masked; the dispatcher still enables IRQs for each action.
-        let _irq = kspin::NoPreemptIrqSave::new();
-        let _wake_gate = begin_softirq_test();
-        RERAISE_CALLS.store(0, Ordering::Relaxed);
-        let _rcu = ScopedSoftirqAction::install(SoftirqVec::Rcu, reraise_action);
-
-        raise_softirq(SoftirqVec::Rcu);
-        assert_eq!(run_with_resched(|| false), SoftirqRunResult::Ran);
-        assert_eq!(RERAISE_CALLS.load(Ordering::Relaxed), 2);
-    }
-
-    #[def_test(serial)]
-    fn test_softirq_restart_limit_preserves_pending() {
-        // Prevent another IRQ-tail pass between our bounded run and inspection
-        // of its retained pending bit and exact restart/wake counters.
-        let _irq = kspin::NoPreemptIrqSave::new();
-        let _wake_gate = begin_softirq_test();
-        LIMIT_CALLS.store(0, Ordering::Relaxed);
-        let _sched = ScopedSoftirqAction::install(SoftirqVec::Sched, always_reraise_action);
-
-        raise_softirq(SoftirqVec::Sched);
-        clear_softirq_diagnostics();
-
-        assert_eq!(run_with_resched(|| false), SoftirqRunResult::Deferred);
-        assert!(LIMIT_CALLS.load(Ordering::Relaxed) >= 10);
-        assert!(local_softirq_pending() & (1usize << SoftirqVec::Sched.as_usize()) != 0);
-        assert_eq!(softirq_diagnostics().restart_limit_hits, 1);
-        assert_eq!(softirq_diagnostics().daemon_wake_requests, 1);
-    }
-
-    #[def_test(serial)]
-    fn test_softirq_resched_finishes_batch_and_preserves_pending() {
-        // Retained pending belongs to the next explicit pass, not an IRQ tail.
-        let _irq = kspin::NoPreemptIrqSave::new();
-        let _wake_gate = begin_softirq_test();
-        RERAISE_CALLS.store(0, Ordering::Relaxed);
-        HIGH_ORDER.store(0, Ordering::Relaxed);
-        let _high = ScopedSoftirqAction::install(SoftirqVec::High, high_action);
-        let _rcu = ScopedSoftirqAction::install(SoftirqVec::Rcu, reraise_action);
-        raise_softirq(SoftirqVec::High);
-        raise_softirq(SoftirqVec::Rcu);
-        clear_softirq_diagnostics();
-
-        assert_eq!(run_with_resched(|| true), SoftirqRunResult::Deferred);
-        assert!(HIGH_ORDER.load(Ordering::Relaxed) != 0);
-        assert_eq!(RERAISE_CALLS.load(Ordering::Relaxed), 1);
-        assert!(local_softirq_pending() & (1usize << SoftirqVec::Rcu.as_usize()) != 0);
-        assert_eq!(softirq_diagnostics().daemon_wake_requests, 1);
-        assert_eq!(softirq_diagnostics().restart_limit_hits, 0);
-
-        assert_eq!(run_with_resched(|| false), SoftirqRunResult::Ran);
-        assert_eq!(RERAISE_CALLS.load(Ordering::Relaxed), 2);
-        assert_eq!(local_softirq_pending(), 0);
-    }
-
-    #[def_test(serial)]
-    fn test_softirq_empty_pending_does_not_query_resched() {
-        // Otherwise an automatic drain could bypass the injected resched query.
-        let _irq = kspin::NoPreemptIrqSave::new();
-        let _wake_gate = begin_softirq_test();
-        let _high = ScopedSoftirqAction::install(SoftirqVec::High, high_action);
-        raise_softirq(SoftirqVec::High);
-        clear_softirq_diagnostics();
-
-        assert_eq!(
-            run_with_resched(|| panic!("drained work must not query rescheduling")),
-            SoftirqRunResult::Ran
-        );
-        assert_eq!(softirq_diagnostics().daemon_wake_requests, 0);
-        assert_eq!(local_softirq_pending(), 0);
-    }
-
-    #[def_test(serial)]
-    fn test_softirq_deferred_in_bh_disabled_context() {
-        // Real IRQ tails also record BH-disabled deferrals on this CPU.
-        // Exclude them while checking the exact synthetic-run counters.
-        let _irq_guard = kspin::NoPreemptIrqSave::new();
-        let _wake_gate = begin_softirq_test();
-        HIGH_ORDER.store(0, Ordering::Relaxed);
-        let _high = ScopedSoftirqAction::install(SoftirqVec::High, high_action);
-        let guard = local_bh_disable();
-        raise_softirq(SoftirqVec::High);
-
-        assert_eq!(run_pending_softirqs(), SoftirqRunResult::Deferred);
-        assert_eq!(softirq_diagnostics().context_deferred_runs, 1);
-        assert_eq!(softirq_diagnostics().daemon_wake_requests, 0);
-        assert_eq!(softirq_diagnostics().daemon_wake_suppressed_context, 1);
-        assert_eq!(HIGH_ORDER.load(Ordering::Relaxed), 0);
-        drop(guard);
-        assert!(HIGH_ORDER.load(Ordering::Relaxed) != 0);
-    }
-
-    #[def_test(serial)]
-    fn test_softirq_context_restored_after_unhandled_vector() {
-        let _wake_gate = begin_softirq_test();
-        let _irq_poll = ScopedSoftirqAction::clear(SoftirqVec::IrqPoll);
-        let before = irq_context_snapshot();
-        raise_softirq(SoftirqVec::IrqPoll);
-        let _ = run_pending_softirqs();
-        assert_eq!(irq_context_snapshot(), before);
-        let diagnostics = softirq_diagnostics();
-        assert!(diagnostics.unhandled_vector_warnings >= 1);
-    }
-
-    #[def_test(serial)]
-    fn test_softirq_context_restored_after_handler_leak() {
-        // Attribute the deliberate leak to our explicit pass and inspect it
-        // before an IRQ tail or task migration can change the observed state.
-        let _irq = kspin::NoPreemptIrqSave::new();
-        let _wake_gate = begin_softirq_test();
-        let _tasklet =
-            ScopedSoftirqAction::install(SoftirqVec::Tasklet, leak_softirq_context_action);
-        let before = irq_context_snapshot();
-
-        raise_softirq(SoftirqVec::Tasklet);
-        assert_eq!(run_pending_softirqs(), SoftirqRunResult::Ran);
-
-        assert_eq!(irq_context_snapshot(), before);
-        assert_eq!(softirq_diagnostics().context_leak_warnings, 1);
-    }
-
-    #[def_test(serial)]
-    fn test_softirq_deferred_in_hardirq_context() {
-        // A synthetic context guard does not mask hardware IRQs. A real IRQ
-        // returning inside that scope would add another deferred-run observation.
-        // Restore actions and synthetic context before restoring local IRQs.
-        let _irq = kspin::NoPreemptIrqSave::new();
-        let _wake_gate = begin_softirq_test();
-        clear_irq_context_diagnostics();
-        HIGH_ORDER.store(0, Ordering::Relaxed);
-        let _high = ScopedSoftirqAction::install(SoftirqVec::High, high_action);
-
-        {
-            let _hardirq = HardIrqContextGuard::enter();
-            let bh_guard = local_bh_disable();
-            raise_softirq(SoftirqVec::High);
-
-            assert_eq!(run_pending_softirqs(), SoftirqRunResult::Deferred);
-            drop(bh_guard);
-            assert_eq!(HIGH_ORDER.load(Ordering::Relaxed), 0);
-            assert_eq!(irq_context_diagnostics().bh_in_hardirq_warnings, 1);
-            assert_eq!(softirq_diagnostics().context_deferred_runs, 1);
-            assert_eq!(softirq_diagnostics().daemon_wake_suppressed_context, 1);
-        }
-
-        assert_eq!(run_pending_softirqs(), SoftirqRunResult::Ran);
-        assert!(HIGH_ORDER.load(Ordering::Relaxed) != 0);
-    }
-
-    #[def_test(serial)]
-    fn test_repeated_task_context_raise_requests_single_daemon_wake() {
-        // An intervening drain would legitimately make the second raise wake again.
-        let _irq = kspin::NoPreemptIrqSave::new();
-        let _wake_gate = begin_softirq_test();
-        let _timer = ScopedSoftirqAction::clear(SoftirqVec::Timer);
-        let _high = ScopedSoftirqAction::clear(SoftirqVec::High);
-
-        raise_softirq(SoftirqVec::Timer);
-        raise_softirq(SoftirqVec::High);
-
-        assert_eq!(softirq_diagnostics().daemon_wake_requests, 1);
-        assert_eq!(softirq_diagnostics().daemon_wake_suppressed_context, 0);
-    }
-
-    #[def_test(serial)]
-    fn test_raise_softirq_irqoff_reports_enabled_irq_misuse() {
-        let _wake_gate = begin_softirq_test();
-        // Keep IRQs enabled to exercise misuse, but prevent IRQ-tail consumption
-        // until the action guard clears our pending bit before BH is re-enabled.
-        let _bh = local_bh_disable();
-        let _timer = ScopedSoftirqAction::clear(SoftirqVec::Timer);
-
-        assert!(karch::local_irq_enabled());
-
-        raise_softirq_irqoff(SoftirqVec::Timer);
-
-        assert_eq!(softirq_diagnostics().irqoff_misuse_warnings, 1);
-        assert!(karch::local_irq_enabled());
-        assert!(local_softirq_pending() & (1usize << SoftirqVec::Timer.as_usize()) != 0);
-    }
-
-    #[def_test(serial)]
-    fn test_softirq_diagnostics_clear() {
-        // Do not admit local IRQ-tail observations between clearing and reading.
-        let _irq = kspin::NoPreemptIrqSave::new();
-        let _wake_gate = begin_softirq_test();
-        let _ = softirq_diagnostics();
-        clear_softirq_diagnostics();
-        assert_eq!(softirq_diagnostics(), SoftirqDiagnostics::default());
-    }
-}
+unittest::path_mod_test!(pub mod tests_softirq, "../../ut-tests/bottom_half_softirq.rs");

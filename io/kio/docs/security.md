@@ -44,7 +44,8 @@ cursor region and rejects an oversized callback count by panic (an explicit
 assert in the compatibility branch, a checked cursor advance otherwise).
 `Take::read` limits the supplied slice and asserts that the returned count does
 not exceed the remaining budget. `BufReader::peek` asserts that lookahead fits
-capacity. Fixed reader construction asserts capacity at most 2048 bytes.
+capacity. Fixed reader construction returns `Error::InvalidInput` when capacity
+exceeds the fixed limit of 2048 bytes, rather than asserting.
 These checks do not produce permission errors or sanitize protocol payloads.
 
 ## Unsafe inventory and invariants
@@ -141,10 +142,10 @@ count arithmetic, or reliable destructor error reporting. Some initialization
 and append-only assumptions still depend on local bookkeeping or provider
 behavior as described above; they must not be described as validated isolation.
 
-Existing kernel tests in `src/test_cursor.rs` cover seek boundaries, gap padding,
-fixed-write overflow and UTF-8 reads; `src/test_read_write.rs` covers buffered
-I/O, `Take`, chaining, copying and synthetic streams; `src/test_iobuf.rs` covers
-remaining counts; `src/test_seek.rs` covers offset handling. Run them through
+Existing kernel tests in `ut-tests/cursor.rs` cover seek boundaries, gap padding,
+fixed-write overflow and UTF-8 reads; `ut-tests/read_write.rs` covers buffered
+I/O, `Take`, chaining, copying and synthetic streams; `ut-tests/iobuf.rs` covers
+remaining counts; `ut-tests/seek.rs` covers offset handling. Run them through
 `make unittest UNITTEST_CRATE=kio` after the platform configuration workflow.
 These tests are not exhaustive checks of malicious providers or every unsafe
 initialization path. Rustdoc examples exercise bounded memory I/O and explicit
@@ -163,3 +164,12 @@ buffer flushing.
 - Flush explicitly where output errors matter; do not claim durability from drop.
 - Validate wrapped-stream context before IRQ/early-boot use or drop under a lock.
 - Do not log or reuse sensitive buffers under an assumption of automatic erasure.
+
+## Fallible reader allocation
+
+KBox owns uninitialized reader storage; only the initialized prefix is exposed
+as bytes. Capacity overflow and allocation failure return before reading the
+inner stream. Its destructor may still run on failure and has independent
+execution-context requirements. Default constructors permit reclaim; explicit
+flags constrain storage reservation only. Fixed-storage builds reject oversized
+capacity without set_len. Existing fill/consume/seek invariants are unchanged.

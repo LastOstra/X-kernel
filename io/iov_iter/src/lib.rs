@@ -110,6 +110,30 @@ pub trait IovSink {
     /// those errors and any buffer or cursor changes made before failure.
     fn copy_to_iter(&mut self, src: &[u8]) -> KResult<usize>;
 
+    /// Copies without resolving user faults or entering a backing provider.
+    ///
+    /// Advances only by the returned prefix. An inaccessible user page stops
+    /// the copy, including with zero bytes, rather than sleeping to populate it.
+    /// Kernel-memory sinks can delegate to `copy_to_iter` if it cannot fault.
+    ///
+    /// # Errors
+    /// Returns an access error only when no bytes were transferred. Implementers
+    /// must preserve the cursor on error.
+    fn copy_to_iter_nofault(&mut self, src: &[u8]) -> KResult<usize>;
+
+    /// Makes the current destination prefix writable without advancing it.
+    ///
+    /// Call only after releasing folio and backing-provider locks. Returns true
+    /// when user pages were checked and a short nofault copy should be retried.
+    /// Kernel-memory sinks return false because they have no faults to resolve.
+    /// Completion does not pin mappings; subsequent copies must remain nofault.
+    ///
+    /// # Errors
+    /// Returns an access or allocation error when the prefix cannot be prepared.
+    fn fault_in_writeable(&mut self, _count: usize) -> KResult<bool> {
+        Ok(false)
+    }
+
     /// Moves the sink cursor backward by `count` bytes.
     ///
     /// A successful rewind restores that many bytes to the remaining count.
@@ -130,6 +154,15 @@ pub trait IovSink {
         }
     }
 }
+
+/// Marker for [`IovSink`] implementations whose `revert` accepts nonzero
+/// counts, rewinding the cursor and restoring the remaining count.
+///
+/// Direct I/O destinations require this capability so the engine can rewind an
+/// end-of-file tail, mirroring Linux `iov_iter_revert`. Implementing this trait
+/// asserts [`IovSink::revert`] is a real rewind, not the default that rejects
+/// every nonzero count.
+pub trait RewindableSink: IovSink {}
 
 enum IovSourceInner<'a> {
     Kvec { buf: &'a [u8], offset: usize },
@@ -173,6 +206,69 @@ pub type IovIterSource<'a> = IovIter<'a, IovIterSourceDirection>;
 
 /// Data destination passed to `read_iter`.
 pub type IovIterDest<'a> = IovIter<'a, IovIterDestDirection>;
+
+/// Data destination whose sink supports nonzero rewind.
+///
+/// Required by consumers that must give back an over-copied end-of-file tail.
+/// Only constructible from a [`RewindableSink`] writer or a kernel slice, so the
+/// rewind capability is part of the type. Operations forward to the wrapped
+/// [`IovIterDest`].
+pub struct IovIterDestRewind<'a>(IovIterDest<'a>);
+
+impl IovIterDestRewind<'_> {
+    /// Returns the remaining byte count.
+    pub fn count(&self) -> usize {
+        self.0.count()
+    }
+
+    /// Shrinks the remaining transfer budget to at most `count` bytes.
+    ///
+    /// Leaves the cursor and the wrapped destination unchanged.
+    pub fn truncate(&mut self, count: usize) {
+        self.0.truncate(count);
+    }
+
+    /// Copies bytes into the wrapped destination and advances it.
+    ///
+    /// Returns the number of bytes copied.
+    ///
+    /// # Errors
+    ///
+    /// Propagates the wrapped destination's errors unchanged; the wrapper
+    /// count is unchanged on error.
+    pub fn copy_to_iter(&mut self, src: &[u8]) -> KResult<usize> {
+        self.0.copy_to_iter(src)
+    }
+
+    /// Copies without resolving user faults through the wrapped destination.
+    ///
+    /// # Errors
+    ///
+    /// Propagates the wrapped destination's errors unchanged.
+    pub fn copy_to_iter_nofault(&mut self, src: &[u8]) -> KResult<usize> {
+        self.0.copy_to_iter_nofault(src)
+    }
+
+    /// Prepares at most `count` remaining bytes without advancing the cursor.
+    ///
+    /// # Errors
+    ///
+    /// Propagates the wrapped destination's access or allocation errors.
+    pub fn fault_in_writeable(&mut self, count: usize) -> KResult<bool> {
+        self.0.fault_in_writeable(count)
+    }
+
+    /// Rewinds the cursor by `count` bytes and restores that much budget.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`KError::InvalidInput`] if the remaining count would overflow or
+    /// a kernel slice would rewind before its beginning. Adapter errors
+    /// propagate unchanged; the wrapper count is unchanged on error.
+    pub fn revert(&mut self, count: usize) -> KResult<()> {
+        self.0.revert(count)
+    }
+}
 
 /// Creates a source iterator over a kernel byte slice.
 ///
@@ -223,6 +319,23 @@ pub fn iov_iter_dest(writer: &mut dyn IovSink) -> IovIterDest<'_> {
         count,
         _direction: PhantomData,
     }
+}
+
+/// Creates a rewindable destination iterator over a mutable kernel byte slice.
+///
+/// Retains an exclusive mutable borrow of `buf`, starts at offset zero, and sets
+/// the remaining count to `buf.len()`. No allocation or copying occurs.
+pub fn iov_iter_kvec_dest_rewind(buf: &mut [u8]) -> IovIterDestRewind<'_> {
+    IovIterDestRewind(iov_iter_kvec_dest(buf))
+}
+
+/// Creates a rewindable destination iterator borrowing `writer` exclusively.
+///
+/// Snapshots [`IovSink::count`] as the transfer budget without resetting the
+/// adapter cursor. Subsequent copies and rewinds are delegated to `writer`.
+pub fn iov_iter_dest_rewind(writer: &mut dyn RewindableSink) -> IovIterDestRewind<'_> {
+    let sink: &mut dyn IovSink = writer;
+    IovIterDestRewind(iov_iter_dest(sink))
 }
 
 impl<Direction> IovIter<'_, Direction> {
@@ -277,7 +390,9 @@ impl IovIter<'_, IovIterSourceDirection> {
             IovIterInner::Source(IovSourceInner::Reader(reader)) => {
                 reader.revert(count)?;
             }
-            IovIterInner::Dest(_) => unreachable!("source iterator stores source state"),
+            IovIterInner::Dest(_) => {
+                unreachable!("source iterator stores source state")
+            }
         }
         self.count = new_count;
         Ok(())
@@ -320,7 +435,9 @@ impl IovIter<'_, IovIterSourceDirection> {
             IovIterInner::Source(IovSourceInner::Reader(reader)) => {
                 reader.copy_from_iter(&mut dst[..max_len])
             }
-            IovIterInner::Dest(_) => unreachable!("source iterator stores source state"),
+            IovIterInner::Dest(_) => {
+                unreachable!("source iterator stores source state")
+            }
         }?;
 
         self.advance(copied);
@@ -391,6 +508,48 @@ impl IovIter<'_, IovIterDestDirection> {
     /// An internal direction mismatch triggers an unreachable assertion. Public
     /// constructors preserve the direction invariant. An adapter may also panic.
     pub fn copy_to_iter(&mut self, src: &[u8]) -> KResult<usize> {
+        self.copy_to_iter_with(src, |writer, bytes| writer.copy_to_iter(bytes))
+    }
+
+    /// Copies a prefix without resolving user faults, advancing by that prefix.
+    ///
+    /// Kernel slices use the ordinary copy; adapters obey
+    /// [`IovSink::copy_to_iter_nofault`]. Callers can release their locks and use
+    /// [`Self::fault_in_writeable`] before retrying a short copy.
+    ///
+    /// # Errors
+    /// Propagates adapter errors without advancing the iterator.
+    pub fn copy_to_iter_nofault(&mut self, src: &[u8]) -> KResult<usize> {
+        self.copy_to_iter_with(src, |writer, bytes| writer.copy_to_iter_nofault(bytes))
+    }
+
+    /// Prepares at most `count` remaining bytes without advancing the cursor.
+    ///
+    /// Returns false for kernel slices; adapters follow
+    /// [`IovSink::fault_in_writeable`]. May sleep and must run outside folio and
+    /// backing-provider locks. A later copy must still tolerate mapping changes.
+    ///
+    /// # Errors
+    /// Propagates adapter access or allocation errors.
+    pub fn fault_in_writeable(&mut self, count: usize) -> KResult<bool> {
+        let count = count.min(self.count);
+        if count == 0 {
+            return Ok(false);
+        }
+        match &mut self.inner {
+            IovIterInner::Dest(IovSinkInner::Kvec { .. }) => Ok(false),
+            IovIterInner::Dest(IovSinkInner::Writer(writer)) => writer.fault_in_writeable(count),
+            IovIterInner::Source(_) => {
+                unreachable!("destination iterator stores destination state")
+            }
+        }
+    }
+
+    fn copy_to_iter_with(
+        &mut self,
+        src: &[u8],
+        copy: impl FnOnce(&mut dyn IovSink, &[u8]) -> KResult<usize>,
+    ) -> KResult<usize> {
         let max_len = src.len().min(self.count);
         if max_len == 0 {
             return Ok(0);
@@ -406,9 +565,7 @@ impl IovIter<'_, IovIterDestDirection> {
                 *offset += len;
                 Ok(len)
             }
-            IovIterInner::Dest(IovSinkInner::Writer(writer)) => {
-                writer.copy_to_iter(&src[..max_len])
-            }
+            IovIterInner::Dest(IovSinkInner::Writer(writer)) => copy(*writer, &src[..max_len]),
             IovIterInner::Source(_) => {
                 unreachable!("destination iterator stores destination state")
             }
@@ -418,3 +575,5 @@ impl IovIter<'_, IovIterDestDirection> {
         Ok(copied)
     }
 }
+
+unittest::path_mod_test!(tests, "../ut-tests/rewind.rs");

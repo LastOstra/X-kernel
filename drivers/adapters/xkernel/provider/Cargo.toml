@@ -1,0 +1,42 @@
+[package]
+name = "driver-os-api-xkernel"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+description = "X-Kernel provider implementation for the OS-neutral driver-os-api contract"
+license.workspace = true
+homepage.workspace = true
+repository.workspace = true
+documentation.workspace = true
+
+[lib]
+name = "driver_os_api_xkernel"
+
+[dependencies]
+driver_os_api = { workspace = true }
+kcompletion.workspace = true
+ktask.workspace = true
+fwnode = { workspace = true }
+kalloc = { workspace = true }
+karch = { workspace = true }
+kdma = { workspace = true }
+kirq = { workspace = true }
+khal = { workspace = true }
+ksync = { workspace = true }
+ktime_types = { workspace = true }
+log = { workspace = true }
+memaddr = { workspace = true }
+memspace = { workspace = true }
+unittest = { workspace = true }
+
+[target.'cfg(target_arch = "x86_64")'.dependencies]
+acpi-rs = { package = "acpi", version = "=6.1.1", default-features = false, features = [
+    "aml",
+] }
+irq_driver = { workspace = true }
+kspin = { workspace = true }
+pci = { workspace = true }
+x86_64 = { workspace = true }
+
+[lints]
+workspace = true

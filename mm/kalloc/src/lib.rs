@@ -3,6 +3,11 @@
 // See LICENSES for license details.
 
 //! Kernel global allocator and page allocation helpers.
+//!
+//! `PageRef` owns contiguous reference ranges: independent exact pages or an
+//! explicitly compound lifetime unit, with counters in resident metadata. Initial zeroing happens before holders escape;
+//! explicit exclusive splitting creates independent pages. Content mappings and
+//! requested buffer lengths belong to callers.
 #![allow(
     clippy::expect_used,
     reason = "CG-021-no-panic-on-reachable-failure: case (b): legacy kalloc has 15 diagnostic \
@@ -28,7 +33,7 @@ use kaddr_layout::v2p;
 use kcpu_slot::{CpuId, CpuPin, cpu_slot_cell};
 use kspin::{NoPreempt, NoPreemptIrqSave, SpinNoIrq};
 use memaddr::PAGE_SIZE_4K;
-use strum::{IntoStaticStr, VariantArray};
+use strum::VariantArray;
 const MIN_HEAP_SIZE: usize = 0x8000; // 32 K
 
 /// Keep medium-sized buffers in the byte heap so they can reuse memory already
@@ -49,7 +54,12 @@ mod page;
 mod pcp;
 #[cfg(feature = "slab")]
 mod slab_cache;
-pub use page::GlobalPage;
+mod zero;
+pub use page::{
+    PageRef, SplitPages, alloc_compound_pages_ref, alloc_page_ref, alloc_pages_exact_ref,
+    alloc_zeroed_page_ref, alloc_zeroed_pages_exact_ref,
+};
+pub use page_meta::UsageKind;
 
 #[cfg(feature = "tracking")]
 mod tracking;
@@ -98,24 +108,6 @@ cfg_if::cfg_if! {
         /// The default byte allocator.
         pub type DefaultByteAllocator = alloc_engine::TlsfByteAllocator;
     }
-}
-
-/// Kinds of memory usage for tracking.
-#[repr(u8)]
-#[derive(Debug, Clone, Copy, PartialEq, Eq, VariantArray, IntoStaticStr)]
-pub enum UsageKind {
-    /// Heap allocations made by kernel Rust code.
-    RustHeap,
-    /// Virtual memory, usually used for user space.
-    VirtMem,
-    /// Page cache for file systems.
-    PageCache,
-    /// Page tables.
-    PageTable,
-    /// DMA memory.
-    Dma,
-    /// Memory used by [`GlobalPage`].
-    Global,
 }
 
 /// Statistics of memory usage by category.
@@ -673,9 +665,12 @@ impl GlobalAllocator {
 
     /// Gives back the allocated pages starts from `va` to the page allocator.
     ///
-    /// The pages should be allocated by [`alloc_pages`], and `align_pow2`
-    /// should be the same as the one used in [`alloc_pages`]. Otherwise, the
-    /// behavior is undefined.
+    /// The base, page count and category must match a live raw allocation from
+    /// this allocator, with all software and hardware use ended. Transferring a
+    /// page into PageRef ends the caller's raw release
+    /// right; consume the reference owner instead. A bare address does not
+    /// establish ownership.
+    /// These preconditions are not verified by scanning page metadata.
     ///
     /// 1–4 page deallocations are cached per-CPU to reduce global lock
     /// contention.
@@ -683,7 +678,10 @@ impl GlobalAllocator {
     /// [`alloc_pages`]: GlobalAllocator::alloc_pages
     pub fn dealloc_pages(&self, va: usize, num_pages: usize, kind: UsageKind) {
         self.record_usage_dealloc(kind, pages_to_bytes(num_pages));
+        self.release_pages_to_inventory(va, num_pages);
+    }
 
+    fn release_pages_to_inventory(&self, va: usize, num_pages: usize) {
         // Fast path: 1–4 pages -> try to cache them per-CPU.
         if (1..=pcp::PCP_MAX_PAGES).contains(&num_pages) {
             let mut local_owner = AllocLocalOwner::acquire();
@@ -706,6 +704,11 @@ impl GlobalAllocator {
     }
 
     /// Gives back the allocated DMA pages starts from `va` to the DMA page allocator.
+    ///
+    /// The base, count and category must match one live alloc_dma_pages allocation.
+    /// End device and CPU use before release. The caller must not release pages
+    /// owned by PageRef or permanent metadata; no descriptor
+    /// scan validates this.
     pub fn dealloc_dma_pages(&self, va: usize, num_pages: usize, kind: UsageKind) {
         self.record_usage_dealloc(kind, pages_to_bytes(num_pages));
         self.palloc.lock().deallocate_pages(va, num_pages);
@@ -757,6 +760,13 @@ impl GlobalAllocator {
         self.balloc.lock().available_bytes()
     }
 
+    /// Returns the total number of allocatable pages managed by the page allocator.
+    ///
+    /// The total excludes allocator metadata such as the buddy free-head bitmap.
+    pub fn total_pages(&self) -> usize {
+        self.palloc.lock().total_pages()
+    }
+
     /// Returns the number of allocated pages in the page allocator.
     pub fn used_pages(&self) -> usize {
         self.palloc.lock().used_pages()
@@ -785,6 +795,19 @@ impl GlobalAllocator {
 // SAFETY: `GlobalAllocator` routes all allocations through its internal locked
 // allocators and upholds the `GlobalAlloc` contract for returned pointers.
 unsafe impl GlobalAlloc for GlobalAllocator {
+    unsafe fn alloc_zeroed(&self, layout: Layout) -> *mut u8 {
+        debug_assert!(layout.size() != 0, "GlobalAlloc layout must be nonzero");
+        // SAFETY: GlobalAlloc::alloc receives the same valid nonzero layout.
+        // Its fresh region is not published until initialization completes.
+        let allocation = unsafe { GlobalAlloc::alloc(self, layout) };
+        if !allocation.is_null() {
+            // SAFETY: this allocator only returns exclusive normal RAM, valid
+            // for layout.size() bytes; no reader or DMA owns the region yet.
+            unsafe { zero::zero_owned_memory(allocation, layout.size()) };
+        }
+        allocation
+    }
+
     unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
         let allocate_memory = || {
             if let Ok(ptr) = GlobalAllocator::alloc(self, layout) {
@@ -918,58 +941,4 @@ pub fn is_page_allocator_ready() -> bool {
     GLOBAL_ALLOCATOR.is_page_allocator_ready()
 }
 
-#[unittest::mod_test]
-pub mod tests_kalloc {
-    use strum::VariantArray;
-    use unittest::def_test;
-
-    use super::{UsageCounters, UsageKind, UsageTotals};
-
-    fn snapshot(counters: &[&UsageCounters]) -> super::Usages {
-        let mut totals = UsageTotals::new();
-        for counter in counters {
-            totals.collect_freed(counter);
-        }
-        for counter in counters {
-            totals.collect_allocated(counter);
-        }
-        totals.finish()
-    }
-
-    #[def_test]
-    fn test_usages_alloc_dealloc() {
-        let usages = UsageCounters::new();
-        usages.alloc(UsageKind::RustHeap, 64);
-        assert_eq!(snapshot(&[&usages]).get(UsageKind::RustHeap), 64);
-        usages.dealloc(UsageKind::RustHeap, 32);
-        assert_eq!(snapshot(&[&usages]).get(UsageKind::RustHeap), 32);
-    }
-
-    #[def_test]
-    fn test_usage_kind_variants_len() {
-        assert!(UsageKind::VARIANTS.len() >= 5);
-    }
-
-    #[def_test]
-    fn test_usages_independent_kinds() {
-        let usages = UsageCounters::new();
-        usages.alloc(UsageKind::VirtMem, 10);
-        usages.alloc(UsageKind::PageTable, 20);
-        let snapshot = snapshot(&[&usages]);
-        assert_eq!(snapshot.get(UsageKind::VirtMem), 10);
-        assert_eq!(snapshot.get(UsageKind::PageTable), 20);
-    }
-
-    #[def_test]
-    fn test_usages_allow_cross_cpu_free() {
-        let allocating_cpu = UsageCounters::new();
-        let freeing_cpu = UsageCounters::new();
-        allocating_cpu.alloc(UsageKind::RustHeap, 64);
-        freeing_cpu.dealloc(UsageKind::RustHeap, 64);
-
-        assert_eq!(
-            snapshot(&[&allocating_cpu, &freeing_cpu]).get(UsageKind::RustHeap),
-            0
-        );
-    }
-}
+unittest::path_mod_test!(pub mod tests_kalloc, "../ut-tests/lib.rs");

@@ -16,8 +16,8 @@ use klazy::Once;
 use kvfs::{
     Dentry, DentryOperations, FMode, FileOperations, FileSystemType, GetattrQueryFlags,
     GetattrRequestMask, InodeOperations, Metadata, MetadataUpdate, Mount, MountFlags, MountIdmap,
-    NodeFlags, NodePermission, NodeType, OpenFlags, Path, SetattrTime, Umode, VfsError, VfsFile,
-    VfsInode, VfsInodeInit, VfsResult, get_next_ino, libfs::new_pseudo_super_block,
+    NodeFlags, NodePermission, NodeType, OpenFlags, Path, Umode, VfsError, VfsFile, VfsInode,
+    VfsInodeInit, VfsResult, get_next_ino, libfs::new_pseudo_super_block,
 };
 use memaddr::PAGE_SIZE_4K;
 
@@ -30,6 +30,7 @@ const ANON_INODE_FS_MAGIC: u32 = 0x0904_1934;
 pub struct AnonInodeFs {
     mount: Arc<Mount>,
     singleton_inode: Arc<VfsInode>,
+    socket_inode: Arc<VfsInode>,
 }
 
 impl AnonInodeFs {
@@ -44,6 +45,7 @@ impl AnonInodeFs {
         Self {
             mount,
             singleton_inode: new_anon_inode(),
+            socket_inode: new_anon_inode_typed(NodeType::Socket),
         }
     }
 
@@ -81,9 +83,7 @@ impl AnonInodeFs {
     where
         T: Any + Send + Sync + 'static,
     {
-        let open_flags =
-            open_flags & (OpenFlags::WRITE_ONLY | OpenFlags::READ_WRITE | OpenFlags::NONBLOCK);
-        let file = self.mount.alloc_file_pseudo(
+        let file = self.open_shared(
             self.singleton_inode.clone(),
             name,
             mode,
@@ -93,6 +93,56 @@ impl AnonInodeFs {
         )?;
         file.set_private_data(private_data);
         Ok(file)
+    }
+
+    /// Creates an open socket file description whose inode stats as `S_IFSOCK`.
+    ///
+    /// Socket consumers (e.g. dbus-broker validating a socket-activated
+    /// listener) require `fstat` to report a socket and `fstatfs` to report
+    /// sockfs, so sockets use a socket-typed inode rather than the shared
+    /// anonymous inode.
+    pub fn get_socket_file<T>(
+        &self,
+        name: &str,
+        file_operations: Arc<dyn FileOperations>,
+        private_data: Arc<T>,
+        mode: FMode,
+        open_flags: OpenFlags,
+        cred: Arc<Cred>,
+    ) -> VfsResult<Arc<VfsFile>>
+    where
+        T: Any + Send + Sync + 'static,
+    {
+        let file = self.open_shared(
+            self.socket_inode.clone(),
+            name,
+            mode,
+            open_flags,
+            file_operations,
+            cred,
+        )?;
+        file.set_private_data(private_data);
+        Ok(file)
+    }
+
+    /// Opens `name` on one of the two shared inodes.
+    ///
+    /// Only the inode differs between the two entry points: every anonymous
+    /// file shares its inode with the others of its kind, so the access mode is
+    /// the per-descriptor part and the remaining open flags are dropped.
+    fn open_shared(
+        &self,
+        inode: Arc<VfsInode>,
+        name: &str,
+        mode: FMode,
+        open_flags: OpenFlags,
+        file_operations: Arc<dyn FileOperations>,
+        cred: Arc<Cred>,
+    ) -> VfsResult<Arc<VfsFile>> {
+        let open_flags =
+            open_flags & (OpenFlags::WRITE_ONLY | OpenFlags::READ_WRITE | OpenFlags::NONBLOCK);
+        self.mount
+            .alloc_file_pseudo(inode, name, mode, open_flags, file_operations, cred)
     }
 }
 
@@ -111,8 +161,10 @@ impl InodeOperations for AnonInodeOperations {
         _request_mask: GetattrRequestMask,
         _query_flags: GetattrQueryFlags,
     ) -> VfsResult<Metadata> {
-        let mut metadata = path.ok_or(VfsError::InvalidInput)?.metadata();
-        metadata.mode = metadata.mode.with_node_type(NodeType::Unknown);
+        let metadata = path.ok_or(VfsError::InvalidInput)?.metadata();
+        // Keep the inode's own node type: sockets created through this
+        // filesystem must stat as S_IFSOCK (dbus-broker validates a passed
+        // listener that way); other anonymous inodes stay Unknown.
         Ok(metadata)
     }
 
@@ -140,12 +192,16 @@ impl InodeOperations for AnonInodeOperations {
 }
 
 fn new_anon_inode() -> Arc<VfsInode> {
-    let timestamp = ktime::realtime();
+    new_anon_inode_typed(NodeType::Unknown)
+}
+
+fn new_anon_inode_typed(node_type: NodeType) -> Arc<VfsInode> {
+    let timestamp = ktime::realtime_coarse();
     let init = VfsInodeInit::new(
         get_next_ino(),
         0,
         Umode::new(
-            NodeType::Unknown,
+            node_type,
             NodePermission::OWNER_READ | NodePermission::OWNER_WRITE,
         ),
     )
@@ -169,93 +225,4 @@ impl DentryOperations for AnonInodeDentryOperations {
     }
 }
 
-#[unittest::mod_test]
-mod tests {
-    use unittest::def_test;
-
-    use super::*;
-
-    struct TestFileOperations;
-
-    impl FileOperations for TestFileOperations {}
-
-    #[def_test]
-    fn files_share_inode_and_inherit_superblock_dentry_operations() {
-        init_anon_inodefs();
-        let first = AnonInodeFs::global()
-            .get_file(
-                "[first]",
-                Arc::new(TestFileOperations),
-                Arc::new(()),
-                FMode::READ,
-                OpenFlags::empty(),
-                kcred::initial_cred(),
-            )
-            .expect("first anonymous file opens");
-        let second = AnonInodeFs::global()
-            .get_file(
-                "[second]",
-                Arc::new(TestFileOperations),
-                Arc::new(()),
-                FMode::READ,
-                OpenFlags::empty(),
-                kcred::initial_cred(),
-            )
-            .expect("second anonymous file opens");
-
-        assert!(Arc::ptr_eq(&first.path().inode(), &second.path().inode()));
-        assert_eq!(first.path().display_path().unwrap(), "anon_inode:[first]");
-        assert_eq!(
-            first.path().getattr().unwrap().mode.node_type(),
-            NodeType::Unknown
-        );
-        assert_eq!(
-            first.path().filesystem_stat().unwrap().fs_type,
-            ANON_INODE_FS_MAGIC
-        );
-    }
-
-    #[def_test]
-    fn metadata_updates_stay_rejected_on_shared_anon_inode() {
-        init_anon_inodefs();
-        let file = AnonInodeFs::global()
-            .get_file(
-                "[meta]",
-                Arc::new(TestFileOperations),
-                Arc::new(()),
-                FMode::READ | FMode::WRITE,
-                OpenFlags::empty(),
-                kcred::initial_cred(),
-            )
-            .expect("anonymous file opens");
-        let cred = kcred::initial_cred();
-        let now = SetattrTime::Explicit(ktime::realtime());
-
-        // The singleton is shared across every process's anonymous fds, so
-        // authorized metadata updates must keep failing instead of mutating
-        // state other processes observe. Truncation keeps the fallback's
-        // `EINVAL` for non-regular files.
-        assert_eq!(
-            file.path().chown(Some(1234), None, &cred),
-            Err(VfsError::OperationNotSupported)
-        );
-        assert_eq!(
-            file.path()
-                .chmod(NodePermission::from_bits_truncate(0o600), &cred),
-            Err(VfsError::OperationNotSupported)
-        );
-        assert_eq!(
-            file.path().set_times(Some(now), Some(now), &cred),
-            Err(VfsError::OperationNotSupported)
-        );
-        assert_eq!(file.truncate(8), Err(VfsError::InvalidInput));
-
-        let metadata = file.path().getattr().unwrap();
-        assert_eq!(metadata.uid, 0);
-        assert_eq!(metadata.gid, 0);
-        assert_eq!(
-            metadata.mode.permission().bits(),
-            (NodePermission::OWNER_READ | NodePermission::OWNER_WRITE).bits()
-        );
-    }
-}
+unittest::path_mod_test!(tests, "../ut-tests/lib.rs");

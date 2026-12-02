@@ -1,5 +1,45 @@
 # Prepared Work Execution Services
 
+## Unit-Test Callback Storage
+
+Contract fixtures retain erased source and execution callbacks in KBox owners
+allocated with NOWAIT, including execution preparation inside source acquisition.
+The execution wrapper consumes itself when calling its FnMut callback. Its
+drop probe is taken from an Option inside the callback, preserving destruction
+before return and exactly-once cleanup after the source's final release.
+These fixture allocations remain fatal on failure and do not change production
+source ownership or worker admission.
+
+## Fallible Startup Storage And Manager Entry
+
+Each CPU reserves three fixed KBox slices: worker states, optional task wakers,
+and optional task references. They replace only final boxed-slice owners, not
+general Vec storage. The state and waker tables are ready before Arc::new_cyclic;
+all three tables are ready before manager entry preparation or task activation.
+The optional tables are initialized to None without cloning or allocating elements.
+Failure drops previously prepared local storage; no worker slot has been admitted.
+NoMemory preserves the existing startup error channel. Layout overflow is returned
+as Allocation(InvalidInput), not mislabeled as allocator exhaustion.
+Production uses KERNEL in reclaim-safe sleepable task context, with IRQs and
+preemption enabled, outside non-sleepable RCU and without reclaim/IO/FS-dependent
+locks. Isolated state fixtures pass NOWAIT explicitly; this does not make nested
+Arc allocations, task preparation, or later callbacks atomic-safe.
+
+Normal runtime startup allocates the manager closure as `PreparedTaskEntry`
+with KERNEL, after validating context, CPU and idle interval. It holds no
+dispatch or worker lock and requires callers to hold no locks needed by reclaim,
+I/O or filesystem callbacks. The PID-less task constructor consumes this entry
+without reboxing. NoMemory returns before activation, notification installation
+or worker reservation; dropping the closure releases the empty manager and wake.
+`NormalServices::start` stops and joins previously started CPU runtimes before
+returning that error. No partial service collection is published.
+
+Dynamic worker creation remains unchanged: it reserves a Creating slot first
+and supplies the baseline worker needed to complete startup. Migrating it needs
+both reservation rollback and a progress/retry or startup-failure protocol;
+simply returning on allocation failure could strand retained demand or startup.
+Arc, stack and task-wait allocations remain infallible.
+
 ## Purpose And Scope
 
 `kworkerpool_ng` supplies CPU-bound execution services for prepared work.
@@ -53,7 +93,7 @@ finishes source inspection, and consumes any acquired execution through `run`.
 An execution must remain valid independently of the temporary source reference.
 
 The crate uses `intrusive-collections` for Arc-owned intrusive nodes, `kspin`
-for locking and CPU pinning, and `kpoll` for completion receipts. `ktask`
+for locking and CPU pinning, and `kcompletion` for completion receipts. `ktask`
 provides task creation, affinity, durable waits and prepared timers;
 `ktime_types` supplies monotonic time and `kbuild_config` supplies stack size.
 `kcpu_id_map` and `khal` supply boot CPU identity and time.
@@ -89,7 +129,7 @@ A Weak owner identity prevents foreign insertion and strong reference cycles.
 `SourceDetachment` counts outstanding inspections, including references being
 released outside the dispatch lock. Detachment completion requires closure and
 zero outstanding inspections. It does not wait for acquired executions or
-publisher-held references. Callers may observe/register the receipt but must not
+publisher-held references. Callers may observe/wait the receipt but must not
 complete or reset it. Queue shutdown must drain accepted work separately.
 
 ## Normal Worker Lifecycle
@@ -115,7 +155,7 @@ the service, not manager ownership, avoiding a strong reference cycle.
 - An unactivated Creating/Prepared attempt can return to Empty after disposal.
 
 The fixed positive slot limit includes all nonempty states. The manager grows
-capacity only when demand has no usable worker and a slot is available.
+capacity when no slot is reserved yet (the startup baseline) or when demand has no usable worker and a slot is available.
 Saturation retains source demand. Excess idle workers retire while one idle
 baseline remains; occupied workers never retire. Checked idle deadlines outside
 the timer range are omitted, leaving the worker usable.
@@ -128,8 +168,8 @@ When no deadline is needed, synchronous cancellation runs only if that obligatio
 exists, then clears it. Timer expiry does not clear the flag; final timer Drop
 still drains delivery unconditionally. Repeated no-deadline passes avoid timer
 owner-lock acquisition.
-Published task exit permits slot reuse, not a claim that scheduler GC has already
-released the task stack.
+Published task exit permits slot reuse, not a claim that the DeferredArc
+finalizer has already released the task stack.
 
 ## BH Execution
 
@@ -187,3 +227,42 @@ Local tests cover state conservation, coalescing, reference retirement, reentran
 destruction, capacity, real worker growth/parking/retirement, startup rollback,
 and BH preparation. Concrete workqueue semantics and system migration are
 separate integration responsibilities, not established by these service tests.
+
+Source detachment uses kcompletion::Completion with permanent complete_all state.
+The detachment control publishes completion under its lock and obtains an Arc-owning
+DeferredWake, then wakes tasks after unlocking. Callers use the allocation-free
+ktask::completion::CompletionWait adapter; there is no poll registration. Normal
+worker/manager demand parking still uses PreparedTaskWait because it waits on demand,
+not a completion receipt. Source controls and receipt Arcs still allocate at setup.
+
+## Opt-in cooperative normal-service freezing
+
+`NormalServices::start_with_policy` fixes a `NormalFreezePolicy` for the whole
+prepared service set before manager or worker publication. `start` continues
+using `KeepRunning`; kernel shared defaults are unchanged. `Cooperative` is for
+dedicated sources whose callbacks, payload cleanup and provider retirement can
+finish without other frozen tasks. Keep PM/RTC/recovery work on separate service
+sets. There is no mutable queue-level switch or implicit policy inferred from
+names. The low-level binding API is unchanged; `NormalQueue` defaults do not
+switch providers through this API.
+
+Each cooperative worker checks a checkpoint at the top of its loop, outside
+dispatch and pool locks and after the previously acquired execution has returned.
+Idle parking uses `PreparedTaskWait::park_freezable`, allowing request publication
+to wake an idle task without business demand. Selection or a running callback
+is never acknowledged mid-operation; a missing callback completion causes the
+coordinator to time out. Freeze and work notifications remain independent:
+published demand and stop requests survive until thaw, then the existing loop
+rechecks its protected worker phase. KeepRunning workers retain ordinary parking.
+
+The cooperative manager uses the same unlocked loop/idle boundaries. It retains
+its timer and worker references while frozen; the timer only delivers its
+prepared wake hint. Stop/join must occur after thaw. Startup still completes CPU
+coverage or joins rollback, and no shared services are replaced by tests.
+This API supplies task cooperation only: it does not stop producers or pause
+queues/IRQs, discover PM exemptions, wire kpm, or implement SMP suspend.
+
+SMP regression coverage pins independent real workers to every present CPU and
+records their callback CPU IDs. Three freeze/notify/thaw rounds verify Frozen
+state, exact completion counts, persistent business demand and cleanup. These
+software tests keep all CPUs online; they do not establish SMP platform suspend.

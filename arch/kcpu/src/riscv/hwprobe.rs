@@ -6,6 +6,7 @@
 
 use kcpu_id_map::{KCpuMask, KCpuMaskExt, LogicalCpuId, RawCpuId};
 use klazy::Once;
+use rs_fdtree::{CpuNode, FdtNode, LinuxFdt};
 
 const IMA_EXT_FD: u64 = 1 << 0;
 const IMA_EXT_C: u64 = 1 << 1;
@@ -107,8 +108,13 @@ struct RiscvHwprobe {
 
 static RISCV_HWPROBE: RiscvHwprobe = RiscvHwprobe::new();
 
-/// Initializes the RISC-V hwprobe CPU snapshot from the firmware device tree.
-pub fn init_hwprobe_from_fdt(fdt: &of::LinuxFdt<'_>) {
+/// Initializes hwprobe and per-CPU identity snapshots from the firmware tree.
+///
+/// The primary CPU calls this after CPU-map initialization, before scheduling
+/// and AP startup. No process or locks are needed; do not call from IRQ context
+/// or race another initialization source. Firmware nodes can identify unstarted
+/// CPUs; missing nodes leave their cpuinfo slots absent.
+pub fn init_hwprobe_from_fdt(fdt: &rs_fdtree::LinuxFdt<'_>) {
     RISCV_HWPROBE.init_from_fdt(fdt);
 }
 
@@ -157,15 +163,15 @@ impl RiscvHwprobe {
         Self { cpus: Once::new() }
     }
 
-    fn init_from_fdt(&self, fdt: &of::LinuxFdt<'_>) {
+    fn init_from_fdt(&self, fdt: &rs_fdtree::LinuxFdt<'_>) {
         if self.cpus.get().is_some() {
             return;
         }
 
         let mut cpus = [RiscvCpuHwprobe::conservative_default(); kbuild_config::NR_CPUS];
 
-        for node in of::enabled_cpu_nodes(fdt) {
-            let Some(raw_cpu_id) = of::cpu_node_reg(node) else {
+        for node in enabled_cpu_nodes(fdt) {
+            let Some(raw_cpu_id) = cpu_node_reg(node) else {
                 continue;
             };
             let Some(logical_cpu_id) =
@@ -179,6 +185,7 @@ impl RiscvHwprobe {
             }
 
             cpus[index] = parse_cpu_node(node);
+            super::cpuinfo::init_cpu_info(logical_cpu_id, node);
         }
 
         self.cpus.call_once(|| cpus);
@@ -343,7 +350,19 @@ const fn highest_user_address() -> usize {
     kaddr_layout::USER_SPACE_BASE + kaddr_layout::USER_SPACE_SIZE - 1
 }
 
-fn parse_cpu_node(node: of::FdtNode<'_, '_>) -> RiscvCpuHwprobe {
+fn enabled_cpu_nodes<'b, 'a: 'b>(
+    fdt: &'b LinuxFdt<'a>,
+) -> impl Iterator<Item = FdtNode<'b, 'a>> + 'b {
+    fdt.all_nodes().filter(|node| {
+        CpuNode::from_node(*node).is_some() && node.property_str("status") != Some("disabled")
+    })
+}
+
+fn cpu_node_reg(node: FdtNode<'_, '_>) -> Option<u64> {
+    CpuNode::from_node(node)?.hardware_id().ok().flatten()
+}
+
+fn parse_cpu_node(node: FdtNode<'_, '_>) -> RiscvCpuHwprobe {
     let mut cpu = RiscvCpuHwprobe::conservative_default();
 
     cpu.mvendorid = property_u64(node, "riscv,mvendorid").unwrap_or(0);
@@ -366,12 +385,12 @@ fn parse_cpu_node(node: of::FdtNode<'_, '_>) -> RiscvCpuHwprobe {
     cpu
 }
 
-fn property_u64(node: of::FdtNode<'_, '_>, name: &str) -> Option<u64> {
+fn property_u64(node: rs_fdtree::FdtNode<'_, '_>, name: &str) -> Option<u64> {
     let value = node.property(name)?.value;
     parse_u64_cells(value)
 }
 
-fn parent_property_u64(node: of::FdtNode<'_, '_>, name: &str) -> Option<u64> {
+fn parent_property_u64(node: rs_fdtree::FdtNode<'_, '_>, name: &str) -> Option<u64> {
     let value = node.parent_property(name)?.value;
     parse_u64_cells(value)
 }
@@ -482,131 +501,4 @@ fn extension_bit(ext: &str) -> u64 {
     }
 }
 
-#[unittest::mod_test]
-mod tests {
-    use unittest::def_test;
-
-    use super::*;
-
-    #[def_test]
-    fn test_parse_legacy_isa_reports_common_extensions() {
-        let bits = parse_legacy_isa("rv64imafdc_zba_zbb_zicboz");
-
-        assert_ne!(bits & IMA_EXT_FD, 0);
-        assert_ne!(bits & IMA_EXT_C, 0);
-        assert_ne!(bits & IMA_EXT_ZBA, 0);
-        assert_ne!(bits & IMA_EXT_ZBB, 0);
-        assert_ne!(bits & IMA_EXT_ZICBOZ, 0);
-    }
-
-    #[def_test]
-    fn test_parse_extension_list_maps_known_extensions() {
-        // NUL-separated extension names, as found in `riscv,isa-extensions`.
-        let bytes = b"zba\0zbb\0zicboz\0zba\0";
-        let bits = parse_extension_list(bytes);
-
-        assert_ne!(bits & IMA_EXT_ZBA, 0);
-        assert_ne!(bits & IMA_EXT_ZBB, 0);
-        assert_ne!(bits & IMA_EXT_ZICBOZ, 0);
-        // Unknown extensions and duplicates must not corrupt the result.
-        let unknown = parse_extension_list(b"zzz_unknown\0");
-        assert_eq!(unknown, 0);
-    }
-
-    #[def_test]
-    fn test_hwprobe_key_classification_separates_bitmask_and_scalar() {
-        // Bitmask keys, per Linux `hwprobe_key_is_bitmask`.
-        for bitmask in [
-            HwprobeKey::BaseBehavior,
-            HwprobeKey::ImaExt0,
-            HwprobeKey::ImaExt1,
-            HwprobeKey::Cpuperf0,
-            HwprobeKey::VendorExtThead0,
-            HwprobeKey::VendorExtSifive0,
-            HwprobeKey::VendorExtMips0,
-        ] {
-            assert!(bitmask.is_bitmask_aggregate());
-        }
-
-        for scalar in [
-            HwprobeKey::Mvendorid,
-            HwprobeKey::Marchid,
-            HwprobeKey::Mimpid,
-            HwprobeKey::ZicbozBlockSize,
-            HwprobeKey::HighestVirtualAddress,
-            HwprobeKey::TimeCsrFreq,
-            HwprobeKey::MisalignedScalarPerf,
-        ] {
-            assert!(!scalar.is_bitmask_aggregate());
-        }
-    }
-
-    #[def_test]
-    fn test_hwprobe_key_is_known_rejects_unknown_keys() {
-        for key in 0..=RISCV_HWPROBE_KEY_IMA_EXT_1 {
-            assert!(hwprobe_key_is_known(key));
-        }
-        assert!(!hwprobe_key_is_known(-1));
-        assert!(!hwprobe_key_is_known(RISCV_HWPROBE_KEY_IMA_EXT_1 + 1));
-    }
-
-    #[def_test]
-    fn test_aggregate_pair_ands_bitmasks_and_detects_scalar_mismatch() {
-        // Bitmask keys intersect across CPUs.
-        assert_eq!(HwprobeKey::ImaExt0.aggregate_pair(0b1010, 0b0110), 0b0010);
-        // Scalar keys keep the common value, else u64::MAX on mismatch.
-        assert_eq!(HwprobeKey::Mvendorid.aggregate_pair(42, 42), 42);
-        assert_eq!(HwprobeKey::Mvendorid.aggregate_pair(42, 7), u64::MAX);
-    }
-
-    #[def_test(serial)]
-    fn test_aggregate_and_match_against_snapshot() {
-        // A single-CPU mask selects the conservative default snapshot values
-        // (mvendorid = 0, base_behavior = IMA bit 0).
-        let mut mask = KCpuMask::new();
-        mask.set(0, true);
-        let cpu0 = LogicalCpuId::new(0);
-
-        // Scalar aggregation: MVENDORID is 0 on the default snapshot.
-        assert_eq!(
-            hwprobe_aggregate_value(RISCV_HWPROBE_KEY_MVENDORID, &mask),
-            Some(0)
-        );
-        // Scalar matching: requested 0 matches, requested 1 does not.
-        assert_eq!(
-            hwprobe_cpu_matches(RISCV_HWPROBE_KEY_MVENDORID, cpu0, 0),
-            Some(true)
-        );
-        assert_eq!(
-            hwprobe_cpu_matches(RISCV_HWPROBE_KEY_MVENDORID, cpu0, 1),
-            Some(false)
-        );
-
-        // Bitmask aggregation: BASE_BEHAVIOR is the IMA bit.
-        assert_eq!(
-            hwprobe_aggregate_value(RISCV_HWPROBE_KEY_BASE_BEHAVIOR, &mask),
-            Some(BASE_BEHAVIOR_IMA)
-        );
-        // Bitmask matching: requesting the present bit matches; an absent bit
-        // does not.
-        assert_eq!(
-            hwprobe_cpu_matches(RISCV_HWPROBE_KEY_BASE_BEHAVIOR, cpu0, BASE_BEHAVIOR_IMA),
-            Some(true)
-        );
-        assert_eq!(
-            hwprobe_cpu_matches(
-                RISCV_HWPROBE_KEY_BASE_BEHAVIOR,
-                cpu0,
-                BASE_BEHAVIOR_IMA << 1
-            ),
-            Some(false)
-        );
-    }
-
-    #[def_test(serial)]
-    fn test_aggregate_value_reports_unknown_keys_as_none() {
-        let mask = KCpuMask::new();
-        assert_eq!(hwprobe_aggregate_value(-1, &mask), None);
-        assert_eq!(hwprobe_cpu_matches(999, LogicalCpuId::new(0), 0), None);
-    }
-}
+unittest::path_mod_test!(tests, "../../ut-tests/riscv_hwprobe.rs");

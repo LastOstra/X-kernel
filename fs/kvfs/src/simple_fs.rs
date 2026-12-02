@@ -7,14 +7,15 @@
 use alloc::{string::String, sync::Arc};
 use core::any::Any;
 
+use kalloc_types::{AllocFlags, KBox};
 use ksync::Mutex;
 use ktime_types::SystemTime;
 use slab::Slab;
 
 use crate::{
-    Dentry, DeviceId, FileSystemType, InodeOperations, Metadata, MetadataUpdate, NodePermission,
-    NodeType, StatFs, SuperBlock, SuperBlockFlags, SuperBlockOperations, VfsInodeInit, VfsResult,
-    libfs::simple_statfs, simple_dir::DirMaker, type_map::TypeMap,
+    Dentry, DeviceId, FileSystemType, InodeOperations, Metadata, MetadataUpdate, NodeFlags,
+    NodePermission, NodeType, StatFs, SuperBlock, SuperBlockFlags, SuperBlockOperations, VfsInode,
+    VfsInodeInit, VfsResult, libfs::simple_statfs, simple_dir::DirMaker, type_map::TypeMap,
 };
 
 /// A simple filesystem implementation that uses a slab allocator for inodes.
@@ -26,37 +27,68 @@ pub struct SimpleFs {
 
 impl SimpleFs {
     /// Creates a superblock backed by a simple filesystem.
+    ///
+    /// Requires sleepable task context with IRQs/preemption enabled, outside
+    /// non-sleepable RCU and without locks needed by reclaim, I/O or filesystem
+    /// callbacks. Returns `NoMemory` if the private owner cannot be
+    /// allocated; nested allocations retain their existing infallible behavior.
     pub fn new_with(
         file_system_type: &'static FileSystemType,
         fs_type: u32,
         root: impl FnOnce(Arc<Self>) -> DirMaker,
-    ) -> Arc<SuperBlock> {
+    ) -> VfsResult<Arc<SuperBlock>> {
         Self::new_with_superblock_flags(file_system_type, fs_type, SuperBlockFlags::empty(), root)
     }
 
     /// Creates a superblock backed by a simple filesystem with explicit flags.
+    ///
+    /// Uses the allocation and execution-context contract of [`Self::new_with`].
     pub fn new_with_superblock_flags(
         file_system_type: &'static FileSystemType,
         fs_type: u32,
         superblock_flags: SuperBlockFlags,
         root: impl FnOnce(Arc<Self>) -> DirMaker,
-    ) -> Arc<SuperBlock> {
+    ) -> VfsResult<Arc<SuperBlock>> {
+        Self::new_with_allocation_flags(
+            file_system_type,
+            fs_type,
+            superblock_flags,
+            AllocFlags::KERNEL,
+            root,
+        )
+    }
+
+    /// Creates a superblock with an explicit private-owner allocation policy.
+    ///
+    /// `allocation_flags` govern only the `KBox` holding filesystem state.
+    /// `KERNEL` requires the context of [`Self::new_with`]; `NOWAIT` avoids
+    /// reclaim re-entry while singleton initialization is in progress. Neither
+    /// policy relaxes the root builder's own locking or sleepability requirements.
+    /// Returns allocation errors before constructing or publishing the root.
+    pub fn new_with_allocation_flags(
+        file_system_type: &'static FileSystemType,
+        fs_type: u32,
+        superblock_flags: SuperBlockFlags,
+        allocation_flags: AllocFlags,
+        root: impl FnOnce(Arc<Self>) -> DirMaker,
+    ) -> VfsResult<Arc<SuperBlock>> {
         let fs = Arc::new(Self {
             fs_type,
             inodes: Mutex::new(Slab::new()),
             private: Mutex::new(TypeMap::default()),
         });
+        let private = KBox::new_with_flags(fs.clone(), allocation_flags)?;
         let root = root(fs.clone());
         let root = Dentry::new_dir_from_inode(root(), None, String::new());
-        SuperBlock::new_with_flags_and_private(
+        Ok(SuperBlock::new_with_flags_and_private(
             file_system_type,
             &SIMPLE_SUPER_OPERATIONS,
-            fs.clone(),
+            private,
             superblock_flags,
             1,
             crate::MAX_LFS_FILESIZE,
             |_| root,
-        )
+        ))
     }
 
     fn alloc_inode(&self) -> u64 {
@@ -93,7 +125,7 @@ impl SuperBlockOperations for SimpleSuperOperations {
         crate::TimestampLimits::NANOSECOND
     }
 
-    fn statfs(&self, super_block: &SuperBlock) -> VfsResult<StatFs> {
+    fn statfs(&self, super_block: &SuperBlock, _dentry: &crate::Dentry) -> VfsResult<StatFs> {
         Ok(simple_statfs(
             super_block.private::<Arc<SimpleFs>>()?.fs_type,
         ))
@@ -148,6 +180,28 @@ impl SimpleFsNode {
         }
     }
 
+    /// Creates a cached symbolic-link inode owned by `fs`.
+    ///
+    /// The returned inode carries `target` as its link body and is suitable
+    /// for static directory entries whose target is fixed for the mount's
+    /// lifetime.
+    ///
+    /// This is the provider side used by `SimpleFs`-based filesystems such as
+    /// devfs: those filesystems create the node, while `kvfs` only stores the
+    /// cached link body. The dependency therefore points from devfs to kvfs,
+    /// not the other way around.
+    pub fn new_symlink_inode(fs: Arc<SimpleFs>, target: impl Into<String>) -> Arc<VfsInode> {
+        let target = target.into();
+        let node = Self::new(
+            fs,
+            NodeType::Symlink,
+            NodePermission::from_bits_truncate(0o777),
+        );
+        node.metadata.lock().size = target.len() as u64;
+        let init = node.inode_init();
+        VfsInode::new_cached_symlink(Arc::new(node), NodeFlags::empty(), init, target)
+    }
+
     /// Updates the special-file `i_rdev` stored in this node's metadata.
     pub fn set_rdev(&self, rdev: DeviceId) {
         self.metadata.lock().rdev = rdev;
@@ -180,6 +234,14 @@ impl SimpleFsNode {
     /// Writes back this simple node's inode-owned state.
     pub fn sync(&self, _data_only: bool) -> VfsResult<()> {
         Ok(())
+    }
+
+    /// Sets this node's `inode::i_size`.
+    ///
+    /// Buffered-write completion paths that grow the file outside `setattr`
+    /// use this to keep the served metadata in step with the page cache.
+    pub fn set_size(&self, size: u64) {
+        self.metadata.lock().size = size;
     }
 }
 

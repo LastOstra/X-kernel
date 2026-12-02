@@ -32,7 +32,7 @@ pub struct QueuePartitionSource {
 }
 
 impl QueueSource {
-    pub(super) fn detachment_completion(&self) -> Arc<kpoll::Completion> {
+    pub(super) fn detachment_completion(&self) -> Arc<kcompletion::Completion> {
         self.source.detachment_completion()
     }
 
@@ -86,5 +86,4 @@ impl PartitionWorkSource for QueuePartitionSource {
     }
 }
 
-#[cfg(unittest)]
-mod tests;
+unittest::path_mod_test!(source_unittest, "../../ut-tests/queue_source_unittest.rs");

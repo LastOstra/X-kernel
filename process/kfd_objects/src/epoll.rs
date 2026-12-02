@@ -13,13 +13,13 @@ use alloc::{
 use core::{
     hash::{Hash, Hasher},
     mem,
-    sync::atomic::{AtomicBool, AtomicUsize, Ordering},
+    sync::atomic::{AtomicBool, AtomicU8, AtomicUsize, Ordering},
     task::{Context, Waker},
 };
 
 use anon_inodefs::AnonInodeFs;
 use bitflags::bitflags;
-use hashbrown::{HashMap, HashSet};
+use hashbrown::HashMap;
 use kcred::Cred;
 use kerrno::{KError, KResult};
 use kpoll::{IoEvents, PollContext, PollRegisterError, PollRegistrations, PollSet, Pollable};
@@ -42,7 +42,7 @@ bitflags! {
     /// Flags for entries in an `epoll` instance.
     #[derive(Debug, Clone, Copy, Default)]
     pub struct EpollFlags: u32 {
-        /// Rearm notification through source transitions rather than retained level readiness.
+        /// Remove delivered readiness; later source notifications can queue it again.
         const EDGE_TRIGGER = EPOLLET;
         /// Disable an interest after one event until MOD rearms it.
         const ONESHOT = EPOLLONESHOT;
@@ -50,11 +50,11 @@ bitflags! {
 }
 
 /// Interest trigger mode.
-#[derive(Debug, Clone, Copy)]
+#[derive(Clone, Copy, Debug)]
 enum TriggerMode {
     /// Level-triggered: until the condition is cleared.
     Level,
-    /// Edge-triggered: only notify when the condition changes.
+    /// Edge-triggered: remove the ready entry after delivery.
     Edge,
     /// One-shot: notify only once.
     OneShot { fired: bool },
@@ -101,9 +101,7 @@ enum ConsumeResult {
     /// Return no event and rearm the interest according to the supplied policy.
     NoEvent {
         queue_current_events: IoEvents,
-        queue_registered_wake: bool,
         registered_events: IoEvents,
-        post_register_poll: bool,
     },
 }
 
@@ -120,11 +118,6 @@ impl EpollInterestConfig {
             mode: TriggerMode::from_flags(flags),
         }
     }
-}
-
-struct EpollInterestSnapshot {
-    config: EpollInterestConfig,
-    last_reported_events: usize,
 }
 
 fn match_ready_events(current: IoEvents, interested: IoEvents) -> IoEvents {
@@ -181,13 +174,15 @@ struct EpollInterest {
     // Captured at ADD even when ready or not interested in the source's events.
     // An expired Some remains bound; MOD and rearm must never recapture it.
     poll_source: Option<FilePollSource>,
+    // Serializes consume/rearm with MOD so an older registration cannot
+    // replace a newer generation's owner. Source callbacks never take it.
+    operation_lock: Mutex<()>,
     config: SpinNoPreempt<EpollInterestConfig>,
     // Sleepable: held only while swapping the owner, not across file poll hooks.
     // Old `PollRegistrations` must be dropped outside this lock so source
     // `SpinNoIrq` unregister work does not nest under the Mutex.
     registrations: Mutex<PollRegistrations>,
     in_ready_queue: AtomicBool,
-    last_reported_events: AtomicUsize,
     waker_generation: AtomicUsize,
 }
 
@@ -201,10 +196,10 @@ impl EpollInterest {
         Self {
             key,
             poll_source,
+            operation_lock: Mutex::new(()),
             config: SpinNoPreempt::new(EpollInterestConfig::new(event, flags)),
             registrations: Mutex::new(PollRegistrations::new()),
             in_ready_queue: AtomicBool::new(false),
-            last_reported_events: AtomicUsize::new(IoEvents::empty().bits() as usize),
             waker_generation: AtomicUsize::new(0),
         }
     }
@@ -241,26 +236,15 @@ impl EpollInterest {
         register_events(self.interested_events())
     }
 
-    fn modify_config(&self, event: EpollEvent, flags: EpollFlags) -> EpollInterestSnapshot {
-        let last_reported_events = self
-            .last_reported_events
-            .swap(IoEvents::empty().bits() as usize, Ordering::AcqRel);
-        let config = {
-            let mut config = self.config.lock();
-            let previous = *config;
-            *config = EpollInterestConfig::new(event, flags);
-            previous
-        };
-        EpollInterestSnapshot {
-            config,
-            last_reported_events,
-        }
+    fn modify_config(&self, event: EpollEvent, flags: EpollFlags) -> EpollInterestConfig {
+        mem::replace(
+            &mut *self.config.lock(),
+            EpollInterestConfig::new(event, flags),
+        )
     }
 
-    fn restore_config(&self, snapshot: EpollInterestSnapshot) {
-        *self.config.lock() = snapshot.config;
-        self.last_reported_events
-            .store(snapshot.last_reported_events, Ordering::Release);
+    fn restore_config(&self, snapshot: EpollInterestConfig) {
+        *self.config.lock() = snapshot;
     }
 
     #[inline]
@@ -303,9 +287,10 @@ impl EpollInterest {
             return self.no_event_rearm_current_ready(interested_events);
         }
 
-        if matches!(config.mode, TriggerMode::Edge) && !self.should_notify_edge(matched) {
-            return self.no_event_wait_for_transition(interested_events);
-        }
+        // The ready entry represents a source notification. Two arrivals can
+        // leave the same readiness mask; comparing it with the previous mask
+        // would discard a real edge. ET differs from LT by not retaining this
+        // entry after delivery (Linux fs/eventpoll.c: ep_send_events).
         let (should_notify, new_mode) = config.mode.should_notify();
         config.mode = new_mode;
         trace!(
@@ -338,51 +323,17 @@ impl EpollInterest {
 
     fn no_event_rearm_current_ready(&self, interested_events: IoEvents) -> ConsumeResult {
         let registered_events = register_events(interested_events);
-        self.last_reported_events
-            .store(IoEvents::empty().bits() as usize, Ordering::Release);
         ConsumeResult::NoEvent {
             queue_current_events: registered_events,
-            queue_registered_wake: false,
             registered_events,
-            post_register_poll: true,
         }
-    }
-
-    fn no_event_wait_for_transition(&self, interested_events: IoEvents) -> ConsumeResult {
-        let registered_events = register_events(interested_events);
-        ConsumeResult::NoEvent {
-            queue_current_events: IoEvents::empty(),
-            queue_registered_wake: true,
-            registered_events,
-            post_register_poll: false,
-        }
-    }
-
-    fn should_notify_edge(&self, matched: IoEvents) -> bool {
-        let edge_events = matched - IoEvents::ALWAYS_POLL;
-        if matched.intersects(IoEvents::ALWAYS_POLL) {
-            self.last_reported_events
-                .store(edge_events.bits() as usize, Ordering::Release);
-            return true;
-        }
-
-        let matched_bits = edge_events.bits() as usize;
-        self.last_reported_events
-            .swap(matched_bits, Ordering::AcqRel)
-            != matched_bits
-    }
-
-    fn clear_reported_edge_events(&self) {
-        self.last_reported_events
-            .store(IoEvents::empty().bits() as usize, Ordering::Release);
     }
 }
 
 struct InterestWaker {
     epoll: Weak<EpollInner>,
     interest: Weak<EpollInterest>,
-    defer_wake: AtomicBool,
-    deferred_wake: AtomicBool,
+    registration_state: AtomicU8,
     generation: usize,
 }
 
@@ -392,8 +343,16 @@ impl Wake for InterestWaker {
     }
 
     fn wake_by_ref(self: &Arc<Self>) {
-        if self.defer_wake.load(Ordering::Acquire) {
-            self.deferred_wake.store(true, Ordering::Release);
+        // One atomic transition pairs with finish_register's swap: a callback
+        // either belongs to registration or observes the live registration.
+        // Separate defer/notified flags can lose a wake between their updates.
+        if self.registration_state.compare_exchange(
+            Self::REGISTERING,
+            Self::WAKE_DEFERRED,
+            Ordering::AcqRel,
+            Ordering::Acquire,
+        ) != Err(Self::REGISTERED)
+        {
             return;
         }
 
@@ -401,42 +360,44 @@ impl Wake for InterestWaker {
             if !interest.is_current_waker_generation(self.generation) {
                 return;
             }
-            interest.clear_reported_edge_events();
             self.queue_interest_with(interest);
         }
     }
 }
 
 impl InterestWaker {
+    const REGISTERED: u8 = 2;
+    const REGISTERING: u8 = 0;
+    const WAKE_DEFERRED: u8 = 1;
+
     fn new(epoll: &Arc<EpollInner>, interest: &Arc<EpollInterest>) -> Arc<Self> {
         let generation = interest.next_waker_generation();
         Arc::new(Self {
             epoll: Arc::downgrade(epoll),
             interest: Arc::downgrade(interest),
-            defer_wake: AtomicBool::new(true),
-            deferred_wake: AtomicBool::new(false),
+            registration_state: AtomicU8::new(Self::REGISTERING),
             generation,
         })
     }
 
     fn finish_register(
         &self,
-        ready_events: IoEvents,
+        poll_ready: impl FnOnce() -> IoEvents,
         queue_current_events: IoEvents,
-        queue_registered_wake: bool,
-    ) -> bool {
-        self.defer_wake.store(false, Ordering::Release);
-        let had_registered_wake = self.deferred_wake.swap(false, Ordering::AcqRel);
-        let should_queue = ready_events.intersects(queue_current_events)
-            || (queue_registered_wake && had_registered_wake);
-        if should_queue {
+    ) {
+        let had_registered_wake = self
+            .registration_state
+            .swap(Self::REGISTERED, Ordering::AcqRel)
+            == Self::WAKE_DEFERRED;
+        // Notifications must be live before the final readiness sample. A
+        // callback after that sample must queue independently of its old bits.
+        let ready_events = poll_ready();
+        // A source wake can drain its one-shot registration even when the
+        // sampled readiness is unchanged or empty. Keep queued work to own
+        // the next recheck/rearm instead of silently abandoning monitoring.
+        if ready_events.intersects(queue_current_events) || had_registered_wake {
             self.queue_interest();
-            // Queued: any one-shot drain is accounted for by the ready-queue entry.
-            return false;
         }
-        // Deferred wake was ignored (e.g. ET rearm). One-shot `PollSet::wake`
-        // may already have detached the waiter; caller should restore once.
-        had_registered_wake
     }
 
     fn queue_interest(&self) {
@@ -537,28 +498,7 @@ impl Epoll {
         &self,
         interest: &Arc<EpollInterest>,
         queue_current_events: IoEvents,
-        queue_registered_wake: bool,
         registered_events: IoEvents,
-        post_register_poll: bool,
-    ) -> KResult<()> {
-        self.register_waker_only_inner(
-            interest,
-            queue_current_events,
-            queue_registered_wake,
-            registered_events,
-            post_register_poll,
-            true,
-        )
-    }
-
-    fn register_waker_only_inner(
-        &self,
-        interest: &Arc<EpollInterest>,
-        queue_current_events: IoEvents,
-        queue_registered_wake: bool,
-        registered_events: IoEvents,
-        post_register_poll: bool,
-        allow_restore: bool,
     ) -> KResult<()> {
         let Some(file) = interest.key.get_file() else {
             drop(interest.take_registrations());
@@ -587,27 +527,10 @@ impl Epoll {
         // SpinNoIrq unregister under interest.registrations.
         drop(interest.replace_registrations(registrations));
 
-        let current = if post_register_poll {
-            match_ready_events(file.poll(), interest.interested_events())
-        } else {
-            IoEvents::empty()
-        };
-        let needs_restore =
-            interest_waker.finish_register(current, queue_current_events, queue_registered_wake);
-        // One-shot sources detach the waiter when they wake during defer. ET
-        // rearm intentionally ignores that wake as a readiness edge, but must
-        // restore a live registration once. A second deferred wake (test
-        // files that wake on every register) stops here to avoid a loop.
-        if needs_restore && allow_restore {
-            return self.register_waker_only_inner(
-                interest,
-                queue_current_events,
-                queue_registered_wake,
-                registered_events,
-                post_register_poll,
-                false,
-            );
-        }
+        interest_waker.finish_register(
+            || match_ready_events(file.poll(), interest.interested_events()),
+            queue_current_events,
+        );
         Ok(())
     }
 
@@ -630,7 +553,7 @@ impl Epoll {
             // Ready now: drop any prior registrations and do not leave a waiter.
             drop(interest.take_registrations());
             waker.wake_by_ref();
-            let _ = interest_waker.finish_register(current, registered_events, false);
+            interest_waker.finish_register(|| current, registered_events);
         } else {
             let context = Context::from_waker(&waker);
             let mut registrations = PollRegistrations::new();
@@ -642,18 +565,10 @@ impl Epoll {
             }
             drop(interest.replace_registrations(registrations));
 
-            let current = match_ready_events(file.poll(), interest.interested_events());
-            let needs_restore = interest_waker.finish_register(current, registered_events, false);
-            if needs_restore {
-                // One-shot drained during defer and we did not queue; restore.
-                return self.register_waker_only(
-                    interest,
-                    registered_events,
-                    false,
-                    registered_events,
-                    true,
-                );
-            }
+            interest_waker.finish_register(
+                || match_ready_events(file.poll(), interest.interested_events()),
+                registered_events,
+            );
         }
         Ok(())
     }
@@ -687,6 +602,7 @@ impl Epoll {
             fd,
             interest.interested_events()
         );
+        let _operation_guard = interest.operation_lock.lock();
         if let Err(err) = self.check_and_register_waker(&interest) {
             let removed = {
                 let mut guard = self.inner.interests.lock();
@@ -728,12 +644,13 @@ impl Epoll {
             .get(&key)
             .cloned()
             .ok_or(KError::NotFound)?;
+        let _operation_guard = interest.operation_lock.lock();
         let snapshot = interest.modify_config(event, flags);
         let registered_events = register_events(event.events);
         let was_in_queue = interest.is_in_queue();
 
         let registration_result = if was_in_queue {
-            self.register_waker_only(&interest, registered_events, true, registered_events, true)
+            self.register_waker_only(&interest, registered_events, registered_events)
         } else {
             self.check_and_register_waker(&interest)
         };
@@ -788,7 +705,7 @@ impl Epoll {
 
         let mut count = 0;
         let mut deferred_keep = Vec::new();
-        // Bound this call to the entries that were ready when it started.
+        // Bound this call to the number of entries ready when it started.
         // Rearming an interest while consuming it can synchronously enqueue the
         // same interest again through `finish_register()`. Leaving those new
         // entries for the next call prevents a persistently-ready fd from
@@ -798,7 +715,10 @@ impl Epoll {
             let ready_count = queue.len();
             (ready_count, queue.pop_front())
         };
-        let mut emitted = HashSet::with_capacity(ready_count);
+        // The value records whether this call already retained a queue entry.
+        // Stale duplicates may be discarded, but a fresh wake after an edge
+        // was consumed still owns its in_ready_queue flag and must be kept.
+        let mut emitted: HashMap<EntryKey, bool> = HashMap::with_capacity(ready_count);
         for index in 0..ready_count {
             let weak_interest = if index == 0 {
                 first_ready_interest.take()
@@ -819,10 +739,16 @@ impl Epoll {
                 interest.mark_not_in_queue();
                 continue;
             };
-            if emitted.contains(&interest.key) {
+            if let Some(has_retained_entry) = emitted.get(&interest.key) {
+                if !*has_retained_entry && interest.is_in_queue() {
+                    self.inner.ready_queue.lock().push_front(weak_interest);
+                    // The original batch has been overtaken by a new wake.
+                    // Stop before this call can pop and discard it again.
+                    break;
+                }
                 continue;
             }
-            emitted.insert(interest.key.clone());
+            emitted.insert(interest.key.clone(), false);
             if count >= out.len() {
                 self.inner.ready_queue.lock().push_front(weak_interest);
                 break;
@@ -834,11 +760,13 @@ impl Epoll {
                 interest.interested_events()
             );
 
+            let _operation_guard = interest.operation_lock.lock();
             match interest.consume(file.as_ref()) {
                 ConsumeResult::EventAndKeep(event) => {
                     out[count] = k_epoll_event::new(event.events.bits(), event.user_data);
                     count += 1;
                     deferred_keep.push(Arc::downgrade(&interest));
+                    emitted.insert(interest.key.clone(), true);
                 }
                 ConsumeResult::EventAndRemove(event) => {
                     out[count] = k_epoll_event::new(event.events.bits(), event.user_data);
@@ -847,10 +775,10 @@ impl Epoll {
                     let registered_events = interest.registered_events();
                     if let Err(err) = self.register_waker_only(
                         &interest,
-                        IoEvents::empty(),
-                        false,
+                        // Rearming must catch a new direction that became ready
+                        // after consume, without repeating the delivered level.
+                        registered_events - event.events,
                         registered_events,
-                        false,
                     ) {
                         // Event already copied out; keep partial results and
                         // requeue so a later poll can retry rearm.
@@ -865,18 +793,12 @@ impl Epoll {
                 }
                 ConsumeResult::NoEvent {
                     queue_current_events,
-                    queue_registered_wake,
                     registered_events,
-                    post_register_poll,
                 } => {
                     interest.mark_not_in_queue();
-                    if let Err(err) = self.register_waker_only(
-                        &interest,
-                        queue_current_events,
-                        queue_registered_wake,
-                        registered_events,
-                        post_register_poll,
-                    ) {
+                    if let Err(err) =
+                        self.register_waker_only(&interest, queue_current_events, registered_events)
+                    {
                         return Self::finish_poll_events(
                             &self.inner,
                             count,
@@ -948,8 +870,8 @@ impl FileOperations for EventpollFops {
         Ok(())
     }
 
-    fn poll(&self, file: &VfsFile) -> IoEvents {
-        Epoll::from_file(file).map_or(IoEvents::ERR, |epoll| epoll.poll())
+    fn poll(&self, file: &VfsFile) -> Option<IoEvents> {
+        Some(Epoll::from_file(file).map_or(IoEvents::ERR, |epoll| epoll.poll()))
     }
 
     fn register_poll(
@@ -965,989 +887,4 @@ impl FileOperations for EventpollFops {
     }
 }
 
-#[unittest::mod_test]
-mod epoll_tests {
-    use alloc::sync::Arc;
-    use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-
-    use anon_inodefs::AnonInodeFs;
-    use kerrno::KError;
-    use kpoll::{IoEvents, PollContext, PollRegisterError, PollSet, Pollable};
-    use ksync::Mutex;
-    use kvfs::{FMode, FileOperations, FilePollSource, OpenFlags, VfsFile};
-    use linux_raw_sys::general::{EPOLLET, EPOLLONESHOT};
-    use posix_types::k_epoll_event;
-    use unittest::def_test;
-
-    use super::{
-        EntryKey, Epoll, EpollEvent, EpollFlags, EpollInterest, TriggerMode, match_ready_events,
-        register_events,
-    };
-
-    fn assert_epoll_event(event: &k_epoll_event, events: u32, data: u64) {
-        assert_eq!(event.events(), events);
-        assert_eq!(event.data(), data);
-    }
-
-    enum TestFileKind {
-        Ready,
-        Rewake,
-        EmptyRewake,
-        Hup,
-        CountedOut,
-        PollSetBacked,
-        InvalidRegister,
-    }
-
-    struct TestFile {
-        kind: TestFileKind,
-        poll_count: AtomicUsize,
-        fail_register: AtomicBool,
-        is_ready: AtomicBool,
-        poll_set: PollSet,
-    }
-
-    impl TestFile {
-        fn new(kind: TestFileKind) -> Self {
-            Self {
-                kind,
-                poll_count: AtomicUsize::new(0),
-                fail_register: AtomicBool::new(false),
-                is_ready: AtomicBool::new(false),
-                poll_set: PollSet::new(),
-            }
-        }
-
-        fn poll_count(&self) -> usize {
-            self.poll_count.load(Ordering::Acquire)
-        }
-
-        fn set_fail_register(&self, fail: bool) {
-            self.fail_register.store(fail, Ordering::Release);
-        }
-    }
-
-    impl Pollable for TestFile {
-        fn poll(&self) -> IoEvents {
-            match self.kind {
-                TestFileKind::Ready | TestFileKind::Rewake => IoEvents::IN,
-                TestFileKind::EmptyRewake | TestFileKind::InvalidRegister => IoEvents::empty(),
-                TestFileKind::PollSetBacked => {
-                    if self.is_ready.load(Ordering::Acquire) {
-                        IoEvents::IN
-                    } else {
-                        IoEvents::empty()
-                    }
-                }
-                TestFileKind::Hup => IoEvents::HUP,
-                TestFileKind::CountedOut => {
-                    self.poll_count.fetch_add(1, Ordering::AcqRel);
-                    IoEvents::OUT
-                }
-            }
-        }
-
-        fn register(
-            &self,
-            context: &mut PollContext<'_>,
-            _events: IoEvents,
-        ) -> Result<(), PollRegisterError> {
-            if self.fail_register.load(Ordering::Acquire) {
-                // Exercise rollback even after a source installed a waiter.
-                context.register(&self.poll_set)?;
-                return Err(PollRegisterError::InvalidState);
-            }
-            match self.kind {
-                TestFileKind::Rewake | TestFileKind::EmptyRewake => {
-                    context.register(&self.poll_set)?;
-                    self.poll_set.wake();
-                }
-                TestFileKind::PollSetBacked => {
-                    context.register(&self.poll_set)?;
-                }
-                TestFileKind::InvalidRegister => return Err(PollRegisterError::InvalidState),
-                _ => {}
-            }
-            Ok(())
-        }
-    }
-
-    struct TestFileFops;
-
-    impl TestFileFops {
-        fn state(file: &VfsFile) -> Arc<TestFile> {
-            file.private_data_get::<TestFile>()
-                .expect("test file private data is installed")
-        }
-    }
-
-    impl FileOperations for TestFileFops {
-        fn poll(&self, file: &VfsFile) -> IoEvents {
-            Self::state(file).poll()
-        }
-
-        fn register_poll(
-            &self,
-            file: &VfsFile,
-            context: &mut PollContext<'_>,
-            events: IoEvents,
-        ) -> Result<(), PollRegisterError> {
-            Self::state(file).register(context, events)
-        }
-    }
-
-    fn test_file(kind: TestFileKind) -> Arc<VfsFile> {
-        AnonInodeFs::global()
-            .get_file(
-                "[epoll-test]",
-                Arc::new(TestFileFops),
-                Arc::new(TestFile::new(kind)),
-                FMode::READ | FMode::WRITE | FMode::STREAM,
-                OpenFlags::empty(),
-                kcred::initial_cred(),
-            )
-            .expect("test file opens")
-    }
-
-    fn test_file_state(file: &VfsFile) -> Arc<TestFile> {
-        TestFileFops::state(file)
-    }
-
-    struct CapturedSourceFile {
-        source: Mutex<PollSet>,
-        is_ready: AtomicBool,
-        fail_capture: AtomicBool,
-        captures: AtomicUsize,
-        fallback_registrations: AtomicUsize,
-    }
-
-    impl CapturedSourceFile {
-        fn replace_source(&self) -> PollSet {
-            core::mem::replace(&mut *self.source.lock(), PollSet::new())
-        }
-
-        fn current_source(&self) -> PollSet {
-            self.source.lock().clone()
-        }
-    }
-
-    struct CapturedSourceFops;
-
-    impl FileOperations for CapturedSourceFops {
-        fn poll(&self, file: &VfsFile) -> IoEvents {
-            let state = file.private_data_get::<CapturedSourceFile>().unwrap();
-            if state.is_ready.load(Ordering::Acquire) {
-                IoEvents::IN
-            } else {
-                IoEvents::empty()
-            }
-        }
-
-        fn capture_poll_source(
-            &self,
-            file: &VfsFile,
-        ) -> Result<Option<FilePollSource>, PollRegisterError> {
-            let state = file.private_data_get::<CapturedSourceFile>().unwrap();
-            state.captures.fetch_add(1, Ordering::Relaxed);
-            if state.fail_capture.load(Ordering::Acquire) {
-                return Err(PollRegisterError::InvalidState);
-            }
-            Ok(Some(FilePollSource::new(
-                state.current_source().downgrade(),
-                IoEvents::IN,
-            )))
-        }
-
-        fn register_poll(
-            &self,
-            file: &VfsFile,
-            context: &mut PollContext<'_>,
-            _events: IoEvents,
-        ) -> Result<(), PollRegisterError> {
-            let state = file.private_data_get::<CapturedSourceFile>().unwrap();
-            state.fallback_registrations.fetch_add(1, Ordering::Relaxed);
-            context.register(&state.current_source())
-        }
-    }
-
-    fn captured_source_file() -> (Arc<VfsFile>, Arc<CapturedSourceFile>) {
-        let state = Arc::new(CapturedSourceFile {
-            source: Mutex::new(PollSet::new()),
-            is_ready: AtomicBool::new(false),
-            fail_capture: AtomicBool::new(false),
-            captures: AtomicUsize::new(0),
-            fallback_registrations: AtomicUsize::new(0),
-        });
-        let file = AnonInodeFs::global()
-            .get_file(
-                "[epoll-captured-source-test]",
-                Arc::new(CapturedSourceFops),
-                state.clone(),
-                FMode::READ | FMode::WRITE | FMode::STREAM,
-                OpenFlags::empty(),
-                kcred::initial_cred(),
-            )
-            .expect("captured-source test file opens");
-        (file, state)
-    }
-
-    #[def_test]
-    fn test_epoll_captured_source_ready_add_and_no_in_mod() {
-        for flags in [
-            EpollFlags::empty(),
-            EpollFlags::EDGE_TRIGGER,
-            EpollFlags::ONESHOT,
-        ] {
-            for is_ready_at_add in [false, true] {
-                let epoll = Epoll::new();
-                let (file, state) = captured_source_file();
-                state.is_ready.store(is_ready_at_add, Ordering::Release);
-                let event = EpollEvent {
-                    events: IoEvents::IN,
-                    user_data: 7,
-                };
-                let add_event = EpollEvent {
-                    events: if is_ready_at_add {
-                        IoEvents::IN
-                    } else {
-                        IoEvents::OUT
-                    },
-                    ..event
-                };
-                epoll.add(3, file.clone(), add_event, flags).unwrap();
-                assert_eq!(state.captures.load(Ordering::Relaxed), 1);
-                let original = state.replace_source();
-                assert_eq!(original.wake(), 0);
-                let mut out = [k_epoll_event::default(); 1];
-                if is_ready_at_add {
-                    assert_eq!(epoll.poll_events(&mut out), Ok(1));
-                    assert_epoll_event(&out[0], IoEvents::IN.bits(), 7);
-                }
-                state.is_ready.store(false, Ordering::Release);
-                // This also rearms a fired ONESHOT without capturing again.
-                epoll.modify(3, file.clone(), event, flags).unwrap();
-                assert_eq!(epoll.poll_events(&mut out), Err(KError::WouldBlock));
-                assert_eq!(state.current_source().wake(), 0);
-                assert_eq!(original.wake(), 1);
-                state.is_ready.store(true, Ordering::Release);
-                assert_eq!(epoll.poll_events(&mut out), Ok(1));
-                assert_epoll_event(&out[0], IoEvents::IN.bits(), 7);
-
-                state.is_ready.store(false, Ordering::Release);
-                assert_eq!(epoll.poll_events(&mut out), Err(KError::WouldBlock));
-                if flags.contains(EpollFlags::ONESHOT) {
-                    assert_eq!(original.wake(), 0);
-                    epoll.modify(3, file.clone(), event, flags).unwrap();
-                }
-                // LT/ET rearm after consumption must retain the ADD source too.
-                assert_eq!(state.current_source().wake(), 0);
-                assert_eq!(original.wake(), 1);
-                assert_eq!(state.captures.load(Ordering::Relaxed), 1);
-                assert_eq!(state.fallback_registrations.load(Ordering::Relaxed), 0);
-                epoll.delete(3, file).unwrap();
-                assert_eq!(original.wake(), 0);
-            }
-        }
-    }
-
-    #[def_test]
-    fn test_epoll_dead_captured_source_never_rebinds() {
-        for flags in [
-            EpollFlags::empty(),
-            EpollFlags::EDGE_TRIGGER,
-            EpollFlags::ONESHOT,
-        ] {
-            let epoll = Epoll::new();
-            let (file, state) = captured_source_file();
-            let event = EpollEvent {
-                events: IoEvents::IN,
-                user_data: 7,
-            };
-            epoll.add(3, file.clone(), event, flags).unwrap();
-            let original = state.replace_source();
-            assert!(epoll.poll().is_empty());
-            // No retained strong source owner: its final drop wakes the interest.
-            drop(original);
-            assert!(epoll.poll().contains(IoEvents::IN));
-            let mut out = [k_epoll_event::default(); 1];
-            assert_eq!(epoll.poll_events(&mut out), Err(KError::WouldBlock));
-            assert!(epoll.poll().is_empty());
-            epoll.modify(3, file.clone(), event, flags).unwrap();
-            assert_eq!(state.current_source().wake(), 0);
-            assert_eq!(state.captures.load(Ordering::Relaxed), 1);
-            assert_eq!(state.fallback_registrations.load(Ordering::Relaxed), 0);
-            assert_eq!(epoll.poll_events(&mut out), Err(KError::WouldBlock));
-
-            // A dead subscription neither fabricates HUP nor disables current readiness.
-            state.is_ready.store(true, Ordering::Release);
-            epoll.modify(3, file.clone(), event, flags).unwrap();
-            assert_eq!(epoll.poll_events(&mut out), Ok(1));
-            assert_epoll_event(&out[0], IoEvents::IN.bits(), 7);
-            epoll.delete(3, file.clone()).unwrap();
-            state.is_ready.store(false, Ordering::Release);
-            epoll.add(3, file.clone(), event, flags).unwrap();
-            assert_eq!(state.captures.load(Ordering::Relaxed), 2);
-            assert_eq!(state.current_source().wake(), 1);
-            epoll.delete(3, file).unwrap();
-        }
-    }
-
-    #[def_test]
-    fn test_epoll_capture_failure_and_duplicate_priority() {
-        let epoll = Epoll::new();
-        let (file, state) = captured_source_file();
-        let event = EpollEvent {
-            events: IoEvents::IN,
-            user_data: 7,
-        };
-        state.fail_capture.store(true, Ordering::Release);
-        assert_eq!(
-            epoll.add(3, file.clone(), event, EpollFlags::empty()),
-            Err(KError::InvalidInput)
-        );
-        assert!(epoll.inner.interests.lock().is_empty());
-        assert_eq!(state.current_source().wake(), 0);
-        state.fail_capture.store(false, Ordering::Release);
-        epoll
-            .add(3, file.clone(), event, EpollFlags::empty())
-            .unwrap();
-        state.fail_capture.store(true, Ordering::Release);
-        assert_eq!(
-            epoll.add(3, file.clone(), event, EpollFlags::empty()),
-            Err(KError::AlreadyExists)
-        );
-        epoll
-            .modify(3, file.clone(), event, EpollFlags::empty())
-            .unwrap();
-        assert_eq!(state.captures.load(Ordering::Relaxed), 2);
-        epoll.delete(3, file).unwrap();
-        assert_eq!(state.current_source().wake(), 0);
-    }
-
-    #[def_test]
-    fn test_epoll_creation() {
-        let file = Epoll::new_file(kcred::initial_cred()).expect("epoll file opens");
-        assert_eq!(
-            file.path().absolute_path().unwrap().as_str(),
-            "anon_inode:[eventpoll]"
-        );
-    }
-
-    #[def_test]
-    fn test_epoll_flags() {
-        assert_eq!(EpollFlags::EDGE_TRIGGER.bits(), EPOLLET);
-        assert_eq!(EpollFlags::ONESHOT.bits(), EPOLLONESHOT);
-
-        let mut flags = EpollFlags::empty();
-        flags.insert(EpollFlags::EDGE_TRIGGER);
-        assert!(flags.contains(EpollFlags::EDGE_TRIGGER));
-
-        flags.insert(EpollFlags::ONESHOT);
-        assert!(flags.contains(EpollFlags::EDGE_TRIGGER | EpollFlags::ONESHOT));
-    }
-
-    #[def_test]
-    fn test_trigger_mode_from_flags() {
-        match TriggerMode::from_flags(EpollFlags::empty()) {
-            TriggerMode::Level => {}
-            _ => panic!("Expected Level trigger"),
-        }
-
-        match TriggerMode::from_flags(EpollFlags::EDGE_TRIGGER) {
-            TriggerMode::Edge => {}
-            _ => panic!("Expected Edge trigger"),
-        }
-
-        match TriggerMode::from_flags(EpollFlags::ONESHOT) {
-            TriggerMode::OneShot { fired: false } => {}
-            _ => panic!("Expected OneShot with fired=false"),
-        }
-
-        match TriggerMode::from_flags(EpollFlags::EDGE_TRIGGER | EpollFlags::ONESHOT) {
-            TriggerMode::OneShot { fired: false } => {}
-            _ => panic!("Expected OneShot with fired=false"),
-        }
-    }
-
-    #[def_test]
-    fn test_trigger_mode_should_notify() {
-        let (should_notify, new_mode) = TriggerMode::Level.should_notify();
-        assert!(should_notify);
-        assert!(matches!(new_mode, TriggerMode::Level));
-
-        let (should_notify, new_mode) = TriggerMode::Edge.should_notify();
-        assert!(should_notify);
-        assert!(matches!(new_mode, TriggerMode::Edge));
-
-        let (should_notify, new_mode) = TriggerMode::OneShot { fired: false }.should_notify();
-        assert!(should_notify);
-        assert!(matches!(new_mode, TriggerMode::OneShot { fired: true }));
-
-        let (should_notify, new_mode) = TriggerMode::OneShot { fired: true }.should_notify();
-        assert!(!should_notify);
-        assert!(matches!(new_mode, TriggerMode::OneShot { fired: true }));
-    }
-
-    #[def_test]
-    fn test_trigger_mode_is_enabled() {
-        assert!(TriggerMode::Level.is_enabled());
-        assert!(TriggerMode::Edge.is_enabled());
-        assert!(TriggerMode::OneShot { fired: false }.is_enabled());
-        assert!(!TriggerMode::OneShot { fired: true }.is_enabled());
-    }
-
-    #[def_test]
-    fn test_epoll_event() {
-        let event = EpollEvent {
-            events: IoEvents::IN | IoEvents::OUT,
-            user_data: 123,
-        };
-        assert_eq!(event.events.bits(), (IoEvents::IN | IoEvents::OUT).bits());
-        assert_eq!(event.user_data, 123);
-    }
-
-    #[def_test]
-    fn test_epoll_always_poll_events() {
-        let interested = IoEvents::IN;
-        assert_eq!(
-            register_events(interested).bits(),
-            (IoEvents::IN | IoEvents::ALWAYS_POLL).bits()
-        );
-        assert_eq!(
-            match_ready_events(IoEvents::HUP | IoEvents::OUT, interested).bits(),
-            IoEvents::HUP.bits()
-        );
-    }
-
-    #[def_test]
-    fn test_epoll_poll_no_events() {
-        let epoll = Epoll::new();
-        let events = epoll.poll();
-        assert!(events.is_empty());
-    }
-
-    #[def_test]
-    fn test_epoll_poll_events_empty() {
-        let epoll = Epoll::new();
-        let mut out = [k_epoll_event::default(); 4];
-        assert_eq!(epoll.poll_events(&mut out), Err(KError::WouldBlock));
-    }
-
-    #[def_test]
-    fn test_epoll_poll_events_deduplicates_ready_interest() {
-        let epoll = Epoll::new();
-        let file = test_file(TestFileKind::Ready);
-        let key = EntryKey::new(3, &file);
-        let interest = Arc::new(EpollInterest::new(
-            key,
-            EpollEvent {
-                events: IoEvents::IN,
-                user_data: 7,
-            },
-            EpollFlags::empty(),
-            None,
-        ));
-        interest.in_ready_queue.store(true, Ordering::Release);
-
-        let weak = Arc::downgrade(&interest);
-        {
-            let mut queue = epoll.inner.ready_queue.lock();
-            queue.push_back(weak.clone());
-            queue.push_back(weak);
-        }
-
-        let mut out = [k_epoll_event::default(); 1];
-        assert_eq!(epoll.poll_events(&mut out).unwrap(), 1);
-        assert_epoll_event(&out[0], IoEvents::IN.bits(), 7);
-        assert_eq!(epoll.inner.ready_queue.lock().len(), 1);
-    }
-
-    #[def_test]
-    fn test_epoll_poll_events_ignores_edge_synchronous_rewake_after_rearm() {
-        let epoll = Epoll::new();
-        let file = test_file(TestFileKind::Rewake);
-
-        epoll
-            .add(
-                3,
-                file.clone(),
-                EpollEvent {
-                    events: IoEvents::IN,
-                    user_data: 7,
-                },
-                EpollFlags::EDGE_TRIGGER,
-            )
-            .unwrap();
-
-        let mut out = [k_epoll_event::default(); 1];
-        assert_eq!(epoll.poll_events(&mut out).unwrap(), 1);
-        assert_epoll_event(&out[0], IoEvents::IN.bits(), 7);
-        assert_eq!(epoll.poll().bits(), IoEvents::empty().bits());
-    }
-
-    #[def_test]
-    fn test_epoll_poll_events_does_not_requeue_edge_level_ready_file() {
-        let epoll = Epoll::new();
-        let file = test_file(TestFileKind::Ready);
-        let key = EntryKey::new(3, &file);
-        let interest = Arc::new(EpollInterest::new(
-            key,
-            EpollEvent {
-                events: IoEvents::IN,
-                user_data: 7,
-            },
-            EpollFlags::EDGE_TRIGGER,
-            None,
-        ));
-        interest.in_ready_queue.store(true, Ordering::Release);
-
-        epoll
-            .inner
-            .ready_queue
-            .lock()
-            .push_back(Arc::downgrade(&interest));
-
-        let mut out = [k_epoll_event::default(); 1];
-        assert_eq!(epoll.poll_events(&mut out).unwrap(), 1);
-        assert_epoll_event(&out[0], IoEvents::IN.bits(), 7);
-        assert_eq!(epoll.poll().bits(), IoEvents::empty().bits());
-    }
-
-    #[def_test]
-    fn test_epoll_poll_events_drops_duplicate_edge_synchronous_rewake() {
-        let epoll = Epoll::new();
-        let file = test_file(TestFileKind::Rewake);
-        let key = EntryKey::new(3, &file);
-        let interest = Arc::new(EpollInterest::new(
-            key,
-            EpollEvent {
-                events: IoEvents::IN,
-                user_data: 7,
-            },
-            EpollFlags::EDGE_TRIGGER,
-            None,
-        ));
-        interest.in_ready_queue.store(true, Ordering::Release);
-
-        let weak = Arc::downgrade(&interest);
-        {
-            let mut queue = epoll.inner.ready_queue.lock();
-            queue.push_back(weak.clone());
-            queue.push_back(weak);
-        }
-
-        let mut out = [k_epoll_event::default(); 1];
-        assert_eq!(epoll.poll_events(&mut out).unwrap(), 1);
-        assert_epoll_event(&out[0], IoEvents::IN.bits(), 7);
-        assert_eq!(epoll.poll().bits(), IoEvents::empty().bits());
-    }
-
-    #[def_test]
-    fn test_epoll_poll_events_drops_empty_synchronous_rewake() {
-        let epoll = Epoll::new();
-        let file = test_file(TestFileKind::EmptyRewake);
-        let key = EntryKey::new(3, &file);
-        let interest = Arc::new(EpollInterest::new(
-            key,
-            EpollEvent {
-                events: IoEvents::IN,
-                user_data: 7,
-            },
-            EpollFlags::EDGE_TRIGGER,
-            None,
-        ));
-        interest.in_ready_queue.store(true, Ordering::Release);
-
-        epoll
-            .inner
-            .ready_queue
-            .lock()
-            .push_back(Arc::downgrade(&interest));
-
-        let mut out = [k_epoll_event::default(); 1];
-        assert_eq!(epoll.poll_events(&mut out), Err(KError::WouldBlock));
-        assert_eq!(epoll.poll().bits(), IoEvents::empty().bits());
-    }
-
-    #[def_test]
-    fn test_epoll_edge_does_not_suppress_always_poll_events() {
-        let epoll = Epoll::new();
-        let file = test_file(TestFileKind::Hup);
-        let key = EntryKey::new(3, &file);
-        let interest = Arc::new(EpollInterest::new(
-            key,
-            EpollEvent {
-                events: IoEvents::IN,
-                user_data: 7,
-            },
-            EpollFlags::EDGE_TRIGGER,
-            None,
-        ));
-        interest.in_ready_queue.store(true, Ordering::Release);
-        epoll
-            .inner
-            .ready_queue
-            .lock()
-            .push_back(Arc::downgrade(&interest));
-
-        let mut out = [k_epoll_event::default(); 1];
-        assert_eq!(epoll.poll_events(&mut out).unwrap(), 1);
-        assert_epoll_event(&out[0], IoEvents::HUP.bits(), 7);
-
-        assert!(interest.try_mark_in_queue());
-        epoll
-            .inner
-            .ready_queue
-            .lock()
-            .push_back(Arc::downgrade(&interest));
-
-        assert_eq!(epoll.poll_events(&mut out).unwrap(), 1);
-        assert_epoll_event(&out[0], IoEvents::HUP.bits(), 7);
-    }
-
-    #[def_test]
-    fn test_epoll_edge_rearm_skips_post_register_poll() {
-        let epoll = Epoll::new();
-        let file = test_file(TestFileKind::CountedOut);
-        let state = test_file_state(&file);
-        let key = EntryKey::new(3, &file);
-        let interest = Arc::new(EpollInterest::new(
-            key,
-            EpollEvent {
-                events: IoEvents::OUT,
-                user_data: 7,
-            },
-            EpollFlags::EDGE_TRIGGER,
-            None,
-        ));
-        interest.in_ready_queue.store(true, Ordering::Release);
-
-        epoll
-            .inner
-            .ready_queue
-            .lock()
-            .push_back(Arc::downgrade(&interest));
-
-        let mut out = [k_epoll_event::default(); 1];
-        assert_eq!(epoll.poll_events(&mut out).unwrap(), 1);
-        assert_epoll_event(&out[0], IoEvents::OUT.bits(), 7);
-        assert_eq!(state.poll_count(), 1);
-    }
-
-    #[def_test]
-    fn test_epoll_rearm_limits_stale_registered_wakers() {
-        let epoll = Epoll::new();
-        let file = test_file(TestFileKind::PollSetBacked);
-        let key = EntryKey::new(3, &file);
-        let interest = Arc::new(EpollInterest::new(
-            key,
-            EpollEvent {
-                events: IoEvents::IN,
-                user_data: 7,
-            },
-            EpollFlags::EDGE_TRIGGER,
-            None,
-        ));
-
-        for _ in 0..70 {
-            epoll
-                .register_waker_only(
-                    &interest,
-                    IoEvents::empty(),
-                    false,
-                    interest.registered_events(),
-                    false,
-                )
-                .unwrap();
-        }
-
-        assert!(epoll.inner.ready_queue.lock().len() <= 1);
-
-        let mut out = [k_epoll_event::default(); 1];
-        assert_eq!(epoll.poll_events(&mut out), Err(KError::WouldBlock));
-        assert_eq!(epoll.poll().bits(), IoEvents::empty().bits());
-    }
-
-    #[def_test]
-    fn test_epoll_delete_nonexistent() {
-        let epoll = Epoll::new();
-        let dummy = Epoll::new_file(kcred::initial_cred()).expect("epoll file opens");
-        assert!(epoll.delete(999, dummy).is_err());
-    }
-
-    #[def_test]
-    fn test_epoll_modify_nonexistent() {
-        let epoll = Epoll::new();
-        let dummy = Epoll::new_file(kcred::initial_cred()).expect("epoll file opens");
-        let event = EpollEvent {
-            events: IoEvents::IN,
-            user_data: 42,
-        };
-        assert!(
-            epoll
-                .modify(999, dummy, event, EpollFlags::empty())
-                .is_err()
-        );
-    }
-
-    #[def_test]
-    fn test_epoll_modify_updates_queued_interest_in_place() {
-        let epoll = Epoll::new();
-        let file = test_file(TestFileKind::Ready);
-
-        epoll
-            .add(
-                3,
-                file.clone(),
-                EpollEvent {
-                    events: IoEvents::IN,
-                    user_data: 7,
-                },
-                EpollFlags::empty(),
-            )
-            .unwrap();
-        epoll
-            .modify(
-                3,
-                file.clone(),
-                EpollEvent {
-                    events: IoEvents::IN,
-                    user_data: 9,
-                },
-                EpollFlags::empty(),
-            )
-            .unwrap();
-
-        let mut out = [k_epoll_event::default(); 1];
-        assert_eq!(epoll.poll_events(&mut out).unwrap(), 1);
-        assert_epoll_event(&out[0], IoEvents::IN.bits(), 9);
-    }
-
-    #[def_test]
-    fn test_epoll_register_invalid_state_maps_to_invalid_input() {
-        let epoll = Epoll::new();
-        let file = test_file(TestFileKind::InvalidRegister);
-
-        assert_eq!(
-            epoll.add(
-                3,
-                file,
-                EpollEvent {
-                    events: IoEvents::IN,
-                    user_data: 7,
-                },
-                EpollFlags::empty(),
-            ),
-            Err(KError::InvalidInput)
-        );
-    }
-
-    #[def_test]
-    fn test_epoll_failed_modify_preserves_previous_interest_config() {
-        let epoll = Epoll::new();
-        let file = test_file(TestFileKind::PollSetBacked);
-
-        epoll
-            .add(
-                3,
-                file.clone(),
-                EpollEvent {
-                    events: IoEvents::OUT,
-                    user_data: 7,
-                },
-                EpollFlags::EDGE_TRIGGER,
-            )
-            .unwrap();
-
-        test_file_state(&file).set_fail_register(true);
-        assert_eq!(
-            epoll.modify(
-                3,
-                file.clone(),
-                EpollEvent {
-                    events: IoEvents::IN,
-                    user_data: 9,
-                },
-                EpollFlags::ONESHOT,
-            ),
-            Err(KError::InvalidInput)
-        );
-
-        let key = EntryKey::new(3, &file);
-        let interest = epoll
-            .inner
-            .interests
-            .lock()
-            .get(&key)
-            .cloned()
-            .expect("interest must remain after failed modify");
-        let event = interest.event_snapshot();
-        assert_eq!(event.events.bits(), IoEvents::OUT.bits());
-        assert_eq!(event.user_data, 7);
-        assert!(matches!(interest.config.lock().mode, TriggerMode::Edge));
-    }
-
-    #[def_test]
-    fn test_epoll_failed_modify_keeps_future_notifications() {
-        for flags in [EpollFlags::empty(), EpollFlags::EDGE_TRIGGER] {
-            let epoll = Epoll::new();
-            let file = test_file(TestFileKind::PollSetBacked);
-            let state = test_file_state(&file);
-            epoll
-                .add(
-                    3,
-                    file.clone(),
-                    EpollEvent {
-                        events: IoEvents::IN,
-                        user_data: 7,
-                    },
-                    flags,
-                )
-                .unwrap();
-            state.set_fail_register(true);
-            assert_eq!(
-                epoll.modify(
-                    3,
-                    file.clone(),
-                    EpollEvent {
-                        events: IoEvents::OUT,
-                        user_data: 9,
-                    },
-                    EpollFlags::ONESHOT
-                ),
-                Err(KError::InvalidInput)
-            );
-            state.set_fail_register(false);
-            state.is_ready.store(true, Ordering::Release);
-            state.poll_set.wake();
-            assert!(
-                epoll.poll().contains(IoEvents::IN),
-                "failed MOD must not strand the original interest"
-            );
-            let mut events = [k_epoll_event::default()];
-            assert_eq!(epoll.poll_events(&mut events).unwrap(), 1);
-            assert_epoll_event(&events[0], IoEvents::IN.bits(), 7);
-        }
-    }
-
-    #[def_test]
-    fn test_epoll_failed_modify_retries_registration_and_cleans_up() {
-        for flags in [
-            EpollFlags::empty(),
-            EpollFlags::EDGE_TRIGGER,
-            EpollFlags::ONESHOT,
-        ] {
-            let epoll = Epoll::new();
-            let file = test_file(TestFileKind::PollSetBacked);
-            let state = test_file_state(&file);
-            let event = EpollEvent {
-                events: IoEvents::IN,
-                user_data: 7,
-            };
-            epoll.add(3, file.clone(), event, flags).unwrap();
-            let notifications = PollSet::new();
-            let waker = core::task::Waker::from(Arc::new(notifications.clone()));
-            let registration = epoll.inner.poll_ready.register(&waker).unwrap();
-            state.set_fail_register(true);
-            assert_eq!(
-                epoll.modify(3, file.clone(), event, flags),
-                Err(KError::InvalidInput)
-            );
-            // MOD recovery must wake existing epoll waiters, not merely enqueue.
-            assert!(!registration.cancel());
-            let mut events = [k_epoll_event::default()];
-            for _ in 0..2 {
-                assert!(epoll.poll().contains(IoEvents::IN));
-                assert_eq!(epoll.poll_events(&mut events), Err(KError::InvalidInput));
-            }
-            state.set_fail_register(false);
-            assert_eq!(epoll.poll_events(&mut events), Err(KError::WouldBlock));
-            assert!(epoll.poll().is_empty());
-            state.is_ready.store(true, Ordering::Release);
-            state.poll_set.wake();
-            assert!(epoll.poll().contains(IoEvents::IN));
-            assert_eq!(epoll.poll_events(&mut events).unwrap(), 1);
-            assert_epoll_event(&events[0], IoEvents::IN.bits(), 7);
-            epoll.delete(3, file).unwrap();
-            assert_eq!(
-                state.poll_set.wake(),
-                0,
-                "all registrations must be cancelled"
-            );
-            assert_eq!(epoll.poll_events(&mut events), Err(KError::WouldBlock));
-        }
-    }
-
-    #[def_test]
-    fn test_epoll_failed_modify_does_not_enable_fired_oneshot() {
-        let epoll = Epoll::new();
-        let file = test_file(TestFileKind::PollSetBacked);
-        let state = test_file_state(&file);
-        let event = EpollEvent {
-            events: IoEvents::IN,
-            user_data: 7,
-        };
-        state.is_ready.store(true, Ordering::Release);
-        epoll
-            .add(3, file.clone(), event, EpollFlags::ONESHOT)
-            .unwrap();
-        let mut events = [k_epoll_event::default()];
-        assert_eq!(epoll.poll_events(&mut events).unwrap(), 1);
-        state.is_ready.store(false, Ordering::Release);
-        state.set_fail_register(true);
-        assert_eq!(
-            epoll.modify(3, file.clone(), event, EpollFlags::ONESHOT),
-            Err(KError::InvalidInput)
-        );
-        state.set_fail_register(false);
-        state.is_ready.store(true, Ordering::Release);
-        assert_eq!(state.poll_set.wake(), 0);
-        assert!(epoll.poll().is_empty());
-        assert_eq!(epoll.poll_events(&mut events), Err(KError::WouldBlock));
-        epoll
-            .modify(3, file.clone(), event, EpollFlags::ONESHOT)
-            .unwrap();
-        assert_eq!(epoll.poll_events(&mut events).unwrap(), 1);
-    }
-
-    #[def_test]
-    fn test_epoll_failed_modify_preserves_queued_readiness() {
-        for flags in [EpollFlags::empty(), EpollFlags::EDGE_TRIGGER] {
-            let epoll = Epoll::new();
-            let file = test_file(TestFileKind::PollSetBacked);
-            let state = test_file_state(&file);
-            let event = EpollEvent {
-                events: IoEvents::IN,
-                user_data: 7,
-            };
-            epoll.add(3, file.clone(), event, flags).unwrap();
-            state.is_ready.store(true, Ordering::Release);
-            state.poll_set.wake();
-            state.set_fail_register(true);
-            assert_eq!(
-                epoll.modify(
-                    3,
-                    file.clone(),
-                    EpollEvent {
-                        events: IoEvents::OUT,
-                        user_data: 9,
-                    },
-                    EpollFlags::ONESHOT
-                ),
-                Err(KError::InvalidInput)
-            );
-            state.set_fail_register(false);
-            let mut events = [k_epoll_event::default(); 2];
-            assert_eq!(epoll.poll_events(&mut events).unwrap(), 1);
-            assert_epoll_event(&events[0], IoEvents::IN.bits(), 7);
-            state.is_ready.store(false, Ordering::Release);
-            assert_eq!(epoll.poll_events(&mut events), Err(KError::WouldBlock));
-        }
-    }
-
-    #[def_test]
-    fn test_epoll_default() {
-        let epoll = Epoll::default();
-        assert!(epoll.poll().is_empty());
-    }
-}
+unittest::path_mod_test!(epoll_tests, "../ut-tests/epoll.rs");

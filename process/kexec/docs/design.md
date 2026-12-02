@@ -1,5 +1,14 @@
 # kexec design
 
+The unittest-only `PartialInstallProbe::new` prepares a KBox callback owner in
+sleepable, reclaim-safe task context before destructive exec operations. The
+syscall fixture prepares it before `de_thread()`; allocation failure returns
+`NoMemory` without invoking the observer or starting thread-group surgery.
+Installation invokes the already prepared owner under the target MM lock,
+without allocating another callback owner. Dropping an unused probe releases
+its captures without invoking them, covered by a loader unit test. This is not
+global OOM injection or a guarantee about nested allocations.
+
 ## Purpose and background
 
 `kexec` loads user executables and prepares their address-space layout. It is an
@@ -25,7 +34,9 @@ credential commit, and post-exec policy belong to callers.
   `posix/process` and other callers own thread coordination, process publication,
   credential transitions, and the policy for a failed destructive commit.
 - VFS owns path-walk rules, file permissions, executable-write exclusion, and
-  file-version coherence. This crate does not detect changes to cached files.
+  file-version coherence. This crate keys cached headers on the inode's content
+  generation and treats a changed generation as a cache miss, but it does not
+  hold an executable-write denial for the duration of the mapping.
 - `memspace`, `filemap`, and the underlying MM crates own page tables, page-cache
   pages, anonymous memory, COW, and VMA teardown.
 - This crate does not randomize load addresses or provide a general-purpose ELF
@@ -33,14 +44,21 @@ credential commit, and post-exec policy belong to callers.
 
 ## Source scope and architecture
 
-`src/lib.rs` re-exports `ExecSource`, `ExecRequest`, `BinPrm`, `PreparedExecImage`,
-`prepare_user_app_request`, `load_prepared_user_app`, and `clear_elf_cache`.
-`src/elf_image.rs` validates ELF
-metadata, normalizes load segments, and plans executable/interpreter addresses.
+`src/lib.rs` re-exports `ExecSource`, `ExecContext`, `ExecRequest`, `BinPrm`,
+`PreparedExecImage`, `PartialInstallProbe`, `prepare_user_app_request`,
+`load_prepared_user_app`, `load_user_elf_image`, and `clear_elf_cache`.
+`src/elf_image.rs` validates file-backed ELF metadata, normalizes load segments,
+and plans executable/interpreter addresses. `src/elf_mem_loader.rs` loads an
+accepted kernel-owned static AArch64 ELF without opening a VFS file.
 `src/loader.rs` contains VFS loading, request preparation, the global `ElfLoader`,
 and `ElfCacheEntry`.
 `src/lru_cache.rs` is a private capacity-bounded cache using vector storage and
 indexed MRU/LRU links; its production capacity is 32.
+
+Guest unit tests live in `ut-tests/{elf_image,elf_mem_loader,loader,lru_cache}.rs` and are
+mounted by `unittest::path_mod_test!` under their original source modules.
+The ELF fixtures remain crate-visible to the loader tests; normal builds
+exclude these modules through `cfg(unittest)`.
 
 The public interaction directions are:
 
@@ -52,6 +70,9 @@ The public interaction directions are:
 - `ExecRequest::prepare` resolves and pins a `BinPrm` without changing an address
   space. Full preparation accepts either a pathname or an already resolved
   request after this inspection step.
+- `posix/process::spawn_dynamic_ta` passes an accepted kernel-owned TA image and
+  an empty `MmSpace` to `load_user_elf_image`, which maps it without a VFS
+  lookup and returns the entry point and initial stack pointer.
 - `devfs` memory-tracking support calls `clear_elf_cache`; the operation removes
   cache visibility while in-flight prepared requests retain their `Arc` entries.
 - `kexec` calls VFS for resolution and reads, `filemap` for private executable
@@ -93,6 +114,8 @@ loading may run from a kernel bootstrap task: `kprocess::current_fs_context`
 then uses the initialized global `INIT_FS`, so no user Thread is required. A
 user-task caller instead needs its process filesystem context still attached.
 The caller supplies exclusive `&mut MmSpace` and owns execution handoff.
+`load_user_elf_image` needs only a fresh `MmSpace` and readable kernel memory; it
+does not require a current user process or filesystem context.
 
 ## Request preparation and image algorithms
 
@@ -105,7 +128,9 @@ an already resolved object.
 
 `ElfCacheEntry::load_file` reads up to 4096 bytes and then reads the complete,
 checked program-header range when necessary. Short reads, file-bound violations,
-and range conversion failures reject the image. `ouroboros`
+and range conversion failures reject the image. The ELF parser returns typed
+`ElfError` variants; the loader logs their preserved diagnostic text and maps
+parser failures to `KError::InvalidExecutable`. `ouroboros`
 encapsulates a self-referential header view over owned data. Under `tee_ta_sign`,
 TA verification is requested before accepting an entry; failure maps to
 `PermissionDenied`. Entries are keyed by `Path::ptr_eq`, not file content version.
@@ -143,22 +168,47 @@ interpreter. Segment virtual/file starts are aligned down to 4 KiB; their page
 offset relationship was already validated during preparation.
 `new_file_private_vma` receives file offset and `p_offset + p_filesz` as the
 file-data boundary, preserving prefix, zero-tail, and private-mapping semantics
-through MM rather than implementing a second loader-specific memory owner.
+through MM rather than implementing a second loader-specific memory owner. The
+loader passes a live view context (`mm_id`, observer, invalidate handle) so each
+file-backed segment registers a private file view in the inode address space,
+letting cache invalidation reach text pages mapped directly from the cache. The
+registered range is page-aligned; the partial tail page stays anonymous.
 Auxiliary entries describe the main image and interpreter base and include the
-credential snapshot's `AT_UID`, `AT_EUID`, `AT_GID`, `AT_EGID`, and explicit
-`AT_SECURE`. `app_stack_region` adds `AT_RANDOM` backed by the kernel entropy
+credential snapshot's `AT_UID` and `AT_GID`. `PreparedExecImage::finalize_stack()`
+rebuilds the initial stack and vector under the exec admission guard: it
+previews the credential transition on a clone with the guard's
+filesystem-sharing sample, so `AT_EUID`/`AT_EGID` publish the identity after any
+`no_new_privs` or shared-filesystem downgrade, `AT_SECURE` is set only when the
+transition actually gains privilege, and the caller commits the same sample.
+`prepare_user_app_request()` still builds a complete image with a default
+context for kernel-side callers and tests; the exec path overwrites the vectors
+under the guard. `app_stack_region` adds `AT_RANDOM` backed by the kernel entropy
 pool and `AT_EXECFN` backed by the resolved request's display path, including
 when `argv` is empty. Script redirects preserve the original script display
 path for `AT_EXECFN` while using the interpreter path for loading. `AT_HWCAP`
-and `AT_PLATFORM` are not yet supplied, so dynamic runtimes that require either
-entry remain outside the supported ABI. The interpreter entry is selected when
-present.
+carries the boot CPU's userspace-visible capability word (`khal::cpu_hwcap()`),
+encoded in the architecture's own Linux bit layout; `AT_PLATFORM` is not yet
+supplied, so dynamic runtimes that require that entry remain outside the
+supported ABI. The interpreter entry is selected when present.
 
 Preparation builds argc/argv/env/aux data with `app_stack_region` and checks
 its configured stack capacity. The ready value owns these encoded bytes rather
 than retaining a second copy of the original argument strings. Installation maps
-an anonymous stack, populates/writes its pages, and maps an anonymous heap. The returned tuple is
-entry address and user SP.
+an anonymous stack, populates/writes its pages, and maps an anonymous heap. The
+returned tuple is entry address and user SP. The pinned backing executable is
+exposed through `PreparedExecImage::executable_file()`; exec installs it as the
+process `ExecMetadata` so `/proc/<pid>/exe` follows the same file that pinned the
+image, including `execveat(AT_EMPTY_PATH)` on a memfd. An `O_PATH` descriptor
+carries no read permission, so it is reopened through its recorded path like
+Linux `do_open_execat()` instead of being read through the descriptor.
+
+The in-memory path accepts 64-bit little-endian AArch64 executable or position-
+independent ELF. It rejects `PT_INTERP` and `PT_DYNAMIC` (dynamic-relocation
+tables are not supported yet), validates program headers, entry
+executability, page permissions and a 64 MiB mapping bound, maps the signal
+trampoline, copies loadable bytes into private anonymous pages, creates the stack
+and heap, and returns `(entry, user_sp)`. A failure after mapping starts leaves a
+partial address space; callers must discard the whole `MmSpace`.
 
 ## Commit boundary and error handling
 
@@ -195,8 +245,11 @@ the caller's exclusive borrow.
 Cache eviction/flush releases entries after prepared requests drop their `Arc`
 references. VMAs retain mapped files through MM runtime ownership, so clearing
 the header cache does not unmap an executable. `clear_elf_cache` also clears the
-TA header cache when the signing feature is active. No file-change invalidation
-is integrated.
+TA header cache when the signing feature is active. Each entry records the
+inode content generation captured when it was parsed; lookup requires the
+current generation to match, so an in-place rewrite forces a reload. A write
+that lands between the generation check and installation can still race the
+mapping; executable deny-write remains the long-term fix.
 
 The request lifecycle is `ExecRequest -> BinPrm -> PreparedExecImage -> installation`.
 Before installation, dropping prepared state releases its file/cache references
@@ -209,19 +262,41 @@ replacement does not clear an old MM while independent active users retain it.
 ## Decisions and limitations
 
 Common file-private VMA construction keeps ELF mappings aligned with mmap/COW
-ownership. Stack and heap use normal anonymous MM APIs. Metadata and stack bytes
+ownership. Stack and heap use normal anonymous MM APIs. Pure BSS load segments
+(`p_filesz = 0`) may have offsets beyond EOF because they declare no file bytes.
+When their aligned page prefix starts beyond EOF, they use anonymous zero-filled
+mappings. In-file page prefixes retain private file mappings: a shared page may
+contain bytes from the preceding segment, including the program-header table.
+The BSS portion is zero-filled; nonempty declared file ranges must remain inside
+the executable.
+Metadata and stack bytes
 are prepared without a target MM; fallible installation remains separate. The
 exec syscall replaces only its own process binding, preserving independent
 CLONE_VM peers' old image, and distinguishes errors at the exchange boundary.
 Known constraints include stale cache contents, fixed
-rather than randomized load hints, missing `AT_HWCAP`/`AT_PLATFORM`, and no
-complete exec credential/namespace transaction within this crate.
+rather than randomized load hints, missing `AT_PLATFORM`, and no
+complete exec credential/namespace transaction within this crate. The init
+process bootstrap discards the backing executable because the low-level
+`build_process_thread` path does not install `ExecMetadata`; `/proc/1/exe` is
+therefore not backed by a followable file until a follow-up.
 
 ## Regression Support
 
 Unittest-only ELF fixtures and request-local partial-install probes support the
-exec lifecycle tests in `core/ksyscall/src/task/tests/exec_lifecycle.rs`.
+exec lifecycle tests in `core/ksyscall/ut-tests/task/tests/exec_lifecycle.rs`.
 They check that installation errors propagate through the caller's commitment
 policy. The fixture payload contains metadata, not executable user instructions.
 Probe mechanics and observation contracts are documented alongside the test
 interfaces in `src/loader.rs`; production loading has no injection selector.
+The partial-install observer is an owned closure capturing request-local peer
+state. This lets the syscall fixture wait for explicit acknowledgement without
+adding a scheduler dependency or a global handshake to the loader.
+
+File-private BSS page prefixes are capped at the actual executable size,
+including when the BSS offset lies beyond EOF within the same page. The
+remaining bytes are zero-filled rather than copied from the file cache.
+
+The initial auxiliary vector includes `AT_CLKTCK = posix_types::USER_HZ`, the
+same fixed userspace tick rate used by `times(2)`. It is independent of scheduler
+frequency, matching Linux `fs/binfmt_elf.c`'s `CLOCKS_PER_SEC` entry. Dynamic
+libc obtains its profiling period from this ABI value.

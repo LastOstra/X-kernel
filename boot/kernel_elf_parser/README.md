@@ -6,7 +6,7 @@
 
 A lightweight ELF parser written in Rust, providing assistance for loading applications into the kernel.
 
-It reads the data of the ELF file, and generates Sections, Relocations, Segments and so on.
+It reads the ELF header and program headers, and derives the entry point, program-header address and auxiliary-vector entries.
 
 It also generate a layout of the user stack according to the given user parameters and environment variables,which will be
 used for loading a given application into the physical memory of the kernel.
@@ -44,5 +44,6 @@ assert_eq!(stack_data[0..8], [3, 0, 0, 0, 0, 0, 0, 0]);
 
 `ElfParser::new` validates that a segment covers the program-header table
 file offset and that its biased virtual address fits `usize`. Missing coverage
-or address overflow returns an error at construction; `phdr` and `aux_vector`
+or address overflow returns `ElfError::ProgramHeaderTableUnmapped` or
+`ElfError::ProgramHeaderAddressOverflow` at construction; `phdr` and `aux_vector`
 use the retained validated address without an input-dependent panic.

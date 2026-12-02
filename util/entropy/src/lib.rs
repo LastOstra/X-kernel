@@ -34,10 +34,12 @@ mod source;
 #[cfg(feature = "entropy_virtio_rng")]
 mod virtio;
 
+use alloc::sync::Arc;
 use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
 use khal::time::now_ticks;
 use klazy::Lazy;
+use kpoll::PollSet;
 use ksync::Mutex;
 use ktask::WaitQueue;
 use rand_chacha::{
@@ -47,8 +49,8 @@ use rand_chacha::{
 
 const SEED_SIZE: usize = 32;
 const HW_RESEED_BYTES: usize = 64;
-const HW_RESEED_INTERVAL: u64 = 4096;
-const UNREADY_HW_RETRY_INTERVAL: u32 = 64;
+const HW_RESEED_BYTE_COUNT: u64 = 4096;
+const UNREADY_HW_RETRY_DELAY_COUNT: u32 = 64;
 
 static POOL: Lazy<Mutex<EntropyPool>> = Lazy::new(|| Mutex::new(EntropyPool::bootstrap()));
 static HW_READY: AtomicBool = AtomicBool::new(false);
@@ -62,6 +64,9 @@ static CRNG_READY: AtomicBool = AtomicBool::new(false);
 /// Waiters for [`wait_until_ready`]; notified on the false→true transition of
 /// [`CRNG_READY`].
 static READY_WQ: WaitQueue = WaitQueue::new();
+/// Poll waiters on the same false→true transition, for `/dev/random`
+/// (`random_poll` waits on `crng_ready_wait_queue` in Linux).
+static READY_POLL: Lazy<Arc<PollSet>> = Lazy::new(|| Arc::new(PollSet::new()));
 
 struct EntropyPool {
     rng: ChaCha20Rng,
@@ -136,6 +141,11 @@ fn bootstrap_seed() -> [u8; SEED_SIZE] {
 /// Must be called after driver probe so VirtIO RNG devices are visible.
 /// HRNG sources (CPU RNDR, SMCCC TRNG) are mixed immediately; VirtIO and any
 /// remaining sources are mixed on the first [`fill_random`] call.
+///
+/// With VirtIO RNG enabled, requires sleepable task context with IRQs and
+/// preemption enabled, outside non-sleepable RCU sections and locks needed by
+/// reclaim, IO or filesystem callbacks. Collector callback owners use KERNEL
+/// allocation before source publication; their failures leave the source absent.
 pub fn init() {
     if INIT_DONE.swap(true, Ordering::AcqRel) {
         return;
@@ -208,10 +218,22 @@ pub fn wait_until_ready() {
     READY_WQ.wait_until(is_ready);
 }
 
+/// Returns the poll source that fires on the false→true transition of
+/// [`is_ready`].
+///
+/// `/dev/random` registers its poll waiters here, so a poll that starts while
+/// the pool is still unseeded wakes as soon as it becomes ready — the role of
+/// `crng_ready_wait_queue` in Linux `random_poll`. The returned handle keeps
+/// the source alive; dropping it does not cancel existing registrations.
+pub fn ready_poll_set() -> Arc<PollSet> {
+    (*READY_POLL).clone()
+}
+
 fn mark_ready() {
     // Only wake waiters on the false→true transition.
     if !CRNG_READY.swap(true, Ordering::AcqRel) {
         READY_WQ.notify_all(false);
+        READY_POLL.wake();
     }
 }
 
@@ -255,7 +277,7 @@ fn schedule_unready_hardware_retry() {
     if !should_retry_unready_hardware() {
         return;
     }
-    UNREADY_HW_RETRY_DELAY.store(UNREADY_HW_RETRY_INTERVAL, Ordering::Release);
+    UNREADY_HW_RETRY_DELAY.store(UNREADY_HW_RETRY_DELAY_COUNT, Ordering::Release);
 }
 
 fn maybe_allow_unready_hardware_retry() {
@@ -293,7 +315,7 @@ fn maybe_reseed_from_hardware(request_len: usize) {
     let claimed = {
         let mut pool = POOL.lock();
         pool.bytes_since_reseed = pool.bytes_since_reseed.saturating_add(request_len as u64);
-        if pool.bytes_since_reseed >= HW_RESEED_INTERVAL {
+        if pool.bytes_since_reseed >= HW_RESEED_BYTE_COUNT {
             pool.bytes_since_reseed = 0;
             true
         } else {
@@ -359,136 +381,4 @@ fn format_source_list(sources: &[&'static str]) -> alloc::string::String {
     sources.join(", ")
 }
 
-#[unittest::mod_test]
-mod tests {
-    use unittest::{assert, assert_eq, assert_ne, def_test};
-
-    use super::*;
-
-    #[def_test]
-    fn test_fill_random_without_init() {
-        let mut buf = [0u8; 32];
-        fill_random(&mut buf);
-        assert_ne!(buf, [0u8; 32]);
-    }
-
-    #[def_test]
-    fn test_fill_random_empty_is_noop() {
-        let mut buf = [];
-        fill_random(&mut buf);
-        assert_eq!(buf.len(), 0);
-    }
-
-    #[def_test]
-    fn test_fill_random_various_lengths() {
-        init();
-        for len in [1usize, 7, 32, 64, 256, 1024] {
-            let mut buf = alloc::vec![0u8; len];
-            fill_random(&mut buf);
-            assert_eq!(buf.len(), len);
-            // A single uniform random byte is zero with probability 1/256, so
-            // only assert non-degenerate output for multi-byte fills.
-            if len > 1 {
-                assert!(buf.iter().any(|&b| b != 0), "all-zero output for len {len}");
-            }
-        }
-    }
-
-    #[def_test]
-    fn test_add_entropy_empty_is_noop() {
-        // Empty input must return immediately without mixing or panicking.
-        add_entropy(&[]);
-        let mut buf = [0u8; 16];
-        fill_random(&mut buf);
-        assert_ne!(buf, [0u8; 16]);
-    }
-
-    #[def_test]
-    fn test_add_entropy_changes_output() {
-        init();
-        let mut before = [0u8; 32];
-        let mut after = [0u8; 32];
-        fill_random(&mut before);
-        add_entropy(b"extra-entropy-input");
-        fill_random(&mut after);
-        assert_ne!(before, after);
-    }
-
-    #[def_test]
-    fn test_add_entropy_does_not_mark_ready() {
-        // Capture readiness before an untrusted mix. Userspace writes must not
-        // be what establishes CRNG readiness (Linux write_pool semantics).
-        let ready_before = is_ready();
-        add_entropy(b"attacker-controlled-known-bytes");
-        if !ready_before {
-            assert!(!is_ready());
-        }
-        // Mixing still affects subsequent output when the pool is already live.
-        let mut before = [0u8; 32];
-        let mut after = [0u8; 32];
-        fill_random(&mut before);
-        add_entropy(b"more-untrusted-bytes");
-        fill_random(&mut after);
-        assert_ne!(before, after);
-    }
-
-    #[def_test]
-    fn test_wait_until_ready_returns_when_ready() {
-        init();
-        try_seed_from_hardware();
-        // Default qemu defconfig enables jitter and/or HW sources.
-        assert!(is_ready());
-        wait_until_ready();
-    }
-
-    #[def_test]
-    fn test_two_reads_differ() {
-        init();
-        let mut buf1 = [0u8; 32];
-        let mut buf2 = [0u8; 32];
-        fill_random(&mut buf1);
-        fill_random(&mut buf2);
-        assert_ne!(buf1, buf2);
-    }
-
-    #[def_test]
-    fn test_init_is_idempotent() {
-        init();
-        let ready_before = is_ready();
-        let hw_before = is_hardware_ready();
-        init();
-        init();
-        assert_eq!(is_ready(), ready_before);
-        assert_eq!(is_hardware_ready(), hw_before);
-    }
-
-    #[def_test]
-    fn test_try_seed_from_hardware_is_safe() {
-        init();
-        try_seed_from_hardware();
-        try_seed_from_hardware();
-        let mut buf = [0u8; 16];
-        fill_random(&mut buf);
-        assert_ne!(buf, [0u8; 16]);
-    }
-
-    #[def_test]
-    fn test_format_source_list() {
-        assert_eq!(format_source_list(&[]), "");
-        assert_eq!(format_source_list(&["cpu-rng"]), "cpu-rng");
-        assert_eq!(
-            format_source_list(&["cpu-rng", "jitter"]),
-            "cpu-rng, jitter"
-        );
-    }
-
-    #[def_test]
-    fn test_hardware_presence_matches_sources() {
-        init();
-        // Source eligibility is the discovery side of hardware readiness.
-        let present = source::any_reseed_source_available();
-        if is_hardware_ready() {
-            assert!(present);
-        }
-    }
-}
+unittest::path_mod_test!(tests, "../ut-tests/lib.rs");

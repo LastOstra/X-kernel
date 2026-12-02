@@ -15,23 +15,44 @@ use x86_64::{
     registers::{
         control::Cr2,
         model_specific::{Efer, EferFlags, KernelGsBase, LStar, SFMask, Star},
-        mxcsr::MxCsr,
         rflags::RFlags,
     },
     structures::idt::ExceptionVector,
 };
 
 use super::{
-    FxStateBlock, TrapFrame,
+    ExtendedState, TrapFrame,
     excp::{IRQ_VECTOR_END, IRQ_VECTOR_START, LEGACY_SYSCALL_VECTOR, err_code_to_flags},
     gdt,
 };
 pub use crate::userspace_common::{ExceptionKind, ReturnReason};
 
+kcpu_slot::cpu_slot_cell! {
+    /// Per-CPU cache of the FS base currently programmed into hardware.
+    ///
+    /// The kernel never uses `FS_BASE`, so the user value can stay in hardware
+    /// across syscalls and context switches; this only lets the return path skip
+    /// a redundant `wrmsr` when the value is already current. `u64::MAX` means
+    /// "unknown", forcing the first write on this CPU.
+    static APPLIED_FS_BASE: u64 = u64::MAX;
+}
+kcpu_slot::cpu_slot_cell! {
+    /// Per-CPU cache of `KERNEL_GS_BASE`, which holds the user GS base while
+    /// the kernel runs (the value `swapgs` moves back into `GS_BASE` on return).
+    static APPLIED_GS_BASE: u64 = u64::MAX;
+}
+
 /// Context to enter user space.
-#[derive(Debug, Clone, Copy)]
-#[repr(C)]
+///
+/// `kernel_rsp` sits immediately before `tf` on purpose: the entry assembly
+/// treats `&kernel_rsp` as its private frame, storing the Rust caller's kernel
+/// stack there and using `tf` in place as the temporary trap stack (TSS.rsp0
+/// points to the end of `tf`). Keeping both in this struct lets the user return
+/// avoid copying the whole trap frame around the user window.
+#[repr(C, align(16))]
+#[derive(Clone, Copy, Debug)]
 pub struct UserContext {
+    kernel_rsp: u64,
     tf: TrapFrame,
     /// FS Segment Base
     pub fs_base: u64,
@@ -39,81 +60,47 @@ pub struct UserContext {
     pub gs_base: u64,
 }
 
-/// Private frame used by `enter_user` while running user space.
+/// Kernel-owned state captured when preparing a new user task.
 ///
-/// The x86_64 entry assembly uses `tf` as a temporary trap stack: TSS.rsp0
-/// points to the end of `tf`, and hardware trap frames grow down into it.
-/// `kernel_rsp` is kept immediately before `tf` so the return path can recover
-/// the Rust caller's kernel stack without storing that private value in
-/// [`UserContext`] or any user-visible signal frame.
-#[repr(C, align(16))]
-struct EnterUserFrame {
-    kernel_rsp: u64,
-    tf: TrapFrame,
-}
-
-/// User-space state saved outside the ABI `mcontext_t` signal payload.
-///
-/// Besides the segment bases this carries a full `FXSAVE` snapshot of the
-/// x87/MMX/XMM/MXCSR state. A caught signal handler may clobber the live
-/// FP/SIMD registers, so the interrupted state must be captured per signal
-/// frame (including nested signals) and restored on `rt_sigreturn`.
-#[derive(Debug, Clone, Copy)]
+/// Segment bases accompany the x87/SSE/YMM snapshot inherited by fork/clone.
+/// Signal delivery instead exports the Linux FP payload through `fpregs`.
 #[repr(C)]
+#[derive(Clone, Copy, Debug)]
 pub struct UserRestorableContext {
     fs_base: u64,
     gs_base: u64,
-    fp: FxStateBlock,
-}
-
-/// Fallback `MXCSR` feature mask for CPUs whose `FXSAVE` reports none.
-///
-/// Every `MXCSR` bit the `x86_64` crate models except denormals-are-zero.
-/// Linux `fpu__init_system_mxcsr()` uses the same fallback for CPUs that
-/// leave `mxcsr_mask` zero.
-#[cfg(feature = "fp-simd")]
-const MXCSR_FALLBACK_FEATURE_MASK: u32 = MxCsr::all().bits() & !MxCsr::DENORMALS_ARE_ZEROS.bits();
-
-/// Returns the trusted `MXCSR` feature mask reported by `FXSAVE`.
-///
-/// A signal frame lives in user memory and can be corrupted before
-/// `rt_sigreturn`, so the mask stored inside a frame cannot be trusted. It is
-/// probed once from the CPU and cached; CPUs that report no mask use
-/// [`MXCSR_FALLBACK_FEATURE_MASK`].
-#[cfg(feature = "fp-simd")]
-fn mxcsr_feature_mask() -> u32 {
-    use core::sync::atomic::{AtomicU32, Ordering};
-
-    static MASK: AtomicU32 = AtomicU32::new(0);
-
-    let cached = MASK.load(Ordering::Relaxed);
-    if cached != 0 {
-        return cached;
-    }
-
-    let mut probe = FxStateBlock::initial();
-    // SAFETY: `probe` is a 16-byte aligned `FxStateBlock`, matching FXSAVE64.
-    unsafe { core::arch::x86_64::_fxsave64(&mut probe as *mut _ as *mut u8) };
-    let mask = if probe.sse_mxcsr_mask == 0 {
-        MXCSR_FALLBACK_FEATURE_MASK
-    } else {
-        probe.sse_mxcsr_mask
-    };
-    MASK.store(mask, Ordering::Relaxed);
-    mask
+    fp: ExtendedState,
 }
 
 pub(super) const KERNEL_RSP_TO_TRAPFRAME_OFFSET: usize =
-    core::mem::offset_of!(EnterUserFrame, tf) - core::mem::offset_of!(EnterUserFrame, kernel_rsp);
+    core::mem::offset_of!(UserContext, tf) - core::mem::offset_of!(UserContext, kernel_rsp);
 
 const _: () = assert!(KERNEL_RSP_TO_TRAPFRAME_OFFSET == core::mem::size_of::<u64>());
 
+/// Installs clean x87/SSE/YMM state for a signal handler or new executable.
+pub fn reset_fp_state() {
+    #[cfg(feature = "fp-simd")]
+    ExtendedState::default().restore();
+}
+
+/// Restores a validated, kernel-owned FP snapshot on signal return.
+pub fn restore_fp_state(state: &ExtendedState) {
+    #[cfg(feature = "fp-simd")]
+    state.restore();
+}
+
 impl UserContext {
+    /// Code selector installed by this kernel's 64-bit user GDT entry.
+    pub const USER_CODE_SELECTOR: u64 = gdt::UCODE64.0 as u64;
+    /// Data/stack selector installed by this kernel's user GDT entry.
+    pub const USER_DATA_SELECTOR: u64 = gdt::UDATA.0 as u64;
+
     /// Creates a new context with the given entry point, user stack pointer,
     /// and the argument.
     pub fn new(entry: usize, ustack_top: VirtAddr, arg0: usize) -> Self {
         use x86_64::registers::rflags::RFlags;
         Self {
+            kernel_rsp: 0,
             tf: TrapFrame {
                 rdi: arg0 as _,
                 rip: entry as _,
@@ -134,18 +121,11 @@ impl UserContext {
         self.fs_base as _
     }
 
-    /// Saves user-restorable state that is not carried by signal `mcontext_t`.
+    /// Captures the creator's live FP state and the new task's segment bases.
     ///
-    /// Captures the live FP/SIMD state while the interrupted user context is
-    /// still current, so a signal handler's own FP/SIMD use cannot leak back
-    /// into the interrupted code after `rt_sigreturn`.
+    /// Call while the creator is current, before publishing the new task.
     pub fn save_user_restorable(&self) -> UserRestorableContext {
-        let mut fp = FxStateBlock::initial();
-        #[cfg(feature = "fp-simd")]
-        // SAFETY: `fp` is a 16-byte aligned `FxStateBlock`, matching FXSAVE64.
-        unsafe {
-            core::arch::x86_64::_fxsave64(&mut fp as *mut _ as *mut u8)
-        };
+        let fp = ExtendedState::capture();
         UserRestorableContext {
             fs_base: self.fs_base,
             gs_base: self.gs_base,
@@ -153,12 +133,10 @@ impl UserContext {
         }
     }
 
-    /// Restores user state that is not carried by signal `mcontext_t`.
+    /// Installs a kernel-owned snapshot on the new task's first user entry.
     ///
-    /// The FP/SIMD block comes from a user-writable signal frame, so unsupported
-    /// `MXCSR` bits are cleared against the trusted feature mask before
-    /// `FXRSTOR`; an unvalidated value would otherwise raise `#GP` in kernel
-    /// mode. The remaining `FXSAVE` fields cannot fault `FXRSTOR`.
+    /// No user memory is read here. Signal return uses validated FP decoding
+    /// and does not restore FS/GS bases from a private signal-frame extension.
     pub fn restore_user_restorable(&mut self, saved: UserRestorableContext) {
         self.fs_base = saved.fs_base;
         self.gs_base = saved.gs_base;
@@ -167,11 +145,7 @@ impl UserContext {
 
         #[cfg(feature = "fp-simd")]
         {
-            let mut fp = saved.fp;
-            fp.sse_mxcsr &= mxcsr_feature_mask();
-            // SAFETY: `fp` is a 16-byte aligned `FxStateBlock` with a validated
-            // MXCSR, matching FXRSTOR64.
-            unsafe { core::arch::x86_64::_fxrstor64(&fp as *const _ as *const u8) };
+            saved.fp.restore();
         }
     }
 
@@ -196,6 +170,8 @@ impl UserContext {
     /// (`cs`/`ss`/`rflags`, `rip`, `rsp`, `fs_base`) are left for the caller
     /// to re-establish via `set_ip`/`set_sp`/`set_tls`.
     pub fn reset_for_exec(&mut self) {
+        #[cfg(feature = "fp-simd")]
+        ExtendedState::default().restore();
         self.rax = 0;
         self.rcx = 0;
         self.rdx = 0;
@@ -226,13 +202,15 @@ impl UserContext {
     /// `on_user_exit` after restoring kernel context, before IRQ dispatch.
     /// Both callbacks run with local IRQs masked and must return with them
     /// masked, without sleeping or scheduling.
+    /// Between callbacks, kernel transfer code accesses only live context and
+    /// register state: no scheduling or RCU-protected lookup is permitted.
     pub fn run(
         &mut self,
         on_user_enter: impl FnOnce(),
         on_user_exit: impl FnOnce(),
     ) -> ReturnReason {
         unsafe extern "C" {
-            unsafe fn enter_user(frame: &mut EnterUserFrame);
+            unsafe fn enter_user(frame: &mut UserContext);
         }
 
         assert_eq!(self.cs, gdt::UCODE64.0 as _);
@@ -240,28 +218,28 @@ impl UserContext {
 
         karch::disable_local_irq();
 
-        // Accounting must run while the kernel TLS base is installed.
         on_user_enter();
-        let kernel_fs_base = karch::read_thread_pointer();
-        // SAFETY: Setting FS base to the user value; the kernel value is saved and restored after `enter_user` returns.
-        unsafe { karch::write_thread_pointer(self.fs_base as _) };
-        KernelGsBase::write(x86_64::VirtAddr::new_truncate(self.gs_base));
+        // The kernel does not use `FS_BASE`, and every path that changes the
+        // user bases (`arch_prctl`, exec, signal restore) updates these fields
+        // directly, so nothing needs to be read back from hardware. Only publish
+        // a base when this CPU is not already running with it, which makes a
+        // syscall loop on one task free of MSR accesses entirely.
+        if APPLIED_FS_BASE.load_current() != self.fs_base {
+            // SAFETY: `self.fs_base` is the validated user TLS base for this thread.
+            unsafe { karch::write_thread_pointer(self.fs_base as _) };
+            APPLIED_FS_BASE.store_current(self.fs_base);
+        }
+        if APPLIED_GS_BASE.load_current() != self.gs_base {
+            KernelGsBase::write(x86_64::VirtAddr::new_truncate(self.gs_base));
+            APPLIED_GS_BASE.store_current(self.gs_base);
+        }
 
-        let mut frame = EnterUserFrame {
-            kernel_rsp: 0,
-            tf: self.tf,
-        };
+        // SAFETY: `enter_user` uses `&self.kernel_rsp` as its private frame and
+        // `self.tf` in place as the user trap stack. `self.tf` was initialized
+        // by `new()` or restored from validated signal state with user segment
+        // selectors, and the hardware trap frame stays inside `tf`.
+        unsafe { enter_user(self) };
 
-        // SAFETY: `enter_user` switches to user mode using the private
-        // `EnterUserFrame` layout above. `self.tf` was initialized by `new()` or
-        // restored from validated signal state with user segment selectors.
-        unsafe { enter_user(&mut frame) };
-        self.tf = frame.tf;
-
-        self.gs_base = KernelGsBase::read().as_u64();
-        self.fs_base = karch::read_thread_pointer() as _;
-        // SAFETY: Restoring the kernel FS base that was saved before entering user mode.
-        unsafe { karch::write_thread_pointer(kernel_fs_base) };
         on_user_exit();
 
         #[expect(
@@ -281,7 +259,13 @@ impl UserContext {
             }
             LEGACY_SYSCALL_VECTOR => ReturnReason::Syscall,
             IRQ_VECTOR_START..=IRQ_VECTOR_END => {
-                handle_trap!(IRQ, vector as _);
+                // The user-return entry dispatches here instead of the kernel
+                // trap handler, so publish the interrupted user frame as this
+                // CPU's active trap context for tick classification.
+                let _tf_guard = crate::ExceptionContextGuard::new(&self.tf);
+                // SAFETY: the user interrupt gate cleared IF and enter_user
+                // restored kernel CPU state before this saved-vector dispatch.
+                unsafe { handle_trap!(IRQ, vector as _) };
                 ReturnReason::Interrupt
             }
             _ => ReturnReason::Exception(ExceptionInfo {
@@ -316,7 +300,7 @@ impl UserContext {
 impl_user_context_deref!(TrapFrame, tf);
 
 /// Information about an exception that occurred in user space.
-#[derive(Debug, Clone, Copy)]
+#[derive(Clone, Copy, Debug)]
 pub struct ExceptionInfo {
     /// The exception vector.
     pub vector: u8,
@@ -368,77 +352,4 @@ pub(super) fn init_syscall() {
 }
 
 #[cfg(all(unittest, target_arch = "x86_64"))]
-mod tests {
-    use unittest::def_test;
-
-    use super::*;
-
-    /// Writes a 64-bit value into XMM0.
-    #[cfg(feature = "fp-simd")]
-    fn write_xmm0(value: u64) {
-        // SAFETY: `movq` moves a general register into XMM0; the `out("xmm0")`
-        // operand tells the compiler the register is clobbered.
-        unsafe {
-            core::arch::asm!("movq xmm0, {v}", v = in(reg) value, out("xmm0") _);
-        }
-    }
-
-    /// Reads the low 64 bits of XMM0.
-    #[cfg(feature = "fp-simd")]
-    fn read_xmm0() -> u64 {
-        let value: u64;
-        // SAFETY: reads the current XMM0; declaring it `out` is conservative
-        // but lets the compiler reference the register.
-        unsafe {
-            core::arch::asm!("movq {v}, xmm0", v = out(reg) value, out("xmm0") _);
-        }
-        value
-    }
-
-    #[cfg(feature = "fp-simd")]
-    #[def_test]
-    fn test_user_restorable_context_round_trips_fp_state() {
-        let ctx = UserContext::new(0x1004, VirtAddr::from_usize(0x2000), 7);
-
-        write_xmm0(0x1122_3344_5566_7788);
-        let reset = MxCsr::default();
-        x86_64::registers::mxcsr::write(reset);
-
-        let saved = ctx.save_user_restorable();
-
-        // Clobber the live FP/SIMD state the way a signal handler would.
-        write_xmm0(0);
-        x86_64::registers::mxcsr::write(reset & !MxCsr::PRECISION_MASK);
-
-        let mut restored = ctx;
-        restored.restore_user_restorable(saved);
-
-        assert_eq!(
-            read_xmm0(),
-            0x1122_3344_5566_7788,
-            "XMM0 must be restored from the signal restorable context"
-        );
-        assert_eq!(
-            x86_64::registers::mxcsr::read(),
-            reset,
-            "MXCSR must be restored from the signal restorable context"
-        );
-    }
-
-    #[cfg(feature = "fp-simd")]
-    #[def_test]
-    fn test_restore_masks_unsupported_mxcsr_bits() {
-        let mut ctx = UserContext::new(0x1004, VirtAddr::from_usize(0x2000), 7);
-        let mut saved = ctx.save_user_restorable();
-        saved.fp.sse_mxcsr = u32::MAX;
-
-        // Must not raise #GP in kernel mode.
-        ctx.restore_user_restorable(saved);
-
-        assert_eq!(
-            x86_64::registers::mxcsr::read().bits() & !mxcsr_feature_mask(),
-            0,
-            "unsupported MXCSR bits must be cleared before FXRSTOR"
-        );
-    }
-}
+unittest::path_mod_test!(tests, "../../ut-tests/x86_64_userspace.rs");

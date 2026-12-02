@@ -1,0 +1,240 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2025 KylinSoft Co., Ltd. <https://www.kylinos.cn/>
+// See LICENSES for license details.
+
+//! Transaction progress without the outer mount lock.
+
+use unittest::def_test;
+
+use super::*;
+
+#[def_test]
+fn frozen_barrier_leaves_concurrent_transaction_data_pending() {
+    let journal = JournalTransactions::new(TransactionId::new(10));
+    let mut first = journal.begin(JournalCredits::one()).unwrap();
+    let transaction = first.id();
+    first.require_ordered_data_flush().unwrap();
+    first.stop().unwrap();
+    let frozen = journal.prepare_commit(transaction).unwrap().unwrap();
+    frozen
+        .flush_ordered_data(|| {
+            let mut next = journal.begin(JournalCredits::one())?;
+            next.require_ordered_data_flush()?;
+            next.stop()
+        })
+        .unwrap();
+    journal.finish_checkpoint_for_test(&frozen).unwrap();
+    let next = journal.running_transaction().unwrap().unwrap();
+    let frozen = journal.prepare_commit(next).unwrap().unwrap();
+    assert!(frozen.has_unflushed_ordered_data().unwrap());
+}
+
+#[def_test]
+fn multiple_stopped_handles_share_the_frozen_transaction_barrier() {
+    let journal = JournalTransactions::new(TransactionId::new(11));
+    let mut first = journal.begin(JournalCredits::one()).unwrap();
+    let mut second = journal.begin(JournalCredits::one()).unwrap();
+    let transaction = first.id();
+    first.require_ordered_data_flush().unwrap();
+    second.require_ordered_data_flush().unwrap();
+    first.stop().unwrap();
+    second.stop().unwrap();
+    let frozen = journal.prepare_commit(transaction).unwrap().unwrap();
+    let mut barriers = 0;
+    for _ in 0..2 {
+        frozen
+            .flush_ordered_data(|| {
+                barriers += 1;
+                Ok(())
+            })
+            .unwrap();
+    }
+    assert_eq!(barriers, 1);
+}
+
+#[def_test]
+fn failed_frozen_barrier_keeps_dependency_for_retry() {
+    let journal = JournalTransactions::new(TransactionId::new(12));
+    let mut handle = journal.begin(JournalCredits::one()).unwrap();
+    let transaction = handle.id();
+    handle.require_ordered_data_flush().unwrap();
+    handle.stop().unwrap();
+    let frozen = journal.prepare_commit(transaction).unwrap().unwrap();
+    assert_eq!(
+        frozen.flush_ordered_data(|| Err(Ext4Error::OutOfBounds)),
+        Err(Ext4Error::OutOfBounds)
+    );
+    assert!(frozen.has_unflushed_ordered_data().unwrap());
+    frozen.flush_ordered_data(|| Ok(())).unwrap();
+    assert!(!frozen.has_unflushed_ordered_data().unwrap());
+}
+
+#[def_test]
+fn commit_seals_admission_until_existing_handle_stops() {
+    let journal = Arc::new(JournalTransactions::new(TransactionId::new(20)));
+    let handle = journal.begin(JournalCredits::one()).unwrap();
+    let transaction = handle.id();
+    let committed = Arc::new(Mutex::new(None));
+    let committer = {
+        let journal = journal.clone();
+        let committed = committed.clone();
+        ktask::spawn(move || {
+            *lock(&committed) = Some(
+                journal
+                    .prepare_commit(transaction)
+                    .map(|commit| commit.unwrap().id()),
+            );
+        })
+    };
+    // Observe the actual closing transition, rather than relying on a delay.
+    while lock(&journal.inner).closing != Some(transaction) {
+        ktask::yield_now();
+    }
+    assert!(lock(&committed).is_none());
+    let admitted = Arc::new(Mutex::new(None));
+    let beginner = {
+        let journal = journal.clone();
+        let admitted = admitted.clone();
+        ktask::spawn(move || {
+            let handle = journal.begin(JournalCredits::one()).unwrap();
+            *lock(&admitted) = Some(handle.id());
+        })
+    };
+    handle.stop().unwrap();
+    committer.join();
+    beginner.join();
+    assert_eq!(lock(&committed).take().unwrap(), Ok(transaction));
+    assert_eq!(
+        lock(&admitted).take().unwrap(),
+        next_transaction(transaction)
+    );
+}
+
+#[def_test]
+fn abort_releases_both_commit_and_admission_waiters() {
+    use kalloc_types::KBox;
+    use ksync::Semaphore;
+
+    let mut journal = JournalTransactions::new_with_credit_limit(TransactionId::new(30), 3);
+    let registered = Arc::new(Semaphore::new(0));
+    let resume = Arc::new(Semaphore::new(0));
+    journal.state_waiters.on_wait_until_registered_for_test({
+        let registered = registered.clone();
+        let resume = resume.clone();
+        KBox::new(move || {
+            registered.release();
+            resume.acquire();
+        })
+        .expect("allocate journal waiter registration hook")
+    });
+    let journal = Arc::new(journal);
+    let handle = journal.begin(JournalCredits::one()).unwrap();
+    let transaction = handle.id();
+    // Credit pressure seals even when a handle is still active.
+    assert_eq!(
+        journal.prepare_reservation(JournalCredits::new(3)).unwrap(),
+        Some(transaction)
+    );
+    let committer = {
+        let journal = journal.clone();
+        ktask::spawn(move || {
+            let result = journal.prepare_commit(transaction).map(|_| ());
+            assert!(journal.is_aborted(), "commit returned before abort");
+            assert_eq!(result, Err(Ext4Error::JournalAborted));
+        })
+    };
+    let beginner = {
+        let journal = journal.clone();
+        ktask::spawn(move || {
+            let result = journal.begin(JournalCredits::one()).map(|_| ());
+            assert!(journal.is_aborted(), "admission returned before abort");
+            assert_eq!(result, Err(Ext4Error::JournalAborted));
+        })
+    };
+    registered.acquire();
+    registered.acquire();
+    journal.abort(Ext4Error::OutOfBounds);
+    // Both listeners stay registered until resume. A second broadcast can
+    // therefore rescue and count exactly the notifications abort missed.
+    let missed_waiters = journal.state_waiters.notify_many(usize::MAX, false);
+    resume.release();
+    resume.release();
+    committer.join();
+    beginner.join();
+    assert_eq!(missed_waiters, 0, "abort must notify both journal waiters");
+    handle.stop().unwrap();
+}
+
+#[def_test]
+fn credit_pressure_seals_then_waits_for_the_active_handle() {
+    let journal = JournalTransactions::new_with_credit_limit(TransactionId::new(40), 3);
+    let handle = journal.begin(JournalCredits::new(2)).unwrap();
+    let transaction = handle.id();
+    assert_eq!(
+        journal.prepare_reservation(JournalCredits::new(2)).unwrap(),
+        Some(transaction)
+    );
+    assert_eq!(lock(&journal.inner).closing, Some(transaction));
+    handle.stop().unwrap();
+    assert_eq!(
+        journal.prepare_commit(transaction).unwrap().unwrap().id(),
+        transaction
+    );
+    assert!(lock(&journal.inner).closing.is_none());
+    assert_eq!(
+        journal.begin(JournalCredits::one()).unwrap().id(),
+        next_transaction(transaction)
+    );
+}
+
+#[def_test]
+fn prepare_commit_rejects_previous_committing_slot_without_sealing_admission() {
+    let journal = JournalTransactions::new(TransactionId::new(50));
+    let first_id = journal.begin(JournalCredits::one()).unwrap().id();
+    let first = journal.prepare_commit(first_id).unwrap().unwrap();
+    let second_id = journal.begin(JournalCredits::one()).unwrap().id();
+    assert!(matches!(
+        journal.prepare_commit(second_id),
+        Err(Ext4Error::JournalBusy)
+    ));
+    assert!(lock(&journal.inner).closing.is_none());
+    assert_eq!(
+        journal.begin(JournalCredits::one()).unwrap().id(),
+        second_id
+    );
+    journal.start_checkpoint_for_test(&first).unwrap();
+    assert_eq!(
+        journal.prepare_commit(second_id).unwrap().unwrap().id(),
+        second_id
+    );
+}
+
+#[def_test]
+fn closed_handle_completion_tolerates_a_new_running_transaction() {
+    let journal = JournalTransactions::new(TransactionId::new(60));
+    let transaction = journal.begin(JournalCredits::one()).unwrap().id();
+    journal.prepare_commit(transaction).unwrap().unwrap();
+    let next = journal.begin(JournalCredits::one()).unwrap();
+    assert_eq!(
+        journal.transaction_to_commit_after_handle(transaction),
+        Ok(None)
+    );
+    assert_eq!(journal.idle_running_transaction(transaction), Ok(None));
+    assert_eq!(
+        journal.idle_running_transaction(next_transaction(next.id())),
+        Err(Ext4Error::InvalidJournalTransaction)
+    );
+}
+
+#[def_test]
+fn invalid_target_does_not_wait_on_an_unrelated_committing_transaction() {
+    let journal = JournalTransactions::new(TransactionId::new(70));
+    let transaction = journal.begin(JournalCredits::one()).unwrap().id();
+    journal.prepare_commit(transaction).unwrap().unwrap();
+    assert_eq!(
+        journal
+            .prepare_commit(next_transaction(transaction))
+            .map(|_| ()),
+        Err(Ext4Error::InvalidJournalTransaction)
+    );
+}

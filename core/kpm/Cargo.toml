@@ -1,0 +1,31 @@
+[package]
+name = "kpm"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+homepage.workspace = true
+repository.workspace = true
+documentation.workspace = true
+description = "System power-management coordination for X-Kernel"
+
+[dependencies]
+kerrno.workspace = true
+khal.workspace = true
+kiface-time-api.workspace = true
+kspin.workspace = true
+ktask.workspace = true
+kworkng.workspace = true
+ktime.workspace = true
+ktime_types.workspace = true
+kcpu_id_map.workspace = true
+unittest.workspace = true
+
+[lints]
+workspace = true
+
+[target.'cfg(target_arch = "x86_64")'.dependencies]
+kiface.workspace = true
+kdriver.workspace = true
+driver_base.workspace = true
+log = "0.4"

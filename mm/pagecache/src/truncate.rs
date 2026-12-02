@@ -4,12 +4,14 @@
 
 //! Cached folio resize and final teardown.
 
+use alloc::sync::Arc;
+
 use kerrno::KResult;
+use ktask::completion::CompletionWait;
 use memaddr::PAGE_SIZE_4K;
 
 use crate::{
-    Folio, FolioBatch, MappingPages, PageIndex, mapping_pages::MappingPagesState,
-    writeback::wait_on_writeback,
+    Folio, FolioBatch, FolioGuard, MappingPages, PageIndex, mapping_pages::MappingPagesState,
 };
 
 impl MappingPages {
@@ -23,41 +25,61 @@ impl MappingPages {
     ///
     /// Task context only: waits hold neither the mapping state lock nor a folio
     /// lock. Growth dirties the retained tail without waiting for batch I/O.
-    pub fn resize_cached_folios(&self, old_len: u64, len: u64) {
+    ///
+    /// # Errors
+    /// Returns `InvalidInput` before mutation outside sleepable task context.
+    pub fn resize_cached_folios(&self, old_len: u64, len: u64) -> KResult<()> {
+        let wait = CompletionWait::prepare()?;
         if len == old_len {
-            return;
+            return Ok(());
         }
         if len > old_len {
-            self.zero_growth_tail(old_len, len);
-            return;
+            self.zero_growth_tail(old_len, len, &wait);
+            return Ok(());
         }
 
         let first_truncated = len.div_ceil(PAGE_SIZE_4K as u64);
-        self.remove_ready_folios_from(first_truncated);
+        self.remove_ready_folios_from(first_truncated, None);
         let tail_off = (len % PAGE_SIZE_4K as u64) as usize;
         if tail_off != 0 {
-            self.truncate_partial_folio(len / PAGE_SIZE_4K as u64, tail_off);
+            self.truncate_partial_folio(len / PAGE_SIZE_4K as u64, tail_off, &wait);
         }
-        self.remove_folios_from(first_truncated);
+        self.remove_folios_from(first_truncated, None, &wait);
+        Ok(())
     }
 
     /// Discards all cached folios during final mapping teardown.
     ///
     /// The owner must exclude new cache population and writes. Task context only:
     /// waits for outstanding writeback before discarding even dirty folios.
+    /// It also drains transferred initialization. This explicit drain differs
+    /// from final container Drop, which only detaches ownership.
+    ///
+    /// # Errors
+    /// Returns `InvalidInput` before mutation outside sleepable task context.
     pub fn truncate_final(&self) -> KResult<()> {
-        self.remove_ready_folios_from(0);
-        self.remove_folios_from(0);
+        let wait = CompletionWait::prepare()?;
+        self.remove_ready_folios_from(0, None);
+        self.remove_folios_from(0, None, &wait);
         Ok(())
     }
 
     // A cursor of None denotes exhaustion, including a folio at u64::MAX.
-    fn collect_truncate_folios(&self, cursor: &mut Option<PageIndex>, batch: &mut FolioBatch) {
+    // `end` is exclusive; None covers the whole suffix.
+    pub(super) fn collect_folios_range(
+        &self,
+        cursor: &mut Option<PageIndex>,
+        end: Option<PageIndex>,
+        batch: &mut FolioBatch,
+    ) {
         batch.clear();
         let Some(start) = *cursor else { return };
         let state = self.state.lock();
         *cursor = None;
         for (&index, folio) in state.entries.range(start..) {
+            if end.is_some_and(|end| index >= end) {
+                break;
+            }
             batch.push(folio.clone());
             if batch.len() == FolioBatch::CAPACITY {
                 *cursor = index.checked_add(1);
@@ -66,41 +88,49 @@ impl MappingPages {
         }
     }
 
-    // Discard ready folios before waiting, so one busy folio cannot delay
-    // removal of the rest or allow them to start unnecessary I/O. The second
-    // pass handles folios skipped here because they are locked or in writeback.
-    fn remove_ready_folios_from(&self, first_index: PageIndex) {
+    // Discard ready folios in `[first_index, end)`. None keeps the unbounded
+    // suffix. Discarding before waiting keeps one busy folio from delaying the
+    // rest or starting unnecessary I/O; the second pass handles folios skipped
+    // here because they are locked or in writeback.
+    fn remove_ready_folios_from(&self, first_index: PageIndex, end: Option<PageIndex>) {
         let mut cursor = Some(first_index);
         let mut batch = FolioBatch::new();
         while cursor.is_some() {
-            self.collect_truncate_folios(&mut cursor, &mut batch);
+            self.collect_folios_range(&mut cursor, end, &mut batch);
             let mut state = self.state.lock();
             for candidate in batch.iter() {
                 let Some(mut folio) = candidate.try_lock() else {
                     continue;
                 };
                 if !folio.is_under_writeback() && state.is_current(folio.index(), candidate) {
-                    Self::discard_folio(&mut state, &mut folio);
+                    Self::discard_folio(&mut state, candidate, &mut folio);
                 }
             }
         }
     }
 
-    fn remove_folios_from(&self, first_index: PageIndex) {
+    // Remove folios in `[first_index, end)` even if locked or in writeback.
+    // None keeps the unbounded suffix.
+    fn remove_folios_from(
+        &self,
+        first_index: PageIndex,
+        end: Option<PageIndex>,
+        wait: &CompletionWait,
+    ) {
         let mut batch = FolioBatch::new();
         loop {
             // Restart at the boundary to include replacements installed while
             // locks were released. The owner excludes continuing population.
             // Success requires an empty range: a retry limit or a no-progress
             // exit could leave pages referencing blocks the owner will release.
-            self.collect_truncate_folios(&mut Some(first_index), &mut batch);
-            if batch.len() == 0 {
+            self.collect_folios_range(&mut Some(first_index), end, &mut batch);
+            if batch.is_empty() {
                 break;
             }
             for candidate in batch.iter() {
                 loop {
-                    wait_on_writeback(candidate);
-                    let mut folio = candidate.lock();
+                    candidate.wait_writeback(wait);
+                    let mut folio = candidate.lock_with(wait);
                     let mut state = self.state.lock();
                     if !state.is_current(folio.index(), candidate) {
                         break;
@@ -110,22 +140,26 @@ impl MappingPages {
                     if folio.is_under_writeback() {
                         continue;
                     }
-                    Self::discard_folio(&mut state, &mut folio);
+                    Self::discard_folio(&mut state, candidate, &mut folio);
                     break;
                 }
             }
         }
     }
 
-    pub(super) fn discard_folio(state: &mut MappingPagesState, folio: &mut Folio) {
+    pub(super) fn discard_folio(
+        state: &mut MappingPagesState,
+        retained: &Arc<Folio>,
+        folio: &mut FolioGuard<'_>,
+    ) {
         let index = folio.index();
-        folio.clear_dirty();
-        state.entries.remove(&index);
+        folio.invalidate();
+        state.remove_folio(index, retained);
         state.dirty_marks.remove(&index);
         state.writeback_marks.remove(&index);
     }
 
-    fn zero_growth_tail(&self, old_len: u64, new_len: u64) {
+    fn zero_growth_tail(&self, old_len: u64, new_len: u64, wait: &CompletionWait) {
         let offset = (old_len % PAGE_SIZE_4K as u64) as usize;
         if offset == 0 {
             return;
@@ -137,7 +171,7 @@ impl MappingPages {
                 return;
             };
             // Growth retains the folio. Writeback already owns its snapshot.
-            let mut folio = candidate.lock();
+            let mut folio = candidate.lock_with(wait);
             let state = self.state.lock();
             if !state.is_current(index, &candidate) {
                 continue;
@@ -153,13 +187,13 @@ impl MappingPages {
         }
     }
 
-    fn truncate_partial_folio(&self, index: PageIndex, offset: usize) {
+    fn truncate_partial_folio(&self, index: PageIndex, offset: usize, wait: &CompletionWait) {
         loop {
             let Some(candidate) = self.state.lock().entries.get(&index).cloned() else {
                 return;
             };
-            wait_on_writeback(&candidate);
-            let mut folio = candidate.lock();
+            candidate.wait_writeback(wait);
+            let mut folio = candidate.lock_with(wait);
             let state = self.state.lock();
             if !state.is_current(index, &candidate) || folio.is_under_writeback() {
                 continue;
@@ -176,24 +210,23 @@ impl MappingPages {
     }
 }
 
-impl Drop for MappingPages {
+impl Drop for MappingPagesState {
     fn drop(&mut self) {
-        // Final ownership excludes mapping operations: synchronous writeback
-        // borrows this container through completion. I/O waits belong to the
-        // explicit truncate_final path, not field destruction. As with other
-        // mapping operations, accessing these mutexes requires task context.
-        let entries = {
-            let mut state = self.state.lock();
-            state.dirty_marks.clear();
-            state.writeback_marks.clear();
-            core::mem::take(&mut state.entries)
-        };
-        for folio in entries.values() {
-            let mut folio = folio.lock();
+        // Active operations and writeback completions borrow this index.
+        // Read tokens retain their page and backing resources independently.
+        // Final storage destruction detaches all cache identities and releases
+        // their residency charges; owners needing an I/O drain call
+        // truncate_final() before releasing backing resources.
+        for folio in self.entries.values() {
             debug_assert!(!folio.is_under_writeback());
-            // External references may outlive the container. Clear discarded
-            // data before Rust drops the entries and their derived marks.
-            folio.clear_dirty();
+            folio.invalidate();
         }
+        let detached = core::mem::take(&mut self.entries);
+        if let Some(residency) = &self.residency {
+            for _ in 0..detached.len() {
+                residency.remove_folio();
+            }
+        }
+        drop(detached);
     }
 }

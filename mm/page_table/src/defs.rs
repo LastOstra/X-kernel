@@ -46,6 +46,11 @@ impl fmt::Debug for PagingFlags {
 /// - `is_present()` returns `false` for `EMPTY` entries.
 /// - Before using `paddr()`, callers must establish a present leaf or a
 ///   table pointer via `is_table()`; a non-present leaf is not a table.
+/// - `new_page()` and `new_table()` start without a managed category.
+/// - `set_paddr()` and `set_flags()` preserve the software ownership category;
+///   only `set_managed()` or clearing the whole entry changes it.
+/// - The managed category affects neither the physical address nor public
+///   permissions, and setting its bit alone does not acquire a lifetime hold.
 pub trait PageTableEntry: fmt::Debug + Clone + Copy + Sync + Send + Sized {
     /// The sentinel value for an unused entry (all bits zero).
     const EMPTY: Self;
@@ -83,6 +88,14 @@ pub trait PageTableEntry: fmt::Debug + Clone + Copy + Sync + Send + Sized {
     /// - `is_huge` — whether this is a huge/superpage entry.
     fn set_flags(&mut self, flags: PagingFlags, is_huge: bool);
 
+    /// Returns whether this leaf owns one transferred mapping hold.
+    /// This software category is independent of access permissions.
+    fn is_managed(&self) -> bool;
+
+    /// Sets the software ownership category of a leaf descriptor.
+    /// Callers must transfer or recover its hold as part of the same transaction.
+    fn set_managed(&mut self, is_managed: bool);
+
     /// Returns the raw bits of this entry.
     fn bits(self) -> usize;
 
@@ -114,7 +127,7 @@ pub trait PageTableEntry: fmt::Debug + Clone + Copy + Sync + Send + Sized {
 }
 
 /// Page table operation errors.
-#[derive(Debug, PartialEq, Clone, Copy)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub enum PtError {
     /// Frame allocation failed (out of memory).
     NoMemory,
@@ -136,7 +149,7 @@ pub enum PtError {
 /// such as COW write faults. Callers may inspect the mapping identity
 /// and permissions, but only `page_table` interprets `raw_bits` when checking
 /// whether the observed PTE is still unchanged.
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub struct PteSnapshot {
     paddr: PhysAddr,
     flags: PagingFlags,
@@ -177,7 +190,7 @@ impl PteSnapshot {
 }
 
 /// Error returned by conditional PTE replacement.
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub enum PteReplaceError {
     /// Page-table walk, address validation, or replacement validation failed.
     PageTable(PtError),
@@ -198,24 +211,24 @@ impl From<PtError> for PteReplaceError {
     }
 }
 
-/// Receipt returned after finalizing pending TLB invalidations.
+/// Work observed at one automatic page-table retirement boundary.
 ///
-/// The receipt is intentionally small: it does not expose architecture flush
-/// details, but it gives higher layers an explicit sequencing point they can
-/// place before releasing frames or object-owned pages that were unmapped.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// Returned after synchronous invalidation and managed-reference retirement.
+/// The flag describes work pending at this boundary; earlier automatic drains
+/// have also completed before the caller proceeds.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct TlbFlushReceipt {
     had_pending: bool,
 }
 
 impl TlbFlushReceipt {
-    /// Creates a receipt for one finalization boundary.
+    /// Records whether this boundary had pending invalidation work.
     pub(crate) const fn new(had_pending: bool) -> Self {
         Self { had_pending }
     }
 
-    /// Returns `true` if this boundary flushed at least one pending
-    /// invalidation or a full TLB.
+    /// Returns whether this boundary had pending invalidation work.
+    /// Intermediate automatic drains are not included.
     pub const fn had_pending(self) -> bool {
         self.had_pending
     }
@@ -245,6 +258,10 @@ pub type PtResult<T = ()> = Result<T, PtError>;
 /// - `LEVELS` must be 3 or 4 (matching `walk_page_table!` macro support).
 /// - `PA_MAX_BITS` and `VA_MAX_BITS` must match the hardware configuration.
 /// - `flush_tlb()` must actually invalidate the relevant TLB entries.
+/// - New table frames must be initialized with the architecture's required
+///   ordering before a parent descriptor or root register exposes them to
+///   page-table walkers. This obligation is independent of the fresh-map
+///   invalidation policy; finalization hooks run after parent publication.
 /// - `INVALID_TO_VALID_NEEDS_TLBI` may only be `false` when the architecture
 ///   guarantees that no translation for an invalid entry can be cached, and
 ///   `fence_fresh_map()` then orders the entry write against other
@@ -270,7 +287,9 @@ pub trait PagingMetaData: Sync + Send {
     /// invalidation and only runs [`fence_fresh_map`](Self::fence_fresh_map).
     /// Architectures that may cache invalid entries must keep the default,
     /// otherwise a walker can keep using the stale invalid translation after
-    /// the entry became valid.
+    /// the entry became valid. Keeping the default does not by itself establish
+    /// initialization-before-publication ordering for newly allocated tables;
+    /// that separate obligation depends on the architecture's walker protocol.
     const INVALID_TO_VALID_NEEDS_TLBI: bool = true;
 
     /// Virtual address type for this architecture.
@@ -293,7 +312,9 @@ pub trait PagingMetaData: Sync + Send {
     /// Flushes TLB entry(ies) on the local CPU.
     ///
     /// If `vaddr` is `None`, flushes the entire TLB; otherwise flushes
-    /// only the entry mapping `vaddr`.
+    /// only the entry mapping `vaddr`. The hook must order preceding PTE writes
+    /// and complete the requested invalidation before returning; managed data
+    /// holds can be released immediately afterward.
     fn flush_tlb(vaddr: Option<Self::VirtAddr>);
 
     /// Orders freshly installed page-table entries against other translation
@@ -305,50 +326,52 @@ pub trait PagingMetaData: Sync + Send {
     /// invalidate on a fresh mapping never reach this hook, because the
     /// invalidation sequence already orders the write.
     ///
+    /// This hook runs after new parent descriptors may have been published. It
+    /// cannot supply initialization-before-publication ordering for new table
+    /// frames; any ordering required at that earlier boundary is separate.
+    ///
     /// Default: no barrier.
     #[inline]
     fn fence_fresh_map() {}
 
-    /// Flush TLB on CPUs that may still retain the target user address
-    /// space's translations.
+    /// Synchronously invalidates this user address space on every relevant CPU.
     ///
-    /// Default: local-only, backward compatible with single-CPU builds.
-    /// When `feature = "smp"` is enabled, architectures override this to
-    /// also broadcast to remote CPUs.
+    /// The default uses the all-CPU scope. Architecture providers may narrow it
+    /// only when their ASID or residency protocol proves that scope sufficient.
     #[inline]
     fn flush_tlb_process(vaddr: Option<Self::VirtAddr>) {
-        Self::flush_tlb(vaddr);
+        Self::flush_tlb_all_cpus(vaddr);
     }
 
-    /// Like [`flush_tlb_process`](Self::flush_tlb_process), but targets an
-    /// explicit residency mask for the user address space being modified.
+    /// Synchronously invalidates an explicit user-address-space residency mask.
     ///
-    /// Default: local-only, backward compatible with single-CPU builds.
+    /// The default conservatively invalidates all CPUs. Software shootdown
+    /// architectures override it to target only the supplied mask.
     #[cfg(feature = "smp")]
     #[inline]
     fn flush_tlb_process_mask(vaddr: Option<Self::VirtAddr>, _target_mask: KCpuMask) {
-        Self::flush_tlb(vaddr);
+        Self::flush_tlb_all_cpus(vaddr);
     }
 
-    /// Like [`flush_tlb_process`](Self::flush_tlb_process), but scoped to
-    /// `asid` when the architecture supports ASID-tagged TLB entries.
-    ///
-    /// Default: ignores `asid` and delegates to `flush_tlb_process`.
+    /// Synchronously invalidates this address space's ASID when supported.
+    /// The default delegates without narrowing the invalidation scope.
     #[inline]
     fn flush_tlb_process_asid(vaddr: Option<Self::VirtAddr>, _asid: u16) {
         Self::flush_tlb_process(vaddr);
     }
 
-    /// Flush TLB on **all** online CPUs, regardless of task residency.
-    /// Required for kernel page table modifications whose mappings are
-    /// shared across every process.
+    /// Synchronously invalidates kernel translations on all relevant CPUs.
     ///
-    /// Default: same as [`flush_tlb_process`](Self::flush_tlb_process).
-    /// Architectures without hardware broadcast (x86_64, riscv64,
-    /// loongarch64) override this to broadcast to all online CPUs via IPI.
+    /// SMP providers must implement the full scope, including publication
+    /// barriers and remote completion. Returning without completion is forbidden.
+    #[cfg(feature = "smp")]
+    fn flush_tlb_all_cpus(vaddr: Option<Self::VirtAddr>);
+
+    /// Synchronously invalidates kernel translations on the sole CPU.
+    #[cfg(not(feature = "smp"))]
     #[inline]
     fn flush_tlb_all_cpus(vaddr: Option<Self::VirtAddr>) {
-        Self::flush_tlb_process(vaddr);
+        Self::flush_tlb(vaddr);
     }
 }
 
@@ -370,6 +393,15 @@ pub trait TlbFlushIf {
     /// If `vaddr` is `None`, flush the entire TLB; otherwise flush only the
     /// entry mapping `vaddr`.  The local CPU flush is the caller's
     /// responsibility — this method only handles remote CPUs.
+    ///
+    /// Does not return until every required remote CPU has acknowledged.
+    /// Runtime software shootdowns require task context with local IRQs enabled,
+    /// outside IRQ, softirq, BH-excluded and NMI paths. The caller must not hold
+    /// a lock that prevents a target from reaching its IPI handler.
+    ///
+    /// # Panics
+    /// Runtime software providers assert the initiation context before publishing
+    /// a request; IRQ-off or interrupt-like calls violate that contract.
     fn flush_process_mask(vaddr: Option<VirtAddr>, target_mask: KCpuMask);
 
     /// Flush TLB entries on **all** online CPUs, regardless of task
@@ -380,6 +412,15 @@ pub trait TlbFlushIf {
     /// If `vaddr` is `None`, flushes the entire TLB; otherwise flushes only the
     /// entry mapping `vaddr`. The local CPU flush is the caller's
     /// responsibility — this method only handles remote CPUs.
+    ///
+    /// Does not return until every required remote CPU has acknowledged.
+    /// Runtime software shootdowns require task context with local IRQs enabled,
+    /// outside IRQ, softirq, BH-excluded and NMI paths. The caller must not hold
+    /// a lock that prevents a target from reaching its IPI handler.
+    ///
+    /// # Panics
+    /// Runtime software providers assert the initiation context before publishing
+    /// a request; IRQ-off or interrupt-like calls violate that contract.
     fn flush_all_cpus(vaddr: Option<VirtAddr>);
 }
 
@@ -390,21 +431,78 @@ pub trait TlbFlushIf {
 ///
 /// # Safety
 ///
-/// - `alloc_frame()` must return 4K-aligned physical addresses.
+/// - `alloc_frame_raw()` must return 4K-aligned physical addresses.
 /// - `p2v()` must be an injective mapping: each physical address maps to
 ///   exactly one unique virtual address.
 /// - The virtual address returned by `p2v()` must point to a valid,
 ///   4K-sized, read-write mapping of the physical frame.
 pub trait PagingHandler: Sized {
+    /// One owned lifetime hold for mapped data, separate from table storage.
+    ///
+    /// The value must keep its reported physical range allocated until Drop,
+    /// and Drop must release only this hold. Its address and length must stay
+    /// stable while held and recoverable from their exact raw range. Transferring
+    /// and recovering it must not change its lifetime counts. Drop must not sleep
+    /// in the mutation caller's context.
+    /// This conveys no content access or device completion.
+    /// Handlers supporting only raw mappings can use `core::convert::Infallible`.
+    type MappingReference: Send + Sync;
+
+    /// Returns the first physical byte protected by the supplied hold.
+    fn mapping_reference_paddr(reference: &Self::MappingReference) -> PhysAddr;
+
+    /// Returns the contiguous byte length selected by the supplied hold.
+    /// Every byte in that range must remain backed until the hold ends.
+    fn mapping_reference_bytes(reference: &Self::MappingReference) -> usize;
+
+    /// Transfers a hold into its exact physical range without releasing it.
+    /// The returned range must equal the address and byte length reported above.
+    /// A managed leaf records this outstanding transfer until it is recovered.
+    fn mapping_reference_into_raw(reference: Self::MappingReference) -> (PhysAddr, usize);
+
+    /// Recovers one outstanding mapping hold without acquiring another reference.
+    ///
+    /// # Safety
+    /// The exact pair must come from one unconsumed `mapping_reference_into_raw`
+    /// transfer. The caller must own that transfer exclusively and recover it
+    /// exactly once, keeping the resulting hold through required TLB retirement.
+    /// A valid physical address or a metadata lookup alone cannot supply a hold.
+    unsafe fn mapping_reference_from_raw(paddr: PhysAddr, bytes: usize) -> Self::MappingReference;
+
+    /// Acquires an independent hold from a live managed leaf's raw transfer.
+    ///
+    /// The original transfer remains owned by its leaf, including on error.
+    /// Raw-only providers reject this operation by default.
+    ///
+    /// # Safety
+    /// The caller must hold exclusive page-table access and retain the live
+    /// managed leaf owning this exact physical range and allocation incarnation
+    /// throughout the call. Address validity or metadata lookup is insufficient.
+    /// The implementation must not consume or release the source transfer.
+    ///
+    /// # Errors
+    /// Returns InvalidAddress when unsupported, or NoMemory when another hold
+    /// cannot be acquired. Failure leaves the original lifetime counts unchanged.
+    unsafe fn mapping_reference_try_clone_from_raw(
+        _paddr: PhysAddr,
+        _bytes: usize,
+    ) -> PtResult<Self::MappingReference> {
+        Err(PtError::InvalidAddress)
+    }
+
     /// Allocates a 4K-aligned physical frame.
     ///
     /// # Returns
     ///
     /// `Some(paddr)` on success, `None` if no frames are available.
-    fn alloc_frame() -> Option<PhysAddr>;
+    fn alloc_frame_raw() -> Option<PhysAddr>;
 
-    /// Deallocates a previously allocated physical frame.
-    fn dealloc_frame(paddr: PhysAddr);
+    /// Consumes one storage ownership previously returned by alloc_frame_raw.
+    ///
+    /// The caller must have ended hardware use and required translation
+    /// retirement before release. A copied/borrowed table entry does not own
+    /// another allocation and must not release its source table's frame.
+    fn dealloc_frame_raw(paddr: PhysAddr);
 
     /// Converts a physical address to a virtual address via the direct mapping.
     ///
@@ -417,7 +515,7 @@ pub trait PagingHandler: Sized {
 ///
 /// The discriminant values are the actual byte sizes of each page.
 #[repr(usize)]
-#[derive(Debug, Copy, Clone, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum PageSize {
     /// 4 KiB page (standard granularity).
     Size4K = 0x1000,
@@ -450,44 +548,4 @@ impl From<PageSize> for usize {
     }
 }
 
-#[unittest::mod_test]
-mod tests_page_table_defs {
-    use memaddr::VirtAddr;
-    use unittest::def_test;
-
-    use super::{PageSize, PagingFlags, PagingMetaData};
-
-    struct DummyMeta;
-
-    impl PagingMetaData for DummyMeta {
-        type VirtAddr = VirtAddr;
-
-        const LEVELS: usize = 4;
-        const PA_MAX_BITS: usize = 36;
-        const VA_MAX_BITS: usize = 39;
-
-        fn flush_tlb(_vaddr: Option<Self::VirtAddr>) {}
-    }
-
-    #[def_test]
-    fn test_paging_flags_bits() {
-        let flags = PagingFlags::READ | PagingFlags::WRITE;
-        assert!(flags.contains(PagingFlags::READ));
-        assert!(flags.contains(PagingFlags::WRITE));
-        assert!(!flags.contains(PagingFlags::EXECUTE));
-    }
-
-    #[def_test]
-    fn test_page_size_alignment() {
-        assert!(PageSize::Size4K.is_aligned(0x2000));
-        assert!(!PageSize::Size4K.is_aligned(0x2001));
-        assert!(PageSize::Size2M.is_huge());
-    }
-
-    #[def_test]
-    fn test_paging_metadata_bounds() {
-        assert!(DummyMeta::paddr_is_valid(0));
-        assert!(DummyMeta::paddr_is_valid((1 << DummyMeta::PA_MAX_BITS) - 1));
-        assert!(!DummyMeta::paddr_is_valid(1 << DummyMeta::PA_MAX_BITS));
-    }
-}
+unittest::path_mod_test!(tests_page_table_defs, "../ut-tests/defs.rs");

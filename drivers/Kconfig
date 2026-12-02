@@ -162,6 +162,15 @@ config KFEAT_CHAR
     help
       Enable runtime character device support. This covers devices that are
       exposed after early boot handoff or through the unified driver pipeline.
+
+config KFEAT_DMA_HEAP
+    bool "DMA buffer sharing (/dev/dma_heap)"
+    default y
+    help
+      Enable the dma-buf heap exporters at /dev/dma_heap/{system,cma}.
+      Device runtimes (the RKNN runtime, for one) allocate their buffers
+      here; the buffers are shared with userspace as ordinary cacheable
+      memory and synchronised explicitly through DMA_BUF_IOCTL_SYNC.
 endmenu   # Device Drivers Features
 
 endmenu # Drivers Basic Configuration
@@ -353,5 +362,18 @@ config KFEAT_DRIVER_VIRTIO_INPUT
     bool "virtio-input input device"
     help
       Enable the virtio-input input device driver.
+
+comment "AI accelerator drivers"
+
+config KFEAT_DRIVER_RKNPU
+    bool "Rockchip RK3588 NPU driver"
+    depends on ARCH_AARCH64 && KFEAT_DMA_HEAP
+    default y if MACHINE_AARCH64_RK3588
+    help
+      The RK3588 three-core NPU on the device model: device-tree matched,
+      power domains brought up through PMU1, per-core MMIO and interrupt
+      ownership, and the DRM-shaped card the vendor runtime speaks to. The
+      device is not a cache-coherent DMA master, so its buffers are
+      allocated cacheable and maintained explicitly.
 
 endmenu # Device Drivers

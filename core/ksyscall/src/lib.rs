@@ -22,9 +22,11 @@ extern crate klogger;
 extern crate alloc;
 
 mod arch;
+mod cpuset;
 mod dispatch;
 mod io_mpx;
 mod ipc;
+mod notify;
 mod sync;
 mod sys;
 mod task;

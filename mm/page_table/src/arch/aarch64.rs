@@ -46,7 +46,7 @@ bitflags::bitflags! {
 }
 
 #[repr(u64)]
-#[derive(Debug, Clone, Copy, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Arm64MemAttr {
     Device             = 0,
     Normal             = 1,
@@ -149,12 +149,15 @@ impl From<PagingFlags> for Arm64Attr {
 ///
 /// A `#[repr(transparent)]` wrapper around `u64` that encodes physical
 /// addresses and [`Arm64Attr`] attributes. Physical addresses are masked
-/// to cover bits 12–47 (48-bit physical address space).
-#[derive(Clone, Copy)]
+/// to cover bits 12–47 (48-bit physical address space). Software bit 55
+/// records mapping ownership independently of permission flags and address updates.
 #[repr(transparent)]
+#[derive(Clone, Copy)]
 pub struct A64PageEntry(u64);
 
 impl A64PageEntry {
+    // Linux arm64 PTE_SWBITS_MASK includes bit 55 (PTE_DIRTY).
+    const MANAGED_MASK: u64 = 1 << 55;
     const PADDR_MASK: u64 = 0x0000_ffff_ffff_f000;
 }
 
@@ -181,7 +184,19 @@ impl PageTableEntry for A64PageEntry {
         if is_huge {
             a.remove(Arm64Attr::NON_BLOCK);
         }
-        self.0 = (self.0 & Self::PADDR_MASK) | a.bits();
+        self.0 = (self.0 & (Self::PADDR_MASK | Self::MANAGED_MASK)) | a.bits();
+    }
+
+    fn is_managed(&self) -> bool {
+        self.0 & Self::MANAGED_MASK != 0
+    }
+
+    fn set_managed(&mut self, is_managed: bool) {
+        if is_managed {
+            self.0 |= Self::MANAGED_MASK;
+        } else {
+            self.0 &= !Self::MANAGED_MASK;
+        }
     }
 
     fn is_present(&self) -> bool {
@@ -205,17 +220,22 @@ pub struct A64PagingMetaData;
 impl PagingMetaData for A64PagingMetaData {
     type VirtAddr = VirtAddr;
 
-    // `INVALID_TO_VALID_NEEDS_TLBI` deliberately keeps the default `true`:
-    // treating an invalid→valid transition as flush-free (only `dsb ishst`,
-    // PR !852) correlated with KVM-killed vCPUs on aarch64 daily runs
-    // ("kvm run failed Function not implemented", Stage-2 aborts on IPA
-    // outside RAM, builds #78-#85). Fresh user mappings re-issue the
-    // conservative ASID-scoped `tlbi vale1is` (+ `dsb sy; isb`) until the
-    // root cause is proven otherwise.
-
+    // PR !917 reverted this policy after daily KVM vCPU failures (builds
+    // #78-#85). Recovery requires alloc_table() to complete the new table clear
+    // before parent publication; the final fresh-map fence is too late there.
+    // The same-baseline KVM exec control failed without that barrier and passed
+    // with it. See docs/design.md, "AArch64 Fresh-Map Recovery Evidence", for
+    // the architecture basis, original diagnostics, logs, and validation scope.
+    // Unmap retains its required invalidation; only fresh stores use the fence.
+    const INVALID_TO_VALID_NEEDS_TLBI: bool = false;
     const LEVELS: usize = 4;
     const PA_MAX_BITS: usize = 48;
     const VA_MAX_BITS: usize = 48;
+
+    #[inline]
+    fn fence_fresh_map() {
+        karch::dsb_ishst();
+    }
 
     fn vaddr_is_valid(vaddr: usize) -> bool {
         let top_bits = vaddr >> Self::VA_MAX_BITS;

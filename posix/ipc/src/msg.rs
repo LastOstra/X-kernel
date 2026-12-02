@@ -7,6 +7,9 @@
 use alloc::{collections::BTreeMap, sync::Arc, vec::Vec};
 use core::mem::size_of;
 
+use kcred::{
+    CAP_SYS_RESOURCE, Cred, INVALID_GID, INVALID_UID, UserNamespace, initial_user_namespace,
+};
 use kerrno::{KError, KResult, LinuxError};
 use kprocess::{Pid, current_user_process};
 use ksync::{Mutex, static_lock};
@@ -15,9 +18,50 @@ use osvm::VirtPtr;
 use posix_types::{IpcPerm, UserConstPtr, UserPtr, msgbuf, msginfo, msqid_ds};
 
 use super::{
-    IPC_CREAT, IPC_EXCL, IPC_INFO, IPC_PRIVATE, IPC_RMID, IPC_SET, IPC_STAT, MSG_INFO, MSG_STAT,
-    current_unix_seconds, has_ipc_permission, next_ipc_id,
+    IPC_CREAT, IPC_EXCL, IPC_INFO, IPC_PRIVATE, IPC_READ, IPC_RMID, IPC_SET, IPC_STAT, IPC_WRITE,
+    MSG_INFO, MSG_STAT, current_unix_seconds, has_ipc_control_permission_in, has_ipc_permission_in,
+    next_ipc_id,
 };
+
+/// Returns the user namespace that owns the caller's IPC namespace.
+///
+/// Linux `ipcperms()` evaluates capabilities in `ipc_namespace->user_ns`, not
+/// in the creating task's credential namespace. A kernel/fixture task without
+/// an IPC namespace uses the initial namespace.
+///
+/// # Execution context
+///
+/// Requires a current user task or a kernel task with no IPC namespace; it is
+/// called from SysV IPC syscall entry in task context. It may take the process
+/// runtime lock but does not sleep, so it must not run in IRQ/softirq context
+/// or while holding a lock that the runtime/namespace owner can acquire.
+fn current_ipc_namespace_owner() -> Arc<UserNamespace> {
+    kprocess::try_current_user_process()
+        .and_then(|process| process.ipc_ns().ok())
+        .map_or_else(initial_user_namespace, |ns| ns.owner().clone())
+}
+
+/// Rejects IDs that `ipc_update_perm()` cannot represent.
+fn validate_set_perm(perm: &IpcPerm) -> KResult<()> {
+    if perm.uid == INVALID_UID || perm.gid == INVALID_GID {
+        return Err(KError::from(LinuxError::EINVAL));
+    }
+    Ok(())
+}
+
+/// Applies the access order shared by `do_msgsnd()` and `do_msgrcv()`.
+///
+/// Linux checks `ipcperms()` before the `ipc_valid_object()` race check, so a
+/// removed queue reports EACCES to a caller without access instead of EIDRM.
+fn check_queue_access(queue: &MessageQueue, cred: &Cred, flag: u32) -> KResult<()> {
+    if !has_ipc_permission_in(&queue.msqid_ds.msg_perm, cred, flag, queue.owner_ns()) {
+        return Err(KError::from(LinuxError::EACCES));
+    }
+    if queue.mark_removed {
+        return Err(KError::from(LinuxError::EIDRM));
+    }
+    Ok(())
+}
 
 /// A queued message type and owned payload.
 pub struct Message {
@@ -29,6 +73,8 @@ pub struct Message {
 
 /// Message storage and ABI accounting protected by its manager-provided mutex.
 pub struct MessageQueue {
+    /// User namespace that owns this queue for capability checks.
+    owner_ns: Arc<UserNamespace>,
     /// User-visible permissions, limits, counts and timestamps.
     pub msqid_ds: msqid_ds,
     /// Messages in enqueue order; update counters when mutating this vector.
@@ -41,8 +87,24 @@ pub struct MessageQueue {
 
 impl MessageQueue {
     /// Creates an empty queue with the given owner IDs and default byte limit.
+    ///
+    /// The initial user namespace owns the queue; use [`Self::new_in`] when the
+    /// caller is in a child namespace.
     pub fn new(key: i32, mode: __kernel_mode_t, pid: Pid, uid: u32, gid: u32) -> Self {
+        Self::new_in(key, mode, pid, uid, gid, initial_user_namespace())
+    }
+
+    /// Creates an empty queue owned by `owner_ns`.
+    pub fn new_in(
+        key: i32,
+        mode: __kernel_mode_t,
+        pid: Pid,
+        uid: u32,
+        gid: u32,
+        owner_ns: Arc<UserNamespace>,
+    ) -> Self {
         MessageQueue {
+            owner_ns,
             msqid_ds: msqid_ds {
                 msg_perm: IpcPerm {
                     key,
@@ -70,6 +132,11 @@ impl MessageQueue {
             total_bytes: 0,
             mark_removed: false,
         }
+    }
+
+    /// Returns the user namespace used for `CAP_IPC_OWNER`/`CAP_SYS_ADMIN`.
+    pub fn owner_ns(&self) -> &Arc<UserNamespace> {
+        &self.owner_ns
     }
 
     /// Appends a payload and updates byte/message accounting.
@@ -276,11 +343,11 @@ bitflags::bitflags! {
 ///
 /// Returns ENOSPC at the queue limit, ENOENT for an absent key without create
 /// or a missing mapped queue, EEXIST for create/exclusive collision, and EIDRM
-/// for a removed queue. The permission branch returns EACCES, but currently
-/// uses UID/GID zero rather than the current credentials.
+/// for a removed queue. The permission branch returns EACCES.
 pub fn sys_msgget(key: i32, msgflg: i32) -> KResult<isize> {
-    let current_uid: u32 = 0;
-    let current_gid: u32 = 0;
+    let cred = kprocess::current_cred();
+    let current_uid = cred.euid();
+    let current_gid = cred.egid();
     let current_pid = current_user_process().pid();
 
     let mut msg_manager = MSG_MANAGER.lock();
@@ -291,12 +358,13 @@ pub fn sys_msgget(key: i32, msgflg: i32) -> KResult<isize> {
 
     if key == IPC_PRIVATE {
         let msqid = next_ipc_id();
-        let msg_queue = Arc::new(Mutex::new(MessageQueue::new(
+        let msg_queue = Arc::new(Mutex::new(MessageQueue::new_in(
             key,
             (msgflg & 0o777) as _,
             current_pid,
             current_uid,
             current_gid,
+            current_ipc_namespace_owner(),
         )));
 
         msg_manager.insert_msqid_queues(msqid, msg_queue);
@@ -310,21 +378,21 @@ pub fn sys_msgget(key: i32, msgflg: i32) -> KResult<isize> {
 
         let msg_queue = msg_queue.lock();
 
-        if !has_ipc_permission(
-            &msg_queue.msqid_ds.msg_perm,
-            current_uid,
-            current_gid,
-            false,
-        ) {
-            return Err(KError::from(LinuxError::EACCES));
-        }
-
         if msg_queue.mark_removed {
             return Err(KError::from(LinuxError::EIDRM));
         }
 
         if (msgflg & IPC_EXCL) != 0 && (msgflg & IPC_CREAT) != 0 {
             return Err(KError::from(LinuxError::EEXIST));
+        }
+
+        if !has_ipc_permission_in(
+            &msg_queue.msqid_ds.msg_perm,
+            &cred,
+            msgflg as u32,
+            msg_queue.owner_ns(),
+        ) {
+            return Err(KError::from(LinuxError::EACCES));
         }
 
         return Ok(msqid as isize);
@@ -335,12 +403,13 @@ pub fn sys_msgget(key: i32, msgflg: i32) -> KResult<isize> {
     }
 
     let msqid = next_ipc_id();
-    let msg_queue = Arc::new(Mutex::new(MessageQueue::new(
+    let msg_queue = Arc::new(Mutex::new(MessageQueue::new_in(
         key,
         (msgflg & 0o777) as _,
         current_pid,
         current_uid,
         current_gid,
+        current_ipc_namespace_owner(),
     )));
 
     msg_manager.insert_key_msqid(key, msqid);
@@ -356,23 +425,37 @@ pub fn sys_msgget(key: i32, msgflg: i32) -> KResult<isize> {
 ///
 /// # Errors
 ///
-/// Returns EINVAL for excessive size, an unknown ID or nonpositive type;
-/// EAGAIN when byte/message capacity is exceeded; and forwards user-copy
-/// errors and `MessageQueue::enqueue_message` errors. The permission branch
-/// returns EACCES, but currently evaluates hard-coded UID/GID zero.
+/// Returns type-header copy errors before validation; EINVAL for excessive
+/// size, a negative queue ID or a nonpositive type; payload-copy errors before
+/// any queue lookup; EACCES when the caller lacks write permission; EIDRM if
+/// the queue was removed after that check; EAGAIN when byte/message capacity
+/// is exceeded; and forwards `MessageQueue::enqueue_message` errors.
 pub fn sys_msgsnd(
     msqid: i32,
     msgp: UserConstPtr<msgbuf>,
     msgsz: usize,
     msgflg: i32,
 ) -> KResult<isize> {
-    if msgsz > MSGMAX {
+    let flags = MsgSndFlags::from_bits_truncate(msgflg);
+
+    // Linux `ksys_msgsnd()` reads the type header first; `do_msgsnd()` then
+    // rejects an oversized message, a negative queue ID and a nonpositive type
+    // before it loads the payload or resolves the queue.
+    let mtype: i64 = msgp.cast::<i64>().read_vm()?;
+
+    if msgsz > MSGMAX || msqid < 0 {
         return Err(KError::from(LinuxError::EINVAL));
     }
-    let current_uid: u32 = 0;
-    let current_gid: u32 = 0;
+
+    if mtype <= 0 {
+        return Err(KError::from(LinuxError::EINVAL));
+    }
+
+    let data_ptr = UserConstPtr::<u8>::from(msgp.as_ptr() as usize + size_of::<i64>());
+    let data_vec = data_ptr.load_vm_vec(msgsz)?;
+
+    let cred = kprocess::current_cred();
     let current_pid = current_user_process().pid();
-    let flags = MsgSndFlags::from_bits_truncate(msgflg);
 
     let msg_queue = {
         let msg_manager = MSG_MANAGER.lock();
@@ -383,24 +466,7 @@ pub fn sys_msgsnd(
 
     let mut msg_queue = msg_queue.lock();
 
-    if !has_ipc_permission(
-        &msg_queue.msqid_ds.msg_perm,
-        current_uid as _,
-        current_gid as _,
-        true,
-    ) {
-        return Err(KError::from(LinuxError::EACCES));
-    }
-
-    let mtype_ptr = msgp.cast::<i64>();
-    let mtype: i64 = mtype_ptr.read_vm()?;
-
-    if mtype <= 0 {
-        return Err(KError::from(LinuxError::EINVAL));
-    }
-
-    let data_ptr = UserConstPtr::<u8>::from(msgp.as_ptr() as usize + size_of::<i64>());
-    let data_vec = data_ptr.load_vm_vec(msgsz)?;
+    check_queue_access(&msg_queue, &cred, IPC_WRITE)?;
 
     let would_exceed_bytes =
         msg_queue.total_bytes + data_vec.len() > msg_queue.msqid_ds.msg_qbytes as usize;
@@ -435,10 +501,10 @@ pub fn sys_msgsnd(
 ///
 /// # Errors
 ///
-/// Returns EINVAL for unsupported MSG_COPY combinations or an unknown ID,
-/// EIDRM for a removed queue, ENOMSG for no match/index, and E2BIG when the
-/// message exceeds `msgsz` without MSG_NOERROR. Forwards user-copy and indexed
-/// removal errors. EACCES is a permission branch using hard-coded zero IDs.
+/// Returns EINVAL for unsupported MSG_COPY combinations or an unknown ID;
+/// EACCES on a failed permission check; EIDRM if the queue was removed after
+/// that check; ENOMSG for no match/index; and E2BIG when the message exceeds
+/// `msgsz` without MSG_NOERROR. Forwards user-copy and indexed removal errors.
 pub fn sys_msgrcv(
     msqid: i32,
     msgp: UserPtr<msgbuf>,
@@ -447,8 +513,7 @@ pub fn sys_msgrcv(
     msgflg: i32,
 ) -> KResult<isize> {
     let flags = MsgRcvFlags::from_bits_truncate(msgflg);
-    let current_uid: u32 = 0;
-    let current_gid: u32 = 0;
+    let cred = kprocess::current_cred();
     let current_pid = current_user_process().pid();
 
     if flags.contains(MsgRcvFlags::MSG_COPY) {
@@ -469,18 +534,7 @@ pub fn sys_msgrcv(
 
     let mut msg_queue = msg_queue.lock();
 
-    if !has_ipc_permission(
-        &msg_queue.msqid_ds.msg_perm,
-        current_uid as _,
-        current_gid as _,
-        false,
-    ) {
-        return Err(KError::from(LinuxError::EACCES));
-    }
-
-    if msg_queue.mark_removed {
-        return Err(KError::from(LinuxError::EIDRM));
-    }
+    check_queue_access(&msg_queue, &cred, IPC_READ)?;
 
     let (mtype, data_slice, index, should_remove) = if flags.contains(MsgRcvFlags::MSG_COPY) {
         let index = msgtyp as usize;
@@ -559,22 +613,22 @@ pub fn sys_msgrcv(
 /// Queries, updates or marks queue metadata for removal.
 ///
 /// `buf` points to the ABI structure selected by `cmd`; metadata copying may
-/// block. Permission checks currently treat the caller as UID/GID zero.
+/// block. Read operations use Linux's folded IPC permission check, including
+/// the creator/current owner IDs, group class, and `CAP_IPC_OWNER` override.
+/// Control operations require the effective UID to match the queue owner or
+/// creator, or effective `CAP_SYS_ADMIN`; raising `msg_qbytes` above the system
+/// limit additionally requires `CAP_SYS_RESOURCE`.
 ///
 /// # Errors
 ///
 /// Returns EINVAL for unsupported commands/IDs/stat indices, EIDRM for a
 /// removed queue, EACCES on a failed read permission check, and EPERM for
-/// failed owner/creator/privilege or byte-limit checks. Forwards ABI copy errors.
+/// failed control authority or byte-limit checks. Forwards ABI copy errors.
 #[expect(
     clippy::too_many_lines,
     reason = "CG-028-focused-functions: TODO(cg): legacy msgctl; split per command"
 )]
 pub fn sys_msgctl(msqid: i32, cmd: i32, buf: UserPtr<u8>) -> KResult<isize> {
-    let current_uid: u32 = 0;
-    let current_gid: u32 = 0;
-    let is_privileged = current_uid == 0;
-
     if cmd != IPC_STAT
         && cmd != IPC_SET
         && cmd != IPC_RMID
@@ -584,6 +638,21 @@ pub fn sys_msgctl(msqid: i32, cmd: i32, buf: UserPtr<u8>) -> KResult<isize> {
     {
         return Err(KError::from(LinuxError::EINVAL));
     }
+    // Linux rejects a negative ID before dispatching any command, including
+    // `IPC_SET`, so `msqid < 0` must win over a bad user buffer.
+    if msqid < 0 {
+        return Err(KError::from(LinuxError::EINVAL));
+    }
+
+    // Linux `ksys_msgctl()` copies the whole `msqid_ds` for `IPC_SET` before
+    // looking up the queue or checking control authority. Preserve that
+    // ordering: a bad user pointer is `EFAULT` even when the queue is missing,
+    // removed, or controlled by another user.
+    let ipc_set_data = if cmd == IPC_SET {
+        Some(buf.cast::<msqid_ds>().read_vm()?)
+    } else {
+        None
+    };
 
     if cmd == IPC_INFO {
         let info = msginfo {
@@ -602,6 +671,10 @@ pub fn sys_msgctl(msqid: i32, cmd: i32, buf: UserPtr<u8>) -> KResult<isize> {
         ptr.write_vm(info)?;
         return Ok(0);
     }
+
+    let cred = kprocess::current_cred();
+    let current_uid = cred.euid();
+    let current_gid = cred.egid();
 
     if cmd == MSG_INFO {
         let msg_manager = MSG_MANAGER.lock();
@@ -647,7 +720,12 @@ pub fn sys_msgctl(msqid: i32, cmd: i32, buf: UserPtr<u8>) -> KResult<isize> {
             .and_then(|(actual_msqid, queue)| {
                 let guard = queue.lock();
 
-                if !has_ipc_permission(&guard.msqid_ds.msg_perm, current_uid, current_gid, false) {
+                if !has_ipc_permission_in(
+                    &guard.msqid_ds.msg_perm,
+                    &cred,
+                    IPC_READ,
+                    guard.owner_ns(),
+                ) {
                     return Err(KError::from(LinuxError::EACCES));
                 }
 
@@ -671,11 +749,11 @@ pub fn sys_msgctl(msqid: i32, cmd: i32, buf: UserPtr<u8>) -> KResult<isize> {
         return Err(KError::from(LinuxError::EIDRM));
     }
     if cmd == IPC_STAT {
-        if !has_ipc_permission(
+        if !has_ipc_permission_in(
             &msg_queue.msqid_ds.msg_perm,
-            current_uid,
-            current_gid,
-            false,
+            &cred,
+            IPC_READ,
+            msg_queue.owner_ns(),
         ) {
             return Err(KError::from(LinuxError::EACCES));
         }
@@ -686,27 +764,21 @@ pub fn sys_msgctl(msqid: i32, cmd: i32, buf: UserPtr<u8>) -> KResult<isize> {
         return Ok(0);
     }
 
-    let is_owner = current_uid == msg_queue.msqid_ds.msg_perm.uid;
-    let is_creator = current_uid == msg_queue.msqid_ds.msg_perm.cuid;
-
-    if !is_privileged && !is_owner && !is_creator {
+    if !has_ipc_control_permission_in(&msg_queue.msqid_ds.msg_perm, &cred, msg_queue.owner_ns()) {
         return Err(KError::from(LinuxError::EPERM));
     }
 
-    if cmd == IPC_SET {
-        let user_buf = buf.cast::<msqid_ds>().read_vm()?;
+    if let Some(user_buf) = ipc_set_data {
+        if user_buf.msg_qbytes > MSGMNB as _ && !cred.has_cap(CAP_SYS_RESOURCE) {
+            return Err(KError::from(LinuxError::EPERM));
+        }
+        validate_set_perm(&user_buf.msg_perm)?;
 
         msg_queue.msqid_ds.msg_perm.uid = user_buf.msg_perm.uid;
         msg_queue.msqid_ds.msg_perm.gid = user_buf.msg_perm.gid;
-        msg_queue.msqid_ds.msg_perm.mode = user_buf.msg_perm.mode & 0o777;
-
-        if user_buf.msg_qbytes != msg_queue.msqid_ds.msg_qbytes {
-            if user_buf.msg_qbytes > MSGMNB as _ && !is_privileged {
-                return Err(KError::from(LinuxError::EPERM));
-            }
-            msg_queue.msqid_ds.msg_qbytes = user_buf.msg_qbytes;
-        }
-
+        msg_queue.msqid_ds.msg_perm.mode =
+            (msg_queue.msqid_ds.msg_perm.mode & !0o777) | (user_buf.msg_perm.mode & 0o777);
+        msg_queue.msqid_ds.msg_qbytes = user_buf.msg_qbytes;
         msg_queue.msqid_ds.msg_ctime = current_unix_seconds();
 
         return Ok(0);
@@ -734,63 +806,4 @@ pub fn sys_msgctl(msqid: i32, cmd: i32, buf: UserPtr<u8>) -> KResult<isize> {
     Err(KError::from(LinuxError::EINVAL))
 }
 
-#[unittest::mod_test]
-mod tests_msg {
-    use alloc::vec;
-
-    use unittest::def_test;
-
-    use super::*;
-
-    #[def_test]
-    fn test_message_queue_preserves_fifo_order_for_plain_receive() {
-        let mut queue = MessageQueue::new(1, 0o600, 1, 0, 0);
-        queue.enqueue_message(2, b"first".to_vec()).unwrap();
-        queue.enqueue_message(1, b"second".to_vec()).unwrap();
-
-        let (index, mtype, data) = queue.find_first_message().expect("first queued message");
-        assert_eq!(index, 0);
-        assert_eq!(mtype, 2);
-        assert_eq!(data, b"first");
-    }
-
-    #[def_test]
-    fn test_message_queue_type_selection_matches_linux_basics() {
-        let mut queue = MessageQueue::new(2, 0o600, 1, 0, 0);
-        queue.enqueue_message(5, b"type5-a".to_vec()).unwrap();
-        queue.enqueue_message(2, b"type2".to_vec()).unwrap();
-        queue.enqueue_message(5, b"type5-b".to_vec()).unwrap();
-        queue.enqueue_message(3, b"type3".to_vec()).unwrap();
-
-        let (_, exact_type, exact_data) = queue.find_message_by_type(5).expect("type 5");
-        assert_eq!(exact_type, 5);
-        assert_eq!(exact_data, b"type5-a");
-
-        let (_, except_type, except_data) = queue.find_message_not_equal(5).expect("type != 5");
-        assert_eq!(except_type, 2);
-        assert_eq!(except_data, b"type2");
-
-        let (_, le_type, le_data) = queue.find_message_less_equal(4).expect("type <= 4");
-        assert_eq!(le_type, 2);
-        assert_eq!(le_data, b"type2");
-    }
-
-    #[def_test]
-    fn test_message_queue_remove_updates_accounting() {
-        let mut queue = MessageQueue::new(3, 0o600, 1, 0, 0);
-        queue.enqueue_message(1, vec![1, 2, 3]).unwrap();
-        queue.enqueue_message(2, vec![4, 5]).unwrap();
-
-        assert_eq!(queue.get_total_message_count(), 2);
-        assert_eq!(queue.total_bytes, 5);
-        assert_eq!(queue.msqid_ds.msg_qnum, 2);
-
-        let removed = queue.remove_message_by_index(0).expect("remove first");
-        assert_eq!(removed.mtype, 1);
-        assert_eq!(removed.data, vec![1, 2, 3]);
-        assert_eq!(queue.get_total_message_count(), 1);
-        assert_eq!(queue.total_bytes, 2);
-        assert_eq!(queue.msqid_ds.msg_qnum, 1);
-        assert_eq!(queue.msqid_ds.msg_cbytes, 2);
-    }
-}
+unittest::path_mod_test!(tests_msg, "../ut-tests/msg.rs");
