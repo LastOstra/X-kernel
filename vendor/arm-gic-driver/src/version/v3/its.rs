@@ -313,6 +313,11 @@ impl Its {
         self.regs().BASER[index].read(BASER::EntrySize) as usize + 1
     }
 
+    /// Reads back the full BASER value for table programming validation.
+    pub fn baser(&self, index: usize) -> u64 {
+        self.regs().BASER[index].get()
+    }
+
     pub fn init_command_queue(&self, queue_phys: u64, queue_bytes: usize) {
         let pages = queue_bytes.div_ceil(4096).clamp(1, 256);
         self.regs().CWRITER.set(0);

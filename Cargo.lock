@@ -2132,6 +2132,8 @@ dependencies = [
  "acpi 0.3.0-dev",
  "arm-gic-driver",
  "fwnode",
+ "kaddr_layout",
+ "kalloc",
  "kalloc-types",
  "karch",
  "kbuild_config",

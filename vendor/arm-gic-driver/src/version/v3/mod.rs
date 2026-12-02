@@ -534,6 +534,24 @@ impl Gic {
             })
     }
 
+    fn init_lpi_tables_with(
+        &self,
+        property_table_phys: u64,
+        property_id_bits: u8,
+        pending_table_phys_base: u64,
+        pending_table_stride: usize,
+        mut configure: impl FnMut(&LPI, u64) -> Result<(), &'static str>,
+    ) -> Result<(), &'static str> {
+        for (idx, rd) in self.rd_slice().iter().enumerate() {
+            let pending = pending_table_phys_base + (idx * pending_table_stride) as u64;
+            // SAFETY: every pointer comes from the redistributor region whose
+            // mapping and lifetime are guaranteed by `Gic::new`.
+            configure(unsafe { &rd.as_ref().lpi_ref() }, pending)?;
+        }
+        barrier::dsb(barrier::SY);
+        Ok(())
+    }
+
     pub fn init_lpi_tables(
         &self,
         property_table_phys: u64,
@@ -541,16 +559,31 @@ impl Gic {
         pending_table_phys_base: u64,
         pending_table_stride: usize,
     ) -> Result<(), &'static str> {
-        for (idx, rd) in self.rd_slice().iter().enumerate() {
-            let pending = pending_table_phys_base + (idx * pending_table_stride) as u64;
-            unsafe { rd.as_ref() }.lpi.configure_lpi_tables(
-                property_table_phys,
-                property_id_bits,
-                pending,
-            )?;
-        }
-        barrier::dsb(barrier::SY);
-        Ok(())
+        self.init_lpi_tables_with(
+            property_table_phys,
+            property_id_bits,
+            pending_table_phys_base,
+            pending_table_stride,
+            |lpi, pending| lpi.configure_lpi_tables(property_table_phys, property_id_bits, pending),
+        )
+    }
+
+    pub fn init_lpi_tables_checked(
+        &self,
+        property_table_phys: u64,
+        property_id_bits: u8,
+        pending_table_phys_base: u64,
+        pending_table_stride: usize,
+    ) -> Result<(), &'static str> {
+        self.init_lpi_tables_with(
+            property_table_phys,
+            property_id_bits,
+            pending_table_phys_base,
+            pending_table_stride,
+            |lpi, pending| {
+                lpi.configure_lpi_tables_checked(property_table_phys, property_id_bits, pending)
+            },
+        )
     }
 
     fn disable(&self) {

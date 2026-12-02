@@ -321,6 +321,31 @@ impl super::spi::Registers for Gic {
     }
 }
 
+/// Number of redistributor frames programmed by the LPI table loop.
+pub(super) fn redistributor_count() -> Option<usize> {
+    GIC.get().map(|gic| gic.lock().redistributor_count())
+}
+
+/// Programs the physical LPI property/pending tables through the checked
+/// redistributor path. Boot only; no LPI is enabled by this call beyond the
+/// redistributor table window.
+pub(super) fn init_lpi_tables(
+    property_phys: u64,
+    property_id_bits: u8,
+    pending_phys: u64,
+    pending_stride: usize,
+) -> Result<(), super::lpi::LpiTableError> {
+    let gic = GIC.get().ok_or(super::lpi::LpiTableError::GicNotReady)?;
+    gic.lock()
+        .init_lpi_tables_checked(
+            property_phys,
+            property_id_bits,
+            pending_phys,
+            pending_stride,
+        )
+        .map_err(super::lpi::LpiTableError::Rejected)
+}
+
 pub(super) fn retrigger_spi(hwirq: usize) {
     // SAFETY: the retained ordinary SPI binding was checked against the
     // discovered standard INTID limit before selection/publication.
