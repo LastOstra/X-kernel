@@ -62,6 +62,29 @@ A transport retains submitted buffers until device completion. The connection
 manager owns all connection and credit policy; the transport only enforces
 transport capacity and the protocol packet-size limit.
 
+## Progress Notifier
+
+`VsockEventNotifier` lets a consumer learn that the device may have made
+progress (TX completion, RX arrival, or a credit update) without the transport
+knowing anything about the consumer's scheduling model.
+
+- `set_event_notifier(Some(_))` and `set_event_notifier(None)` run in sleepable
+  task context, without device locks held. A repeated `Some(_)` replaces the
+  previous notifier. After `None` returns, the old notifier is never invoked
+  again.
+- A successful installation may invoke the notifier immediately and thereafter
+  from hard IRQ context. The notifier therefore only schedules task-context
+  work: it must not sleep, allocate, call back into `VsockDevice`, or take
+  sleepable manager or connection locks.
+- The default `set_event_notifier` returns `DriverError::Unsupported`. A
+  polling-only transport advertises no interrupt progress, so consumers must
+  only enter an event-only wait after installation succeeds; otherwise a driver
+  that never wakes could hang the consumer. A driver that reports success must
+  actually wake the notifier whenever the device makes progress.
+- Notifications are advisory: events may already have been drained by another
+  consumer. A woken consumer must always re-poll the transport and close the
+  registration race with a check -> register -> recheck sequence.
+
 ## Relationship To Net Buffers
 
 The abstraction mirrors the network contract's `NetBuf`/`NetBufPool` ownership

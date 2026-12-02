@@ -9,6 +9,8 @@
 
 extern crate alloc;
 
+use alloc::sync::Arc;
+
 #[doc(no_inline)]
 pub use driver_base::{Device, DeviceKind, DriverError, DriverResult};
 
@@ -85,6 +87,22 @@ impl VsockConnectionInfo {
     }
 }
 
+/// IRQ-safe notification that a vsock device may have made progress.
+///
+/// A transport calls this from hard IRQ context after acknowledging an
+/// interrupt that signals TX completion, RX arrival, or a credit update. The
+/// notifier must only schedule task-context processing: it must not sleep,
+/// allocate, call back into the [`VsockDevice`], or take sleepable manager or
+/// connection locks.
+///
+/// The notification is advisory only. Events may already have been drained by
+/// another consumer, so a woken consumer must always re-poll the transport and
+/// close the registration race with a check -> register -> recheck sequence.
+pub trait VsockEventNotifier: Send + Sync {
+    /// Schedule task-context vsock progress processing.
+    fn notify_progress(&self);
+}
+
 /// Low-level, packet-oriented vsock device.
 ///
 /// Implementors only need to know how to move virtio-vsock packets between the
@@ -153,6 +171,24 @@ pub trait VsockDevice: Device {
     /// Send a credit update to the peer.
     fn credit_update(&self, info: &VsockConnectionInfo) -> DriverResult<()>;
 
+    /// Attach or detach the consumer's progress notifier.
+    ///
+    /// Registration and removal run in sleepable task context without device
+    /// locks held. A successful `Some(_)` installation may invoke the notifier
+    /// immediately and thereafter from hard IRQ context; after
+    /// `set_event_notifier(None)` returns, the old notifier is never called
+    /// again.
+    ///
+    /// The default implementation returns [`DriverError::Unsupported`]: a
+    /// polling-only transport advertises no interrupt progress, so consumers
+    /// must only enter an event-only wait after installation succeeds. A
+    /// driver that reports success must actually wake the notifier when the
+    /// device makes progress.
+    fn set_event_notifier(&self, notifier: Option<Arc<dyn VsockEventNotifier>>) -> DriverResult {
+        let _ = notifier;
+        Err(DriverError::Unsupported)
+    }
+
     /// Poll the receive virtqueue for the next raw event.
     ///
     /// The handler is called once for each event, with the payload body for
@@ -206,3 +242,5 @@ pub enum VsockTransportEventKind {
     /// The peer asked us to send our credit information.
     CreditRequest,
 }
+
+unittest::path_mod_test!(event_notifier_unittest, "../ut-tests/event_notifier.rs");
