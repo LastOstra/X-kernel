@@ -6,7 +6,13 @@
 //! This excludes ordinary execution and local IRQ events, not DMA or hardware
 //! NMIs. Platform PM must independently quiesce those sources before sleep.
 
-#[cfg(target_arch = "x86_64")]
+#[cfg(any(target_arch = "aarch64", target_arch = "riscv64"))]
+pub mod firmware;
+#[cfg(any(
+    target_arch = "x86_64",
+    target_arch = "aarch64",
+    target_arch = "riscv64"
+))]
 pub mod system_sleep;
 
 use alloc::{boxed::Box, vec::Vec};
@@ -36,12 +42,18 @@ pub enum CpuParkError {
 #[derive(Clone, Copy, PartialEq)]
 enum ParkMode {
     Software,
-    #[cfg(target_arch = "x86_64")]
+    #[cfg(any(
+        target_arch = "x86_64",
+        target_arch = "aarch64",
+        target_arch = "riscv64"
+    ))]
     Platform,
 }
 
 struct ParkState {
     mode: ParkMode,
+    #[cfg(any(target_arch = "aarch64", target_arch = "riscv64"))]
+    firmware: firmware::CpuTransition,
     // Release/acquire publishes successful event suspension (1) or failure (2).
     acknowledged: AtomicU8,
     // The coordinator publishes completion of shared hardware/time recovery.
@@ -80,7 +92,18 @@ fn park(state: &ParkState) {
     } else {
         acknowledge_and_wait(state);
     }
-    #[cfg(not(target_arch = "x86_64"))]
+    #[cfg(any(target_arch = "aarch64", target_arch = "riscv64"))]
+    if state.mode == ParkMode::Platform {
+        state.acknowledged.store(1, Ordering::Release);
+        state.firmware.await_command(&state.release);
+    } else {
+        acknowledge_and_wait(state);
+    }
+    #[cfg(not(any(
+        target_arch = "x86_64",
+        target_arch = "aarch64",
+        target_arch = "riscv64"
+    )))]
     {
         debug_assert!(state.mode == ParkMode::Software);
         acknowledge_and_wait(state);
@@ -119,6 +142,8 @@ fn acknowledge_and_wait(state: &ParkState) {
 /// spin-only rendezvous without an additional platform context-save protocol.
 #[must_use = "retain until shared hardware and time are safe for remote execution"]
 pub struct ParkedCpus {
+    #[cfg(any(target_arch = "aarch64", target_arch = "riscv64"))]
+    mode: ParkMode,
     participants: Box<[Participant]>,
     pin: Option<kspin::NoPreempt>,
     _not_send_sync: PhantomData<*mut ()>,
@@ -171,6 +196,8 @@ impl ParkedCpus {
                 cpu,
                 state: ParkState {
                     mode,
+                    #[cfg(any(target_arch = "aarch64", target_arch = "riscv64"))]
+                    firmware: firmware::CpuTransition::new(),
                     acknowledged: AtomicU8::new(0),
                     release: AtomicBool::new(false),
                 },
@@ -181,6 +208,8 @@ impl ParkedCpus {
         let owner = khal::percpu::this_cpu_id();
         participants.retain(|participant| participant.cpu != owner);
         let mut parked = Self {
+            #[cfg(any(target_arch = "aarch64", target_arch = "riscv64"))]
+            mode,
             participants: participants.into_boxed_slice(),
             pin: Some(pin),
             _not_send_sync: PhantomData,

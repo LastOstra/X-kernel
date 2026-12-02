@@ -12,10 +12,18 @@ use krcu::host::{
 
 // The service has one permanent worker. Only its launch provider publishes
 // this identity; a name match or an arbitrary kernel task is insufficient.
-#[cfg(target_arch = "x86_64")]
+#[cfg(any(
+    target_arch = "x86_64",
+    target_arch = "aarch64",
+    target_arch = "riscv64"
+))]
 static GP_TASK: klazy::Once<ktask::KtaskRef> = klazy::Once::new();
 
-#[cfg(target_arch = "x86_64")]
+#[cfg(any(
+    target_arch = "x86_64",
+    target_arch = "aarch64",
+    target_arch = "riscv64"
+))]
 #[kiface::provide]
 impl kpm::RcuPmTaskIf {
     fn grace_period_worker() -> Option<ktask::KtaskRef> {
@@ -32,7 +40,11 @@ impl RcuGpTaskLaunchIf {
             kbuild_config::TASK_STACK_SIZE,
         ));
         ktask::activate_task(&task);
-        #[cfg(target_arch = "x86_64")]
+        #[cfg(any(
+            target_arch = "x86_64",
+            target_arch = "aarch64",
+            target_arch = "riscv64"
+        ))]
         GP_TASK.call_once(|| task);
     }
 }

@@ -2,9 +2,10 @@
 // Copyright 2025 KylinSoft Co., Ltd. <https://www.kylinos.cn/>
 // See LICENSES for license details.
 
-//! Reset-aware x86 guest system sleep coordinator.
+//! Reset-aware guest system sleep coordinator.
 
 use kdriver::power::SuspendedDevices;
+#[cfg(target_arch = "x86_64")]
 use khal::power::SystemSleepIf;
 use ktask::{
     KtaskRef,
@@ -16,7 +17,9 @@ use ktime_types::TimeSpan;
 
 use super::*;
 
+#[cfg(target_arch = "x86_64")]
 struct Persistent;
+#[cfg(target_arch = "x86_64")]
 impl PersistentClock for Persistent {
     fn read(&mut self) -> Option<ktime_types::SystemTime> {
         SystemSleepIf::persistent_time()
@@ -49,8 +52,13 @@ impl GuestSleepTaskIf {
 
 fn suspend_on_boot_cpu(owner: &mut SleepTask) -> KResult {
     let mut devices = kdriver::power::PowerDevices::prepare().map_err(driver_error)?;
+    #[cfg(target_arch = "x86_64")]
+    let persistent = Persistent;
+    #[cfg(any(target_arch = "aarch64", target_arch = "riscv64"))]
+    let persistent =
+        rtc_driver::RtcClock::from_device_tree().ok_or(KError::OperationNotSupported)?;
     let mut accounting = RtcSleepAccounting::new(
-        Persistent,
+        persistent,
         TimeSpan::from_secs(86400),
         TimeSpan::from_millis(100),
     )
@@ -58,7 +66,10 @@ fn suspend_on_boot_cpu(owner: &mut SleepTask) -> KResult {
     let mut exemptions: alloc::vec::Vec<KtaskRef> =
         infrastructure_tasks().map_err(|_| KError::ResourceBusy)?;
     exemptions.push(RcuPmTaskIf::grace_period_worker().ok_or(KError::BadState)?);
+    #[cfg(target_arch = "x86_64")]
     let sleep_types = kdriver::power::s3_sleep_types().ok_or(KError::OperationNotSupported)?;
+    #[cfg(any(target_arch = "aarch64", target_arch = "riscv64"))]
+    let sleep_types = ();
     let task_cancel = FreezeCancellation::new();
     let queue_cancel = kworkng::QueueFreezeCancellation::new();
     let preparation = freeze_system_workqueues(
@@ -102,10 +113,10 @@ fn suspend_on_boot_cpu(owner: &mut SleepTask) -> KResult {
     log::info!("guest resume: CPUs, devices, queues and tasks restored");
     result
 }
-fn sleep_interval(
+fn sleep_interval<C: PersistentClock>(
     platform: &mut PreparedWake<'_>,
     devices: &SuspendedDevices<'_>,
-    accounting: &mut RtcSleepAccounting<Persistent>,
+    accounting: &mut RtcSleepAccounting<C>,
 ) -> KResult<()> {
     let mut session = accounting.begin().map_err(|_| KError::Io)?;
     platform.transition(

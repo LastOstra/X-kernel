@@ -410,3 +410,8 @@ pub(super) unsafe fn init_mmu() {
     barrier::isb(barrier::SY);
     super::serial::activate_boot_map();
 }
+
+/// Kernel VA of the retained bootstrap identity-map root used for MMU re-entry.
+pub fn resume_identity_root() -> usize {
+    core::ptr::addr_of!(BOOT_PT_L0_TTBR0) as usize
+}

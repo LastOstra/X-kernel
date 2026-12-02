@@ -31,6 +31,7 @@ kvm-mmio-guard = []
 vmm = ["timer_driver/vmm"]
 
 [dependencies]
+ktask.workspace = true
 log = "0.4"
 console_driver = { workspace = true }
 irq_driver = { workspace = true }

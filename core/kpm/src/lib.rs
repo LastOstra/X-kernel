@@ -19,11 +19,23 @@
 
 extern crate alloc;
 
-#[cfg(target_arch = "x86_64")]
+#[cfg(any(
+    target_arch = "x86_64",
+    target_arch = "aarch64",
+    target_arch = "riscv64"
+))]
 pub mod guest_entry;
-#[cfg(target_arch = "x86_64")]
+#[cfg(any(
+    target_arch = "x86_64",
+    target_arch = "aarch64",
+    target_arch = "riscv64"
+))]
 mod runtime;
-#[cfg(target_arch = "x86_64")]
+#[cfg(any(
+    target_arch = "x86_64",
+    target_arch = "aarch64",
+    target_arch = "riscv64"
+))]
 pub use ktask::cpu_park::system_sleep::request_guest_sleep as suspend_guest;
 mod device;
 mod workqueue;
@@ -48,7 +60,11 @@ pub use workqueue::{
 };
 
 /// Supplies the permanent RCU grace-period worker for the system freezer.
-#[cfg(target_arch = "x86_64")]
+#[cfg(any(
+    target_arch = "x86_64",
+    target_arch = "aarch64",
+    target_arch = "riscv64"
+))]
 #[kiface::interface]
 pub trait RcuPmTaskIf {
     /// Returns the exact task published by the RCU startup provider, if ready.
@@ -570,7 +586,11 @@ unittest::path_mod_test!(tests, "../ut-tests/suspend.rs");
 ///
 /// # Errors
 /// Returns OperationNotSupported before starting a sleep transaction.
-#[cfg(not(target_arch = "x86_64"))]
+#[cfg(not(any(
+    target_arch = "x86_64",
+    target_arch = "aarch64",
+    target_arch = "riscv64"
+)))]
 pub fn suspend_guest() -> KResult<()> {
     Err(KError::OperationNotSupported)
 }

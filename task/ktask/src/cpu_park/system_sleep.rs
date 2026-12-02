@@ -17,7 +17,7 @@ use super::{ParkMode, ParkedCpus};
 use crate::{TaskInner, freezer::SystemFrozenTasks, timer_suspend::LocalTimerSuspend};
 
 const BOOT_CPU: LogicalCpuId = LogicalCpuId::new(0);
-const CPU_PARK_TIMEOUT: TimeSpan = TimeSpan::from_secs(5);
+pub(super) const CPU_PARK_TIMEOUT: TimeSpan = TimeSpan::from_secs(5);
 
 /// Only the scheduler-created, boot-affined PM task receives this capability.
 /// It is borrowed by the statically linked coordinator and cannot migrate
@@ -79,11 +79,18 @@ pub struct FinishingWake<'a> {
     _owner: &'a mut SleepTask,
 }
 
+/// Platform-specific firmware sleep configuration.
+#[cfg(target_arch = "x86_64")]
+pub type SleepConfig = [u8; 2];
+/// Device-tree platforms discover a single firmware suspend-to-RAM state.
+#[cfg(any(target_arch = "aarch64", target_arch = "riscv64"))]
+pub type SleepConfig = ();
+
 /// Platform operations paired by the scheduler's wake-storage guard.
 #[kiface::interface]
 pub trait GuestWakeIf {
     /// Claims platform wake storage on the boot CPU.
-    fn prepare(phase: &mut PreparingWake<'_>, sleep_types: [u8; 2]) -> KResult;
+    fn prepare(phase: &mut PreparingWake<'_>, sleep_types: SleepConfig) -> KResult;
     /// Releases wake storage after all parked callbacks have completed.
     fn finish(phase: &mut FinishingWake<'_>);
 }
@@ -103,7 +110,7 @@ impl SleepTask {
     pub fn prepare<'a>(
         &'a mut self,
         frozen: &'a SystemFrozenTasks,
-        sleep_types: [u8; 2],
+        sleep_types: SleepConfig,
     ) -> KResult<PreparedWake<'a>> {
         GuestWakeIf::prepare(
             &mut PreparingWake {

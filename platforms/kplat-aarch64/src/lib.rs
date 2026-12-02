@@ -25,6 +25,7 @@ mod dma;
 mod init;
 mod mmio;
 mod power;
+mod suspend;
 #[cfg(feature = "pmu")]
 pmu_if_impl!();
 #[cfg(feature = "nmi")]

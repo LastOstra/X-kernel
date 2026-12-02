@@ -15,6 +15,7 @@ smp = []
 vmm = []
 
 [dependencies]
+ktask.workspace = true
 log = "0.4"
 
 irq_driver = { workspace = true }

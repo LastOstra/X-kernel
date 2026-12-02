@@ -346,12 +346,10 @@ impl Port {
         }
     }
 
-    pub(crate) fn enable_receive_interrupt(&mut self) {
-        // SAFETY: `new` established the live mapping, and initialization
-        // cleared DLAB and this backend never sets it again, so register 1 is
-        // IER; the mutable borrow and the owning `SerialPort`'s lock serialize
-        // this write with other register users.
-        unsafe { self.write_reg(Self::IER, 0x01) };
+    pub(crate) fn set_receive_interrupt(&mut self, enabled: bool) {
+        // SAFETY: new established the live mapping and initialization cleared
+        // DLAB, so register 1 remains IER. The owner serializes register writes.
+        unsafe { self.write_reg(Self::IER, u8::from(enabled)) };
     }
 
     pub(crate) fn send(&mut self, data: u8) {

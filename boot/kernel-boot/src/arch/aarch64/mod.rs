@@ -8,3 +8,4 @@ mod mmu;
 pub(crate) mod serial;
 
 pub use entry::{_start_secondary, set_secondary_boot_context};
+pub use mmu::resume_identity_root;

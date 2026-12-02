@@ -12,6 +12,7 @@ use ktask::{cpu_park::ParkedCpus, timer_suspend::LocalTimerSuspend};
 
 /// The coordinator keeps its acknowledged remote callbacks, suspended devices,
 /// local timer, frozen monotonic clock and IRQ guard alive across firmware.
+#[cfg(target_arch = "x86_64")]
 pub struct QuiescedGuest<'a> {
     _cpus: &'a ParkedCpus,
     _devices: &'a SuspendedDevices<'a>,
@@ -21,11 +22,13 @@ pub struct QuiescedGuest<'a> {
 }
 
 /// The boot CPU has returned from firmware; the same exclusions remain live.
+#[cfg(target_arch = "x86_64")]
 pub struct ReturnedGuest<'a> {
     _quiesced: QuiescedGuest<'a>,
 }
 
 /// Hardware operations callable only with coordinator-issued phase credentials.
+#[cfg(target_arch = "x86_64")]
 #[kiface::interface]
 pub trait GuestEntryIf {
     /// Saves the boot CPU and enters the prepared firmware sleep state.
@@ -41,17 +44,25 @@ pub(super) fn enter_and_restart(
     clock: &MonotonicSuspendToken,
     critical: &NoPreemptIrqSave,
 ) -> KResult {
-    let mut phase = QuiescedGuest {
-        _cpus: cpus,
-        _devices: devices,
-        _events: events,
-        _clock: clock,
-        _critical: critical,
-    };
-    let entered = GuestEntryIf::enter(&mut phase);
-    assert!(
-        GuestEntryIf::restart(&mut ReturnedGuest { _quiesced: phase }).is_ok(),
-        "guest CPU restoration failed"
-    );
-    entered
+    #[cfg(any(target_arch = "aarch64", target_arch = "riscv64"))]
+    {
+        let _suspended = devices;
+        cpus.enter_firmware(events, clock, critical)
+    }
+    #[cfg(target_arch = "x86_64")]
+    {
+        let mut phase = QuiescedGuest {
+            _cpus: cpus,
+            _devices: devices,
+            _events: events,
+            _clock: clock,
+            _critical: critical,
+        };
+        let entered = GuestEntryIf::enter(&mut phase);
+        assert!(
+            GuestEntryIf::restart(&mut ReturnedGuest { _quiesced: phase }).is_ok(),
+            "guest CPU restoration failed"
+        );
+        entered
+    }
 }

@@ -557,6 +557,42 @@ pub fn init_current_cpu_context() -> Result<(), &'static str> {
     )
 }
 
+/// Preserve the local supervisor interrupt routes across an SBI transition.
+/// Firmware warm initialization can clear every enable bit and raise the
+/// context threshold. A retained affinity binding alone does not imply that
+/// the driver had the source enabled. Snapshot the live enable bits instead.
+/// The firmware operation runs with local interrupts masked and without the
+/// PLIC lock so other harts can enter or leave their own firmware calls.
+pub fn with_retained_context<T>(body: impl FnOnce() -> T) -> T {
+    let _critical = kspin::NoPreemptIrqSave::new();
+    let controller = plic();
+    let context = this_context();
+    const WORD_BITS: usize = u32::BITS as usize;
+    let mut enabled = [0u32; (MAX_SOURCE as usize + 1).div_ceil(WORD_BITS)];
+    {
+        let state = controller.state.lock();
+        for source in (1..=controller.sources.last).filter_map(NonZeroU32::new) {
+            let index = source.get() as usize;
+            if state.registers.is_enabled(source, context) {
+                enabled[index / WORD_BITS] |= 1 << (index % WORD_BITS);
+            }
+        }
+    }
+    let result = body();
+    let mut state = controller.state.lock();
+    for source in (1..=controller.sources.last).filter_map(NonZeroU32::new) {
+        let index = source.get() as usize;
+        state.registers.set_enabled(
+            source,
+            context,
+            enabled[index / WORD_BITS] & (1 << (index % WORD_BITS)) != 0,
+        );
+    }
+    // Initialized supervisor contexts use threshold zero for normal delivery.
+    state.registers.init_by_context(context);
+    result
+}
+
 /// Enable this hart's software, timer and external interrupt sources.
 ///
 /// Platform startup prepares the PLIC context separately and keeps global

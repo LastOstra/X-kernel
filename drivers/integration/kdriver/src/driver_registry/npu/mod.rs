@@ -243,6 +243,12 @@ struct RknpuCardDriver;
 impl DeviceDriver for RknpuCardDriver {
     type Data = CardNode;
 
+    fn supports_suspend(&self) -> bool {
+        // This publication owns only retained software metadata. A physical
+        // NPU has its own driver and must independently admit system sleep.
+        true
+    }
+
     fn name(&self) -> &'static str {
         "rknpu-card"
     }

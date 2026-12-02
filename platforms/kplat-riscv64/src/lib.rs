@@ -11,6 +11,7 @@ extern crate log;
 extern crate kernel_boot;
 mod init;
 mod power;
+mod suspend;
 
 kplat::default_dma_if_impl!();
 kplat::default_mmio_if_impl!();
