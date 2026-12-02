@@ -395,3 +395,23 @@ fn its_domain_state_shell_transitions_are_explicit() {
         assert_eq!(domain.state(), crate::gic::its::ItsDomainState::Teardown);
     }
 }
+
+#[def_test]
+fn typer_field_positions_match_the_linux_masks_not_the_neighbor_shift_variant() {
+    // Deliberately choose values where the Linux GITS_TYPER positions disagree
+    // with the [28:24]/[20:16] variant. Linux masks are:
+    //   EventID [12:8], DeviceID [17:13], HCC [31:24], ITT [7:4], PTA [19].
+    let typer = (0x1f_u64 << 8)      // EventID width - 1 = 31 -> 32
+        | (0x0e_u64 << 13)          // DeviceID width - 1 = 14 -> 15
+        | (0x05_u64 << 24)          // HCC raw 5
+        | (0x0b_u64 << 4)           // ITT entry size - 1 = 11 -> 12
+        | (1_u64 << 19)             // PTA
+        | 1; // PhysicalLPIs
+    let capabilities = ItsCapabilities::from_registers(0, 0, typer, 0);
+    assert_eq!(capabilities.event_id_bits, 32);
+    assert_eq!(capabilities.device_id_bits, 15);
+    assert_eq!(capabilities.collections, 5);
+    assert_eq!(capabilities.itt_entry_size, 12);
+    assert!(capabilities.uses_physical_collection_target);
+    assert!(capabilities.supports_physical_lpis);
+}

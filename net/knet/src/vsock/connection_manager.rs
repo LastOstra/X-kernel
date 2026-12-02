@@ -1554,6 +1554,10 @@ impl VsockDevice for RawTransportWrapper {
         self.with_device(|t| t.credit_update(info))
     }
 
+    fn set_event_notifier(&self, notifier: Option<Arc<dyn VsockEventNotifier>>) -> DriverResult {
+        self.with_device(|t| t.set_event_notifier(notifier))
+    }
+
     fn poll_event(
         &self,
         handler: &mut dyn FnMut(VsockTransportEvent, &[u8]) -> DriverResult<()>,

@@ -664,3 +664,32 @@ validation, MAPD/MAPTI, ITT and LPI property tables, command-queue progress and
 DISCARD/INV/SYNC are not covered by B2b. A future LPI flow must define
 per-line suppression, pending/active handling, teardown ordering and
 command-queue failure behaviour before it may admit handlers.
+
+## GICv3 ITS runtime boundary (B2c)
+
+B2c adds the hardware programming capability while retaining the B2b flow
+closure. It allocates six physically contiguous `PageRef` regions (command,
+device, collection, property, pending, ITT), retains them in `ItsRuntime`, and
+programs:
+
+- ITS device/collection BASERs, with a write-then-readback equality check;
+- GICR property/pending BASERs, with bounded RWP and address-field readback
+  checks that ignore `PENDBASER.PTZ`/implementation-defined cache bits.
+
+Any allocation, alignment, BASER-address, BASER readback or GICR programming
+failure leaves no `ItsRuntime`; the B2b child domain remains but no LPI can be
+programmed. If a BASER/GICR write has already occurred, the six `PageRef`s are
+retained for the kernel lifetime in a retired owner so live hardware never
+points at freed pages. No fallback to a non-contiguous or fabricated table is
+permitted.
+
+The command queue is a 64 KiB, 32-byte-entry ring. It checks capacity before
+writing, publishes one CWRITER value per batch, tracks CREADR wrap with an
+epoch, and polls with a fixed observation budget. `CREADR.Stalled` or timeout
+latches the queue and forbids retry: a consumed MAPD/MAPTI cannot be replayed
+safely. A pre-write `Full` result is the only retryable queue failure. The boot
+path never calls a vendor `Quiescent` wait that can block indefinitely.
+
+B2c sends only MAPC/MAPD/SYNC for evidence. It never installs an LPI handler,
+enables an LPI property entry for delivery or changes `UnsupportedFlow`.
+Devid state transitions remain command-completion-owned and B2d-owned.

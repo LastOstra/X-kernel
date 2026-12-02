@@ -1219,3 +1219,136 @@ proves the real ITS topology registers `IrqDomainId(5)` with
 `8192..0x10000` for event ID bits 16 and that an LPI descriptor reaches
 `UnsupportedFlow`. B2b does not claim real LPI delivery or command-queue
 progress; that is B2c/d.
+
+## GICv3 ITS runtime layer (B2c)
+
+B2c supersedes the B2b statement that no ITS tables or command queue exist. The
+flow contract is unchanged: no LPI handler is registered and
+`IrqController::Msi` still returns `UnsupportedFlow` before the GIC 1020 check.
+
+### Module split
+
+| Module | Responsibility |
+| --- | --- |
+| `gic/its.rs` | discovery, capability probe, `ItsXlate`, child-domain registration, boot orchestration |
+| `gic/its/queue.rs` | 64 KiB/2048-slot command ring, CWRITER/CREADR, bounded completion, timeout/Stalled latch |
+| `gic/its/tables.rs` | six-table sizing, contiguous `PageRef` allocation, BASER programming/readback, ITT arena |
+| `gic/its/runtime.rs` | boot-lifetime sixth owner: `ItsRuntime { ItsTables, SpinLock<NoOp, CommandQueue>, sync_target }` |
+| `gic/lpi.rs` | GICR `PROPBASER/PENDBASER` checked programming; B2d owns flow enable/EOI |
+
+`ItsRuntime` is the persistent owner of the command/device/collection/property/
+pending/ITT `PageRef`s. The command ring is borrowed as a `'static` slice only
+while that owner remains alive; no `Vec` or writable heap buffer is used for a
+hardware table.
+
+Pending tables are sized from the actual redistributor count reported by the
+GIC, not `NR_CPUS`; each per-CPU stride is rounded to 64 KiB so PENDBASER
+cannot truncate two CPUs onto one table. The BASER address ceiling is the
+vendored 36-bit field at bit 12 (2^48 bytes), not 2^40.
+
+### TYPER field map
+
+The six fields are extracted with the Linux `GITS_TYPER_*` masks, not the
+neighbouring `[28:24]/[20:16]` layout:
+
+| Field | Bits | Decode |
+| --- | --- | --- |
+| PhysicalLPIs | `[0]` | boolean |
+| ITTEntrySize | `[7:4]` | `raw + 1` bytes |
+| EventID bits | `[12:8]` | `raw + 1` |
+| DeviceID bits | `[17:13]` | `raw + 1` |
+| PTA | `[19]` | boolean |
+| HCC | `[31:24]` | encoded collection count minus one |
+
+A constructed fixture with EventID `0x1f`, DeviceID `0x0e`, HCC `0x05`,
+ITT `0x0b`, PTA and PhysicalLPIs asserts 32/15/5/12. The `[28:24]/[20:16]`
+variant would decode that fixture as 1/6/..., so the test fails immediately on
+a neighbouring-shift regression.
+
+QEMU raw measurement:
+
+```text
+GITS_TYPER = 0x1f0001efb1
+  PhysicalLPIs=1  ITTEntrySize=12
+  EventID bits=16  DeviceID bits=16
+  PTA=0            HCC=0
+```
+
+HCC is encoded as count-minus-one: HCC=0 plus a successful real
+`MAPC(icid=0)` proves one collection exists. This supersedes the earlier
+Linux-transcription reading of HCC as a plain count. QEMU therefore uses one
+collection; the collection table remains 4 KiB.
+
+### Table budgets
+
+`L = lpi_end - 8192`, `C = redistributor_count`:
+
+```text
+PROP = max(64 KiB, align_up(L, 64 B))
+PEND = C * max(64 KiB, align_up(ceil(L/8), 64 KiB))
+CMD  = 64 KiB
+DEV  = align_up(next_pow2(N_dev) * E_dev, 4 KiB)
+COLL = align_up((HCC + 1) * E_coll, 4 KiB)
+ITT  = N_dev * align_up(max(2, next_pow2(N_vec)) * E_itt, 256 B)
+```
+
+| Input | QEMU | RK3588 budget |
+| --- | --- | --- |
+| LPI count | 57,344 | 57,344 |
+| C | 4 | 8 |
+| N_dev / N_vec | 256 / 2 | 64 / 16 |
+| PROP | 64 KiB | 64 KiB |
+| PEND | 256 KiB | 512 KiB |
+| CMD | 64 KiB | 64 KiB |
+| DEV / COLL | 4 / 4 KiB | 4 / 4 KiB |
+| ITT | 64 KiB | 16 KiB |
+| Total | **456 KiB** | **664 KiB** |
+
+BASER readback compares only the programmed physical-address field. GICR
+PENDBASER bit 62 (`PTZ`) and implementation-defined cache bits are status or
+readback fields, not values software writes; a full-register equality would
+reject valid hardware.
+
+RK3588 has no board evidence in B2c; its inputs are the platform budget, not a
+probe result. The QEMU runtime log reports `total=466944` bytes (456 KiB).
+
+### Command queue and timeout contract
+
+- 64 KiB ring, 32-byte commands, CWRITER/CREADR byte offsets;
+- one batch is capacity-checked before the first byte and published with one
+  CWRITER write;
+- CREADR wrap is tracked as `epoch + offset`; a `CREADR.Stalled` bit or an
+  out-of-ring/ahead-of-writer value latches `faulted`;
+- completion budget is `10_000` CREADR observations, no sleep;
+- `SYNC` completion is required after MAPC/MAPD/MAPTI batches.
+
+Failure states:
+
+| Failure | Result |
+| --- | --- |
+| batch cannot fit before commit | `Full`, not latched; retry allowed |
+| CREADR did not reach target | `Timeout`, `faulted` latch, no retry |
+| CREADR.Stalled | immediate `Stalled`, `faulted` latch, no retry |
+| boot initial SYNC timeout | no `ItsRuntime`, B2b domain remains, flow closed |
+
+A timeout does not rewind a command that may already have executed. B2c does
+not call vendor `Its::disable()` on this path because its `Quiescent` wait is
+unbounded. No command is retried after commit.
+
+### Evidence
+
+QEMU real sequence:
+
+```text
+MAPC(icid=0, target=0) -> SYNC
+MAPD(devid=0, itt=0x42400000, nvec=2, valid=1) -> SYNC
+CREADR = 0xa0, Stalled=0
+Device Table entry = 0x10900001
+  valid bit0=1
+  ITT = (entry & !1) << 2 = 0x42400000
+```
+
+The Device Table ITT pointer is read after invalidating the stale direct-map
+cache line. QEMU evidence is in `/tmp/b2c3-qemu.log` for this review. B2c still
+does not deliver an LPI, register a handler or advance a devid state
+transition; those remain B2d/e.

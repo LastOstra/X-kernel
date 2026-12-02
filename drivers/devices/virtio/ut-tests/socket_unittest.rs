@@ -3,13 +3,80 @@
 // See LICENSES for license details.
 
 use alloc::vec;
+use core::sync::atomic::{AtomicUsize, Ordering};
 
+use driver_os_api::{IrqTrigger, Virq};
 use unittest::{assert, assert_eq};
-use virtio_drivers::{config::ReadOnly, transport::DeviceType};
+use virtio_drivers::{
+    config::ReadOnly,
+    transport::{DeviceType, InterruptStatus},
+};
 use vsock::{VsockAddr, VsockConnId, VsockConnectionInfo};
 
 use super::*;
 use crate::mock_virtio::{MockHal, MockTransport};
+
+/// Records `notify_progress` calls so tests can assert wakeups.
+struct RecordingNotifier {
+    count: AtomicUsize,
+}
+
+impl RecordingNotifier {
+    fn new() -> Arc<Self> {
+        Arc::new(Self {
+            count: AtomicUsize::new(0),
+        })
+    }
+
+    fn count(&self) -> usize {
+        self.count.load(Ordering::Relaxed)
+    }
+}
+
+impl VsockEventNotifier for RecordingNotifier {
+    fn notify_progress(&self) {
+        self.count.fetch_add(1, Ordering::Relaxed);
+    }
+}
+
+/// Builds an IRQ-backed device and hands back the mock's shared counters so a
+/// test can assert ISR acknowledgement without reaching into the transport.
+fn irq_test_device(virq: usize) -> (
+    VirtIoVsockDev<MockHal, MockTransport>,
+    Arc<AtomicUsize>,
+    Arc<AtomicUsize>,
+) {
+    let mut transport = MockTransport::new_with_type(DeviceType::Socket);
+    transport.max_queue_size = QUEUE_SIZE as u32;
+    transport
+        .write_config_space(0, ReadOnly::new(66u32))
+        .unwrap();
+    let ack_count = Arc::clone(&transport.interrupt_ack_count);
+    let status = Arc::clone(&transport.interrupt_status);
+    let dev = VirtIoVsockDev::<MockHal, MockTransport>::try_new_with_irq(
+        transport,
+        IrqResource::plain(Virq::new(virq), IrqTrigger::LevelHigh),
+    )
+    .unwrap();
+    (dev, ack_count, status)
+}
+
+/// Measures how many data TX buffers can still be allocated.
+fn count_free_tx_bufs(dev: &VirtIoVsockDev<MockHal, MockTransport>) -> usize {
+    let mut bufs = Vec::new();
+    while let Ok(tx_buf) = dev.alloc_tx_buf() {
+        bufs.push(tx_buf);
+    }
+    let count = bufs.len();
+    for tx_buf in bufs {
+        dev.release_tx_buf(tx_buf);
+    }
+    count
+}
+
+fn set_interrupt_status(status: &Arc<AtomicUsize>, value: InterruptStatus) {
+    status.store(usize::try_from(value.bits()).unwrap(), Ordering::Relaxed);
+}
 
 fn test_device() -> VirtIoVsockDev<MockHal, MockTransport> {
     let mut transport = MockTransport::new_with_type(DeviceType::Socket);
@@ -90,7 +157,7 @@ fn tx_bufs_can_be_in_flight_together() {
         .unwrap();
 
     assert_ne!(first_token, second_token);
-    let inner = dev.inner.lock();
+    let inner = dev.state.inner.lock();
     let bufs = dev.tx_bufs.lock();
     assert!(bufs.tx_bufs[usize::from(first_token)].is_some());
     assert!(bufs.tx_bufs[usize::from(second_token)].is_some());
@@ -235,4 +302,118 @@ fn tx_buf_pool_reuses_fixed_slot_storage_and_is_bounded() {
         dev.release_tx_buf(tx_buf);
     }
     assert!(dev.can_send());
+}
+
+#[unittest::def_test]
+fn set_event_notifier_installs_replaces_and_detaches() {
+    let (dev, _ack_count, status) = irq_test_device(42);
+    let first = RecordingNotifier::new();
+    let second = RecordingNotifier::new();
+    let handler = dev.irq_handler().unwrap();
+
+    dev.set_event_notifier(Some(first.clone())).unwrap();
+    set_interrupt_status(&status, InterruptStatus::QUEUE_INTERRUPT);
+    assert_eq!(handler.handle(42), IrqEvent::HANDLED);
+    assert_eq!(first.count(), 1);
+
+    // A replacement retires the old notifier: only the new one is woken.
+    dev.set_event_notifier(Some(second.clone())).unwrap();
+    set_interrupt_status(&status, InterruptStatus::QUEUE_INTERRUPT);
+    assert_eq!(handler.handle(42), IrqEvent::HANDLED);
+    assert_eq!(first.count(), 1);
+    assert_eq!(second.count(), 1);
+
+    // After `None` returns, no notifier is invoked again.
+    dev.set_event_notifier(None).unwrap();
+    set_interrupt_status(&status, InterruptStatus::QUEUE_INTERRUPT);
+    assert_eq!(handler.handle(42), IrqEvent::HANDLED);
+    assert_eq!(first.count(), 1);
+    assert_eq!(second.count(), 1);
+}
+
+#[unittest::def_test]
+fn irq_backed_device_reports_raw_virq() {
+    let (dev, _ack_count, _status) = irq_test_device(42);
+    assert_eq!(dev.irq(), Some(42));
+
+    let polled = test_device();
+    assert_eq!(polled.irq(), None);
+    // A polled device has no IRQ handler to hand out.
+    assert!(matches!(
+        polled.irq_handler(),
+        Err(DriverError::Unsupported)
+    ));
+}
+
+#[unittest::def_test]
+fn irq_handler_ignores_foreign_irq_without_ack() {
+    let (dev, ack_count, status) = irq_test_device(42);
+    let notifier = RecordingNotifier::new();
+    dev.set_event_notifier(Some(notifier.clone())).unwrap();
+    set_interrupt_status(&status, InterruptStatus::QUEUE_INTERRUPT);
+    let handler = dev.irq_handler().unwrap();
+
+    // A shared level-triggered line may fire for another device.
+    assert_eq!(handler.handle(7), IrqEvent::NOT_HANDLED);
+    assert_eq!(ack_count.load(Ordering::Relaxed), 0);
+    assert_eq!(notifier.count(), 0);
+}
+
+#[unittest::def_test]
+fn irq_handler_with_empty_isr_is_not_handled() {
+    let (dev, ack_count, status) = irq_test_device(42);
+    let notifier = RecordingNotifier::new();
+    dev.set_event_notifier(Some(notifier.clone())).unwrap();
+    // No interrupt status latched: the acknowledgement reads an empty ISR.
+    set_interrupt_status(&status, InterruptStatus::empty());
+    let handler = dev.irq_handler().unwrap();
+
+    assert_eq!(handler.handle(42), IrqEvent::NOT_HANDLED);
+    assert_eq!(ack_count.load(Ordering::Relaxed), 1);
+    assert_eq!(notifier.count(), 0);
+}
+
+#[unittest::def_test]
+fn irq_handler_acknowledges_and_wakes_on_queue_interrupt() {
+    let (dev, ack_count, status) = irq_test_device(42);
+    let notifier = RecordingNotifier::new();
+    dev.set_event_notifier(Some(notifier.clone())).unwrap();
+    set_interrupt_status(&status, InterruptStatus::QUEUE_INTERRUPT);
+    let handler = dev.irq_handler().unwrap();
+
+    let free_before = count_free_tx_bufs(&dev);
+    assert_eq!(handler.handle(42), IrqEvent::HANDLED);
+    assert_eq!(ack_count.load(Ordering::Relaxed), 1);
+    assert_eq!(notifier.count(), 1);
+
+    // The handler must not submit or reclaim TX buffers.
+    assert_eq!(count_free_tx_bufs(&dev), free_before);
+
+    // A spurious second invocation observes an empty ISR and does not re-wake.
+    assert_eq!(handler.handle(42), IrqEvent::NOT_HANDLED);
+    assert_eq!(notifier.count(), 1);
+}
+
+#[unittest::def_test]
+fn irq_handler_wakes_on_config_interrupt_without_config_handling() {
+    let (dev, _ack_count, status) = irq_test_device(42);
+    let notifier = RecordingNotifier::new();
+    dev.set_event_notifier(Some(notifier.clone())).unwrap();
+    // Phase one claims the config bit but does not process config changes.
+    set_interrupt_status(&status, InterruptStatus::DEVICE_CONFIGURATION_INTERRUPT);
+    let handler = dev.irq_handler().unwrap();
+
+    assert_eq!(handler.handle(42), IrqEvent::HANDLED);
+    assert_eq!(notifier.count(), 1);
+}
+
+#[unittest::def_test]
+fn irq_handler_without_notifier_is_handled() {
+    let (dev, ack_count, status) = irq_test_device(42);
+    // No notifier installed: acknowledge and claim without a wakeup.
+    set_interrupt_status(&status, InterruptStatus::QUEUE_INTERRUPT);
+    let handler = dev.irq_handler().unwrap();
+
+    assert_eq!(handler.handle(42), IrqEvent::HANDLED);
+    assert_eq!(ack_count.load(Ordering::Relaxed), 1);
 }

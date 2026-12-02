@@ -15,6 +15,7 @@ pub use xlate::{GicCellError, GicXlate, is_gic_compatible};
 mod gicv2;
 mod gicv3;
 pub mod its;
+pub(super) mod lpi;
 mod spi;
 
 use kirq::TargetCpu;

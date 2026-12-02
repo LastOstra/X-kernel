@@ -2,11 +2,11 @@
 // Copyright 2025 KylinSoft Co., Ltd. <https://www.kylinos.cn/>
 // See LICENSES for license details.
 
-//! GICv3 ITS firmware discovery and read-only capability probing.
+//! GICv3 ITS discovery, child-domain registration and boot table/queue setup.
 //!
-//! This module deliberately stops before MSI-domain registration, LPI
-//! allocation, command-queue use and device/stream-id ownership. Its output is
-//! a boot-time declaration that still needs hardware validation, not a route.
+//! B2c builds the contiguous command/device/collection/property/pending/ITT
+//! capability layer and programs its BASERs. It still allocates no LPI, claims
+//! no devid and admits no LPI flow; those remain B2d/e.
 
 use arm_gic_driver::v3::{Its, VirtAddr as ItsVirtAddr};
 use fwnode::{FwError, FwNode, FwNodeId};
@@ -15,6 +15,10 @@ use lazyinit::LazyInit;
 use memaddr::PhysAddr;
 
 const ITS_COMPATIBLE: &str = "arm,gic-v3-its";
+mod queue;
+mod runtime;
+mod tables;
+
 /// Minimum ITS frame needed to reach `GITS_TRANSLATER` at 0x10040.
 const ITS_MIN_FRAME: u64 = 0x10044;
 const MSI_CELLS: u32 = 1;
@@ -102,6 +106,8 @@ pub(super) struct ItsCapabilities {
     pub(super) device_id_bits: u8,
     pub(super) event_id_bits: u8,
     pub(super) itt_entry_size: u8,
+    pub(super) device_entry_size: u8,
+    pub(super) collection_entry_size: u8,
     pub(super) collections: u8,
     pub(super) supports_physical_lpis: bool,
     pub(super) uses_physical_collection_target: bool,
@@ -128,6 +134,8 @@ impl ItsCapabilities {
             device_id_bits: (((typer >> 13) & 0x1f) + 1) as u8,
             event_id_bits: (((typer >> 8) & 0x1f) + 1) as u8,
             itt_entry_size: (((typer >> 4) & 0xf) + 1) as u8,
+            device_entry_size: 0,
+            collection_entry_size: 0,
             collections: ((typer >> 24) & 0xff) as u8,
             supports_physical_lpis: typer & 1 != 0,
             uses_physical_collection_target: typer & (1 << 19) != 0,
@@ -141,6 +149,15 @@ impl ItsCapabilities {
 pub(super) enum ItsProbeError {
     /// The ITS register frame could not be mapped.
     Mapping,
+    /// The ITS did not expose both required device/collection BASER types.
+    MissingBaser,
+}
+
+/// Read-only probe result plus the kernel mapping used by the runtime owner.
+#[derive(Clone, Copy)]
+pub(super) struct ItsProbe {
+    pub(super) capabilities: ItsCapabilities,
+    pub(super) virt_base: usize,
 }
 
 fn is_gic_node(node: FwNode<'_>) -> bool {
@@ -283,12 +300,12 @@ pub(super) fn discover(root: FwNode<'_>) -> ItsDiscovery {
     })
 }
 
-/// Maps one discovered ITS and copies its read-only capability registers.
+/// Maps one discovered ITS, copies its read-only capability registers and
+/// probes the device/collection BASER entry sizes.
 ///
-/// No command queue is built, no LPI is allocated, and no ITS or domain state
-/// is published. The mapping remains kernel-lifetime, like other MMIO
-/// controller mappings in this backend.
-pub(super) fn probe(descriptor: &ItsDescriptor) -> Result<ItsCapabilities, ItsProbeError> {
+/// B2c later owns this mapping and builds the contiguous tables. This probe
+/// itself allocates no LPI, sends no command and publishes no domain state.
+pub(super) fn probe(descriptor: &ItsDescriptor) -> Result<ItsProbe, ItsProbeError> {
     let size_bytes = usize::try_from(descriptor.size_bytes).map_err(|_| ItsProbeError::Mapping)?;
     let base = memspace::iomap_device(
         PhysAddr::from_usize(descriptor.base as usize),
@@ -303,12 +320,30 @@ pub(super) fn probe(descriptor: &ItsDescriptor) -> Result<ItsCapabilities, ItsPr
     // kernel lifetime. `Its::new` only builds a typed register view over that
     // mapping, and this probe performs reads only.
     let its = unsafe { Its::new(ItsVirtAddr::new(base.into()), descriptor.base) };
-    Ok(ItsCapabilities::from_registers(
-        its.ctlr(),
-        its.iidr(),
-        its.typer(),
-        its.creadr(),
-    ))
+    let mut capabilities =
+        ItsCapabilities::from_registers(its.ctlr(), its.iidr(), its.typer(), its.creadr());
+    let mut has_device = false;
+    let mut has_collection = false;
+    for index in 0..8 {
+        match its.baser_type(index) {
+            Some(arm_gic_driver::v3::ItsTableType::Device) => {
+                has_device = true;
+                capabilities.device_entry_size = its.baser_entry_size(index) as u8;
+            }
+            Some(arm_gic_driver::v3::ItsTableType::Collection) => {
+                has_collection = true;
+                capabilities.collection_entry_size = its.baser_entry_size(index) as u8;
+            }
+            _ => {}
+        }
+    }
+    if !has_device || !has_collection {
+        return Err(ItsProbeError::MissingBaser);
+    }
+    Ok(ItsProbe {
+        capabilities,
+        virt_base: base.into(),
+    })
 }
 
 /// Probes and logs the ITS declaration without making it routable.
@@ -322,11 +357,24 @@ pub(super) fn discover_and_report(root: FwNode<'_>) {
             khal::kprintln!("ITS: unsupported declaration: {error:?}")
         }
         ItsDiscovery::Present(descriptor) => match probe(&descriptor) {
-            Ok(capabilities) => {
+            Ok(probe) => {
+                let capabilities = probe.capabilities;
                 ITS_BOOT.init_once(ItsBoot {
                     descriptor,
                     capabilities,
+                    virt_base: probe.virt_base,
                 });
+                khal::kprintln!(
+                    "ITS: TYPER raw={:#x} devbits={} evtbits={} itt_entry={} collections={} \
+                     physical_lpi={} pta={}",
+                    capabilities.typer,
+                    capabilities.device_id_bits,
+                    capabilities.event_id_bits,
+                    capabilities.itt_entry_size,
+                    capabilities.collections,
+                    capabilities.supports_physical_lpis,
+                    capabilities.uses_physical_collection_target,
+                );
                 khal::kprintln!(
                     "ITS: base={:#x} devbits={} evtbits={} nodes={} product={} variant={} \
                      revision={} collections={} itt_entry={} physical_lpi={} pta={} stalled={}",
@@ -359,6 +407,7 @@ pub(super) fn discover_and_report(root: FwNode<'_>) {
 struct ItsBoot {
     descriptor: ItsDescriptor,
     capabilities: ItsCapabilities,
+    virt_base: usize,
 }
 
 static ITS_BOOT: LazyInit<ItsBoot> = LazyInit::new();
@@ -570,6 +619,10 @@ pub fn register_domain() -> Result<(), ItsDomainError> {
     );
     khal::kprintln!("ITS: initial state={:?}", its_domain.state());
     ITS_DOMAIN.init_once(its_domain);
+    match runtime::init(boot) {
+        Ok(()) => {}
+        Err(error) => khal::kprintln!("ITS: runtime tables unavailable: {error:?}"),
+    }
     Ok(())
 }
 
@@ -589,3 +642,6 @@ pub(super) fn registered_domain() -> Option<&'static ItsDomain> {
 }
 
 unittest::path_mod_test!(tests, "../../ut-tests/gic_its.rs");
+unittest::path_mod_test!(queue_tests, "../../ut-tests/gic_its_queue.rs");
+unittest::path_mod_test!(table_tests, "../../ut-tests/gic_its_tables.rs");
+unittest::path_mod_test!(runtime_tests, "../../ut-tests/gic_its_runtime.rs");

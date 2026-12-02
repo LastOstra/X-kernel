@@ -8,7 +8,7 @@ use super::protocol::{
 use crate::config::read_config;
 use crate::hal::Hal;
 use crate::queue::{OwningQueue, SyncError, VirtQueue};
-use crate::transport::Transport;
+use crate::transport::{InterruptStatus, Transport};
 use crate::{Error, Result};
 use core::mem::size_of;
 use log::{debug, error};
@@ -413,6 +413,15 @@ impl<H: Hal, T: Transport, const RX_BUFFER_SIZE: usize> VirtIOSocket<H, T, RX_BU
     /// Returns the CID which has been assigned to this guest.
     pub fn guest_cid(&self) -> u64 {
         self.guest_cid
+    }
+
+    /// Acknowledges pending interrupts and returns the latched interrupt status.
+    ///
+    /// Reading the ISR clears the reported bits for legacy register interrupt
+    /// mode. MSI-X mode reports no status here because the message already
+    /// identifies the interrupting queue.
+    pub fn ack_interrupt(&mut self) -> InterruptStatus {
+        self.transport.ack_interrupt()
     }
 
     /// Encodes the virtio-vsock header for an outgoing packet.

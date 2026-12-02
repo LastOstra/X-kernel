@@ -27,6 +27,8 @@ lazyinit = "0.2"
 log = "0.4"
 memaddr = { workspace = true }
 memspace = { workspace = true }
+kalloc = { workspace = true }
+kaddr_layout = { workspace = true }
 fdtree_parser = { workspace = true }
 fwnode = { workspace = true }
 arm-gic-driver = { workspace = true }

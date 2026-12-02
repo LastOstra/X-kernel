@@ -660,7 +660,7 @@ pub use virtio::Virtio9pDevice;
 #[cfg(feature = "vsock")]
 pub use vsock::{
     TX_MAX_PAYLOAD_SIZE, VsockAddr, VsockConnId, VsockConnectionInfo, VsockDevice,
-    VsockTransportEvent, VsockTransportEventKind, VsockTxBuf,
+    VsockEventNotifier, VsockTransportEvent, VsockTransportEventKind, VsockTxBuf,
 };
 
 trait ClassRuntimeMetadata {
@@ -1005,6 +1005,10 @@ impl VsockDevice for ClassDevice<VsockDeviceImpl> {
         self.with(|device| device.credit_update(info))
     }
 
+    fn set_event_notifier(&self, notifier: Option<Arc<dyn VsockEventNotifier>>) -> DriverResult {
+        self.with(|device| device.set_event_notifier(notifier))
+    }
+
     fn poll_event(
         &self,
         handler: &mut dyn FnMut(VsockTransportEvent, &[u8]) -> DriverResult<()>,
@@ -1215,7 +1219,8 @@ pub mod prelude {
     #[cfg(feature = "vsock")]
     pub use crate::{
         TX_MAX_PAYLOAD_SIZE, VsockAddr, VsockConnId, VsockConnectionInfo, VsockDevice,
-        VsockDeviceImpl, VsockTransportEvent, VsockTransportEventKind, VsockTxBuf,
+        VsockDeviceImpl, VsockEventNotifier, VsockTransportEvent, VsockTransportEventKind,
+        VsockTxBuf,
     };
     #[cfg(feature = "virtio-9p")]
     pub use crate::{Virtio9pDevice, Virtio9pDeviceImpl};

@@ -541,8 +541,12 @@ maximum payload of 8148 bytes.
 
 **Initialization:**
 
-1. `try_new(transport)` calls `VirtIOSocket::new(transport)` to negotiate
-   features and allocate VirtIO queues.
+1. `try_new(transport)` builds a polled device with no registered interrupt, and
+   `try_new_with_irq(transport, irq)` builds an IRQ-backed device whose raw virq
+   is reported through `Device::irq()`. Both call `VirtIOSocket::new(transport)`
+   to negotiate features and allocate VirtIO queues. Actually registering the
+   IRQ handler and enabling the interrupt line is the integration layer's job;
+   the constructor only makes the capability available.
 2. It creates a `VsockTxBufPool` from `drivers/contracts/vsock` with
    `QUEUE_SIZE` fixed-size slots in one contiguous allocation, each large
    enough for the 44-byte virtio-vsock header plus a 64 KiB payload. The
@@ -551,8 +555,44 @@ maximum payload of 8148 bytes.
 3. It preallocates every slot into `VsockTxBufState::free_tx_bufs`. The
    `SpinNoPreempt<VsockTxBufState<QUEUE_SIZE>>` lock owns the free list,
    the `tx_bufs[token]` in-flight table, and the `pending_controls` deferred-control queue.
-4. It returns `VirtIoVsockDev`, which uses `SpinNoIrq` to serialize access to
-   `VirtIOSocket`. When both locks are needed, the order is `bufs -> inner`.
+4. It returns `VirtIoVsockDev`, which serializes `VirtIOSocket` with `SpinNoIrq`.
+   When both locks are needed, the order is `bufs -> inner`.
+
+**Shared state and IRQ handling:**
+
+`VirtIoVsockDev` splits its state into a `VirtIoVsockState` that the
+hard-IRQ handler can hold across the device lifetime and task-context-only
+bookkeeping:
+
+- `state: Arc<VirtIoVsockState>` holds the `SpinNoIrq<VirtIOSocket>`
+  transport lock, the `SpinNoIrq<Option<Arc<dyn VsockEventNotifier>>>` progress
+  notifier, and the optional raw virq. Both locks are IRQ-safe and are never
+  nested, so the handler can acknowledge the ISR and reach the notifier without
+  a task-context-only lock.
+- `tx_bufs: SpinNoPreempt<VsockTxBufState>` deliberately stays outside the
+  shared state: the hard-IRQ handler must never touch TX buffer bookkeeping,
+  because `SpinNoPreempt` is not IRQ-safe.
+
+The IRQ handler does exactly two things and nothing else:
+
+1. It checks the IRQ number first and returns `NOT_HANDLED` without reading the
+   ISR on a foreign interrupt, so a shared level-triggered line cannot make it
+   acknowledge another device's interrupt.
+2. It acknowledges the transport ISR (`ack_interrupt()`), which clears the
+   latched bits for legacy register interrupts. An empty status returns
+   `NOT_HANDLED`. A non-empty status — `QUEUE_INTERRUPT` or
+   `DEVICE_CONFIGURATION_INTERRUPT` — invokes the progress notifier after the
+   inner lock is released, then returns `HANDLED`.
+
+The handler never drains queues, reclaims TX buffers, calls manager callbacks,
+or allocates. All RX/TX work stays in task context: the notifier only schedules
+progress processing. The first phase claims the configuration-interrupt bit
+because the legacy ISR read already clears it, but does not process config
+changes; that bit has no upper-layer semantics yet.
+
+MSI-X is out of scope for the first phase: `ack_interrupt()` reports an empty
+status in MSI-X mode because the message already identifies the interrupting
+queue.
 
 **Transmit:**
 

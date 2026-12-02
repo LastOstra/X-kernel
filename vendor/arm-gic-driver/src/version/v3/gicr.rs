@@ -11,6 +11,7 @@
 
 use core::{hint::spin_loop, ops::Index, ptr::NonNull};
 
+use aarch64_cpu::asm::barrier;
 use tock_registers::{interfaces::*, register_bitfields, register_structs, registers::*};
 
 use crate::{IntId, define::Trigger, v3::Affinity};
@@ -22,6 +23,9 @@ pub type RDv4Slice = RedistributorSlice<RedistributorV4>;
 pub trait RedistributorItem {
     fn lpi_ref(&self) -> &LPI;
 }
+
+const PROPBASER_ADDR_MASK: u64 = ((1u64 << 40) - 1) << 12;
+const PENDBASER_ADDR_MASK: u64 = ((1u64 << 36) - 1) << 16;
 
 pub(crate) struct RedistributorV3 {
     pub lpi: LPI,
@@ -212,6 +216,47 @@ impl LPI {
             retries += 1;
         }
         Ok(())
+    }
+
+    /// Configures and verifies the physical LPI property/pending basers.
+    ///
+    /// The existing `configure_lpi_tables` path waits indefinitely for
+    /// `CTLR.RWP` during disable. This checked variant uses the bounded
+    /// redistributor polling budget and verifies both BASER readbacks before
+    /// enabling LPIs.
+    pub fn configure_lpi_tables_checked(
+        &self,
+        property_table_phys: u64,
+        property_id_bits: u8,
+        pending_table_phys: u64,
+    ) -> Result<(), &'static str> {
+        self.CTLR.modify(RCtrl::EnableLPIs::CLEAR);
+        self.wait_for_rwp()?;
+
+        let property = PROPBASER::IDbits.val(property_id_bits.saturating_sub(1) as u64)
+            + PROPBASER::PhysicalAddress.val(property_table_phys >> 12)
+            + PROPBASER::InnerCache::WaWb
+            + PROPBASER::OuterCache::WaWb;
+        self.PROPBASER.write(property);
+        barrier::dsb(barrier::SY);
+        // Compare only the programmed address, not reserved/cache/status bits.
+        if self.PROPBASER.get() & PROPBASER_ADDR_MASK != property.value & PROPBASER_ADDR_MASK {
+            return Err("LPI PROPBASER readback mismatch");
+        }
+
+        let pending = PENDBASER::PhysicalAddress.val(pending_table_phys >> 16)
+            + PENDBASER::InnerCache::WaWb
+            + PENDBASER::OuterCache::WaWb;
+        self.PENDBASER.write(pending);
+        barrier::dsb(barrier::SY);
+        // PTZ is bit 62 and implementation-defined cache bits are outside the
+        // address field; a full-value equality would reject valid hardware.
+        if self.PENDBASER.get() & PENDBASER_ADDR_MASK != pending.value & PENDBASER_ADDR_MASK {
+            return Err("LPI PENDBASER readback mismatch");
+        }
+
+        self.enable_lpi();
+        self.wait_for_rwp()
     }
 
     /// Enable LPI support

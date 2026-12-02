@@ -56,13 +56,14 @@ queue notifications never read configuration registers. Drop stops the device
 before draining both actions and releasing their vector allocations. A partial
 release retains every rejected allocation and never frees a successful one twice.
 
-PCI vsock currently has no ISR-acknowledgement path and relies on polling for
-transmit and receive progress. Probing must therefore disable INTx output for
-that PCI function to prevent repeated delivery of an unacknowledged
-level-triggered interrupt. Removing only the software IRQ metadata does not
-disable the hardware interrupt, while masking the shared line would also block
-completion notifications for other devices, including blk. Command updates
-preserve all other bits so memory access and DMA capability remain enabled.
+PCI vsock probing still disables INTx output for that PCI function: although
+the adapter can acknowledge its ISR and report a progress notifier, the
+activation layer does not yet register the IRQ handler or enable delivery. An
+unacknowledged level-triggered interrupt would otherwise repeat indefinitely.
+Removing only the software IRQ metadata does not disable the hardware interrupt,
+while masking the shared line would also block completion notifications for
+other devices, including blk. Command updates preserve all other bits so memory
+access and DMA capability remain enabled.
 
 The PCI display function enables INTx after registering its shared handler.
 The handler returns `IrqEvent::NOT_HANDLED` when the device ISR is empty.
@@ -187,6 +188,41 @@ absolute-axis code ranges; devfs owns a bounded queue for each open file. Axis
 metadata is immutable after probing. `EVIOCGABS` reads that cache and combines
 it with the live value from `inputdev`; it never re-parses device-supplied
 configuration words on the ioctl path.
+
+## VirtIO Vsock IRQ Safety
+
+`VirtIoVsockDev` and its hard-IRQ handler share one `VirtIoVsockState`
+holding the transport and the progress notifier behind separate `SpinNoIrq`
+locks. The two locks are never nested, so the handler acknowledges the ISR and
+then clones the notifier `Arc` after the transport lock is released. A clone
+touches no payload storage and performs no allocation.
+
+The handler trusts nothing beyond its configured IRQ number:
+
+- A foreign IRQ on a shared level-triggered line returns `NOT_HANDLED` without
+  reading this device's ISR, so it can never acknowledge another device's
+  interrupt or clear a pending status it does not own.
+- An empty ISR returns `NOT_HANDLED`, preserving shared-line dispatch.
+- Only `QUEUE_INTERRUPT` and `DEVICE_CONFIGURATION_INTERRUPT` claim the
+  interrupt. The configuration bit is claimed because the legacy ISR read
+  already clears it, but config changes are not processed in the first phase;
+  the bit has no upper-layer semantics yet. A config change that needs handling
+  is therefore silently dropped — acceptable while the device exposes no config
+  fields, and documented as a known limitation.
+
+The handler never drains queues, reclaims TX buffers, calls manager callbacks,
+or allocates. TX buffer bookkeeping lives outside the shared state behind
+`SpinNoPreempt`, which is **not** IRQ-safe: any future IRQ-context reclamation
+must move that lock to `SpinNoIrq` or defer the release to task context. The
+notifier itself must only schedule task-context work; a notifier that sleeps or
+allocates in IRQ context stalls the interrupt path.
+
+Teardown ordering matters because the handler holds an `Arc` to the shared
+state. The IRQ action must be released first (the host waits for a running
+callback to finish), then the class device drops the last reference and the
+shared state and transport drop together. The integration layer owns this
+ordering; the adapter cannot enforce it from inside the class publication
+lifetime.
 
 ## Unsafe Code Inventory
 
