@@ -164,6 +164,19 @@ reference related issues with 'Fixes #IJSXXX' if any." \
    pull's `number` in the response. The raw API call behind `ge pr create`
    is in the reference ("Gitee API v5: create a PR").
 
+   Write the body so it passes xreview's description checklist,
+   [`docs/ai/review/description.md`](../../review/description.md):
+
+   - The "why" comes from the user's task request, the same words
+     registered in the intent kit when there is one. Never derive it from
+     the diff. If the request gives no reason, do not invent one.
+   - The "what" (modules, behaviour, flows, impact, verification) comes
+     from the diff, the commits, and the code you read, not from the title.
+   - The first paragraph of `## 概述` is the author's intent paragraph.
+     Write it from the request, polished into clear prose. When you edit
+     the body later, keep what it says the change is for and update the
+     rest.
+
 3. After the PR is open, the Gitee webhook automatically triggers:
    - Jenkins `x-kernel-ci-test` (build pipeline);
    - an xreview round on the head commit (posts or updates the xreview comment).
