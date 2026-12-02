@@ -3,19 +3,31 @@
 // See LICENSES for license details.
 
 //! Task-owned virtio block activation, publication and drained removal.
+//!
+//! The block device runs on the transport seam (M3 cut 3b): the shell
+//! establishes the queue and owns the single device interrupt (D2 — this
+//! module no longer calls `request_irq`; the retired `block_irq` helper's
+//! acknowledgement duty moved into the shell's Q3 ISR shim). The hard-IRQ
+//! completion signal reaches the deferred reclaimer through a weak wake
+//! slot installed after construction (same handoff shape as the rng
+//! knife), so the shim callback never keeps the device alive by itself.
 
-use alloc::sync::Arc;
+use alloc::sync::{Arc, Weak};
 #[cfg(unittest)]
 use core::sync::atomic::{AtomicBool, Ordering};
 
 use block::{Gendisk, GendiskRef, completion::BlockCompletionOperations};
 use driver_base::{Device, DriverError, DriverResult};
-use driver_os_api::{DevIrq, IrqHandler, IrqOp, IrqResource};
+use driver_os_api::{DmaInfo, IrqResource};
 use kdevice::ProbeContext;
-use virtio::{Transport, VirtIoBlkDev, VirtIoHal};
+use kspin::SpinNoIrq;
+use virtio::{Transport, VirtIoBlkDev, ops::VirtioDeviceOps};
 
-use super::glue::VirtIoHalImpl;
-use crate::{block_completion, block_completion_dispatch::BlockIoReclaimer, block_irq};
+use super::{
+    device_ops::{BLK_QUEUE_SIZE, dma_backend_from_view},
+    glue::VirtIoHalImpl,
+};
+use crate::{block_completion, block_completion_dispatch::BlockIoReclaimer};
 
 /// Close operations needed after the transport type is erased.
 pub(super) trait BlockActivationOps: Send + Sync {
@@ -26,7 +38,7 @@ pub(super) trait BlockActivationOps: Send + Sync {
     fn finish_close(&self);
 }
 
-impl<H: VirtIoHal + 'static, T: Transport + 'static> BlockActivationOps for VirtIoBlkDev<H, T> {
+impl<D: VirtioDeviceOps + Sync + 'static> BlockActivationOps for VirtIoBlkDev<D> {
     fn suspend(&self) -> DriverResult<()> {
         VirtIoBlkDev::suspend(self)
     }
@@ -50,7 +62,6 @@ impl<H: VirtIoHal + 'static, T: Transport + 'static> BlockActivationOps for Virt
 
 pub(super) struct BlockActivation {
     pub(super) device: Arc<dyn BlockActivationOps>,
-    irq: Option<DevIrq>,
     reclaimer: Arc<BlockIoReclaimer>,
     disk: Option<GendiskRef>,
     closed: bool,
@@ -84,7 +95,9 @@ impl BlockActivation {
         }
         drain.wait_completion();
         self.device.disable_interrupts();
-        drop(self.irq.take());
+        // The device interrupt itself retires with the shell inside
+        // finish_close (del_vqs releases the last dispatch slot, design §4
+        // remove ordering) — there is no separate DevIrq handle here.
         self.reclaimer.stop_and_wait(stop.as_mut());
         self.device.finish_close();
     }
@@ -109,42 +122,82 @@ fn take_disk_alloc_failure() -> bool {
     FAIL_NEXT_DISK_ALLOC.swap(false, Ordering::AcqRel)
 }
 
-pub(super) fn activate<T: Transport + 'static>(
+/// Weak wake slot: the shim's hard-IRQ callback marks the reclaimer
+/// pending through it; installed right after construction (the shell
+/// registers the interrupt inside `find_vqs`, before the reclaimer
+/// exists, hence the slot handoff — same shape as the rng knife).
+type WakeSlot = Arc<SpinNoIrq<Option<Weak<BlockIoReclaimer>>>>;
+
+pub(super) fn activate<T: Transport + Send + 'static>(
     ctx: &ProbeContext<'_>,
     transport: T,
     irq: Option<IrqResource>,
+    dma_view: Option<DmaInfo>,
 ) -> DriverResult<BlockActivation> {
     let irq = irq.ok_or(DriverError::InvalidInput)?;
-    let device = Arc::new(VirtIoBlkDev::<VirtIoHalImpl, T>::try_new_irq(transport)?);
-    activate_device(ctx, device, irq, crate::resource::resource_provider())
+    let provider = crate::resource::resource_provider();
+    // Each arm is its own monomorph (distinct DMA backends); both flow
+    // into the same type-erased activation tail (the rng knife's shape).
+    if let Ok(backend) = dma_backend_from_view(dma_view) {
+        let wake: WakeSlot = Arc::new(SpinNoIrq::new(None));
+        let signal_wake = wake.clone();
+        let ops = virtio::ops_shell::OpsShell::<
+            T,
+            VirtIoHalImpl,
+            virtio::DeviceDmaBackend,
+            { BLK_QUEUE_SIZE as usize },
+        >::new(transport, Some(irq), backend, provider);
+        let device = Arc::new(VirtIoBlkDev::try_new_irq(
+            ops,
+            Arc::new(move || {
+                if let Some(reclaimer) = signal_wake.lock().as_ref().and_then(Weak::upgrade) {
+                    reclaimer.mark_pending();
+                }
+            }),
+        )?);
+        activate_device(ctx, device, wake)
+    } else {
+        // No firmware DMA view (today: the PCI path, whose description is
+        // out of scope until the M4 confluence): the legacy static HAL
+        // keeps the historical behavior (same fallback the rng knife
+        // documents; equivalence-pinned by the activation tests).
+        let wake: WakeSlot = Arc::new(SpinNoIrq::new(None));
+        let signal_wake = wake.clone();
+        let ops = virtio::ops_shell::OpsShell::<
+            T,
+            VirtIoHalImpl,
+            virtio::StaticHal<VirtIoHalImpl>,
+            { BLK_QUEUE_SIZE as usize },
+        >::new(transport, Some(irq), virtio::StaticHal::default(), provider);
+        let device = Arc::new(VirtIoBlkDev::try_new_irq(
+            ops,
+            Arc::new(move || {
+                if let Some(reclaimer) = signal_wake.lock().as_ref().and_then(Weak::upgrade) {
+                    reclaimer.mark_pending();
+                }
+            }),
+        )?);
+        activate_device(ctx, device, wake)
+    }
 }
 
-fn activate_device<H: VirtIoHal + 'static, T: Transport + 'static>(
+fn activate_device<D: VirtioDeviceOps + Sync + 'static>(
     ctx: &ProbeContext<'_>,
-    device: Arc<VirtIoBlkDev<H, T>>,
-    irq: IrqResource,
-    provider: &'static dyn IrqOp,
+    device: Arc<VirtIoBlkDev<D>>,
+    wake: WakeSlot,
 ) -> DriverResult<BlockActivation> {
     let completion: Arc<dyn BlockCompletionOperations> = device.clone();
     let reclaimer = BlockIoReclaimer::new(Arc::downgrade(&completion));
+    // Install the wake target BEFORE enabling delivery: from this point the
+    // shim callback (registered at find_vqs) can reach the reclaimer.
+    *wake.lock() = Some(Arc::downgrade(&reclaimer));
     let close_device: Arc<dyn BlockActivationOps> = device.clone();
     let mut activation = BlockActivation {
         device: close_device,
-        irq: None,
         reclaimer,
         disk: None,
         closed: false,
     };
-    let handler: Arc<dyn IrqHandler> = device.clone();
-    activation.irq = Some(
-        block_irq::request_block_irq(
-            provider,
-            irq,
-            Arc::downgrade(&handler),
-            activation.reclaimer.clone(),
-        )
-        .map_err(crate::resource::map_res_err)?,
-    );
     #[cfg(unittest)]
     if take_disk_alloc_failure() {
         return Err(DriverError::NoMemory);

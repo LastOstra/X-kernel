@@ -22,6 +22,7 @@ socket = ["alloc", "dep:vsock"]
 virtio-9p = ["alloc"]
 
 [dependencies]
+kalloc-types = { workspace = true, features = ["intrusive-collections"] }
 lock_api = { workspace = true, optional = true }
 driver_base = { workspace = true }
 driver_os_api = { workspace = true }

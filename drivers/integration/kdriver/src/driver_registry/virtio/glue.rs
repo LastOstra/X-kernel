@@ -9,16 +9,14 @@
     feature = "virtio-9p"
 ))]
 use alloc::boxed::Box;
-#[cfg(feature = "virtio-rng")]
-use alloc::sync::Arc;
+// The shared HAL implementation (all feature configs) maps DMA and MMIO.
 use core::ptr::NonNull;
 
 use cfg_if::cfg_if;
 #[cfg(any(
     feature = "virtio-net",
     feature = "virtio-socket",
-    feature = "virtio-9p",
-    feature = "virtio-rng"
+    feature = "virtio-9p"
 ))]
 use driver_base::DriverResult;
 use driver_os_api::{DmaAllocation, DmaDirection, DmaMapping, DmaOp, DmaSpec, MmioOp, MmioRegion};
@@ -29,31 +27,83 @@ cfg_if! {
         pub(super) struct VirtIoNet;
 
         impl VirtIoNet {
-            pub(super) fn try_new<T: virtio::Transport + 'static>(
+            pub(super) fn try_new<T: virtio::Transport + Send + 'static>(
                 transport: T,
                 irq: Option<driver_os_api::IrqResource>,
+                dma_view: Option<driver_os_api::DmaInfo>,
             ) -> DriverResult<kclass::prelude::NetDeviceImpl> {
-                Self::try_new_with_config_irq(transport, irq, None)
+                Self::try_new_with_config_irq(
+                    transport,
+                    irq,
+                    None,
+                    dma_view,
+                    virtio::ops_shell::InterruptDelivery::SharedIsrFanout,
+                )
             }
 
-            /// Creates a network device with an optional dedicated configuration IRQ.
+            /// Creates a network device with an optional dedicated
+            /// configuration IRQ (PCI MSI-X vector; the QUEUE interrupt is
+            /// registered by the shell inside find_vqs since c4).
             ///
-            /// Call in sleepable task context without device locks; IRQ registration
-            /// may sleep. The configuration callback later runs in hard IRQ context
-            /// and acquires the device's `SpinNoIrq` lock.
-            pub(super) fn try_new_with_config_irq<T: virtio::Transport + 'static>(
+            /// Call in sleepable task context without device locks. The
+            /// installed configuration callback runs in hard-IRQ context
+            /// and acquires the device state's SpinNoIrq lock.
+            pub(super) fn try_new_with_config_irq<T: virtio::Transport + Send + 'static>(
                 transport: T,
                 irq: Option<driver_os_api::IrqResource>,
                 config_irq: Option<driver_os_api::IrqResource>,
+                dma_view: Option<driver_os_api::DmaInfo>,
+                delivery: virtio::ops_shell::InterruptDelivery,
             ) -> DriverResult<kclass::prelude::NetDeviceImpl> {
                 let provider = crate::resource::resource_provider();
-                let mut device = virtio::VirtIoNetDev::<VirtIoHalImpl, T, 64>::try_new(
-                    transport, irq, Some(provider),
-                )?;
-                if let Some(irq) = config_irq {
-                    device.register_config_irq(irq, provider)?;
+                // register_config_irq is a concrete-method step: run it
+                // inside each arm before erasing into the trait object.
+                macro_rules! finish {
+                    ($device:expr) => {{
+                        let mut device = $device;
+                        if let Some(irq) = config_irq {
+                            device.register_config_irq(irq, provider)?;
+                        }
+                        Box::new(device) as kclass::prelude::NetDeviceImpl
+                    }};
                 }
-                Ok(Box::new(device))
+                let device = match super::device_ops::dma_backend_from_view(dma_view) {
+                    Ok(backend) => {
+                        let ops = virtio::ops_shell::OpsShell::<
+                            T,
+                            VirtIoHalImpl,
+                            virtio::DeviceDmaBackend,
+                            { super::device_ops::NET_QUEUE_DEPTH },
+                        >::new(transport, irq, backend, provider)
+                            .with_interrupt_delivery(delivery);
+                        finish!(virtio::VirtIoNetDev::<
+                            _,
+                            { super::device_ops::NET_QUEUE_DEPTH },
+                        >::try_new(ops)?)
+                    }
+                    Err(_) => {
+                        // No firmware DMA view (today: PCI, deferred until
+                        // the M4 confluence): legacy static-HAL behavior,
+                        // equivalence-pinned (rng/blk arm shape).
+                        let ops = virtio::ops_shell::OpsShell::<
+                            T,
+                            VirtIoHalImpl,
+                            virtio::StaticHal<VirtIoHalImpl>,
+                            { super::device_ops::NET_QUEUE_DEPTH },
+                        >::new(
+                            transport,
+                            irq,
+                            virtio::StaticHal::default(),
+                            provider,
+                        )
+                        .with_interrupt_delivery(delivery);
+                        finish!(virtio::VirtIoNetDev::<
+                            _,
+                            { super::device_ops::NET_QUEUE_DEPTH },
+                        >::try_new(ops)?)
+                    }
+                };
+                Ok(device)
             }
         }
     }
@@ -109,101 +159,32 @@ cfg_if! {
         pub(super) struct VirtIo9p;
 
         impl VirtIo9p {
-            pub(super) fn try_new<T: virtio::Transport + 'static>(
-                transport: T,
-                _irq: Option<driver_os_api::IrqResource>,
-            ) -> DriverResult<kclass::prelude::Virtio9pDeviceImpl> {
-                Ok(Box::new(virtio::VirtIo9pDev::<VirtIoHalImpl, T>::try_new(
-                    transport,
-                )?))
-            }
-        }
-    }
-}
-
-cfg_if! {
-    if #[cfg(feature = "virtio-rng")] {
-        use driver_base::DriverError;
-        use driver_os_api::{DeviceDma, DmaInfo, ResError};
-        use driver_os_api_xkernel::XKernelDeviceDma;
-
-        pub(super) struct VirtIoRng;
-
-        impl VirtIoRng {
-            /// Probe with the legacy static HAL. Only the PCI path, whose
-            /// firmware DMA description is out of scope, uses this.
             pub(super) fn try_new<T: virtio::Transport + Send + 'static>(
                 transport: T,
-                irq: Option<driver_os_api::IrqResource>,
-            ) -> DriverResult<kclass::prelude::HwrngDeviceImpl> {
-                let irq = irq.ok_or(DriverError::InvalidInput)?;
-                let device = virtio::VirtIoRngDev::<VirtIoHalImpl, T>::try_new_irq(
-                    transport,
-                    crate::rng_completion::new_rng_completion(),
-                    crate::resource::resource_provider(),
-                    irq,
-                )?;
-                Ok(device)
-            }
-
-            /// Probe an MMIO device through its resolved firmware DMA view.
-            ///
-            /// Every queue ring and request buffer goes through the
-            /// device-scoped capability; there is no static-HAL fallback once a
-            /// firmware view exists.
-            pub(super) fn try_new_with_dma<T: virtio::Transport + Send + 'static>(
-                transport: T,
-                irq: Option<driver_os_api::IrqResource>,
-                info: DmaInfo,
-            ) -> DriverResult<kclass::prelude::HwrngDeviceImpl> {
-                let irq = irq.ok_or(DriverError::InvalidInput)?;
-                // `DeviceDmaBackend` requires a capability usable in both
-                // negotiated DMA modes (`access_platform` false and true). This
-                // wiring can neither pin the negotiated feature nor program an
-                // IOMMU-aware translation, so it only admits an identity window:
-                // then the address handed to the device is the same CPU physical
-                // address whether the device bypasses or uses platform DMA.
-                // This is a restriction of this consumer, not a claim that
-                // non-identity windows are invalid; a consumer that controls the
-                // negotiated mode or the IOMMU may use them.
-                if !info.window().is_identity() {
-                    return Err(DriverError::Unsupported);
+                _irq: Option<driver_os_api::IrqResource>,
+                dma_view: Option<driver_os_api::DmaInfo>,
+            ) -> DriverResult<kclass::prelude::Virtio9pDeviceImpl> {
+                // Polled device: the shell is built with NO interrupt
+                // resource (find_vqs Polled registers nothing regardless,
+                // the None resource keeps that intent visible here).
+                let provider = crate::resource::resource_provider();
+                if let Ok(backend) = super::device_ops::dma_backend_from_view(dma_view) {
+                    let ops = virtio::ops_shell::OpsShell::<
+                        T,
+                        VirtIoHalImpl,
+                        virtio::DeviceDmaBackend,
+                        { virtio::P9_QUEUE_DEPTH },
+                    >::new(transport, None, backend, provider);
+                    Ok(Box::new(virtio::VirtIo9pDev::<_>::try_new(ops)?))
+                } else {
+                    let ops = virtio::ops_shell::OpsShell::<
+                        T,
+                        VirtIoHalImpl,
+                        virtio::StaticHal<VirtIoHalImpl>,
+                        { virtio::P9_QUEUE_DEPTH },
+                    >::new(transport, None, virtio::StaticHal::default(), provider);
+                    Ok(Box::new(virtio::VirtIo9pDev::<_>::try_new(ops)?))
                 }
-                let capability: Arc<dyn DeviceDma> = Arc::new(
-                    XKernelDeviceDma::new(info).map_err(map_dma_config_error)?,
-                );
-                // SAFETY: XKernelDeviceDma streaming map/unmap use prepared
-                // backing under the IRQ-safe RNG request lock. Coherent queue
-                // allocation occurs in this sleepable probe; queue destruction
-                // remains a task-context teardown obligation. Hard IRQ completion
-                // only releases streaming mappings, never coherent backing. The
-                // capability is exclusive to this device and stays alive through
-                // every retained `DeviceDmaBackend` clone. The identity-window
-                // check above satisfies the adapter's requirement that the
-                // capability's addresses work in both `access_platform` modes,
-                // and the capability contract guarantees zero-filled coherent
-                // allocations for queue setup.
-                let backend = unsafe { virtio::DeviceDmaBackend::new(capability) };
-                let device =
-                    virtio::VirtIoRngDev::<VirtIoHalImpl, T, virtio::DeviceDmaBackend>::try_new_irq_with_dma(
-                        transport,
-                        crate::rng_completion::new_rng_completion(),
-                        crate::resource::resource_provider(),
-                        irq,
-                        backend,
-                    )?;
-                Ok(device)
-            }
-        }
-
-        fn map_dma_config_error(error: ResError) -> DriverError {
-            match error {
-                ResError::InvalidResource => DriverError::InvalidInput,
-                ResError::Unsupported => DriverError::Unsupported,
-                ResError::NoMemory => DriverError::NoMemory,
-                ResError::Busy | ResError::AlreadyExists => DriverError::ResourceBusy,
-                ResError::BadState | ResError::NotFound | ResError::MappingFailed
-                | ResError::Io | ResError::Interrupted => DriverError::Io,
             }
         }
     }

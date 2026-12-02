@@ -32,8 +32,6 @@ extern crate log;
 mod block_completion;
 #[cfg(feature = "block")]
 mod block_completion_dispatch;
-#[cfg(feature = "block")]
-mod block_irq;
 mod deferred;
 #[cfg(feature = "virtio-blk")]
 unittest::path_mod_test!(

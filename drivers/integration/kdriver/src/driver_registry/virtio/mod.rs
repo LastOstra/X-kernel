@@ -18,6 +18,18 @@ mod activate_pci;
 
 mod capability;
 
+// Every seam consumer of dma_backend_from_view/depths must appear here
+// (rng/blk/net activate arms and glue's 9p arm): a partial feature set
+// missing one entry is a build failure, caught by the partial-config
+// matrix cells (rng-only / net-only / 9p-only).
+#[cfg(any(
+    feature = "virtio-rng",
+    feature = "virtio-blk",
+    feature = "virtio-net",
+    feature = "virtio-9p"
+))]
+mod device_ops;
+
 mod drivers;
 
 mod matcher;

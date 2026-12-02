@@ -90,9 +90,9 @@ Feature flags select the device adapters compiled into the crate:
 | `blk.rs` / `blk/requests.rs` | `VirtIoBlkDev` implements `BlockDeviceOperations` and manages admission, requests, and DMA reclamation |
 | `gpu.rs` | Wraps `VirtIOGpu` in `VirtIoGpuDev`, which implements `DisplayDevice` |
 | `input.rs` | Wraps `VirtIOInput` in `VirtIoInputDev`, which implements `InputDevice`; probes and caches static capability bitmaps and axis metadata, acknowledges the ISR in IRQ context, and asks the input layer to drain events in task context |
-| `net.rs` | Wraps `VirtIONetRaw` in `VirtIoNetDev`, which implements `NetDevice` and manages RX/TX buffers, IRQ acknowledgement, and network RX scheduling |
+| `net.rs` | Generic `VirtIoNetDev<D: VirtioDeviceOps>` over the transport seam (no vendor device wrapper): implements `NetDevice` and manages RX/TX pools, ISR acknowledgement through the shell, and network RX scheduling |
 | `socket.rs` | Wraps `VirtIOSocket` in the raw packet adapter `VirtIoVsockDev`, which implements `VsockDevice`; connection state is owned by `VSOCK_CONN_MANAGER` in `net/knet` |
-| `virtio_9p.rs` | Wraps `VirtIO9p` in `VirtIo9pDev`, which implements `Virtio9pDevice` and provides `mount_tag()` and `request()` |
+| `virtio_9p.rs` | Generic `VirtIo9pDev<D: VirtioDeviceOps>` over the transport seam (no vendor wrapper): implements `Virtio9pDevice`, provides `mount_tag()` and the synchronous `request()` ring |
 | `mock_virtio.rs` | Provides `MockHal` and `MockTransport` for unit tests |
 
 ## Calling Constraints And Execution Context
@@ -172,7 +172,7 @@ Uninitialized ──probe──> Probed ──try_new──> Ready ──ops─�
 
 ### Block Request State
 
-The host uses `try_new_irq`. `try_new` remains the explicit early-boot polling
+The host uses the platform shell (`OpsShell`) construction path. The early-boot polling
 constructor and is never a fallback after IRQ setup fails. Both constructors
 use the same owned request queue. IRQ construction disables queue interrupts
 until activation is ready.
@@ -242,7 +242,7 @@ Free ──alloc_tx_buf──> Allocated ──send──> InFlight ──recycl
 | Free | Allocated | `alloc_tx_buf()` removes a buffer from `free_tx_bufs` |
 | Allocated | InFlight | `send()` submits the buffer to the VirtIO queue |
 | InFlight | Free | `recycle_tx()` reclaims a completed transmit buffer |
-| Free (RX) | InFlight (RX) | `try_new()` calls `receive_begin()` to submit RX buffers |
+| Free (RX) | InFlight (RX) | `prefill_rx` submits RX buffers through the seam `add_chain` |
 | InFlight (RX) | Free (RX) | `recv()` and `recycle_rx()` reclaim and resubmit an RX buffer |
 
 ### Vsock Connection State
@@ -432,56 +432,58 @@ never enter the per-axis query path.
 
 **Initialization:**
 
-1. `try_new(transport, irq)` calls `InnerDev::new(transport)` to negotiate
-   features and allocate VirtIO queues.
+1. `try_new(ops)` negotiates features (`begin_init`) and establishes both
+   queues through the seam (`find_vqs`, Irq/Polled modes per delivery
+   capability).
 2. Create `NetBufPool` with capacity `2 * QS` and 1526-byte buffers.
-3. Fill every RX buffer by calling `receive_begin()` for each
+3. Fill every RX buffer by calling the seam `add_chain` for each
    `rx_buffers[i]`, verifying `token == i`.
 4. Preallocate every TX buffer by filling its frame header with
    `fill_buffer_header()` and placing it in `free_tx_bufs`.
-5. If `irq` is provided, call `register_virtio_net_irq()` to register the
-   interrupt callback.
+5. The queue interrupt is registered by the shell inside `find_vqs` (the
+   legacy `register_virtio_net_irq` and the driver-side dispatch tables are
+   retired; c4/c6).
 
 **Transmit:**
 
 1. `alloc_tx_buf(size)` pops a buffer from `free_tx_bufs` and sets
    `payload_len`.
 2. After the upper layer fills the payload, `send()` calls
-   `transmit_begin(frame)` to submit it to the VirtIO TX queue.
+   seam `add_chain(frame)` to submit it to the VirtIO TX queue.
 3. Store the `NetBuf` in `tx_buffers[token]` so it remains alive while the
    device owns it.
 4. On interrupt, `recycle_tx()` loops over completed tokens from
-   `poll_transmit()`, calls `transmit_complete()` to release each buffer, and
+   `recycle_tx()`, calls `complete_used()` to release each buffer, and
    returns it to `free_tx_bufs`.
 
 **Receive:**
 
-1. In IRQ mode, the handler calls `ack_interrupt()` and schedules RX; task
-   context calls `recv()` and obtains a completed token through
-   `poll_receive()`. In polling mode there is no IRQ handler; `recv()` calls
-   `ack_interrupt()` and then queries the receive queue.
-2. Take the buffer from `rx_buffers[token]` and call `receive_complete()` to
+1. In IRQ mode, the shell shim acknowledges and schedules RX; task context
+   calls `recv()` and obtains the completed head through the seam
+   `peek_used()`. In polling mode there is no shim; `recv()` acknowledges
+   inline and then queries the receive queue.
+2. Take the buffer from `rx_buffers[slot]` and call `complete_used()` to
    obtain the header length and packet length.
 3. Return a `NetBufHandle` carrying `hdr_len` and `payload_len`.
-4. After upper-layer processing, `recycle_rx()` calls `receive_begin()` to
+4. After upper-layer processing, `recycle_rx()` calls `add_chain()` to
    resubmit the buffer and stores it back in `rx_buffers[new_token]`.
 
 **IRQ handling:**
 
-1. `register_virtio_net_irq(irq_provider, irq, inner, rx_scheduler)` stores a
-   `VirtIoNetIrqHandle` in global `NET_IRQ_HANDLES`.
-2. On the first registration for an IRQ, `REGISTERED_NET_IRQS` deduplicates it
-   and `DevIrq::request_with(irq_provider, resource,
-   Arc::new(handle_virtio_net_irq))` registers the action. The returned guard is
-   stored in `NET_IRQ_GUARDS`.
-3. `handle_virtio_net_irq()` iterates over handles, calls `ack_interrupt()`, and
-   schedules RX work when a handle acknowledges the interrupt. It returns
-   `IrqEvent::HANDLED` if a handle acknowledged the interrupt and
-   `IrqEvent::NOT_HANDLED` otherwise.
-4. With a registered IRQ, only the IRQ handler calls `ack_interrupt()`. This
-   prevents the RX task from clearing a newly arrived, not-yet-scheduled device
-   event. Without a registered IRQ, `recv()` acknowledges interrupts in the
-   polling path.
+1. The queue interrupt is registered by the transport shell inside
+   `find_vqs` (the legacy `register_virtio_net_irq` entry point and the
+   driver-side `NET_IRQ_HANDLES`/`REGISTERED_NET_IRQS` dispatch tables are
+   retired; c4/c6 keep them out of the tree).
+2. The shell installs one device-level ISR shim per IRQ resource: it
+   acknowledges the shared status register once, then dispatches every armed
+   queue callback (Linux `vring_interrupt` shape). Under MSI-X the shim skips
+   the register read entirely — the vector carries the queue meaning and the
+   ISR field is invalid in that mode (spec §2.1.2; r3c).
+3. The rx callback only schedules the NAPI-style RX work (scheduler handle
+   taken under a lock-free clone, no device/bufs locks in hard-IRQ).
+4. With a registered IRQ, only the shim acknowledges. This prevents the RX
+   task from clearing a newly arrived, not-yet-scheduled device event.
+   Without a registered IRQ, `recv()` acknowledges in the polling path.
 
 ### VirtIO Input Interrupt Flow
 
@@ -567,7 +569,7 @@ maximum payload of 8148 bytes.
    host buffer below 64 KiB is not supported and will cause stream sends to
    stall permanently.
 2. `submit_tx_buf()` encodes the virtio-vsock header into the owned slot.
-   `transmit_begin()` submits the complete packet without waiting for
+   the seam `add_chain` submits the complete packet without waiting for
    completion, and the buffer moves into `tx_bufs[token]` so its storage
    remains valid while the device owns the descriptor.
 3. Control operations (`connect`, `accept`, `force_close`, `shutdown`,
@@ -576,7 +578,7 @@ maximum payload of 8148 bytes.
    enqueued into `pending_controls` instead of returning `WouldBlock`, so RX
    event handlers never lose a control response.
 4. `recycle_tx()` first drains the pending-control queue, then reclaims
-   completed tokens from `poll_transmit()`, calls `transmit_complete()`, and
+   completed tokens via `peek_used`, calls `complete_used()`, and
    returns each buffer to the free list. The vsock polling path calls it before
    draining RX events and wakes TX waiters when it releases capacity.
 
@@ -645,15 +647,15 @@ This changes neither the block completion context nor DMA-before-callback order.
   IRQ acknowledgement in hard-IRQ context is mutually exclusive with capability
   queries and event access in task context. Tasks never hold the lock while
   waiting.
-- **net:** `InnerDev` is wrapped in `Arc<SpinNoIrq<...>>` because IRQ callbacks
-  access the device through `ack_interrupt()` concurrently with normal
-  transmit and receive paths. The global `NET_IRQ_HANDLES`, `NET_IRQ_GUARDS`,
-  and `REGISTERED_NET_IRQS` state is also protected by `SpinNoIrq`.
-- **IRQ registration:** `register_virtio_net_irq()` stores callback handles in
-  `NET_IRQ_HANDLES` and registers each IRQ only once through
-  `REGISTERED_NET_IRQS`. The `DevIrq` guard returned by
-  `DevIrq::request_with()` is stored in `NET_IRQ_GUARDS` and unregistered when
-  the device is dropped.
+- **net:** the device state is wrapped in `Arc<SpinNoIrq<...>>` so the shell's
+  ISR shim can dispatch queue callbacks concurrently with normal transmit and
+  receive paths; the buffer pools sit in a separate `SpinNoPreempt` (lock
+  order state -> bufs). The retired driver-side globals (`NET_IRQ_HANDLES`,
+  `NET_IRQ_GUARDS`, `REGISTERED_NET_IRQS`) are grepped out of the tree (c6).
+- **IRQ registration:** the transport shell registers the device interrupt
+  once inside `find_vqs` (idempotent shim installation); the guard is owned
+  by the shell and released with the last queue slot at teardown — there is
+  no separate net-level registration step anymore.
 
 ## Design Decisions
 
@@ -671,13 +673,16 @@ VirtIO devices to move across threads and share references under the documented
 locking rules, so the adapters provide manual `unsafe impl Send/Sync` blocks
 with explicit safety arguments.
 
-### Global State For VirtIO-net IRQs
+### Interrupt Dispatch Ownership
 
-The `handle_virtio_net_irq` callback must return `IrqEvent` and must also find
-all network-device instances. `NET_IRQ_HANDLES` stores every network-device IRQ
-callback handle. When an interrupt arrives, the handler iterates over the
-handles and calls `ack_interrupt()`. `NET_IRQ_GUARDS` retains the `DevIrq`
-guards so the interrupt action is unregistered when the device is dropped.
+There is no driver-side global dispatch state for net IRQs anymore. The
+transport shell owns the single device-level ISR shim: its closure holds
+strong Arcs of the queue-callback table (`handlers`) and the transport core
+(ack path), dispatching every armed queue callback on a queue-activity
+event. Queue callbacks themselves hold the device only through a Weak
+reclaim/wake slot — so a late interrupt on a tearing-down device finds the
+slot empty and re-arms harmlessly. Registration happens once inside
+`find_vqs`; teardown releases the guard with the last queue slot.
 
 ### PCI Network Interrupt Sources
 
@@ -725,8 +730,9 @@ configuration space. It does not claim hardware message-drain coverage.
 
 ### Device-Specific Drop
 
-`VirtIoNetDev` implements `Drop` to call `unregister_virtio_net_irq()` and
-release the corresponding guard from `NET_IRQ_GUARDS`.
+Closing `VirtIoNetDev` tears the queues down through the shell
+(`del_vqs`), which releases the device interrupt with the last queue slot —
+there is no separate unregistration handle to drop.
 
 `VirtIoVsockDev` and `VirtIoSoundDev` rely on the vendor device owner's `Drop`
 (`VirtIOSocket` / `VirtIOSound`) for queue teardown. That owner performs, in
@@ -831,7 +837,8 @@ driver switch does not enable the entropy consumer. Select
 `KFEAT_ENTROPY_VIRTIO_RNG` separately to connect Hwrng devices to the pool;
 Kconfig requires `KFEAT_DRIVER_VIRTIO_RNG` for this source.
 
-`RngRequest` owns a 256-byte `Box` and its `VirtIORng` queue together. Its state
+`RngRequest` owns its `KBox<[u8]>` request buffer and the seam queue handle
+(`D::Queue`) together. Its state
 moves from `Idle` to `Pending(token)`, then to
 `Readable(remaining: Range<usize>)` after reclaim, and back to `Idle` when
 cached bytes are consumed. `NotReady` preserves `Pending` without a fault or
@@ -848,10 +855,12 @@ acknowledges status, attempts at most one completion for a queue interrupt,
 drops the request lock, and then notifies waiters. Copying cached bytes to the
 caller and submitting the next request happen in task context.
 
-The host injects `RngCompletion` and an IRQ provider. `try_new_irq` installs a
-weak callback before enabling completion interrupts. The device owns the IRQ
-guard; the weak callback avoids an ownership cycle. `SpinNoIrq` serializes
-readers with completion. No device lock spans host waiting or notification.
+The host injects `RngCompletion` (and, through the platform shell, the IRQ
+provider). `VirtIoRngDev::try_new` — generic over `D: VirtioDeviceOps`, with
+the shell registering the interrupt inside `find_vqs` — installs a weak slot
+view before enabling completion interrupts. The shell owns the IRQ guard; the
+weak view avoids an ownership cycle. `SpinNoIrq` serializes readers with
+completion. No device lock spans host waiting or notification.
 Empty reads perform no I/O; wait failures leave submitted DMA storage owned by
 the driver. Short reads retain their unused cached suffix.
 
@@ -859,11 +868,13 @@ the driver. Short reads retain their unused cached suffix.
 
 `device_dma.rs` provides `DeviceDmaBackend`, an implementation of the vendor's
 `DmaBackend` over a `driver_os_api::DeviceDma` capability. `VirtQueue` and
-`VirtIORng` are generic over `B: DmaBackend` (`StaticHal<H>` by default), so a
+`VirtIoRngDev` is generic over `D: VirtioDeviceOps`; the platform shell
+carries the DMA backend (`DeviceDmaBackend` or `StaticHal<H>`), so a
 caller with a resolved device view can route ring allocation and request
 sharing through that device instead of the static HAL.
-`VirtIoRngDev::try_new_irq_with_dma` supports this case; `try_new_irq` retains
-the static path.
+`VirtIoRngDev::try_new` is generic over `D: VirtioDeviceOps`, so the
+platform shell decides the backend: `OpsShell` with `DeviceDmaBackend`
+carries the resolved device view; `StaticHal` retains the static path.
 
 The adapter stores the provider's `DmaAllocation` and `StreamingMapping` tokens
 in exact-key maps and removes them under the record lock, releasing each token

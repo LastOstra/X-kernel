@@ -73,6 +73,20 @@ impl PciIrqState {
 impl PciTransport {
     /// Returns the separately allocated configuration IRQ, if MSI-X is active.
     /// Non-sleeping; valid in task or IRQ context under transport serialization.
+    /// Whether the queue interrupt arrives on an MSI-X vector (vector =
+    /// queue semantics: the shared ISR register is invalid in this mode
+    /// per virtio 1.x §2.1.2 and must not gate dispatch).
+    pub fn msix_active(&self) -> bool {
+        #[cfg(target_arch = "x86_64")]
+        {
+            matches!(self.irq_state, PciIrqState::Msix(_))
+        }
+        #[cfg(not(target_arch = "x86_64"))]
+        {
+            false
+        }
+    }
+
     pub fn config_irq(&self) -> Option<IrqResource> {
         match &self.irq_state {
             #[cfg(target_arch = "x86_64")]

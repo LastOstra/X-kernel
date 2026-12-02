@@ -53,7 +53,6 @@ drivers/integration/kdriver/
     ├── firmware_dma.rs          # firmware DMA facts composed into one device DMA view
     ├── block_completion.rs      # block wait/signals host provider
     ├── block_completion_dispatch.rs  # block completion reclaimer (softirq batches)
-    ├── block_irq.rs             # shared block IRQ request adapter
     ├── rng_completion.rs        # hwrng completion wait provider
     ├── bus/
     │   ├── mod.rs               # bus module root
@@ -253,10 +252,18 @@ bookkeeping is not a claim of allocation-free end-to-end wakeup.
 
 ### Registration And Removal
 
-`request_block_irq` returns the existing `driver_os_api::DevIrq` directly. Its closure
-holds a Weak device IRQ handler and the device's reclaimer Arc. It acknowledges
-only that device, marks pending only for a claimed event, and preserves the
-complete IrqEvent. An expired device returns NOT_HANDLED.
+Since the transport-seam migration, block completion interrupts are
+installed by the OpsShell inside `find_vqs` (no `block_irq.rs`, no
+driver-global dispatch table): the shell's ISR shim acknowledges the
+device-level line and dispatches the registered queue callback, which
+raises the block completion executor signal. Under MSI-X (x86
+virtio-net) the shim dispatches on vector meaning without reading the
+shared ISR register (invalid in that mode, virtio 1.x §2.1.2). The
+the shim's closure holds strong references to the queue-callback table
+and the transport core (acknowledge path) — bookkeeping owned by the
+shell itself. Device-side wake slots are Weak behind their lock, so an
+expired device presents empty slots. It acknowledges only that device,
+dispatches only on queue activity, and returns a complete IrqEvent.
 
 Each disk requests its own shared action through XKernelResourceProvider.
 kirq owns fanout, capacity, compatibility checks and callback synchronization.
@@ -284,8 +291,9 @@ Production PCI/MMIO block activation uses try_new_irq and the real host provider
 Driver initialization also installs that provider for block-core BioWait; disk
 publication uses alloc_mq and the common Request data entry point.
 Missing/failed IRQ leaves no published disk. One BlockActivation owns the strong
-device, optional native DevIrq, reclaimer and optional Gendisk throughout setup and
-close. A task-only map stores an owned FnOnce close action to erase heterogeneous
+device, reclaimer and optional Gendisk throughout setup and close (the device
+interrupt itself is owned by the transport shell inside `find_vqs` since the
+seam migration — released with the last queue slot). A task-only map stores an owned FnOnce close action to erase heterogeneous
 transport types; IRQ and request paths never consult that map. A local activation's Drop also handles
 partial setup failure. Registry and devres cleanup ownership precede publication.
 

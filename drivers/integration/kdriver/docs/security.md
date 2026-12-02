@@ -5,7 +5,7 @@
 This analysis covers the entire crate: `src/lib.rs`, `src/manager.rs`,
 `src/enumeration.rs`, `src/resource.rs`, `src/firmware_dma.rs`, `src/power.rs`,
 `src/block_completion*.rs`,
-`src/block_irq.rs`, `src/bus/`, and `src/driver_registry/` (including
+`src/bus/`, and `src/driver_registry/` (including
 the VirtIO, block, char, and net driver glue), plus `ut-tests/`, which
 is test-only. Reusable concrete drivers behind the registry are audited
 in their own crates; this document covers the host integration glue.
@@ -165,6 +165,26 @@ Threat analysis should cover:
 
 ## Unsafe Code Inventory
 
+### Block/Net Completion IRQ Through The Seam Shell
+
+Since the transport-seam migration there is no `block_irq.rs` and no
+driver-global IRQ dispatch table. The OpsShell ISR shim acknowledges the
+device-level interrupt once and dispatches the registered queue callbacks;
+the device interrupt is released with the last queue slot during teardown
+(remove-ordering duty). Provider resource/capacity errors propagate
+without publication or fallback; platform-local ID exhaustion returns
+`DriverError::NoMemory` through the enumeration path, preserving the
+counter instead of wrapping or panicking. The shim closure holds strong references
+only to its own dispatch bookkeeping (the queue-callback table and the
+transport core used for the ISR acknowledge); device-side reclaim slots
+are Weak behind their wake lock, so a device being torn down simply
+presents empty slots — activation retains the strong device until the
+returned DevIrq has been dropped. Under MSI-X
+(x86 virtio-net) the queue vector fires with queue meaning and the shim
+dispatches without reading the shared ISR register, which is invalid in
+that mode (virtio 1.x §2.1.2). No block/net code path duplicates kirq's
+callback synchronization or masks a shared line.
+
 ### RK3588 NPU Register Window
 
 `driver_registry/npu/regs.rs` has one hand-written `unsafe` boundary:
@@ -187,40 +207,6 @@ is held for the whole submission. A timeout cannot stop the core on this
 port, so the card snapshots the file's objects before submission and
 quarantines that snapshot instead of returning freeable memory while the
 core may still DMA from it.
-
-### Block IRQ Provider Delegation
-
-block_irq adds no unsafe code and no IRQ membership registry. Each registered
-closure owns only a Weak device and the reclaimer Arc. Activation must retain
-the strong device until the returned DevIrq has been dropped and the reclaimer
-has stopped. The X-Kernel provider releases only the device's action token and
-delegates escaped-callback synchronization to kirq; block does not duplicate
-that bookkeeping or mask a shared line. Current kirq synchronization waits for
-line-wide in-flight dispatches, not only this device's callback.
-
-Provider resource/capacity errors propagate without publication or fallback.
-Platform-local ID exhaustion likewise returns `DriverError::NoMemory` through
-the existing enumeration error path, preserving the counter instead of wrapping
-or panicking on firmware-controlled device counts.
-The closure is dropped on failed registration, releasing its reclaimer clone.
-The adapter mock verifies forwarding and token ownership, not asynchronous
-release; existing kirq tests cover in-flight dispatch synchronization.
-Production activation owns the actual admitted-I/O and transport shutdown path.
-BlockActivation remains task-owned and is never captured by an IRQ callback.
-Its unique registry close action is taken outside the registry mutex and invoked
-by driver.remove before bus teardown, or by failed-probe cleanup. Device-core
-serializes removal with begin_removing; devres fallback repeats only after the
-first close has returned. IRQ registration and class publication failures run
-the same partial-owner destructor without publishing a polling-only disk.
-
-Close prepares task-bound waiters before changing state, marks Closing and
-withdraws its owned block lookup, then drains all admitted calls including FIFO
-and preparation. IRQ/reclaimer stay live through that drain. Only then does close
-suppress device interrupts, release/synchronize the native action, stop the
-reclaimer and destroy the transport. Close cannot return a recoverable error
-that permits device-core to free resources with DMA still live. Invalid context
-is fatal; no forced reset or timeout is introduced. Retained Gendisk references
-contain inert device state, not a transport whose final Drop could occur in IRQ.
 
 ### Block Device Completion State
 
@@ -937,3 +923,25 @@ prevents resuming that snapshot while firmware entry still borrows the token.
 A failed suspend yields no token; the owner resumes the completed prefix before
 allowing producers to run again. Freezer admission and CPU parking are separate
 requirements and are established by the system coordinator.
+## DeviceDmaBackend construction (c8, xreview SD-005)
+
+`device_ops::dma_backend_from_view` contains
+`unsafe { virtio::DeviceDmaBackend::new(capability) }`. The unsafe boundary is
+the DMA-backend contract in the virtio crate: the capability must be a
+device-scoped DMA handle whose streaming map/unmap cover exactly this
+device's bus range. The call is safe at this site because the capability is
+constructed here from `XKernelDeviceDma::new(info)` for the single device
+whose firmware DMA view `info` was resolved from (identity-window checked
+before construction; non-identity views are refused with Unsupported), the
+backend is moved into that device's own OpsShell and never shared, and the
+firmware view's lifetime is the function's (the transport capability outlives
+every queued mapping by the activation ordering: transport deps before kind
+dispatch, release after the queue Drop drains).
+
+The construction also inherits the source SAFETY comment's three execution-
+context prerequisites, which callers must uphold for the safety argument to
+hold: (1) streaming map/unmap run under the feature driver's request lock —
+IRQ-safe and non-sleeping; (2) coherent ring allocation happens in sleepable
+probe context; (3) coherent release is a task-context duty executed by
+`del_vqs` before the capability drops.
+

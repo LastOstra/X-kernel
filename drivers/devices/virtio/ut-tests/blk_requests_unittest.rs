@@ -2,22 +2,28 @@
 // Copyright 2025 KylinSoft Co., Ltd. <https://www.kylinos.cn/>
 // See LICENSES for license details.
 
-use alloc::vec::Vec;
+use alloc::{vec, vec::Vec};
+use kalloc_types::KBox;
 use core::{
     ptr::NonNull,
     sync::atomic::{AtomicUsize, Ordering},
 };
 
 use block::completion::BlockSignals;
-use unittest::{assert, assert_eq, def_test};
+use unittest::{assert, assert_eq, def_test, TestResult};
 use virtio_drivers::{
-    BufferDirection, PhysAddr,
-    transport::{DeviceStatus, DeviceType, InterruptStatus},
+    BufferDirection, Hal, PhysAddr, StaticHal,
+    transport::{DeviceStatus, DeviceType, InterruptStatus, Transport},
+};
+
+use driver_os_api::{
+    IrqHandler, IrqHandlerToken, IrqOp, IrqResource, IrqTrigger, ResError, Virq,
 };
 use zerocopy::{FromBytes, Immutable, IntoBytes};
 
 use super::*;
 use crate::mock_virtio::{MockHal, MockTransport};
+use crate::ops_shell::OpsShell;
 
 static MAPPINGS: AtomicUsize = AtomicUsize::new(0);
 /// Identity-mapped HAL with mapping-retirement accounting for block tests.
@@ -78,6 +84,9 @@ struct Descriptor {
 /// Queue memory and completions owned by the fake device side of a block test.
 #[derive(Default)]
 pub struct Hardware {
+    /// Every status written by the driver (r7a/F1: lets completion
+    /// callbacks assert the device relinquished BEFORE buffers were freed).
+    status_log: Vec<DeviceStatus>,
     descriptors: usize,
     available: usize,
     used: usize,
@@ -94,6 +103,12 @@ impl Hardware {
     /// Whether the fake still has a live driver-owned descriptor queue.
     pub fn is_queue_live(&self) -> bool {
         self.descriptors != 0
+    }
+
+    /// Whether the driver acknowledged a full reset (empty status write)
+    /// — the relinquish point for the r7a/F1 ordering pin.
+    pub fn saw_reset(&self) -> bool {
+        self.status_log.iter().any(DeviceStatus::is_empty)
     }
 
     /// Completes the currently submitted batch; invoked by the test device task.
@@ -233,6 +248,8 @@ impl Transport for QueueTransport {
     }
 
     fn set_status(&mut self, status: DeviceStatus) {
+        // Record for the reset-before-retire ordering assertion.
+        self.hardware.lock().status_log.push(status);
         self.base.set_status(status);
     }
 
@@ -279,7 +296,7 @@ impl Transport for QueueTransport {
     }
 
     fn read_config_generation(&self) -> u32 {
-        0
+        self.base.read_config_generation()
     }
 
     fn read_config_space<V: FromBytes + IntoBytes>(
@@ -298,13 +315,90 @@ impl Transport for QueueTransport {
     }
 }
 
-type Disk = VirtIoBlkDev<TrackedHal, QueueTransport>;
+type DiskOps = OpsShell<QueueTransport, TrackedHal, StaticHal<TrackedHal>, 16>;
+type Disk = VirtIoBlkDev<DiskOps>;
+
+/// Captures the shell's device-level ISR shim so tests can fire the full
+/// production IRQ path (ack + dispatch), replacing the retired direct
+/// `IrqHandler` call.
+struct CaptureIrq {
+    last: SpinNoIrq<Option<Arc<dyn IrqHandler>>>,
+}
+// SAFETY: handler storage is lock-guarded; the shim is Send+Sync.
+unsafe impl Send for CaptureIrq {}
+// SAFETY: same storage; all access is through the internal lock.
+unsafe impl Sync for CaptureIrq {}
+impl IrqOp for CaptureIrq {
+    fn request_irq(
+        &self,
+        _irq: IrqResource,
+        handler: Arc<dyn IrqHandler>,
+    ) -> Result<IrqHandlerToken, ResError> {
+        *self.last.lock() = Some(handler);
+        Ok(IrqHandlerToken::shared_action(1))
+    }
+    fn release_irq(&self, _irq: IrqResource, _token: IrqHandlerToken) {
+        *self.last.lock() = None;
+    }
+    fn set_irq_enabled(&self, _irq: IrqResource, _enabled: bool) {}
+}
+static CAPTURE: CaptureIrq = CaptureIrq { last: SpinNoIrq::new(None) };
+const TEST_IRQ: IrqResource = IrqResource::plain(Virq::new(9), IrqTrigger::LevelHigh);
+
+/// Fires the captured shim exactly like the real interrupt line.
+/// Public so the kdriver-side block integration tests drive the same
+/// production IRQ path (shell shim ack + dispatch) the device uses.
+pub fn fire_block_test_irq() -> bool {
+    let Some(handler) = CAPTURE.last.lock().clone() else {
+        return false;
+    };
+    handler.handle(0).handled()
+}
+
+fn fire_shim() -> bool {
+    fire_block_test_irq()
+}
+
+fn test_signal() -> Arc<dyn Fn() + Send + Sync> {
+    Arc::new(|| {})
+}
+
 fn disk(features: u64, is_immediate: bool) -> (Arc<Disk>, Arc<SpinNoIrq<Hardware>>) {
     block_test_disk(features, is_immediate)
 }
 
 /// Creates a queue-aware fake disk using the caller's real host wait provider.
 pub fn block_test_disk(features: u64, is_immediate: bool) -> (Arc<Disk>, Arc<SpinNoIrq<Hardware>>) {
+    block_test_disk_with(features, is_immediate, TEST_IRQ, &CAPTURE, test_signal())
+}
+
+/// Provider/signal-injectable disk builder. The device interrupt is
+/// registered inside `try_new_irq` (the shell's `find_vqs`), so a caller
+/// that passes its own `provider` observes registration/release exactly
+/// where the production shell performs it — this is how the kdriver
+/// activation tests watch the IRQ lifecycle after the c3b move.
+pub fn block_test_disk_with(
+    features: u64,
+    is_immediate: bool,
+    irq: IrqResource,
+    provider: &'static dyn IrqOp,
+    signal: Arc<dyn Fn() + Send + Sync>,
+) -> (Arc<Disk>, Arc<SpinNoIrq<Hardware>>) {
+    block_test_disk_try_with(features, is_immediate, irq, provider, signal)
+        .expect("disk establishment must succeed")
+}
+
+/// Fallible variant: a failing `provider.request_irq` (or transport error)
+/// surfaces here. On failure the queue ring built before the ISR shim is
+/// released by the queue's Drop (queue_unset), so the fake transport's
+/// queue goes inert exactly as the production failure path leaves it.
+pub fn block_test_disk_try_with(
+    features: u64,
+    is_immediate: bool,
+    irq: IrqResource,
+    provider: &'static dyn IrqOp,
+    signal: Arc<dyn Fn() + Send + Sync>,
+) -> DriverResult<(Arc<Disk>, Arc<SpinNoIrq<Hardware>>)> {
     let mut base = MockTransport::new();
     base.features = features;
     base.config_space.lock()[..8].copy_from_slice(&1024u64.to_le_bytes());
@@ -314,13 +408,60 @@ pub fn block_test_disk(features: u64, is_immediate: bool) -> (Arc<Disk>, Arc<Spi
         is_immediate,
         ..Default::default()
     }));
-    let disk = Disk::try_new_irq(QueueTransport {
-        base,
-        hardware: hardware.clone(),
-    })
-    .unwrap();
+    let ops = DiskOps::new(
+        QueueTransport {
+            base,
+            hardware: hardware.clone(),
+        },
+        Some(irq),
+        StaticHal::default(),
+        provider,
+    );
+    let disk = Disk::try_new_irq(ops, signal)?;
     disk.enable_interrupts();
-    (Arc::new(disk), hardware)
+    Ok((Arc::new(disk), hardware))
+}
+
+/// Same as `block_test_disk_try_with` but hands back the hardware handle
+/// even when establishment fails — so failure-lane tests can observe the
+/// transport side (r14, xreview L6ec76001: ring release was claimed but
+/// never asserted because the handle died with the Err).
+/// Establishment outcome paired with the observable transport handle.
+pub(crate) type DiskTryWithHw = (
+    DriverResult<(Arc<Disk>, Arc<SpinNoIrq<Hardware>>)>,
+    Arc<SpinNoIrq<Hardware>>,
+);
+
+pub fn block_test_disk_with_hw(
+    features: u64,
+    is_immediate: bool,
+    irq: IrqResource,
+    provider: &'static dyn IrqOp,
+    signal: Arc<dyn Fn() + Send + Sync>,
+) -> DiskTryWithHw {
+    let mut base = MockTransport::new();
+    base.features = features;
+    base.config_space.lock()[..8].copy_from_slice(&1024u64.to_le_bytes());
+    base.config_space.lock()[8..12].copy_from_slice(&1024u32.to_le_bytes());
+    base.config_space.lock()[12..16].copy_from_slice(&(MAX_DATA_SEGMENTS as u32).to_le_bytes());
+    let hardware = Arc::new(SpinNoIrq::new(Hardware {
+        is_immediate,
+        ..Default::default()
+    }));
+    let ops = DiskOps::new(
+        QueueTransport {
+            base,
+            hardware: hardware.clone(),
+        },
+        Some(irq),
+        StaticHal::default(),
+        provider,
+    );
+    let result = Disk::try_new_irq(ops, signal).map(|disk| {
+        disk.enable_interrupts();
+        (Arc::new(disk), hardware.clone())
+    });
+    (result, hardware)
 }
 
 #[derive(Default)]
@@ -349,16 +490,19 @@ fn polling_requests_reclaim_split_transfers_without_interrupts() {
         is_immediate: true,
         ..Default::default()
     }));
-    let disk = Arc::new(
-        Disk::try_new(QueueTransport {
+    let ops = DiskOps::new(
+        QueueTransport {
             base,
             hardware: hardware.clone(),
-        })
-        .unwrap(),
+        },
+        None,
+        StaticHal::default(),
+        &CAPTURE,
     );
+    let disk = Arc::new(Disk::try_new(ops).unwrap());
     assert!(!disk.state.lock().is_irq_driven);
     assert_eq!(
-        disk.state.lock().device.as_ref().unwrap().max_segments(),
+        disk.limits.max_segments,
         MAX_DATA_SEGMENTS
     );
     let device = view(&disk);
@@ -470,7 +614,7 @@ fn request_read_write_flush_complete_without_driver_copy() {
                 assert!(MAPPINGS.load(Ordering::Relaxed) > 0);
                 let token = hardware.lock().submitted[0];
                 hardware.lock().complete(token, status);
-                assert!(disk.handle(0).handled());
+                assert!(fire_shim(), "shim must claim the pending queue IRQ");
                 while disk.process_completed_requests() == BlockCompletionStatus::MorePending {}
                 assert_eq!(MAPPINGS.load(Ordering::Relaxed), 0);
                 let (actual, vectors) = result.lock().take().unwrap();
@@ -723,4 +867,328 @@ fn scatter_transfers_preserve_addresses_and_split_only_at_device_limits() {
             );
         }
     }
+}
+
+#[def_test(serial)]
+#[expect(
+    clippy::allow_attributes,
+    reason = "CG-024-lint-exceptions: Dylint lint is unknown to ordinary Clippy"
+)]
+#[allow(
+    unknown_lints,
+    std_box_in_kernel_tests,
+    reason = "CG-049-no-std-box-in-kernel-tests: BioVec uses the production Box<[u8]> constructor \
+              and BioMemory implementation"
+)]
+fn node_slot_alloc_failure_completes_bio_locally_without_dangling_waiter() {
+    // c7 pin: the KBox migration must not turn an allocation failure into
+    // a dropped BIO. With the node slot forced to fail, queue_rq retires
+    // the request synchronously with NoMemory; nothing reaches the device
+    // and no waiter dangles.
+    let (disk, hardware) = disk(0, true);
+    let device = view(&disk);
+    let (bio, wait) = block::completion::BioWait::prepare(
+        device.clone(),
+        0,
+        BioOperation::Read,
+        vec![block::BioVec::new(vec![0; 512].into_boxed_slice())],
+    )
+    .unwrap_or_else(|(error, _)| panic!("prepare: {error:?}"));
+    TEST_FAIL_NEXT_NODE_ALLOC.store(1, Ordering::Relaxed);
+    device.submit_bio(bio);
+    let (status, _vectors) = wait.wait();
+    assert!(
+        matches!(status, Err(DriverError::NoMemory)),
+        "forced slot-allocation failure must complete the BIO with NoMemory"
+    );
+    assert_eq!(hardware.lock().submitted_count(), 0);
+    assert_eq!(disk.state.lock().active_requests, 0);
+}
+
+#[def_test(serial)]
+#[expect(
+    clippy::allow_attributes,
+    reason = "CG-024-lint-exceptions: Dylint lint is unknown to ordinary Clippy"
+)]
+#[allow(
+    unknown_lints,
+    std_box_in_kernel_tests,
+    reason = "CG-049-no-std-box-in-kernel-tests: BioVec uses the production Box<[u8]> constructor \
+              and BioMemory implementation"
+)]
+fn bounce_injection_gates_only_the_real_allocation_site() {
+    // c7 ordering pin: the bounce slot in VirtioRequest::new is only
+    // attempted when needs_bounce holds (segments beyond the device limit
+    // with a non-sector extent). A plain aligned request must leave the
+    // armed counter untouched, proving the seam gates the actual
+    // allocation site and not the whole constructor. The deterministic
+    // bounce-failure channel is the same Err(request) lane the slot pin
+    // below drives end-to-end (a public-path request reaching queue_rq
+    // is contract-split, so needs_bounce cannot be forced from here).
+    let (disk, hardware) = disk(0, true);
+    let device = view(&disk);
+    let (bio, wait) = block::completion::BioWait::prepare(
+        device.clone(),
+        0,
+        BioOperation::Read,
+        vec![block::BioVec::new(vec![0; 512].into_boxed_slice())],
+    )
+    .unwrap_or_else(|(error, _)| panic!("prepare: {error:?}"));
+    TEST_FAIL_NEXT_BOUNCE_ALLOC.store(1, Ordering::Relaxed);
+    device.submit_bio(bio);
+    while disk.process_completed_requests() == BlockCompletionStatus::MorePending {}
+    let (status, _vectors) = wait.wait();
+    assert!(status.is_ok(), "no bounce needed, no failure injected");
+    assert_eq!(hardware.lock().submitted_count(), 1);
+    assert_eq!(
+        TEST_FAIL_NEXT_BOUNCE_ALLOC.load(Ordering::Relaxed),
+        1,
+        "counter must survive a request that never allocates a bounce"
+    );
+    // Leave the seam disarmed for the next test.
+    TEST_FAIL_NEXT_BOUNCE_ALLOC.store(0, Ordering::Relaxed);
+}
+
+#[def_test(serial)]
+fn kbox_from_slice_matches_the_retired_into_boxed_slice_shape() {
+    // c7 discipline: from_slice replaces `vec![v; N].into_boxed_slice()`
+    // for the bounce buffer. Pin length, content and the zero-filled
+    // bounce shape; the release lane is covered by the drain/FIFO tests
+    // (node drop frees bounce through the KBox owner) and the one-shot
+    // allocation counts by the two failure pins above.
+    let source = vec![0x5A_u8; SECTOR_SIZE];
+    let Ok(boxed) = KBox::from_slice(&source) else {
+        return TestResult::Failed;
+    };
+    assert_eq!(boxed.len(), SECTOR_SIZE);
+    assert!(boxed.iter().all(|byte| *byte == 0x5A));
+    let Ok(zeroed) = KBox::from_slice(&[0u8; SECTOR_SIZE]) else {
+        return TestResult::Failed;
+    };
+    assert_eq!(zeroed.len(), SECTOR_SIZE);
+    assert!(zeroed.iter().all(|byte| *byte == 0));
+    // Mutating through the owner keeps the slice stable (the bounce
+    // transfers rely on this while the device owns the bytes).
+    let mut boxed = boxed;
+    boxed[0] = 0x33;
+    assert_eq!(boxed[0], 0x33);
+    assert_eq!(zeroed.len(), SECTOR_SIZE);
+    // r13 (xreview L6176f6862): the general-KBox half above cannot fail on
+    // a regression in the BOUNCE lane itself. A runtime half is unreachable
+    // from this fixture (block::Request is only minted by the contract
+    // layer's RequestQueue::submit), so the bounce lane is pinned by shape
+    // (sentinel family): VirtioRequest::new must arm the bounce exactly on
+    // needs_bounce and zero-fill it at SECTOR_SIZE.
+    let src = include_str!("../src/blk/requests.rs");
+    let new_fn = src
+        .split("fn new(")
+        .nth(1)
+        .and_then(|tail| tail.split("fn finish").next())
+        .expect("VirtioRequest::new body found");
+    assert!(
+        new_fn.contains("needs_bounce")
+            && new_fn.contains("KBox::from_slice(&[0u8; SECTOR_SIZE])"),
+        "the bounce arm must stay zero-filled at SECTOR_SIZE on needs_bounce"
+    );
+    assert!(
+        new_fn.contains("if needs_bounce {"),
+        "bounce must be conditional on the over-segment check"
+    );
+}
+
+#[def_test(serial)]
+#[expect(
+    clippy::allow_attributes,
+    reason = "CG-024-lint-exceptions: Dylint lint is unknown to ordinary Clippy"
+)]
+#[allow(
+    unknown_lints,
+    std_box_in_kernel_tests,
+    reason = "CG-049-no-std-box-in-kernel-tests: BioVec uses the production Box<[u8]> constructor \
+              and BioMemory implementation"
+)]
+fn ring_violation_at_close_force_retires_waiters_without_deadlock() {
+    // c8/r4 combination pin (xreview L36d806b175 + L4e697580): the device
+    // posts a used head naming a slot that was never submitted. Reclaim
+    // must answer Err (never panic), mark the violation, and the close
+    // drain must not deadlock: begin_close force-retires every unfinished
+    // node with Io so the BIO waiter terminates. Negative control: the
+    // pre-fix code panicked in reclaim (whole-test abort) or deadlocked
+    // in drain.wait_completion (test timeout) — neither can pass here.
+    let (disk, hardware) = disk(0, false);
+    let device = view(&disk);
+    let (bio, wait) = block::completion::BioWait::prepare(
+        device.clone(),
+        0,
+        BioOperation::Read,
+        vec![block::BioVec::new(vec![0; SECTOR_SIZE].into_boxed_slice())],
+    )
+    .unwrap_or_else(|(error, _)| panic!("prepare: {error:?}"));
+    device.submit_bio(bio);
+    assert_eq!(hardware.lock().submitted_count(), 1);
+    // Device role: publish a used entry for slot 5 — never submitted (the
+    // request occupies slot 0). Used ring layout: idx u16 @ +2, first
+    // entry { id u32, len u32 } @ +4.
+    {
+        let hw = hardware.lock();
+        let used = hw.used as *mut u8;
+        // SAFETY: offsets inside the used region queue_set published.
+        let id_ptr = unsafe { used.add(4) } as *mut u32;
+        // SAFETY: the test owns the device side of this ring (entry id).
+        unsafe { id_ptr.write_volatile(5) };
+        // SAFETY: same published used region (entry len).
+        let len_ptr = unsafe { used.add(8) } as *mut u32;
+        // SAFETY: device-side write to the used entry length.
+        unsafe { len_ptr.write_volatile(0) };
+        // SAFETY: same published used region (idx).
+        let idx_ptr = unsafe { used.add(2) } as *mut u16;
+        // SAFETY: written last so the entry is visible before the index
+        // advances.
+        unsafe { idx_ptr.write_volatile(1) };
+    }
+    assert_eq!(
+        disk.process_completed_requests(),
+        BlockCompletionStatus::CaughtUp,
+        "a violated head surfaces CaughtUp, not a panic"
+    );
+    assert!(disk.state.lock().ring_violated, "violation is marked");
+    assert_eq!(
+        disk.state.lock().active_requests,
+        1,
+        "the unattributable head retired nothing"
+    );
+    // Watermark: establishment already wrote an empty status (device
+    // reset in transport bring-up); the reset that matters for ordering
+    // is one written AFTER the violation was detected.
+    let log_before_close = hardware.lock().status_log.len();
+// r7a/F4 fail-fast (discriminating BEFORE close: after begin_close the
+    // closed-admission lane would answer Io regardless): a late BIO
+    // submitted while the violation is latched but the device is still
+    // open must retire immediately, never queue.
+    let late = Arc::new(SpinNoIrq::new(None));
+    let late_seen = late.clone();
+    device.submit_bio(block::Bio::new(
+        device.clone(),
+        0,
+        BioOperation::Read,
+        vec![block::BioVec::new(vec![0; SECTOR_SIZE].into_boxed_slice())],
+        move |status, _vectors| *late_seen.lock() = Some(status),
+    ));
+    assert_eq!(
+        *late.lock(),
+        Some(Err(DriverError::Io)),
+        "post-violation admissions fail fast, not dangle"
+    );
+    assert_eq!(
+        disk.state.lock().active_requests,
+        1,
+        "the late BIO never entered the tables"
+    );
+    // The close drain must not deadlock: the violation lane skips the
+    // normal drain wait entirely (architect timing note) — begin_close
+    // sequences reset → retire → notify.
+    let drained = Arc::new(Signals::default());
+    disk.begin_close(drained.clone());
+    assert_eq!(
+        drained.completion.load(Ordering::Relaxed),
+        1,
+        "force-retire fires the drain notification"
+    );
+    assert_eq!(disk.state.lock().active_requests, 0);
+    // r7a/F1 write-after-free bell: AFTER the violation watermark, a full
+    // reset (empty status) must appear — the device relinquished before
+    // any buffer was freed or handed back. Pre-fix (retire without reset)
+    // fails this assert; establishment's own bring-up reset sits BEFORE
+    // the watermark and cannot satisfy it.
+    {
+        let log = hardware.lock().status_log[log_before_close..].to_vec();
+        assert!(
+            log.iter().any(DeviceStatus::is_empty),
+            "acknowledged reset must precede the force-retire release"
+        );
+    }
+    let (status, _vectors) = wait.wait();
+    assert!(
+        matches!(status, Err(DriverError::Io)),
+        "the violated BIO retires with Io — no dangling waiter"
+    );
+    disk.finish_close();
+    // Test hygiene: the violated chain's DMA mappings stay leaked BY
+    // DESIGN (leak-clean: with the ring unattributable we never unmap
+    // device-touched memory). Zero the fixture counter so the absolute
+    // MAPPINGS assertions in the sibling tests keep their meaning.
+    MAPPINGS.store(0, Ordering::Relaxed);
+}
+
+#[def_test(serial)]
+fn flapping_config_generation_rejects_establishment() {
+    // r7b/F10 pin (xreview Lc74b4522639): the capacity sample is read
+    // generation-stably like the vendor's read_consistent. A device that
+    // reports a different config generation on every sample can never
+    // deliver a stable u64 — establishment must fail after the bounded
+    // attempts instead of accepting a torn size. Bell: the pre-fix plain
+    // double read succeeded with any (torn) pairing and this test cannot
+    // observe failure at all.
+    let mut base = MockTransport::new();
+    base.features = 0;
+    base.config_space
+        .lock()
+        .copy_from_slice(&[0; 256]);
+    base.config_space.lock()[..8].copy_from_slice(&1024u64.to_le_bytes());
+    base.config_space.lock()[8..12].copy_from_slice(&1024u32.to_le_bytes());
+    base.config_space.lock()[12..16].copy_from_slice(&(MAX_DATA_SEGMENTS as u32).to_le_bytes());
+    base.config_generation_changes.store(true, Ordering::Relaxed);
+    let hardware = Arc::new(SpinNoIrq::new(Hardware {
+        is_immediate: true,
+        ..Default::default()
+    }));
+    let ops = DiskOps::new(
+        QueueTransport {
+            base,
+            hardware: hardware.clone(),
+        },
+        None,
+        StaticHal::default(),
+        &CAPTURE,
+    );
+    let result = Disk::try_new(ops);
+    assert!(
+        result.is_err(),
+        "an always-changing config generation must not yield an established disk"
+    );
+}
+
+#[def_test]
+fn not_ready_status_reaches_bio_retryable() {
+    // r13 (xreview Le7104f9e, superseding the r12 roundtrip): the status
+    // byte must land on the bio as a terminal DriverError WITHOUT ever
+    // touching the virtio Error channel — the channel reclaim reads as
+    // ring semantics. All three known families keep their identity:
+    // OK -> ok, IOERR/unknown -> Io, UNSUPP -> Unsupported,
+    // NOT_READY -> WouldBlock (retryable).
+    use crate::blk::protocol::{BlkResp, resp_status};
+    assert!(BlkResp::from_status_for_test(resp_status::OK).result().is_ok());
+    assert!(matches!(
+        BlkResp::from_status_for_test(resp_status::IOERR).result(),
+        Err(driver_base::DriverError::Io)
+    ));
+    assert!(matches!(
+        BlkResp::from_status_for_test(resp_status::UNSUPP).result(),
+        Err(driver_base::DriverError::Unsupported)
+    ));
+    assert!(matches!(
+        BlkResp::from_status_for_test(resp_status::NOT_READY).result(),
+        Err(driver_base::DriverError::WouldBlock)
+    ));
+    assert!(matches!(
+        BlkResp::from_status_for_test(0x7e).result(),
+        Err(driver_base::DriverError::Io)
+    ));
+    // The ring channel is disjoint: no status byte maps into it anymore
+    // (grep-enforced in seal's retired-symbol pin family).
+    let src = include_str!("../src/blk/requests.rs");
+    assert!(
+        !src.contains("response.result().map_err"),
+        "status results must never be pushed into the virtio Error channel"
+    );
 }

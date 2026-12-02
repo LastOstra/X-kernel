@@ -127,9 +127,23 @@ fn activate_virtio_pci(
     #[cfg(feature = "virtio-net")]
     if device_kind == DeviceKind::Net {
         let config_irq = transport.config_irq();
+        // c8 (xreview Ldd04039): under MSI-X the queue vector fires with
+        // queue meaning and the shared ISR register is invalid (§2.1.2) —
+        // the shell shim must dispatch directly instead of gating on it.
+        let delivery = if transport.msix_active() {
+            virtio::ops_shell::InterruptDelivery::DirectScan
+        } else {
+            virtio::ops_shell::InterruptDelivery::SharedIsrFanout
+        };
         kclass::publish_net(
             ctx,
-            super::glue::VirtIoNet::try_new_with_config_irq(transport, Some(irq), config_irq)?,
+            super::glue::VirtIoNet::try_new_with_config_irq(
+                transport,
+                Some(irq),
+                config_irq,
+                ctx.device().dma(),
+                delivery,
+            )?,
         )?;
         return Ok(VirtioBindingData::NoPrivateState);
     }

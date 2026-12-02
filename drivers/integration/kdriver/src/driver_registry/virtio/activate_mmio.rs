@@ -100,11 +100,16 @@ pub(super) fn rng_dma_view(
 /// MMIO functions receive it from the transport capability (their own
 /// descriptor holds no resources), PCI endpoints from their own descriptor.
 #[cfg_attr(
-    not(feature = "virtio-rng"),
+    not(any(
+        feature = "virtio-net",
+        feature = "virtio-blk",
+        feature = "virtio-9p",
+        feature = "virtio-rng"
+    )),
     expect(
         unused_variables,
-        reason = "CG-024-lint-exceptions: dma_view is consumed only by the virtio-rng dispatch \
-                  arm; the hit exists exactly in configurations without that feature"
+        reason = "CG-024-lint-exceptions: dma_view is consumed by the net/blk/9p/rng dispatch \
+                  arms; the hit exists only in configurations without any of them"
     )
 )]
 pub(super) fn dispatch_virtio_try_new<T: virtio::Transport + Send + 'static>(
@@ -118,12 +123,12 @@ pub(super) fn dispatch_virtio_try_new<T: virtio::Transport + Send + 'static>(
         #[cfg(feature = "virtio-net")]
         DeviceKind::Net => {
             use super::glue::VirtIoNet;
-            kclass::publish_net(ctx, VirtIoNet::try_new(transport, irq)?)?;
+            kclass::publish_net(ctx, VirtIoNet::try_new(transport, irq, dma_view)?)?;
             Ok(VirtioBindingData::NoPrivateState)
         }
         #[cfg(feature = "virtio-blk")]
         DeviceKind::Block => {
-            super::block::activate(ctx, transport, irq).map(VirtioBindingData::Block)
+            super::block::activate(ctx, transport, irq, dma_view).map(VirtioBindingData::Block)
         }
         #[cfg(feature = "virtio-gpu")]
         DeviceKind::Display => {
@@ -150,18 +155,50 @@ pub(super) fn dispatch_virtio_try_new<T: virtio::Transport + Send + 'static>(
         #[cfg(feature = "virtio-9p")]
         DeviceKind::Fs9p => {
             use super::glue::VirtIo9p;
-            kclass::publish_virtio_9p(ctx, VirtIo9p::try_new(transport, irq)?)?;
+            kclass::publish_virtio_9p(ctx, VirtIo9p::try_new(transport, irq, dma_view)?)?;
             Ok(VirtioBindingData::NoPrivateState)
         }
         #[cfg(feature = "virtio-rng")]
         DeviceKind::Hwrng => {
-            use super::glue::VirtIoRng;
-
-            let device = match rng_dma_view(&ctx.device().location(), dma_view)? {
-                Some(info) => VirtIoRng::try_new_with_dma(transport, irq, info)?,
-                None => VirtIoRng::try_new(transport, irq)?,
-            };
-            kclass::publish_hwrng(ctx, device)?;
+            // Route through the transport seam: DMA-view devices get the
+            // device-scoped coherent backend; the no-view PCI fallback keeps
+            // the legacy static-HAL behavior (equivalence-pinned). The PCI
+            // static-HAL use here is deferred until the M4 confluence, which
+            // switches it to the device's own DMA view (design boundary,
+            // docs/design.md:716).
+            let provider = crate::resource::resource_provider();
+            let completion = crate::rng_completion::new_rng_completion();
+            // Each arm is its own monomorph (backends are distinct types);
+            // both publish through the same dyn HwrngDeviceImpl.
+            match rng_dma_view(&ctx.device().location(), dma_view)? {
+                Some(info) => {
+                    let ops = <virtio::ops_shell::OpsShell<
+                        _,
+                        super::glue::VirtIoHalImpl,
+                        virtio::DeviceDmaBackend,
+                        { super::device_ops::RNG_QUEUE_DEPTH },
+                    >>::new(
+                        transport,
+                        irq,
+                        super::device_ops::dma_backend_from_view(Some(info))?,
+                        provider,
+                    );
+                    let device = virtio::VirtIoRngDev::try_new(ops, completion)?;
+                    kclass::publish_hwrng(ctx, device)?;
+                }
+                None => {
+                    let ops = <virtio::ops_shell::OpsShell<
+                        _,
+                        super::glue::VirtIoHalImpl,
+                        virtio::StaticHal<super::glue::VirtIoHalImpl>,
+                        { super::device_ops::RNG_QUEUE_DEPTH },
+                    >>::new(
+                        transport, irq, virtio::StaticHal::default(), provider
+                    );
+                    let device = virtio::VirtIoRngDev::try_new(ops, completion)?;
+                    kclass::publish_hwrng(ctx, device)?;
+                }
+            }
             Ok(VirtioBindingData::NoPrivateState)
         }
         _ => Err(DriverError::Unsupported),

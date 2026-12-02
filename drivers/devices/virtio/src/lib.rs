@@ -32,10 +32,43 @@ extern crate alloc;
 #[cfg(feature = "net")]
 extern crate net as driver_net;
 
+#[cfg(any(feature = "block", feature = "virtio-9p"))]
+/// Generation-stable config read (vendor `read_consistent` shape,
+/// transport/mod.rs:181-190 — sample generation, read, resample; retry on
+/// change): r7b/xreview Lc74b45226. Hardened with a bounded attempt count
+/// (the vendor loop is unbounded — a flapping config would livelock); on
+/// exhaustion the read answers NotReady and establishment fails cleanly.
+pub(crate) fn read_config_stable<D, R, T>(ops: &D, reads: R) -> VirtioResult<T>
+where
+    D: ops::VirtioDeviceOps,
+    R: Fn() -> VirtioResult<T>,
+{
+    for _ in 0..CONFIG_READ_ATTEMPTS {
+        let before = ops.config_generation();
+        let result = reads();
+        if ops.config_generation() == before {
+            return result;
+        }
+    }
+    Err(virtio_drivers::Error::NotReady)
+}
+
+#[cfg(any(feature = "block", feature = "virtio-9p"))]
+const CONFIG_READ_ATTEMPTS: u32 = 10;
+
 #[cfg(feature = "block")]
-mod blk;
+pub mod blk;
+#[cfg(any(
+    feature = "block",
+    feature = "net",
+    feature = "rng",
+    feature = "virtio-9p"
+))]
+mod features;
 #[cfg(feature = "block")]
-pub use self::blk::{PART_BITS as VIRTIO_BLK_PART_BITS, VIRTIO_BLK_MAJOR, VirtIoBlkDev};
+pub use self::blk::{
+    PART_BITS as VIRTIO_BLK_PART_BITS, QUEUE_SIZE as BLK_QUEUE_SIZE, VIRTIO_BLK_MAJOR, VirtIoBlkDev,
+};
 
 #[cfg(feature = "gpu")]
 mod gpu;
@@ -52,9 +85,12 @@ mod net;
 #[cfg(feature = "net")]
 pub use self::net::VirtIoNetDev;
 
-#[cfg(feature = "rng")]
+// The shared-device-DMA backend serves every queue owner behind the
+// VirtioDeviceOps seam (rng today, blk/net/vsock/9p with the later knives);
+// it was historically gated on `rng` only because rng was the first user.
+#[cfg(feature = "alloc")]
 mod device_dma;
-#[cfg(feature = "rng")]
+#[cfg(feature = "alloc")]
 pub use self::device_dma::DeviceDmaBackend;
 #[cfg(feature = "rng")]
 mod rng;
@@ -67,10 +103,14 @@ pub use self::pci::{PciProbeError, PciTransport, probe_pci_device};
 #[cfg(feature = "virtio-9p")]
 mod virtio_9p;
 #[cfg(feature = "virtio-9p")]
-pub use self::virtio_9p::{VirtIo9pDev, Virtio9pDevice};
+pub use self::virtio_9p::{P9_QUEUE_DEPTH, VirtIo9pDev, Virtio9pDevice};
 
 #[cfg(unittest)]
 pub mod mock_virtio;
+#[cfg(feature = "alloc")]
+pub mod ops;
+#[cfg(feature = "alloc")]
+pub mod ops_shell;
 #[cfg(feature = "socket")]
 mod socket;
 use core::ptr::NonNull;
@@ -81,7 +121,9 @@ use virtio_drivers::transport::{
     mmio::{VirtIOHeader, read_mmio_header},
 };
 pub use virtio_drivers::{
-    BufferDirection, Hal as VirtIoHal, PhysAddr, Result as VirtioResult,
+    BufferDirection, Error as VirtioError, Hal as VirtIoHal, PhysAddr, Result as VirtioResult,
+    StaticHal,
+    queue::VirtQueue,
     transport::{
         DeviceStatus, DeviceType, InterruptStatus, Transport,
         mmio::{MmioError, MmioHeaderInfo, MmioTransport, MmioVersion},
@@ -294,6 +336,7 @@ const fn as_device_kind(t: VirtIoDevType) -> Option<DeviceKind> {
 }
 
 unittest::path_mod_test!(mmio_unittest, "../ut-tests/mmio_unittest.rs");
+unittest::path_mod_test!(seal_unittest, "../ut-tests/seal_unittest.rs");
 
 #[expect(
     clippy::allow_attributes,

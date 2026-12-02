@@ -225,6 +225,14 @@ pub(crate) struct TransportLease<T: virtio::Transport> {
     pub(super) core: Arc<kspin::SpinNoIrq<T>>,
 }
 
+impl<T: virtio::Transport> Clone for TransportLease<T> {
+    fn clone(&self) -> Self {
+        Self {
+            core: self.core.clone(),
+        }
+    }
+}
+
 impl<T: virtio::Transport> virtio::Transport for TransportLease<T> {
     fn device_type(&self) -> virtio::DeviceType {
         self.core.lock().device_type()

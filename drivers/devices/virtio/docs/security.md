@@ -25,8 +25,7 @@ Upper subsystems (block / network / display / input / vsock / 9p)
 │  │ identify_mmio_device: read-only header reads            │ │
 │  │ open_mmio_transport: MmioTransport::new()               │ │
 │  │ net.rs: NetBuf::from_handle()                           │ │
-│  │ net.rs: receive_begin() / receive_complete()            │ │
-│  │ net.rs: transmit_begin() / transmit_complete()          │ │
+│  │ net.rs: seam add_chain / peek_used / complete_used      │ │
 │  │ contracts/vsock: TX buffer slices                       │ │
 │  │ socket.rs: transmit begin/complete                      │ │
 │  │ modules: unsafe impl Send/Sync                          │ │
@@ -124,12 +123,16 @@ destinations are exclusive; borrowed synchronous write sources remain immutable.
 Both constructors reject per-segment limits below 512 bytes before publishing
 the device, preserving the adapter's single-segment sector-bounce invariant.
 
-Unknown or out-of-range tokens and unproven descriptor reclamation panic before
-normal request retirement. The pinned dependency's `IoError` and `Unsupported`
-completion outcomes follow `pop_used`; `NotReady` can come from either pop or
-status and is deliberately fatal. Fatal-error paths have been source-reviewed,
-not injected into the shared QEMU test process. No device reset or retry is
-invented.
+Unknown or out-of-range tokens and unproven descriptor reclamation are external
+device-input failures: the reclaim lane answers `Err` (never a panic — c8/r4
+CG-021 conversion), the violation is latched, and `begin_close` force-retires
+the unfinished requests with a terminal Io error after an acknowledged reset
+made the device relinquish the ring. The pinned dependency's `IoError` and
+`Unsupported` completion outcomes follow `pop_used`; `NOT_READY` maps to a
+retryable error and any other unknown status byte to `IoError` (vendor
+mapping parity, golden-pinned). Post-violation admissions fail fast with Io.
+Error paths have been source-reviewed; the violation lane additionally carries
+runtime-injected pins.
 
 Callbacks receive status and original owners only after all DMA references have
 retired. They run outside the device lock and must not sleep. The host
@@ -273,122 +276,98 @@ after successful resource unref. A device error therefore cannot turn an
 unconfirmed binding into an active binding or let a destroyed resource remain
 eligible for reuse.
 
-### 3. `receive_begin` In `VirtIoNetDev::try_new()` (`net.rs:263-278`)
+### 3. RX Prefill `add_chain` In `prefill_rx` (`net.rs`, fn prefill_rx)
 
 ```rust
-let token = unsafe {
-    dev.inner.lock().receive_begin(rx_buf.buffer_mut()).map_err(as_driver_error)?
-};
+unsafe { rx_queue.add_chain(&[], &mut frame, i) }.map_err(as_driver_error)?;
 ```
 
-**Invariant:** The supplied buffer remains valid and unmodified by other code
-from the return of `receive_begin()` until `receive_complete()` is called.
+**Invariant (seam add_chain contract):** the frame segment stays live,
+unaliased, and unmodified by the CPU from publication until `peek_used`
+returns this token or the queue tears down.
 
-**Why it is safe:** `rx_buf` owns the buffer. After `try_new()` finishes, the
-buffer is stored in `rx_buffers[token]`, so its lifetime covers the device-use
-interval.
+**Why it is safe:** the buffer lives in `rx_buffers[i]` (pool-slot-as-token
+ruling: caller_token = slot index); the CPU only touches it after
+`complete_used` retires the chain.
 
 **Callers:**
 
-- `VirtIoNetDev::try_new()`, which stores the buffer in the `rx_buffers` array.
+- `VirtIoNetDev::try_new()` (initial fill, post-DRIVER_OK since r8) and
+  `recycle_rx()` (resubmit).
 
-### 4. `from_handle` And `receive_begin` In `VirtIoNetDev::recycle_rx()` (`net.rs:366-388`)
+### 4. RX Resubmit In `VirtIoNetDev::recycle_rx()` (`net.rs`, impl NetDevice)
 
 ```rust
-let mut rx_buf = unsafe { NetBuf::from_handle(rx_buf) };
-let new_token = unsafe {
-    self.inner.lock().receive_begin(rx_buf.buffer_mut()).map_err(as_driver_error)?
-};
+unsafe { rx.add_chain(&[], &mut frame, slot) }.map_err(as_driver_error)?;
 ```
 
-**Invariants:**
+**Invariant:** the reclaimed buffer is stored back into `rx_buffers[slot]`
+BEFORE publication, covering the new device-use interval (same contract as
+item 3). recycle_rx performs only the resubmit half — the reclaim half
+(peek/complete) lives in `recv()` (item 7).
 
-- `from_handle`: The supplied handle is valid and not used by other code.
-- `receive_begin`: The same invariant as item 3.
-
-**Why it is safe:**
-
-- `from_handle`: The network stack guarantees that the handle was returned by
-  `recv()` and is consumed exactly once.
-- `receive_begin`: The buffer is stored in `rx_buffers[new_token]`, preserving
-  its lifetime.
+**Why it is safe:** slot-index tokens make the token-to-buffer mapping a
+direct array lookup; the c3b slot-generation pins reject stale-generation
+reap presentations.
 
 **Callers:**
 
-- The upper network stack, which guarantees handle uniqueness.
+- The upper network stack after frame consumption; handle uniqueness is its
+  contract.
 
-### 5. `transmit_complete` In `VirtIoNetDev::recycle_tx()` (`net.rs:390-420`)
+### 5. TX Reap In `VirtIoNetDev::recycle_tx()` (`net.rs`, impl NetDevice)
 
 ```rust
-unsafe {
-    self.inner.lock().transmit_complete(token, tx_buf.frame()).map_err(as_driver_error)?;
-}
+let Some(slot) = tx.peek_used().map_err(as_driver_error)? else { ... };
+unsafe { tx.complete_used(slot, &readables, &mut writables) }?;
 ```
 
-**Invariant:** The buffer frame associated with `token` is the same frame as
-`tx_buf.frame()`.
+**Invariant:** the re-presented readable frame prefix is the exact
+(ptr,len) published by `send()` under that slot token (chain-reuse
+invariant, verify-only snapshot).
 
-**Why it is safe:** `tx_buf` is removed from `tx_buffers[token]`, where `send()`
-placed it, so the token-to-buffer correspondence is correct.
+**Why it is safe:** `tx_buffers[slot]` held the frame from send to reap;
+the pool retains it until this call returns. An unowned used head is a
+device contract violation: the reap answers Err and keeps every pool
+buffer intact (no guessed release, c8/r4).
 
-**Callers:**
-
-- `VirtIoNetDev::recycle_tx()`, where the token and buffer come from the same
-  array index.
-
-### 6. `from_handle` And `transmit_begin` In `VirtIoNetDev::send()` (`net.rs:422-439`)
+### 6. TX Publish `add_chain` In `VirtIoNetDev::send()` (`net.rs`, impl NetDevice)
 
 ```rust
 let tx_buf = unsafe { NetBuf::from_handle(tx_buf) };
-let token = unsafe {
-    self.inner.lock().transmit_begin(tx_buf.frame()).map_err(as_driver_error)?
-};
+unsafe { tx.add_chain(&readables, &mut writables, slot) }?;
 ```
 
 **Invariants:**
 
-- `from_handle`: The handle is valid and unused.
-- `transmit_begin`: The buffer frame remains valid until transmission
-  completes.
+- `from_handle`: The handle is valid and used exactly once (network-stack
+  contract).
+- `add_chain`: The buffer is stored in `tx_buffers[slot]` before
+  publication and stays there until `recycle_tx()` reclaims it (item 5).
 
-**Why it is safe:**
-
-- `from_handle`: The caller guarantees that the handle came from
-  `alloc_tx_buf()` and is used exactly once.
-- `transmit_begin`: The buffer is stored in `tx_buffers[token]` until
-  `recycle_tx()` reclaims it.
-
-**Callers:**
-
-- The upper network stack, which guarantees handle uniqueness.
-
-### 7. `receive_complete` In `VirtIoNetDev::recv()` (`net.rs:441-474`)
+### 7. RX Consume In `VirtIoNetDev::recv()` (`net.rs`, impl NetDevice)
 
 ```rust
-let (hdr_len, pkt_len) = unsafe {
-    self.inner.lock().receive_complete(token, rx_buf.buffer_mut()).map_err(as_driver_error)?
-};
+let slot = rx.peek_used().map_err(as_driver_error)?;   // attributes head
+unsafe { rx.complete_used(slot, &readables, &mut frame) }?; // retires exact chain
 ```
 
-**Invariant:** The buffer associated with `token` is the same buffer as
-`rx_buf.buffer_mut()`.
+**Invariant:** the re-presented writable is the exact buffer published
+under that slot token (chain-reuse invariant); the device stops writing at
+peek attribution, and the parsed header (`hdr_len`, `pkt_len`) is validated
+against the buffer capacity before any metadata write.
 
-**Why it is safe:** `rx_buf` is removed from `rx_buffers[token]`, where
-`try_new()` or `recycle_rx()` placed it, so the token-to-buffer correspondence
-is correct.
-
-**Callers:**
-
-- `VirtIoNetDev::recv()`, where the token and buffer come from the same array
-  index.
+**Why it is safe:** the buffer stays in `rx_buffers[slot]` from prefill
+(item 3) to this call; the caller of `recv` receives a copied view, and
+resubmission happens only through `recycle_rx` (item 4).
 
 ### 8. Vsock TX Buffer Slices And Descriptor Completion
 (`contracts/vsock`, `socket.rs`)
 
 `VsockTxBuf::header()`, `payload()`, `frame()`, and their mutable variants
 construct slices from the buffer's fixed pool slot. The virtio adapter passes
-`frame()` to `transmit_begin()`, and `reclaim_completed_tx_locked()` passes the
-same frame to `transmit_complete()`.
+`frame()` to the seam `add_chain` at send, and `recycle_tx()` re-presents
+the same frame to `complete_used`.
 
 **Invariants:**
 
@@ -399,7 +378,8 @@ same frame to `transmit_complete()`.
 - The packet remains in `tx_bufs[token]` from submission until completion is
   reclaimed.
 - The descriptor token used for completion is the same token returned by
-  `transmit_begin()`, and its buffer is the packet stored at that index.
+  the seam `add_chain` at send, and its buffer is the packet stored at
+  that index.
 
 **Why it is safe:** Ownership prevents aliasing of the slot while a packet is
 being encoded or transmitted. The in-flight table keeps the owning handle and
@@ -415,8 +395,8 @@ completion restores the packet to its token slot before returning the error.
 ### 9. `unsafe impl Send/Sync` In Device Modules (`blk.rs`, `input.rs`, `net.rs`, `socket.rs`, `virtio_9p.rs`)
 
 ```rust
-unsafe impl<H: Hal, T: Transport> Send for VirtIoBlkDev<H, T> {}
-unsafe impl<H: Hal, T: Transport> Sync for VirtIoBlkDev<H, T> {}
+unsafe impl<D: VirtioDeviceOps> Send for VirtIoBlkDev<D> {}
+unsafe impl<D: VirtioDeviceOps> Sync for VirtIoBlkDev<D> {}
 // Similarly for VirtIoInputState, VirtIoNetDev,
 // VirtIoVsockDev, and VirtIo9pDev.
 ```
@@ -530,10 +510,10 @@ All manual `Send` and `Sync` implementations rely on these guarantees:
 | T-03 | `NetBuf::from_handle` receives an invalid or duplicate handle | High | The network stack reuses a consumed handle | The caller guarantees handle uniqueness; `from_handle` is unsafe and transfers the proof obligation to the caller. |
 | T-04 | Scanout-resource backing dangles | High | Backing is released before `destroy_scanout_resource` | DRM/fbdev retain the backing through `PageRef` from attachment through destruction; destruction failures are logged. |
 | T-05 | IRQ context and normal paths concurrently access a network device | Medium | An IRQ callback runs concurrently with `send` or `recv` | `InnerDev` is protected by `SpinNoIrq`; every access is mutually exclusive. |
-| T-06 | The device is used after IRQ registration fails | Medium | `register_virtio_net_irq` returns `ResourceBusy` | `try_new()` propagates the error and does not create the device. |
+| T-06 | The device is used after IRQ registration fails | Medium | the shell's shim registration inside `find_vqs` returns `ResourceBusy` | `try_new()` propagates the error and tears the established queues down; no device is created. |
 | T-07 | `free_tx_bufs` is exhausted and transmission fails | Low | All TX buffers are in flight | `alloc_tx_buf` returns `DriverError::WouldBlock`; the upper layer waits for `recycle_tx` and retries. |
 | T-08 | A rejected MMIO candidate is reset or otherwise modified during identification | Medium | Every enabled MMIO driver probes each `virtio,mmio` slot, including slots owned by another driver | `identify_mmio_device` uses `read_mmio_header`, which performs no write and constructs no transport; `open_mmio_transport` (whose `Drop` resets the device) runs only after an exact id match. |
-| T-09 | A malicious VMM returns an oversized `pkt_len` through a VirtIO device | High | `receive_complete` returns a packet length larger than the buffer capacity | `recv()` checks `hdr_len + pkt_len <= capacity` before writing `NetBuf` metadata and returns `DriverError::InvalidInput` on overflow; `NetBuf::set_payload_len` has a development-time `debug_assert`. |
+| T-09 | A malicious VMM returns an oversized `pkt_len` through a VirtIO device | High | `complete_used` returns a device-written length larger than the buffer capacity | `recv()` checks `hdr_len + pkt_len <= capacity` before writing `NetBuf` metadata and returns `DriverError::InvalidInput` on overflow; `NetBuf::set_payload_len` has a development-time `debug_assert`. |
 | T-10 | A malicious VMM returns a forged 9p response | Medium | Data returned by `request()` violates the 9p protocol | The upper 9p filesystem validates response format; this module does not parse response content. |
 | T-11 | A malicious VMM returns an oversized `mount_tag` | Medium | `VirtIO9p::mount_tag()` returns an overlong string | `virtio-drivers` reads it from configuration space, whose field length is bounded by the device configuration contract. |
 | T-12 | The block layer does not enforce VirtIO read-only capability | Medium | The VMM negotiates `VIRTIO_BLK_F_RO`, but the block core treats the disk as writable | `VirtIoBlkDev` propagates inherent read-only capability to the block core and rejects writes again at the lower write entry. |
@@ -566,11 +546,16 @@ All manual `Send` and `Sync` implementations rely on these guarantees:
 - **Panic policy:**
   - `identify_mmio_device` and `open_mmio_transport` do not panic; invalid
     regions and headers are returned as `MmioError`.
-  - `try_new()` panics when `receive_begin` returns an unexpected token,
+  - `try_new()` fails with BadState when establishment returns an
+    unexpected queue count,
     indicating an internal consistency failure.
-  - The IRQ block path panics on unknown or out-of-range tokens, unproven
-    descriptor reclamation, and `NotReady` completion outcomes (see IRQ Block
-    Request Safety). Other paths propagate errors through `DriverResult`.
+  - The IRQ block path answers `Err` on unknown or out-of-range tokens and
+    unproven descriptor reclamation (c8/r4 CG-021 conversion): the violation
+    is latched, later admissions fail fast, and close force-retires the
+    outstanding BIOs with Io after an acknowledged reset — no panic on
+    device-supplied ring input. Status-byte outcomes (incl. `NotReady`)
+    reach the bio as terminal errors without touching the ring channel.
+    Other paths propagate errors through `DriverResult`.
   - Some other paths, for example in socket `poll_event`, also contain `expect`
     calls.
 - **Recovery:**
@@ -731,3 +716,16 @@ a mutable notification decision, with saturation and a conservative full-cycle
 kick. It creates no address or allocation authority and is unaffected by a
 failed publication. Existing availability-index publication barriers still
 precede the event read and transport kick.
+
+## PM resume config-window reads (c8, xreview SD-005)
+
+`VirtIoBlkDev::resume()` performs two `unsafe { ops.read_config::<u32>(offset) }`
+calls (capacity low/high words, offsets 0 and 4) inside the acknowledged-reset
+re-establishment sequence, mirroring the vendor capacity check (device/blk.rs
+132-138). The seam requires the unsafe wrapper because a transport could be
+backed by memory-mapped registers with alignment/size contracts only the
+device spec pins; the calls are safe here because offset+size stays within the
+virtio-blk config space defined by the spec (§5.2.4), the device is pinned to
+Block type by the shell's device_type check at establishment, and the geometry
+comparison rejects any drift before the ring is republished. The same
+read_config shape is used at establishment with the identical offset bounds.

@@ -4,13 +4,14 @@
 
 //! Private MSI-X ownership tests; configuration accesses use RAM, not hardware.
 
-use alloc::{boxed::Box, sync::Arc};
+use alloc::sync::Arc;
+use kalloc_types::KBox;
 use core::sync::atomic::{AtomicUsize, Ordering};
 
 use driver_os_api::{
     IrqHandler, IrqHandlerToken, IrqResource, IrqTrigger, MsiMessage, ResError, Virq,
 };
-use unittest::{assert, assert_eq, def_test};
+use unittest::{assert, assert_eq, def_test, TestResult};
 
 use super::*;
 
@@ -58,19 +59,25 @@ impl IrqOp for ReleaseProvider {
               and aligned MMIO backing retained through copied accessors; kernel allocator \
               dependencies are forbidden"
 )]
-fn fixture() -> (
+fn fixture() -> Option<(
     PciIrqState,
     &'static ReleaseProvider,
     PciConfigAccess,
     DeviceFunction,
-) {
-    let provider = Box::leak(Box::new(ReleaseProvider {
+)> {
+    let Ok(provider_box) = KBox::new(ReleaseProvider {
         blocked_irq: AtomicUsize::new(usize::MAX),
         attempts: AtomicUsize::new(0),
         released: AtomicUsize::new(0),
         last_irq: AtomicUsize::new(0),
-    }));
-    let window = Box::leak(Box::new([0u32; 64]));
+    }) else {
+        return None;
+    };
+    let provider = KBox::leak(provider_box);
+    let Ok(window_box) = KBox::new([0u32; 64]) else {
+        return None;
+    };
+    let window = KBox::leak(window_box);
     // SAFETY: aligned program-lifetime RAM covers BDF 0 and offsets 0..255.
     // Only this fixture's sequential volatile accesses use the window.
     let mut config = unsafe { PciConfigAccess::new(window.as_mut_ptr().cast(), pci::Cam::MmioCam) };
@@ -80,7 +87,10 @@ fn fixture() -> (
         function: 0,
     };
     config.write_word(bdf, 0x40, 1 << 31);
-    let common = Box::leak(Box::new([0u64; 8]));
+    let Ok(common_box) = KBox::new([0u64; 8]) else {
+        return None;
+    };
+    let common = KBox::leak(common_box);
     let common_cfg = VirtioPciCommonCfg::new(core::ptr::NonNull::from(common).cast());
     let msix = PciMsixState {
         common_cfg,
@@ -106,12 +116,14 @@ fn fixture() -> (
             MsiMessage::new(0xfee0_0000, 0x91),
         ),
     };
-    (PciIrqState::new(Some(msix)), provider, config, bdf)
+    Some((PciIrqState::new(Some(msix)), provider, config, bdf))
 }
 
 #[def_test]
 fn configuration_failure_retains_allocation_until_teardown() {
-    let (mut state, provider, config, bdf) = fixture();
+    let Some((mut state, provider, config, bdf)) = fixture() else {
+        return TestResult::Failed;
+    };
     assert_eq!(
         state.interrupt_mode(),
         virtio_drivers::transport::InterruptMode::Msix
@@ -136,7 +148,9 @@ fn configuration_failure_retains_allocation_until_teardown() {
 
 #[def_test]
 fn rejected_release_retains_disabled_owner_for_retry() {
-    let (mut state, provider, config, bdf) = fixture();
+    let Some((mut state, provider, config, bdf)) = fixture() else {
+        return TestResult::Failed;
+    };
     provider.blocked_irq.store(0x5a31, Ordering::Relaxed);
     assert_eq!(state.try_release(), Err(ResError::Busy));
     assert!(state.is_failed());

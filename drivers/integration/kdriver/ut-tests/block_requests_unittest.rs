@@ -8,7 +8,6 @@ use alloc::{sync::Arc, vec::Vec};
 use core::sync::atomic::{AtomicUsize, Ordering};
 
 use block::{Gendisk, completion::BlockCompletionOperations};
-use driver_os_api::IrqHandler;
 use kirq::context::test_support::ScopedHardIrqContext;
 use unittest::{assert_eq, def_test};
 
@@ -74,7 +73,11 @@ fn virtio_requests_sleep_across_cpus_and_reclaim_through_block_softirq() {
         if batch != 0 {
             {
                 let _irq = ScopedHardIrqContext::enter();
-                core::assert!(disk.handle(0).handled());
+                // c3b: the device interrupt is now acknowledged inside the
+                // shell's ISR shim (registered at find_vqs), not by a
+                // VirtIoBlkDev IrqHandler. Fire the shim through the test
+                // transport's captured handler, then drive the reclaimer.
+                core::assert!(virtio::mock_virtio::fire_block_test_irq());
                 reclaimer.mark_pending();
             }
             kirq::softirq::run_pending_softirqs();

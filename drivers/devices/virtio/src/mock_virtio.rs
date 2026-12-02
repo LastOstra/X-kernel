@@ -5,7 +5,7 @@
 use core::{
     cell::RefCell,
     ptr::NonNull,
-    sync::atomic::{AtomicUsize, Ordering},
+    sync::atomic::{AtomicBool, AtomicUsize, Ordering},
 };
 
 use virtio_drivers::{
@@ -15,7 +15,10 @@ use virtio_drivers::{
 use zerocopy::{FromBytes, Immutable, IntoBytes};
 
 #[cfg(feature = "block")]
-pub use crate::blk::{BlockTestHal, BlockTestHardware, BlockTestTransport, block_test_disk};
+pub use crate::blk::{
+    BlockTestHal, BlockTestHardware, BlockTestTransport, block_test_disk, block_test_disk_try_with,
+    block_test_disk_with, block_test_disk_with_hw, fire_block_test_irq,
+};
 
 extern crate alloc;
 use alloc::{
@@ -105,6 +108,10 @@ pub struct MockTransport {
     pub features: u64,
     pub config_space: Arc<kspin::SpinNoIrq<[u8; 256]>>,
     pub config_read_count: Arc<AtomicUsize>,
+    /// Device config generation reported to the driver (r7b pins).
+    pub config_generation_value: Arc<AtomicUsize>,
+    /// When set, every generation read advances it (unstable-config sim).
+    pub config_generation_changes: Arc<AtomicBool>,
     pub interrupt_ack_count: Arc<AtomicUsize>,
     pub interrupt_status: Arc<AtomicUsize>,
     pub interrupt_mode: virtio_drivers::transport::InterruptMode,
@@ -136,6 +143,8 @@ impl MockTransport {
             features: 0,
             config_space: Arc::new(kspin::SpinNoIrq::new([0; 256])),
             config_read_count: Arc::new(AtomicUsize::new(0)),
+            config_generation_value: Arc::new(AtomicUsize::new(0)),
+            config_generation_changes: Arc::new(AtomicBool::new(false)),
             interrupt_ack_count: Arc::new(AtomicUsize::new(0)),
             interrupt_status: Arc::new(AtomicUsize::new(0)),
             queue: None,
@@ -225,8 +234,15 @@ impl Transport for MockTransport {
     }
 
     fn read_config_generation(&self) -> u32 {
-        self.config_read_count.fetch_add(1, Ordering::Relaxed);
-        0
+        // Observable generation for the r7b stable-read pins: the test
+        // controls it through `config_generation_value` (ratchets when
+        // `config_generation_changes` is set, emulating a flapping
+        // device).
+        if self.config_generation_changes.load(Ordering::Relaxed) {
+            self.config_generation_value.fetch_add(1, Ordering::Relaxed) as u32
+        } else {
+            self.config_generation_value.load(Ordering::Relaxed) as u32
+        }
     }
 
     fn read_config_space<T: FromBytes + IntoBytes>(&self, offset: usize) -> Result<T> {

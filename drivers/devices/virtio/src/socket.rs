@@ -4,6 +4,19 @@
 
 //! Raw VirtIO vsock transport adapter.
 //!
+//! M3-EXEMPT(vsock): this adapter is exempt from the M3 transport-seam
+//! migration (c5 ruling option 3, architect-approved). Scope of the
+//! exemption: the SEAM QUEUE PRIMITIVES only — the vendor protocol state
+//! machine (connections/credit/multi-stream, ~2.5k lines) stays out of
+//! tree, and re-adjudication happens at the M4 PCI confluence.
+//! The M2 exit-propagation guarantees are NOT exempt and verified not
+//! bypassed: vsock connects through the unified dispatch
+//! (kdriver activate_mmio/activate_pci -> dispatch_virtio_try_new), the
+//! function->transport dependency edge is built BEFORE any kind arm at
+//! `ctx.add_dependency(supplier)` (activate_mmio.rs:46, activate_pci.rs:
+//! 57), so transport removal silences an active vsock exactly like every
+//! other virtio function. Grep this marker from c6 until M4 closes it.
+//!
 //! This adapter wraps [`VirtIOSocket`] from the `virtio-drivers` crate and
 //! exposes only packet-level virtio-vsock operations: connect, accept, send,
 //! receive-event poll, and credit control. It does not keep connection tables,
