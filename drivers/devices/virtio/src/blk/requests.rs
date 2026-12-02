@@ -414,27 +414,62 @@ impl VirtioRequest {
 /// Owns queued and submitted requests, including their protocol allocations.
 pub(super) struct BlockRequests {
     pending: RequestList,
-    // Each non-null token owns one KBox transferred before DMA publication.
-    // The array spans the ceiling depth; only the first `depth` slots are
-    // ever used (a token must be a valid head index in the established
-    // ring, and vendor add_own indexes descriptors by the token).
-    in_flight: [Option<NonNull<VirtioRequest>>; MAX_QUEUE_SIZE],
-    depth: usize,
+    // Token table sized to the established ring's own depth (device-advertised),
+    // like Linux sizing the blk-mq tag set by virtqueue_get_vring_size. Each
+    // occupied slot owns one KBox transferred before DMA publication; a token
+    // must be a valid head index in the ring (vendor add_own indexes
+    // descriptors by the token). `in_flight.len()` is the depth.
+    in_flight: KBox<[Option<NonNull<VirtioRequest>>]>,
+    // Stack of currently-free slot indices (blk-mq tag allocation). Alloc
+    // pops from `free[..free_len]` and free pushes, both O(1); a slot lives
+    // here exactly while its `in_flight` entry is `None`. Replaces the old
+    // per-submit `O(depth)` linear scan for the first empty token.
+    free: KBox<[usize]>,
+    free_len: usize,
 }
 
 impl BlockRequests {
-    // Fixed array sized to the ceiling depth (c7): no heap slice remains
-    // in the request tracker; callers construct with the established
-    // queue's own depth (device-advertised, like Linux virtblk sizing the
-    // tag set by virtqueue_get_vring_size).
-    pub(super) fn new(descriptors: u16) -> Self {
+    // The table is allocated to the established ring's depth, so the tag
+    // pool can no longer diverge from the hardware ring (the fixed
+    // MAX_QUEUE_SIZE array + separate runtime `depth` field was a patch, not
+    // a root fix). Callers construct with the queue's own `queue_depth()`.
+    pub(super) fn new(descriptors: u16) -> DriverResult<Self> {
         let depth = usize::from(descriptors);
         assert!(depth != 0 && depth <= MAX_QUEUE_SIZE);
-        Self {
-            pending: RequestList::new(RequestAdapter::NEW),
-            in_flight: [None; MAX_QUEUE_SIZE],
-            depth,
+        // `Option<NonNull>` and `usize` are `Copy`, so both tables build from
+        // a single prototype value. Allocation happens once at init in a
+        // fallible context; OOM retires the submitter with NoMemory rather
+        // than aborting (preserving the abort-free contract c7 kept).
+        let in_flight = KBox::new_slice(None::<NonNull<VirtioRequest>>, depth)
+            .map_err(|_| DriverError::NoMemory)?;
+        let mut free = KBox::new_slice(0usize, depth).map_err(|_| DriverError::NoMemory)?;
+        for (slot, entry) in free.iter_mut().enumerate() {
+            *entry = slot;
         }
+        Ok(Self {
+            pending: RequestList::new(RequestAdapter::NEW),
+            in_flight,
+            free,
+            free_len: depth,
+        })
+    }
+
+    /// blk-mq tag alloc: the next free slot index, or `None` when every
+    /// token is in flight (the vendor QueueFull path).
+    fn alloc_slot(&mut self) -> Option<usize> {
+        if self.free_len == 0 {
+            return None;
+        }
+        self.free_len -= 1;
+        Some(self.free[self.free_len])
+    }
+
+    /// Return `slot` to the free-tag stack. Invariant: called exactly when a
+    /// token stops owning a request, so `slot` is on the stack iff its
+    /// `in_flight` entry is `None`.
+    fn release_slot(&mut self, slot: usize) {
+        self.free[self.free_len] = slot;
+        self.free_len += 1;
     }
 
     /// c8/r4 ring-violation fallback: move every unfinished node —
@@ -457,10 +492,18 @@ impl BlockRequests {
                 completed.push_back(node);
             }
         }
+        // Every token is now free; reset the tag stack to fully available so
+        // the alloc/free invariant holds for any later use.
+        for (slot, entry) in self.free.iter_mut().enumerate() {
+            *entry = slot;
+        }
+        self.free_len = self.in_flight.len();
     }
 
     pub(super) fn is_drained(&self) -> bool {
-        self.pending.is_empty() && self.in_flight.iter().all(Option::is_none)
+        // O(1): a slot is free iff its token is `None`, so every token being
+        // free is exactly `free_len == depth`.
+        self.pending.is_empty() && self.free_len == self.in_flight.len()
     }
 
     fn dispatch<Q: VirtqueueOps>(
@@ -477,7 +520,9 @@ impl BlockRequests {
                 completed.push_back(node);
                 continue;
             }
-            let Some(slot) = (0..self.depth).find(|&i| self.in_flight[i].is_none()) else {
+            // O(1) tag alloc (blk-mq) instead of scanning for the first empty
+            // token each submit.
+            let Some(slot) = self.alloc_slot() else {
                 // Token table full: the vendor QueueFull path, re-queued.
                 self.pending.push_front(node);
                 break;
@@ -495,6 +540,8 @@ impl BlockRequests {
                     // still owns the KBox transferred above, with no device access.
                     self.pending
                         .push_front(unsafe { KBox::from_raw(pointer.as_ptr()) });
+                    // The token was never published, so hand it back.
+                    self.release_slot(slot);
                     break;
                 }
                 Ok(_) => {
@@ -505,6 +552,7 @@ impl BlockRequests {
                     // SAFETY: an error has no live DMA references; ownership was
                     // never transferred into the token table.
                     completed.push_back(unsafe { KBox::from_raw(pointer.as_ptr()) });
+                    self.release_slot(slot);
                 }
             }
         }
@@ -532,7 +580,7 @@ impl BlockRequests {
             // invariant. Answer Err instead of panicking: the caller
             // marks the violation, retires what reclaim already took,
             // and begin_close force-retires the rest (leak-clean).
-            let owned = slot < self.depth;
+            let owned = slot < self.in_flight.len();
             let pointer = match owned.then(|| self.in_flight[slot].take()).flatten() {
                 Some(pointer) => pointer,
                 None => return Err(DriverError::BadState),
@@ -572,6 +620,10 @@ impl BlockRequests {
             } else {
                 completed.push_back(node);
             }
+            // The token has stopped owning a request (retired to pending for a
+            // split-resubmit or to completed), so its slot returns to the tag
+            // stack. `take` above already cleared `in_flight[slot]`.
+            self.release_slot(slot);
         }
         Ok(())
     }

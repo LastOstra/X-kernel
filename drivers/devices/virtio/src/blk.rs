@@ -279,18 +279,21 @@ impl<D: VirtioDeviceOps> VirtIoBlkDev<D> {
             // executor and calls enable_interrupts (old try_new_irq shape).
             queue.mask_interrupt();
         }
-        // Token table follows the established ring: the shell's
-        // monomorphized depth (capped by the device at activation) is
-        // authoritative, exactly Linux deriving the tag depth from the
-        // vring size (sampled before the queue moves into the state).
+        // Token table follows the established ring: the shell's run-time
+        // depth (capped by the device at activation) is authoritative,
+        // exactly Linux deriving the tag depth from the vring size (sampled
+        // before the queue moves into the state). Allocated now, in a
+        // fallible context, so an OOM retires the probe cleanly instead of
+        // aborting; queue/ops drop (returning the vqs) on the `?` path.
         let queue_depth = queue.queue_depth();
+        let requests = BlockRequests::new(queue_depth)?;
         ops.finish_init();
         let index = VD_INDEX.fetch_add(1, Ordering::Relaxed);
         Ok(Self {
             state: SpinNoIrq::new(BlockState {
                 queue: Some(queue),
                 ops: Some(ops),
-                requests: BlockRequests::new(queue_depth),
+                requests,
                 is_irq_driven,
                 is_accepting: true,
                 is_suspended: false,
