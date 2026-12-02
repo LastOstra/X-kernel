@@ -64,6 +64,7 @@ pub mod ramdisk_image;
 
 mod queue;
 mod stats;
+mod tracing_hooks;
 
 // #[cfg(feature = "sdmmc")]
 // pub mod sdmmc;
@@ -71,6 +72,8 @@ mod stats;
 pub use driver_base::{Device, DeviceKind, DriverError, DriverResult};
 pub use queue::{BlkMqOperations, QueueLimits, Request, RequestQueue, SECTOR_SHIFT, SECTOR_SIZE};
 pub use stats::{BlockIoStats, init_io_clock};
+pub use tracing_hooks::register_block_trace_hooks;
+use tracing_hooks::{bio_rwbs, fire_block_bio_queue};
 
 bitflags::bitflags! {
     /// Access mode passed from an opened block-device file to the block driver.
@@ -864,6 +867,14 @@ impl BlockDevice {
             Ok((sector, sectors)) => {
                 bio.start_accounting(sectors);
                 bio.remap(sector);
+                // Mirrors Linux tracing_block_bio_queue at the end of
+                // submit_bio: fired once the bio is validated and owned.
+                fire_block_bio_queue(
+                    self.device_number().0,
+                    sector,
+                    sectors,
+                    bio_rwbs(bio.operation()),
+                );
                 self.queue.submit(bio);
             }
             Err(error) => bio.end_io(Err(error)),

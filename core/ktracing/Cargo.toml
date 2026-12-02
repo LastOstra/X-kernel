@@ -20,6 +20,7 @@ tracepoint = []
 
 [dependencies]
 ktracepoint = { workspace = true }
+block = { workspace = true }
 karch = { workspace = true }
 khal = { workspace = true }
 static-keys = { workspace = true }

@@ -373,6 +373,11 @@ impl Bio {
         self.vectors.get(index).map(|vector| vector.range.len())
     }
 
+    /// Byte size of all extents, independent of the driver's transfer cursor.
+    pub(crate) fn total_bytes(&self) -> usize {
+        self.vectors.iter().map(|vector| vector.range.len()).sum()
+    }
+
     /// Adapts this bio for a backend accepting one contiguous read buffer.
     /// A single range is passed directly; only scatter requests use staging.
     ///

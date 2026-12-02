@@ -3696,6 +3696,7 @@ dependencies = [
 name = "ktracing"
 version = "0.3.0-dev"
 dependencies = [
+ "block",
  "karch",
  "kcompletion",
  "khal",

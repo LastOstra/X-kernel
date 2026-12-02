@@ -8,7 +8,10 @@ use alloc::sync::Arc;
 
 use driver_base::{DriverError, DriverResult};
 
-use crate::Bio;
+use crate::{
+    Bio,
+    tracing_hooks::{bio_rwbs, fire_block_rq_complete, fire_block_rq_issue},
+};
 
 /// Shift from bytes to Linux block sectors.
 pub const SECTOR_SHIFT: u32 = 9;
@@ -118,6 +121,14 @@ impl RequestQueue {
                     vector_index: 0,
                     vector_offset: 0,
                 };
+                // Mirrors Linux block_rq_issue in blk_mq_start_request: the
+                // request left the queue and enters driver ownership.
+                fire_block_rq_issue(
+                    request.bio.device().device_number().0,
+                    request.bio.sector(),
+                    request.bio.total_bytes() as u64 >> SECTOR_SHIFT,
+                    bio_rwbs(request.bio.operation()),
+                );
                 operations.queue_rq(request);
             }
         }
@@ -231,6 +242,15 @@ impl Request {
 
     /// Completes the request after all device references have been retired.
     pub fn complete(self, status: DriverResult) {
+        // Mirrors Linux block_rq_complete in blk_mq_end_request: fired with
+        // the terminal position, before the bio's end I/O callback.
+        fire_block_rq_complete(
+            self.bio.device().device_number().0,
+            self.bio.sector(),
+            self.bio.total_bytes() as u64 >> SECTOR_SHIFT,
+            bio_rwbs(self.bio.operation()),
+            status.as_ref().err().map_or(0, |error| *error as u64 + 1),
+        );
         self.bio.end_io(status);
     }
 }

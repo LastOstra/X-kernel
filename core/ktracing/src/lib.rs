@@ -216,6 +216,115 @@ ktracepoint::define_event_trace!(
     ))
 );
 
+/// ASCII `rwbs` code carried as `u64` through the hook seam.
+const fn block_rwbs_str(rwbs: u64) -> &'static str {
+    if rwbs == b'R' as u64 {
+        "R"
+    } else if rwbs == b'W' as u64 {
+        "W"
+    } else if rwbs == b'F' as u64 {
+        "F"
+    } else {
+        "?"
+    }
+}
+
+ktracepoint::define_event_trace!(
+    block_bio_queue,
+    TP_lock(crate::TraceRawLock),
+    TP_kops(crate::Kops),
+    TP_system(block),
+    TP_PROTO(devt: u64, sector: u64, nr_sector: u64, rwbs: u64),
+    TP_STRUCT__entry {
+        devt: u64,
+        sector: u64,
+        nr_sector: u64,
+        rwbs: u64,
+        ts_ns: u64,
+    },
+    TP_fast_assign {
+        devt: devt,
+        sector: sector,
+        nr_sector: nr_sector,
+        rwbs: rwbs,
+        ts_ns: khal::time::monotonic_time().as_nanos_u64_saturating(),
+    },
+    TP_ident(__entry),
+    TP_printk(format_args!(
+        "devt={:#x} sector={} nr_sector={} rwbs={} ts_ns={}",
+        __entry.devt,
+        __entry.sector,
+        __entry.nr_sector,
+        block_rwbs_str(__entry.rwbs),
+        __entry.ts_ns
+    ))
+);
+
+ktracepoint::define_event_trace!(
+    block_rq_issue,
+    TP_lock(crate::TraceRawLock),
+    TP_kops(crate::Kops),
+    TP_system(block),
+    TP_PROTO(devt: u64, sector: u64, nr_sector: u64, rwbs: u64),
+    TP_STRUCT__entry {
+        devt: u64,
+        sector: u64,
+        nr_sector: u64,
+        rwbs: u64,
+        ts_ns: u64,
+    },
+    TP_fast_assign {
+        devt: devt,
+        sector: sector,
+        nr_sector: nr_sector,
+        rwbs: rwbs,
+        ts_ns: khal::time::monotonic_time().as_nanos_u64_saturating(),
+    },
+    TP_ident(__entry),
+    TP_printk(format_args!(
+        "devt={:#x} sector={} nr_sector={} rwbs={} ts_ns={}",
+        __entry.devt,
+        __entry.sector,
+        __entry.nr_sector,
+        block_rwbs_str(__entry.rwbs),
+        __entry.ts_ns
+    ))
+);
+
+ktracepoint::define_event_trace!(
+    block_rq_complete,
+    TP_lock(crate::TraceRawLock),
+    TP_kops(crate::Kops),
+    TP_system(block),
+    TP_PROTO(devt: u64, sector: u64, nr_sector: u64, rwbs: u64, errors: u64),
+    TP_STRUCT__entry {
+        devt: u64,
+        sector: u64,
+        nr_sector: u64,
+        rwbs: u64,
+        errors: u64,
+        ts_ns: u64,
+    },
+    TP_fast_assign {
+        devt: devt,
+        sector: sector,
+        nr_sector: nr_sector,
+        rwbs: rwbs,
+        errors: errors,
+        ts_ns: khal::time::monotonic_time().as_nanos_u64_saturating(),
+    },
+    TP_ident(__entry),
+    TP_printk(format_args!(
+        "devt={:#x} sector={} nr_sector={} rwbs={} errors={} ts_ns={}",
+        __entry.devt,
+        __entry.sector,
+        __entry.nr_sector,
+        block_rwbs_str(__entry.rwbs),
+        __entry.errors,
+        __entry.ts_ns
+    ))
+);
+
 /// Initialize global tracepoint manager once.
 pub fn trace_point_manager() -> &'static TracingEventsManager<TraceRawLock, Kops> {
     TRACE_MANAGER.call_once(|| {
@@ -232,6 +341,11 @@ pub fn trace_point_manager() -> &'static TracingEventsManager<TraceRawLock, Kops
         let manager =
             global_init_events::<TraceRawLock, Kops>().expect("failed to initialize trace events");
         ktask::register_sched_trace_hooks(trace_sched_wakeup, trace_sched_switch);
+        block::register_block_trace_hooks(
+            trace_block_bio_queue,
+            trace_block_rq_issue,
+            trace_block_rq_complete,
+        );
         manager
     })
 }
