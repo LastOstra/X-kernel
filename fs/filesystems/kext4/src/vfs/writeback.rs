@@ -132,7 +132,18 @@ struct WritebackPass {
     private: Arc<Ext4Inode>,
     super_block: Arc<SuperBlock>,
     pending_mapped: Vec<PendingMappedBatch>,
+    pending_bytes: usize,
 }
+
+// The mapped fast pipeline copies each folio set into a snapshot buffer,
+// so its in-flight window is bounded by SNAPSHOT MEMORY, exactly like
+// Linux bounds dirty data, not by a batch count: a count of four forced
+// 4 KiB random folios into serial rounds of four (fsync of 64 pages =
+// 16 wait rounds), while full-size batches already carried the same
+// memory at that count. Keep the historical worst-case window
+// (MAX_INFLIGHT_BATCHES full batches) and let small batches fly
+// concurrently.
+const MAX_INFLIGHT_BYTES: usize = MAX_INFLIGHT_BATCHES * MAX_WRITEBACK_BYTES;
 
 impl WritebackPass {
     fn submit(
@@ -174,13 +185,15 @@ impl WritebackPass {
                 // The submission guard excludes mapping removal until this local
                 // pipeline drains, so no worker is needed for these overwrites.
                 queue.drain();
+                let batch_bytes = data.len();
                 let io = plan
                     .submit(data)
                     .map_err(into_vfs_err)
                     .inspect_err(|&error| self.record_error(error))?;
                 let context = self.completion(offset, completion, CompletionKind::Mapped);
                 self.pending_mapped.push(PendingMappedBatch { io, context });
-                if self.pending_mapped.len() == MAX_INFLIGHT_BATCHES {
+                self.pending_bytes += batch_bytes;
+                if self.pending_bytes >= MAX_INFLIGHT_BYTES {
                     self.drain_mapped()?;
                 }
                 return Ok(());
@@ -248,6 +261,7 @@ impl WritebackPass {
 
     fn drain_mapped(&mut self) -> VfsResult<()> {
         let mut first_error = None;
+        self.pending_bytes = 0;
         for pending in self.pending_mapped.drain(..) {
             let result = pending.io.wait();
             if let Err(error) = pending.context.finish(result) {
@@ -272,6 +286,7 @@ pub(super) fn writepages(mapping: &AddressSpace, control: &mut WritebackControl)
         inode: inode.clone(),
         private: private.clone(),
         pending_mapped: Vec::new(),
+        pending_bytes: 0,
     };
     let submitted = mapping.submit_cached_ranges(control, MAX_WRITEBACK_BYTES, |control, batch| {
         pass.submit(mapping, control, batch)
