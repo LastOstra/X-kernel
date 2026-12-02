@@ -24,8 +24,8 @@ use pagecache::{FolioGuard, PageIndex};
 
 use crate::{
     AddressSpace, DirContext, FallocateFlags, FileSlot, FileSlots, Kiocb, MagicLinkOps, MmapMapper,
-    Mutex, MutexGuard, NodeFlags, NodeType, OpenFlags, Path, TypeMap, VfsError, VfsInode,
-    VfsResult,
+    Mutex, MutexGuard, NodeFlags, NodeType, OpenFlags, Path, RwLockWriteGuard, TypeMap, VfsError,
+    VfsInode, VfsResult,
 };
 
 /// A captured, event-filtered wait source independent of current file readiness.
@@ -988,6 +988,16 @@ pub struct VfsFile {
     created_under: Option<(Arc<VfsInode>, String)>,
 }
 
+/// Outcome of the inode write step: the write is already complete, or the
+/// caller holds the exclusive inode lock and runs the backend write.
+enum InodeWriteOutcome<'a> {
+    /// The shared overwrite fast path completed the write with this count.
+    Completed(usize),
+    /// Exclusive inode lock held and privileges revoked; hold across the
+    /// backend write.
+    Admitted(RwLockWriteGuard<'a, ()>),
+}
+
 impl VfsFile {
     /// Returns the credentials captured when this file was opened.
     pub fn cred(&self) -> &Arc<Cred> {
@@ -1434,34 +1444,40 @@ impl VfsFile {
 
     /// Writes from an iterator using `cred` for write-time privilege checks.
     ///
-    /// Linux `file-remove-privs` consults the writing task's effective
+    /// Linux `file_remove_privs` consults the writing task's effective
     /// `CAP_FSETID` (`capable()`), not the credential captured when the file
     /// was opened, so syscall entry points pass the current credential here.
+    ///
+    /// - `iter`: source iterator; `count()` is the requested byte length.
+    /// - `pos`: caller position, advanced to the write end on success unless
+    ///   this is a stream.
+    /// - `cred`: writing task's current credential for privilege revocation.
+    ///
+    /// Returns: bytes written.
+    ///
+    /// Errors: admission and area-check errors propagate; other errors
+    /// propagate unchanged.
+    ///
+    /// Locking: a writer takes writable-mount admission, then the inode lock
+    /// (exclusive for revocation, shared together with the data lock for the
+    /// overwrite fast path) held across the backend write. Three cases take no
+    /// inode lock and reach the backend for its own checks: an empty write, a
+    /// regular-file write starting at or beyond the size limit, and a handle
+    /// opened without `FMode::WRITER`. May sleep.
     pub fn write_iter_from_as(
         &self,
         iter: &mut IovIterSource<'_>,
         pos: &mut u64,
         cred: &Cred,
     ) -> VfsResult<usize> {
-        let file_mode = self.mode();
-        let writes = file_mode.contains(FMode::WRITER);
+        let writes = self.mode().contains(FMode::WRITER);
         let _write_guard = if writes {
             Some(self.path().lock_writable_mount()?)
         } else {
             None
         };
-        // Block devices keep the caller's position for appends: Linux
-        // `blkdev_write_iter` writes at `ki_pos` and never repositions to the
-        // capacity end like regular-file append handling does.
-        let appends_at_end = self.flags().contains(OpenFlags::APPEND)
-            && self.inode().node_type() != NodeType::BlockDevice;
-        let start = if self.is_stream() {
-            0
-        } else if appends_at_end {
-            self.size()
-        } else {
-            *pos
-        };
+
+        let start = self.write_start(*pos);
         // Reject an impossible range before touching metadata. A writer holds
         // the writable-mount guard taken above; a handle opened without
         // `FMode::WRITER` (special files) holds none, so only the open-file
@@ -1474,6 +1490,7 @@ impl VfsFile {
         // such as an immutable inode's `EPERM`) to the backend.
         let beyond_size_limit =
             self.inode().node_type() == NodeType::RegularFile && start >= self.max_file_size();
+
         // Linux `vfs_write()` drops set-UID/set-GID bits and the file
         // capability attribute before the filesystem sees the data, so a
         // writable privileged executable cannot keep authority it no longer
@@ -1483,31 +1500,84 @@ impl VfsFile {
         // no revocation; it still reaches the backend so its own checks report
         // as before.
         let revokes_privileges = iter.count() > 0 && !beyond_size_limit && writes;
-        let inode = self.inode();
         let _inode_guard = if revokes_privileges {
-            let mut exclusive = None;
-            if let Some(ops) = self.operations().buffered_overwrite_operations() {
-                // A single open writer usually needs no shared admission. Try
-                // once so concurrent pwrite through that same description can
-                // still take the shared path when the inode is contended.
-                if inode.write_count() == 1 {
-                    exclusive = inode.try_lock_inode_exclusive();
-                }
-                if exclusive.is_none()
-                    && let Some(written) = self.try_buffered_overwrite(ops, iter, pos, start)?
-                {
-                    return Ok(written);
-                }
+            match self.write_or_admit_inode(iter, pos, start, cred)? {
+                InodeWriteOutcome::Completed(written) => return Ok(written),
+                InodeWriteOutcome::Admitted(guard) => Some(guard),
             }
-            let guard = exclusive.unwrap_or_else(|| inode.lock_inode_exclusive());
-            self.path().file_remove_privs_locked_inode(inode, cred)?;
-            Some(guard)
         } else {
             None
         };
+
         let mut iocb = Kiocb::new(self, start);
         let written = self.operations().write_iter(&mut iocb, iter)?;
         Ok(self.finish_content_write(pos, iocb.ki_pos(), written))
+    }
+
+    /// Computes the first byte offset of a write.
+    ///
+    /// - `pos`: caller's current position, used for an ordinary positioned write.
+    ///
+    /// Returns: 0 for a stream; the current size for a non-block-device append;
+    /// otherwise `pos`.
+    fn write_start(&self, pos: u64) -> u64 {
+        // Block devices keep the caller's position for appends: Linux
+        // `blkdev_write_iter` writes at `ki_pos` and never repositions to the
+        // capacity end like regular-file append handling does.
+        if self.is_stream() {
+            0
+        } else if self.flags().contains(OpenFlags::APPEND)
+            && self.inode().node_type() != NodeType::BlockDevice
+        {
+            self.size()
+        } else {
+            pos
+        }
+    }
+
+    /// Writes through the shared overwrite fast path, or admits the write
+    /// exclusively with privileges revoked.
+    ///
+    /// - `iter`: source iterator; consumed only by the overwrite fast path.
+    /// - `pos`: caller position, advanced only when the fast path completes.
+    /// - `start`: first byte offset of the write.
+    /// - `cred`: writing task's credential for `CAP_FSETID` revocation.
+    ///
+    /// Returns: `Completed(count)` when the fast path finished the whole write;
+    /// `Admitted(guard)` holding the exclusive inode lock after revocation.
+    ///
+    /// Errors: fast-path and revocation errors propagate unchanged.
+    ///
+    /// Locking: caller holds writable-mount admission. Tries the inode lock
+    /// exclusively once for a single-writer inode with overwrite operations;
+    /// on failure the fast path takes the inode lock shared plus the data lock
+    /// shared, and a declined write falls back to the blocking exclusive lock.
+    /// The exclusive guard is returned to the caller. May sleep.
+    fn write_or_admit_inode<'a>(
+        &'a self,
+        iter: &mut IovIterSource<'_>,
+        pos: &mut u64,
+        start: u64,
+        cred: &Cred,
+    ) -> VfsResult<InodeWriteOutcome<'a>> {
+        let inode = self.inode();
+        let mut exclusive = None;
+        if let Some(ops) = self.operations().buffered_overwrite_operations() {
+            // A single open writer usually needs no shared admission. Try once
+            // so concurrent pwrite through that same description can still take
+            // the shared path when the inode is contended.
+            if inode.write_count() == 1 {
+                exclusive = inode.try_lock_inode_exclusive();
+            }
+            if exclusive.is_none()
+                && let Some(written) = self.try_buffered_overwrite(ops, iter, pos, start)?
+            {
+                return Ok(InodeWriteOutcome::Completed(written));
+            }
+        }
+        let guard = exclusive.unwrap_or_else(|| inode.lock_inode_exclusive());
+        self.path().file_remove_privs_locked_inode(inode, cred)?;
+        Ok(InodeWriteOutcome::Admitted(guard))
     }
 
     fn try_buffered_overwrite(
