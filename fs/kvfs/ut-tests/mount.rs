@@ -12,7 +12,8 @@ use unittest::{assert, assert_eq, def_test};
 use super::*;
 use crate::{
     Dentry, DirContext, FileDirOperations, FileOperations, FsContextPurpose, InodeDirOperations,
-    InodeOperations, LockedDentry, Metadata, MetadataUpdate, NodePermission, NodeType, StatFs,
+    InodeOperations, LockedDentry, Metadata, MetadataUpdate, NodeFlags, NodePermission, NodeType,
+    StatFs,
     StatFsFlags, SuperBlockFlags, SuperBlockOperations, VfsError, VfsFile, VfsInode, VfsInodeInit,
     VfsResult,
 };
@@ -156,11 +157,28 @@ fn failed_context_initialization_drops_both_private_states() {
 struct MockDirOps {
     mount_flags: StatFsFlags,
     inode: u64,
+    /// When set, `lookup("file")` instantiates this regular-file child.
+    file: Option<MockFileSpec>,
+}
+
+#[derive(Clone, Copy)]
+struct MockFileSpec {
+    mode: NodePermission,
+    flags: NodeFlags,
 }
 
 impl MockDirOps {
     fn new(mount_flags: StatFsFlags, inode: u64) -> Self {
-        Self { mount_flags, inode }
+        Self {
+            mount_flags,
+            inode,
+            file: None,
+        }
+    }
+
+    fn with_file(mut self, mode: NodePermission, flags: NodeFlags) -> Self {
+        self.file = Some(MockFileSpec { mode, flags });
+        self
     }
 }
 
@@ -211,6 +229,26 @@ impl InodeDirOperations for MockDirOps {
         _flags: crate::InodeLookupFlags,
     ) -> VfsResult<Option<Dentry>> {
         let name = dentry.name();
+        if let Some(spec) = self.file
+            && name == "file"
+        {
+            let number = self.inode + 2;
+            let init = VfsInodeInit::new(number, 0, Umode::new(NodeType::RegularFile, spec.mode))
+                .with_owner_links_and_rdev(1000, 100, 1, Default::default())
+                .with_stat_data(
+                    512,
+                    1,
+                    SystemTime::UNIX_EPOCH,
+                    SystemTime::UNIX_EPOCH,
+                    SystemTime::UNIX_EPOCH,
+                );
+            let inode = VfsInode::new_file_with_flags(
+                Arc::new(MockDirOps::new(self.mount_flags, number)),
+                spec.flags,
+                init,
+            );
+            return dentry.instantiate_or_alias(inode);
+        }
         if name != "mnt" {
             return Ok(None);
         }
@@ -344,12 +382,26 @@ fn mock_filesystem(mount_flags: StatFsFlags) -> Arc<SuperBlock> {
 }
 
 fn mock_regular_file_filesystem(mode: NodePermission) -> Arc<SuperBlock> {
+    mock_regular_file_filesystem_with_flags(mode, NodeFlags::empty())
+}
+
+/// Root directory whose `file` entry is a regular file with `mode`/`flags`.
+///
+/// Open-policy tests must resolve a pathname: [`crate::dentry_open`] opens an
+/// already resolved path and skips `may_open`, so the fixture needs a child
+/// entry to reach the policy checks. The root is searchable (0o755) because a
+/// non-root caller needs `MAY_EXEC` on the directory to resolve `file`; the
+/// shared `inode_init` default is 0o666, which only privileged callers pass.
+fn mock_regular_child_filesystem(mode: NodePermission, flags: NodeFlags) -> Arc<SuperBlock> {
     let init = VfsInodeInit::new(
         1,
         0,
-        Umode::new(NodeType::RegularFile, NodePermission::default()),
+        Umode::new(
+            NodeType::Directory,
+            NodePermission::from_bits_truncate(0o755),
+        ),
     )
-    .with_owner_links_and_rdev(1000, 100, 1, Default::default())
+    .with_owner_links_and_rdev(0, 0, 1, Default::default())
     .with_stat_data(
         512,
         1,
@@ -357,13 +409,36 @@ fn mock_regular_file_filesystem(mode: NodePermission) -> Arc<SuperBlock> {
         SystemTime::UNIX_EPOCH,
         SystemTime::UNIX_EPOCH,
     );
-    let inode = VfsInode::new_file(Arc::new(MockDirOps::new(StatFsFlags::empty(), 1)), init);
+    let inode = VfsInode::new_openable_dir(
+        Arc::new(MockDirOps::new(StatFsFlags::empty(), 1).with_file(mode, flags)),
+        init,
+    );
+    let root = Dentry::new_dir_from_inode(inode, None, String::new());
+    mock_superblock(root, StatFsFlags::empty())
+}
+
+fn mock_regular_file_filesystem_with_flags(
+    mode: NodePermission,
+    flags: NodeFlags,
+) -> Arc<SuperBlock> {
+    // The mode must come through the constructor: an inode that carries
+    // `APPEND_ONLY` (or `IMMUTABLE`) correctly refuses a later metadata
+    // update, so the fixture cannot apply the mode after the fact.
+    let init = VfsInodeInit::new(1, 0, Umode::new(NodeType::RegularFile, mode))
+        .with_owner_links_and_rdev(1000, 100, 1, Default::default())
+        .with_stat_data(
+            512,
+            1,
+            SystemTime::UNIX_EPOCH,
+            SystemTime::UNIX_EPOCH,
+            SystemTime::UNIX_EPOCH,
+        );
+    let inode = VfsInode::new_file_with_flags(
+        Arc::new(MockDirOps::new(StatFsFlags::empty(), 1)),
+        flags,
+        init,
+    );
     let root = Dentry::new_file_from_inode(inode, None, String::new());
-    root.update_metadata(MetadataUpdate {
-        mode: Some(mode),
-        ..Default::default()
-    })
-    .unwrap();
     mock_superblock(root, StatFsFlags::empty())
 }
 
@@ -2105,5 +2180,144 @@ fn chown_validates_unmapped_ids_before_the_immutable_check() {
     assert_eq!(
         path.chown(Some(0), None, &cred),
         Err(VfsError::from(kerrno::LinuxError::EINVAL))
+    );
+}
+
+#[def_test]
+fn append_only_open_requires_append_mode_and_rejects_truncate() {
+    use crate::OpenFlags;
+
+    let fs = mock_regular_child_filesystem(
+        NodePermission::from_bits_truncate(0o644),
+        NodeFlags::APPEND_ONLY,
+    );
+    let root = Mount::new_root(&fs).root_path();
+    let open = |flags: u32| {
+        crate::Filename::new("file").open_with_flags_at(
+            &root,
+            &root,
+            flags,
+            NodePermission::empty(),
+            NodePermission::empty(),
+            kcred::initial_cred(),
+        )
+    };
+
+    let write = OpenFlags::WRITE_ONLY.bits();
+    assert_eq!(open(write).err(), Some(VfsError::OperationNotPermitted));
+    assert!(open(write | OpenFlags::APPEND.bits()).is_ok());
+    assert!(open(0).is_ok());
+    assert_eq!(
+        open(write | OpenFlags::APPEND.bits() | OpenFlags::TRUNCATE.bits()).err(),
+        Some(VfsError::OperationNotPermitted)
+    );
+}
+
+#[def_test]
+fn noatime_requires_ownership_or_fowner() {
+    use crate::OpenFlags;
+
+    let fs = mock_regular_child_filesystem(
+        NodePermission::from_bits_truncate(0o644),
+        NodeFlags::empty(),
+    );
+    let root = Mount::new_root(&fs).root_path();
+    let inode = lookup_no_follow(&root, "file").unwrap().inode();
+    let metadata = inode.metadata();
+    assert_eq!(metadata.uid, 1000);
+    assert_eq!(metadata.mode.permission().bits(), 0o644);
+
+    let owner = Arc::new(Cred::new(1000, 100));
+    let plain = crate::Filename::new("file").open_with_flags_at(
+        &root,
+        &root,
+        0,
+        NodePermission::empty(),
+        NodePermission::empty(),
+        owner.clone(),
+    );
+    assert!(plain.is_ok(), "owner read open failed: {:?}", plain.err());
+
+    let flags = OpenFlags::NO_ATIME.bits();
+    let open = |cred: Arc<Cred>| {
+        crate::Filename::new("file").open_with_flags_at(
+            &root,
+            &root,
+            flags,
+            NodePermission::empty(),
+            NodePermission::empty(),
+            cred,
+        )
+    };
+
+    let noatime = open(owner);
+    assert!(noatime.is_ok(), "owner O_NOATIME open failed: {:?}", noatime.err());
+    assert_eq!(
+        open(Arc::new(Cred::new(2000, 200))).err(),
+        Some(VfsError::OperationNotPermitted)
+    );
+    assert!(open(kcred::initial_cred()).is_ok());
+}
+
+#[def_test]
+fn append_only_truncate_is_rejected() {
+    use crate::OpenFlags;
+
+    let fs = mock_regular_file_filesystem_with_flags(
+        NodePermission::from_bits_truncate(0o644),
+        NodeFlags::APPEND_ONLY,
+    );
+    let path = Mount::new_root(&fs).root_path();
+    let file = crate::dentry_open(
+        path,
+        OpenFlags::WRITE_ONLY.bits() | OpenFlags::APPEND.bits(),
+        kcred::initial_cred(),
+    )
+    .expect("append-only file opens in append mode");
+
+    assert_eq!(
+        file.truncate_as(0, &kcred::initial_cred()),
+        Err(VfsError::OperationNotPermitted)
+    );
+}
+
+/// Linux `inode_owner_or_capable()` only requires the inode's uid to be
+/// mapped, so a namespace that maps the file's uid but not its gid must still
+/// accept `O_NOATIME` from a caller holding `CAP_FOWNER` there.
+#[def_test]
+fn noatime_capability_needs_only_the_uid_mapping() {
+    use crate::OpenFlags;
+
+    let namespace =
+        kcred::UserNamespace::new_child(&kcred::initial_user_namespace(), 1000, 1000, false)
+            .unwrap();
+    let writer = kcred::Cred::new(1000, 1000).with_user_namespace(namespace.clone());
+    namespace
+        .write_uid_map(
+            &writer,
+            &writer,
+            alloc::vec![kcred::IdMapExtent::new(0, 1000, 1).unwrap()],
+        )
+        .unwrap();
+    assert!(namespace.map_gid_from_initial(100).is_none());
+
+    let fs = mock_regular_child_filesystem(
+        NodePermission::from_bits_truncate(0o644),
+        NodeFlags::empty(),
+    );
+    let root = Mount::new_root(&fs).root_path();
+    let cred = Arc::new(kcred::Cred::new(0, 0).with_user_namespace(namespace));
+    let result = crate::Filename::new("file").open_with_flags_at(
+        &root,
+        &root,
+        OpenFlags::NO_ATIME.bits(),
+        NodePermission::empty(),
+        NodePermission::empty(),
+        cred,
+    );
+    assert!(
+        result.is_ok(),
+        "uid-mapped CAP_FOWNER must pass O_NOATIME: {:?}",
+        result.err()
     );
 }

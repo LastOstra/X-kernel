@@ -2702,6 +2702,11 @@ impl Path {
         }
 
         let inode = self.inode();
+        // Linux `do_truncate()` rejects an append-only inode before checking
+        // the requested size.
+        if inode.flags().contains(NodeFlags::APPEND_ONLY) {
+            return Err(VfsError::OperationNotPermitted);
+        }
         if len > self.max_file_size() {
             return Err(VfsError::FileTooLarge);
         }

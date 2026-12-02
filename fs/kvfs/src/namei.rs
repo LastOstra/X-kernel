@@ -734,6 +734,18 @@ impl<'a> Nameidata<'a> {
         {
             return Err(VfsError::OperationNotPermitted);
         }
+        // `O_NOATIME` is reserved for the inode owner or effective `CAP_FOWNER`
+        // over the inode's user namespace. Linux `inode_owner_or_capable()`
+        // only needs the inode's uid mapped, so an unmapped gid must not deny.
+        if open_flags.contains(OpenFlags::NO_ATIME) {
+            let inode = d_inode(path.dentry());
+            let metadata = inode.metadata();
+            if cred.fsuid() != metadata.uid
+                && !crate::permission::capable_wrt_inode_uid(cred, metadata.uid, kcred::CAP_FOWNER)
+            {
+                return Err(VfsError::OperationNotPermitted);
+            }
+        }
         Ok(MayOpenResult { truncate })
     }
 

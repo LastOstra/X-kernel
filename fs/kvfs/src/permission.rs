@@ -54,6 +54,17 @@ pub(crate) fn capable_wrt_inode_ids(cred: &Cred, uid: u32, gid: u32, cap: u32) -
         && cred.has_cap_in(caller_ns, cap)
 }
 
+/// The uid-only form used by Linux `inode_owner_or_capable()`.
+///
+/// The owner test is a uid comparison, and the capability fallback only
+/// requires the inode's uid to be mapped into the caller's user namespace; an
+/// unmapped gid does not participate. `O_NOATIME` uses this rule, while the
+/// DAC checks keep the gid-mapped [`capable_wrt_inode_ids`] form.
+pub(crate) fn capable_wrt_inode_uid(cred: &Cred, uid: u32, cap: u32) -> bool {
+    let caller_ns = cred.user_ns();
+    caller_ns.map_uid_from_initial(uid).is_some() && cred.has_cap_in(caller_ns, cap)
+}
+
 /// Applies the generic DAC permission policy to an inode.
 ///
 /// Filesystems that do not override [`crate::InodeOperations::permission`]

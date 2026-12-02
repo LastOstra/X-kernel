@@ -812,6 +812,14 @@ file-operation table with no runtime fields; each inode holds the currently acti
 already bound by the builder. As a result, the pathname DAC, the inode actually used and the opened-file identity
 belong to the same open transaction.
 
+`may_open()` also enforces Linux's inode-state policies: an append-only inode
+must be opened in append mode for writing and refuses `O_TRUNC`, while
+`O_NOATIME` requires inode ownership or effective `CAP_FOWNER` over the
+inode's user namespace. Outside the open path, a content write to an
+append-only inode is rejected unless the description is in append mode, and
+truncate or a content-changing `fallocate` mode returns `EPERM`; plain
+preallocation with `KEEP_SIZE` remains allowed.
+
 A device open callback can check the transient
 `O_NOCTTY` request through `VfsFileBuilder::requests_no_controlling_tty()`. This check happens inside the callback; after open completes, `O_NOCTTY` and the other creation-time
 flags are removed from the final `f_flags`.
