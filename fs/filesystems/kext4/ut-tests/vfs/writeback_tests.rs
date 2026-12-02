@@ -634,8 +634,45 @@ fn mapped_writeback_drains_later_batches_after_a_second_window_failure() {
         )
         .unwrap();
     }
-    // A clean pass crosses the byte gate and settles every folio.
-    assert_eq!(file.mapping().writepages(), Ok(()));
+    // A clean pass under HELD writes must block in the MID-PASS drain
+    // (writeback.rs:196) once pending_bytes reaches the 512 KiB byte gate,
+    // BEFORE the tail batches submit. This is the behavioural assertion the
+    // byte cap exists for: with the drain-at-cap branch deleted (or the gate
+    // raised/removed) all 640 KiB submit before the unconditional final drain
+    // in writepages() blocks, so the held window would equal the whole range.
+    // Bounding the held window strictly below 640 KiB catches that regression;
+    // the dirty-suffix/retry/fsync assertions below alone cannot, because the
+    // final drain settles the clean prefix either way.
+    *device.hold_writes.lock() = true;
+    let waiter = {
+        let file = file.clone();
+        ktask::spawn(move || {
+            assert_eq!(file.mapping().writepages(), Ok(()));
+        })
+    };
+    while waiter.state() != ktask::TaskState::Blocked {
+        assert_ne!(waiter.state(), ktask::TaskState::Exited);
+        ktask::yield_now();
+    }
+    let held_bytes: usize = device
+        .delayed
+        .lock()
+        .iter_mut()
+        .map(|bio| bio.vectors_mut().map(|v| v.bytes().len()).sum::<usize>())
+        .sum();
+    // MAX_INFLIGHT_BYTES = MAX_INFLIGHT_BATCHES(4) * MAX_WRITEBACK_BYTES(128 KiB).
+    let byte_gate = 512 * 1024;
+    assert!(
+        held_bytes >= byte_gate,
+        "the mid-pass drain must trigger at the 512 KiB byte gate, held {held_bytes}"
+    );
+    assert!(
+        held_bytes < pages * PAGE_SIZE_4K,
+        "the byte cap must block the pass before the whole 640 KiB submits, held {held_bytes}"
+    );
+    *device.hold_writes.lock() = false;
+    device.finish_held(false);
+    waiter.join();
     let total = *device.writes.lock();
     assert!(
         total >= 2,
