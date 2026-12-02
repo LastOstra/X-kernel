@@ -26,10 +26,12 @@ pub(crate) const NET_QUEUE_DEPTH: usize = 64;
 /// rng golden depth (vendor device/rng.rs QUEUE_SIZE=8).
 #[cfg(feature = "virtio-rng")]
 pub(crate) const RNG_QUEUE_DEPTH: usize = 8;
-/// blk golden depth, re-exported for the shell monomorph (the device
-/// crate owns the value: virtio::BLK_QUEUE_SIZE, vendor device/blk.rs:13).
+/// blk ceiling depth for the shell monomorph ladder (the device crate
+/// owns the value: virtio::BLK_QUEUE_SIZE). The effective depth is
+/// device-advertised: block activation reads `max_queue_size` and picks
+/// the largest supported ring at or below it, capped by this value.
 #[cfg(feature = "virtio-blk")]
-pub(crate) const BLK_QUEUE_SIZE: u16 = virtio::BLK_QUEUE_SIZE;
+pub(crate) const BLK_QUEUE_SIZE: usize = virtio::BLK_QUEUE_SIZE;
 
 fn map_dma_config_error(error: ResError) -> DriverError {
     match error {

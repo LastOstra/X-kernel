@@ -67,7 +67,8 @@ pub mod blk;
 mod features;
 #[cfg(feature = "block")]
 pub use self::blk::{
-    PART_BITS as VIRTIO_BLK_PART_BITS, QUEUE_SIZE as BLK_QUEUE_SIZE, VIRTIO_BLK_MAJOR, VirtIoBlkDev,
+    MAX_QUEUE_SIZE as BLK_QUEUE_SIZE, PART_BITS as VIRTIO_BLK_PART_BITS, VIRTIO_BLK_MAJOR,
+    VirtIoBlkDev,
 };
 
 #[cfg(feature = "gpu")]
@@ -121,8 +122,8 @@ use virtio_drivers::transport::{
     mmio::{VirtIOHeader, read_mmio_header},
 };
 pub use virtio_drivers::{
-    BufferDirection, Error as VirtioError, Hal as VirtIoHal, PhysAddr, Result as VirtioResult,
-    StaticHal,
+    BufferDirection, DmaBackend, Error as VirtioError, Hal as VirtIoHal, PhysAddr,
+    Result as VirtioResult, StaticHal,
     queue::VirtQueue,
     transport::{
         DeviceStatus, DeviceType, InterruptStatus, Transport,

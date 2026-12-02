@@ -315,8 +315,20 @@ impl Transport for QueueTransport {
     }
 }
 
+// Depth 16 is the backlog-shape device the shared fake disk advertises:
+// a 512-byte read is a 3-descriptor chain, so five requests sit on the
+// device and the rest stay driver-owned until descriptors are reclaimed.
+// The integration tests pin that ring-full shape.
 type DiskOps = OpsShell<QueueTransport, TrackedHal, StaticHal<TrackedHal>, 16>;
 type Disk = VirtIoBlkDev<DiskOps>;
+// The completion-budget test submits 2×COMPLETION_BATCH_TRANSFERS indirect
+// requests that must all be dispatchable at once; it uses the production
+// ceiling (device-advertised, blk::MAX_QUEUE_SIZE) as its ring depth.
+type DeepDiskOps = OpsShell<QueueTransport, TrackedHal, StaticHal<TrackedHal>, 256>;
+type DeepDisk = VirtIoBlkDev<DeepDiskOps>;
+// Ring-depth-parameterized fake disk for the generic builder core.
+type SizedDisk<const SIZE: usize> =
+    VirtIoBlkDev<OpsShell<QueueTransport, TrackedHal, StaticHal<TrackedHal>, SIZE>>;
 
 /// Captures the shell's device-level ISR shim so tests can fire the full
 /// production IRQ path (ack + dispatch), replacing the retired direct
@@ -399,6 +411,28 @@ pub fn block_test_disk_try_with(
     provider: &'static dyn IrqOp,
     signal: Arc<dyn Fn() + Send + Sync>,
 ) -> DriverResult<(Arc<Disk>, Arc<SpinNoIrq<Hardware>>)> {
+    build_test_disk::<16>(features, is_immediate, irq, provider, signal)
+}
+
+/// Deep-ring fake disk for the completion-budget test: every one of the
+/// 2×budget indirect requests must reach the device before the first
+/// completion pass, which a depth-16 ring cannot hold.
+fn deep_disk(features: u64, is_immediate: bool) -> (Arc<DeepDisk>, Arc<SpinNoIrq<Hardware>>) {
+    build_test_disk::<256>(features, is_immediate, TEST_IRQ, &CAPTURE, test_signal())
+        .expect("deep disk establishment must succeed")
+}
+
+/// Generic core: establish a fake block disk whose ring depth is `SIZE`.
+/// The public wrappers pin SIZE=16 (the ring-full backlog shape); the
+/// budget test uses SIZE=256. The fake transport advertises 256, so the
+/// vendor ring accepts any supported depth at or below that ceiling.
+fn build_test_disk<const SIZE: usize>(
+    features: u64,
+    is_immediate: bool,
+    irq: IrqResource,
+    provider: &'static dyn IrqOp,
+    signal: Arc<dyn Fn() + Send + Sync>,
+) -> DriverResult<(Arc<SizedDisk<SIZE>>, Arc<SpinNoIrq<Hardware>>)> {
     let mut base = MockTransport::new();
     base.features = features;
     base.config_space.lock()[..8].copy_from_slice(&1024u64.to_le_bytes());
@@ -408,7 +442,7 @@ pub fn block_test_disk_try_with(
         is_immediate,
         ..Default::default()
     }));
-    let ops = DiskOps::new(
+    let ops = OpsShell::<QueueTransport, TrackedHal, StaticHal<TrackedHal>, SIZE>::new(
         QueueTransport {
             base,
             hardware: hardware.clone(),
@@ -417,7 +451,7 @@ pub fn block_test_disk_try_with(
         StaticHal::default(),
         provider,
     );
-    let disk = Disk::try_new_irq(ops, signal)?;
+    let disk = VirtIoBlkDev::try_new_irq(ops, signal)?;
     disk.enable_interrupts();
     Ok((Arc::new(disk), hardware))
 }
@@ -559,7 +593,9 @@ impl BlockSignals for Signals {
     }
 }
 
-fn view(disk: &Arc<Disk>) -> Arc<block::BlockDevice> {
+fn view<T: block::BlockDeviceOperations + block::BlkMqOperations + 'static>(
+    disk: &Arc<T>,
+) -> Arc<block::BlockDevice> {
     block::Gendisk::alloc_mq(
         alloc::string::String::from("virtio-test"),
         0,
@@ -740,7 +776,7 @@ fn request_immediate_completion_and_noop_flush() {
               and retains that owner until DMA retirement and terminal completion"
 )]
 fn completion_budget_keeps_unprocessed_dma_owned_and_close_waiting() {
-    let (disk, hardware) = disk(1 << 28, false);
+    let (disk, hardware) = deep_disk(1 << 28, false);
     let device = view(&disk);
     let returned = Arc::new(AtomicUsize::new(0));
     let count = COMPLETION_BATCH_TRANSFERS * 2;

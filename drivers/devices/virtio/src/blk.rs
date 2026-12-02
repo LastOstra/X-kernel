@@ -38,11 +38,14 @@ pub use requests::requests_unittest::{
 };
 use requests::{BlockRequests, RequestAdapter, RequestList};
 
-/// Depth of the single blk request queue (vendor device/blk.rs:13
-/// `QUEUE_SIZE`; the segment ceiling derives from it:
-/// MAX_DATA_SEGMENTS = QUEUE_SIZE - 2). Public for the platform shell's
-/// monomorphized depth parameter (kdriver block activation).
-pub const QUEUE_SIZE: u16 = 16;
+/// Ceiling for the single blk queue's ring depth. The effective depth is
+/// device-advertised: kdriver block activation reads `max_queue_size` and
+/// picks the shell's monomorphized depth at or below it (Linux virtblk
+/// sizes its tag set by the established vring, `virtqueue_get_vring_size`
+/// shape), and [`build`] sizes the in-flight table from the queue's own
+/// `queue_depth()`. Public for the platform shell's monomorphized depth
+/// parameter (kdriver block activation).
+pub const MAX_QUEUE_SIZE: usize = 256;
 
 /// Feature bits this adapter negotiates (virtio 1.x spec §5.2.3; the
 /// vendor SUPPORTED_FEATURES union at device/blk.rs:16-23 re-expressed on
@@ -262,7 +265,7 @@ impl<D: VirtioDeviceOps> VirtIoBlkDev<D> {
         };
         let mut queues = ops.find_vqs(&[QueueSpec {
             index: 0,
-            depth: QUEUE_SIZE,
+            depth: MAX_QUEUE_SIZE as u16,
             mode,
         }])?;
         if queues.len() != 1 {
@@ -275,13 +278,18 @@ impl<D: VirtioDeviceOps> VirtIoBlkDev<D> {
             // executor and calls enable_interrupts (old try_new_irq shape).
             queue.mask_interrupt();
         }
+        // Token table follows the established ring: the shell's
+        // monomorphized depth (capped by the device at activation) is
+        // authoritative, exactly Linux deriving the tag depth from the
+        // vring size (sampled before the queue moves into the state).
+        let queue_depth = queue.queue_depth();
         ops.finish_init();
         let index = VD_INDEX.fetch_add(1, Ordering::Relaxed);
         Ok(Self {
             state: SpinNoIrq::new(BlockState {
                 queue: Some(queue),
                 ops: Some(ops),
-                requests: BlockRequests::new(QUEUE_SIZE),
+                requests: BlockRequests::new(queue_depth),
                 is_irq_driven,
                 is_accepting: true,
                 is_suspended: false,

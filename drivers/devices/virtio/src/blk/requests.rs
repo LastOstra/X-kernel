@@ -24,13 +24,17 @@ use super::{
 };
 use crate::ops::VirtqueueOps;
 
-/// In-flight table depth: the blk queue depth (BlockRequests is only
-/// constructed with it; c7 replaced the heap slice with this array).
-const QUEUE_SIZE_16: usize = super::QUEUE_SIZE as usize;
+/// Ceiling for the in-flight table: the token array is compile-time
+/// sized to it (c7 replaced the heap slice with an array), while the
+/// used depth is the established ring's `queue_depth()`, never larger.
+const MAX_QUEUE_SIZE: usize = super::MAX_QUEUE_SIZE;
 
-// Bound one softirq pass independently of the negotiated hardware queue size.
-// This counts retired transfers, not whole BIOs or a guaranteed time limit.
-const COMPLETION_BATCH_TRANSFERS: usize = 1;
+// Bound one softirq pass independently of the negotiated hardware queue
+// size. This counts retired transfers, not whole BIOs or a guaranteed
+// time limit. Linux virtblk drains with a 64-request budget per
+// interrupt (virtblk_done); match that shape so a deep queue does not
+// serialize completions into one re-raised softirq round per transfer.
+const COMPLETION_BATCH_TRANSFERS: usize = 64;
 
 pub(super) struct VirtioRequest {
     links: LinkedListAtomicLink,
@@ -411,17 +415,25 @@ impl VirtioRequest {
 pub(super) struct BlockRequests {
     pending: RequestList,
     // Each non-null token owns one KBox transferred before DMA publication.
-    in_flight: [Option<NonNull<VirtioRequest>>; QUEUE_SIZE_16],
+    // The array spans the ceiling depth; only the first `depth` slots are
+    // ever used (a token must be a valid head index in the established
+    // ring, and vendor add_own indexes descriptors by the token).
+    in_flight: [Option<NonNull<VirtioRequest>>; MAX_QUEUE_SIZE],
+    depth: usize,
 }
 
 impl BlockRequests {
-    // Fixed array sized to the queue depth (c7): no heap slice remains in
-    // the request tracker; callers construct with the compiled depth.
+    // Fixed array sized to the ceiling depth (c7): no heap slice remains
+    // in the request tracker; callers construct with the established
+    // queue's own depth (device-advertised, like Linux virtblk sizing the
+    // tag set by virtqueue_get_vring_size).
     pub(super) fn new(descriptors: u16) -> Self {
-        assert_eq!(usize::from(descriptors), QUEUE_SIZE_16);
+        let depth = usize::from(descriptors);
+        assert!(depth != 0 && depth <= MAX_QUEUE_SIZE);
         Self {
             pending: RequestList::new(RequestAdapter::NEW),
-            in_flight: [None; QUEUE_SIZE_16],
+            in_flight: [None; MAX_QUEUE_SIZE],
+            depth,
         }
     }
 
@@ -465,8 +477,7 @@ impl BlockRequests {
                 completed.push_back(node);
                 continue;
             }
-            let Some(slot) = (0..self.in_flight.len()).find(|&i| self.in_flight[i].is_none())
-            else {
+            let Some(slot) = (0..self.depth).find(|&i| self.in_flight[i].is_none()) else {
                 // Token table full: the vendor QueueFull path, re-queued.
                 self.pending.push_front(node);
                 break;
@@ -521,7 +532,7 @@ impl BlockRequests {
             // invariant. Answer Err instead of panicking: the caller
             // marks the violation, retires what reclaim already took,
             // and begin_close force-retires the rest (leak-clean).
-            let owned = slot < self.in_flight.len();
+            let owned = slot < self.depth;
             let pointer = match owned.then(|| self.in_flight[slot].take()).flatten() {
                 Some(pointer) => pointer,
                 None => return Err(DriverError::BadState),

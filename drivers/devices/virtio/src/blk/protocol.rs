@@ -118,9 +118,12 @@ pub(super) struct BlkLimits {
     pub(super) supports_flush: bool,
 }
 
-/// Upper bound on data segments per chain: queue depth minus the header
-/// and status segments (vendor device/blk.rs:15 shape, depth 16 -> 14).
-pub(super) const MAX_DATA_SEGMENTS: usize = super::QUEUE_SIZE as usize - 2;
+/// Upper bound on data segments per chain: the smallest supported ring
+/// depth (16) minus the header and status segments, so one maximal chain
+/// fits the ring even without indirect tables (vendor device/blk.rs:15
+/// shape, depth 16 -> 14). Independent of the device-advertised depth —
+/// deeper rings raise concurrency, not this chain ceiling.
+pub(super) const MAX_DATA_SEGMENTS: usize = 14;
 
 // Layout and value pins (c3b ruling): sizes per spec, constants mirrored
 // from the vendor's current definitions as a sync tripwire (the c6 golden

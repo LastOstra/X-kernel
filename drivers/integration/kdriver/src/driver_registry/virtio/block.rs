@@ -128,56 +128,99 @@ fn take_disk_alloc_failure() -> bool {
 /// exists, hence the slot handoff — same shape as the rng knife).
 type WakeSlot = Arc<SpinNoIrq<Option<Weak<BlockIoReclaimer>>>>;
 
-pub(super) fn activate<T: Transport + Send + 'static>(
+/// One shell monomorph: build the depth-`SIZE` OpsShell over the
+/// transport, attach the wake-slot IRQ signal and run the shared
+/// type-erased activation tail (the rng knife's shape).
+fn activate_shell<T, B, const SIZE: usize>(
     ctx: &ProbeContext<'_>,
     transport: T,
+    irq: IrqResource,
+    backend: B,
+) -> DriverResult<BlockActivation>
+where
+    T: Transport + Send + 'static,
+    B: virtio::DmaBackend + Clone + Send + Sync + 'static,
+{
+    let provider = crate::resource::resource_provider();
+    let wake: WakeSlot = Arc::new(SpinNoIrq::new(None));
+    let signal_wake = wake.clone();
+    let ops = virtio::ops_shell::OpsShell::<T, VirtIoHalImpl, B, SIZE>::new(
+        transport,
+        Some(irq),
+        backend,
+        provider,
+    );
+    let device = Arc::new(VirtIoBlkDev::try_new_irq(
+        ops,
+        Arc::new(move || {
+            if let Some(reclaimer) = signal_wake.lock().as_ref().and_then(Weak::upgrade) {
+                reclaimer.mark_pending();
+            }
+        }),
+    )?);
+    activate_device(ctx, device, wake)
+}
+
+pub(super) fn activate<T: Transport + Send + 'static>(
+    ctx: &ProbeContext<'_>,
+    mut transport: T,
     irq: Option<IrqResource>,
     dma_view: Option<DmaInfo>,
 ) -> DriverResult<BlockActivation> {
     let irq = irq.ok_or(DriverError::InvalidInput)?;
-    let provider = crate::resource::resource_provider();
-    // Each arm is its own monomorph (distinct DMA backends); both flow
-    // into the same type-erased activation tail (the rng knife's shape).
+    // Device-advertised ring depth, the way Linux virtblk sizes its tag
+    // set from the established vring (virtqueue_get_vring_size). The
+    // vendor ring is a const parameter, so the advertised value selects
+    // the largest supported depth at or below it; at or under the floor
+    // the historical depth 16 stays (including the vendor's strict
+    // rejection of devices smaller than 16).
+    let advertised = transport.max_queue_size(0);
+    // Each backend is its own monomorph (distinct DMA backends); both
+    // flow into the same type-erased activation tail.
     if let Ok(backend) = dma_backend_from_view(dma_view) {
-        let wake: WakeSlot = Arc::new(SpinNoIrq::new(None));
-        let signal_wake = wake.clone();
-        let ops = virtio::ops_shell::OpsShell::<
-            T,
-            VirtIoHalImpl,
-            virtio::DeviceDmaBackend,
-            { BLK_QUEUE_SIZE as usize },
-        >::new(transport, Some(irq), backend, provider);
-        let device = Arc::new(VirtIoBlkDev::try_new_irq(
-            ops,
-            Arc::new(move || {
-                if let Some(reclaimer) = signal_wake.lock().as_ref().and_then(Weak::upgrade) {
-                    reclaimer.mark_pending();
-                }
-            }),
-        )?);
-        activate_device(ctx, device, wake)
+        if advertised >= BLK_QUEUE_SIZE as u32 {
+            activate_shell::<_, _, { BLK_QUEUE_SIZE }>(ctx, transport, irq, backend)
+        } else if advertised >= 128 {
+            activate_shell::<_, _, 128>(ctx, transport, irq, backend)
+        } else if advertised >= 64 {
+            activate_shell::<_, _, 64>(ctx, transport, irq, backend)
+        } else {
+            activate_shell::<_, _, 16>(ctx, transport, irq, backend)
+        }
     } else {
         // No firmware DMA view (today: the PCI path, whose description is
         // out of scope until the M4 confluence): the legacy static HAL
         // keeps the historical behavior (same fallback the rng knife
         // documents; equivalence-pinned by the activation tests).
-        let wake: WakeSlot = Arc::new(SpinNoIrq::new(None));
-        let signal_wake = wake.clone();
-        let ops = virtio::ops_shell::OpsShell::<
-            T,
-            VirtIoHalImpl,
-            virtio::StaticHal<VirtIoHalImpl>,
-            { BLK_QUEUE_SIZE as usize },
-        >::new(transport, Some(irq), virtio::StaticHal::default(), provider);
-        let device = Arc::new(VirtIoBlkDev::try_new_irq(
-            ops,
-            Arc::new(move || {
-                if let Some(reclaimer) = signal_wake.lock().as_ref().and_then(Weak::upgrade) {
-                    reclaimer.mark_pending();
-                }
-            }),
-        )?);
-        activate_device(ctx, device, wake)
+        if advertised >= BLK_QUEUE_SIZE as u32 {
+            activate_shell::<_, _, { BLK_QUEUE_SIZE }>(
+                ctx,
+                transport,
+                irq,
+                virtio::StaticHal::<VirtIoHalImpl>::default(),
+            )
+        } else if advertised >= 128 {
+            activate_shell::<_, _, 128>(
+                ctx,
+                transport,
+                irq,
+                virtio::StaticHal::<VirtIoHalImpl>::default(),
+            )
+        } else if advertised >= 64 {
+            activate_shell::<_, _, 64>(
+                ctx,
+                transport,
+                irq,
+                virtio::StaticHal::<VirtIoHalImpl>::default(),
+            )
+        } else {
+            activate_shell::<_, _, 16>(
+                ctx,
+                transport,
+                irq,
+                virtio::StaticHal::<VirtIoHalImpl>::default(),
+            )
+        }
     }
 }
 
