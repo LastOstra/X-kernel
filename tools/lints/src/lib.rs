@@ -24,6 +24,7 @@ dylint_linting::dylint_library!();
 
 mod facts_export;
 mod std_box_in_kernel_tests;
+mod core_query_naming;
 mod derive_not_last;
 mod exported_foreign_item;
 mod static_lock_helpers;
@@ -52,6 +53,8 @@ pub fn register_lints(sess: &rustc_session::Session, lint_store: &mut rustc_lint
     dylint_linting::init_config(sess);
     facts_export::track_env(sess);
     lint_store.register_lints(&[
+        core_query_naming::CORE_QUERY_NAMING,
+        core_query_naming::CORE_QUERY_NAMING_ADVISORY,
         unregistered_static_spinlock::UNREGISTERED_STATIC_SPINLOCK,
         facts_export::FACTS_EXPORT,
         std_box_in_kernel_tests::STD_BOX_IN_KERNEL_TESTS,
@@ -75,6 +78,7 @@ pub fn register_lints(sess: &rustc_session::Session, lint_store: &mut rustc_lint
         return;
     }
     std_box_in_kernel_tests::register(lint_store);
+    core_query_naming::register(lint_store);
     lint_store
         .register_late_pass(|_| Box::new(unregistered_static_spinlock::UnregisteredStaticSpinlock));
     lint_store.register_late_pass(|_| Box::new(unregistered_static_lock::UnregisteredStaticLock));
