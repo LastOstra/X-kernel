@@ -669,8 +669,12 @@ pub fn rust_main(arg: usize) -> ! {
     // The boot task is PID 0 and remains outside the ordinary PID namespace.
     // Once the late-init thread is runnable it has no further initialization
     // role.
-    ktask::future::block_on(core::future::pending::<()>());
-    unreachable!("PID 0 boot task must remain parked");
+    loop {
+        // Admission may race a freezer transition. Yield and retry once the
+        // scheduler has given the coordinator a chance to advance.
+        let _ = ktask::future::block_on_freezable(core::future::pending::<()>());
+        ktask::yield_now();
+    }
 }
 
 #[kiface::provide]

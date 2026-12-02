@@ -480,3 +480,9 @@ address space into its task mutex. Runtime mapping updates open after CPU
 services are ready; IRQ readers use the cached kernel root. The host then prepares streaming DMA
 backing before publishing drivers. Failed preparation leaves IRQ streaming
 unavailable; a sleepable task can retry outside DMA metadata locks.
+
+The RCU launch provider retains the exact task reference of the permanent GP
+worker for x86 PM. The coordinator receives a clone of that identity. Task
+names, user-supplied handles and ordinary kernel work cannot designate an RCU
+exemption. The boot idle wait uses a permanently pending future after dropping
+its initialization resources.

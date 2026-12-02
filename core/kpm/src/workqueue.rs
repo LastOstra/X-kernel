@@ -93,8 +93,15 @@ unittest::path_mod_test!(tests, "../ut-tests/workqueue.rs");
 #[must_use = "retain until callback and task resources are safe to resume"]
 pub struct FrozenSystemWorkqueues<'a> {
     workqueues: WorkqueueFreezeSession<'a>,
-    _tasks: ktask::freezer::SystemFrozenTasks,
+    tasks: ktask::freezer::SystemFrozenTasks,
     _admission: crate::Admission<'static>,
+}
+
+impl FrozenSystemWorkqueues<'_> {
+    /// Borrows the task freezer guard while workqueue admission is retained.
+    pub fn frozen_tasks(&self) -> &ktask::freezer::SystemFrozenTasks {
+        &self.tasks
+    }
 }
 
 impl Drop for FrozenSystemWorkqueues<'_> {
@@ -142,7 +149,7 @@ pub fn freeze_system_workqueues<'a>(
     }
     Ok(FrozenSystemWorkqueues {
         workqueues: session,
-        _tasks: frozen_tasks,
+        tasks: frozen_tasks,
         _admission: admission,
     })
 }

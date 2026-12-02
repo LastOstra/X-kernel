@@ -6,6 +6,9 @@
 //! This excludes ordinary execution and local IRQ events, not DMA or hardware
 //! NMIs. Platform PM must independently quiesce those sources before sleep.
 
+#[cfg(target_arch = "x86_64")]
+pub mod system_sleep;
+
 use alloc::{boxed::Box, vec::Vec};
 use core::{
     marker::PhantomData,

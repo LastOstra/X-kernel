@@ -23,3 +23,9 @@ unittest.workspace = true
 
 [lints]
 workspace = true
+
+[target.'cfg(target_arch = "x86_64")'.dependencies]
+kiface.workspace = true
+kdriver.workspace = true
+driver_base.workspace = true
+log = "0.4"

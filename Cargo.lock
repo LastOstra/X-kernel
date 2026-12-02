@@ -3202,7 +3202,9 @@ dependencies = [
  "kiface",
  "klazy",
  "kplat",
+ "kpm",
  "kspin",
+ "ktask",
  "ktime",
  "ktime_types",
  "log",
@@ -3218,15 +3220,19 @@ dependencies = [
 name = "kpm"
 version = "0.3.0-dev"
 dependencies = [
+ "driver_base",
  "kcpu_id_map",
+ "kdriver",
  "kerrno",
  "khal",
+ "kiface",
  "kiface-time-api",
  "kspin",
  "ktask",
  "ktime",
  "ktime_types",
  "kworkng",
+ "log",
  "unittest",
 ]
 
@@ -3426,9 +3432,11 @@ dependencies = [
  "kiface-time-api",
  "kipi",
  "kirq",
+ "klazy",
  "klogger",
  "kmutex",
  "knet",
+ "kpm",
  "krcu",
  "krcu-core",
  "kspin",
@@ -3543,6 +3551,7 @@ dependencies = [
  "klogger",
  "knet",
  "kns",
+ "kpm",
  "kpoll",
  "kprocess",
  "krlimit",
@@ -3662,6 +3671,7 @@ dependencies = [
  "ktime",
  "ktime_types",
  "linux-raw-sys",
+ "log",
  "posix-types",
  "unittest",
 ]

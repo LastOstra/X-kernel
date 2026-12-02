@@ -112,3 +112,7 @@ workspace = true
 
 [target.'cfg(target_arch = "aarch64")'.dependencies]
 irq_driver = { workspace = true }
+
+[target.'cfg(target_arch = "x86_64")'.dependencies]
+klazy.workspace = true
+kpm.workspace = true

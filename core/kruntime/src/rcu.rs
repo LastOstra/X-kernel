@@ -10,6 +10,19 @@ use krcu::host::{
     CurrentReader, PreparedGpTask, RcuGpTaskLaunchIf, RcuNotifyIf, RcuReaderStorageIf, RcuSoftirqIf,
 };
 
+// The service has one permanent worker. Only its launch provider publishes
+// this identity; a name match or an arbitrary kernel task is insufficient.
+#[cfg(target_arch = "x86_64")]
+static GP_TASK: klazy::Once<ktask::KtaskRef> = klazy::Once::new();
+
+#[cfg(target_arch = "x86_64")]
+#[kiface::provide]
+impl kpm::RcuPmTaskIf {
+    fn grace_period_worker() -> Option<ktask::KtaskRef> {
+        GP_TASK.get().cloned()
+    }
+}
+
 #[kiface::provide]
 impl RcuGpTaskLaunchIf {
     fn start_gp_task(entry: PreparedGpTask) {
@@ -19,6 +32,8 @@ impl RcuGpTaskLaunchIf {
             kbuild_config::TASK_STACK_SIZE,
         ));
         ktask::activate_task(&task);
+        #[cfg(target_arch = "x86_64")]
+        GP_TASK.call_once(|| task);
     }
 }
 

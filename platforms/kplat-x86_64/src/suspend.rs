@@ -6,8 +6,22 @@
 
 use core::arch::global_asm;
 
+const FXSAVE_BYTES: usize = 512;
+const FACS_ALIGNMENT: usize = 64;
+const FACS_MIN_LENGTH: u32 = 64;
+const BOOT_CPU: usize = 0;
+const MASTER_PIC_MASK_PORT: u16 = 0x21;
+const SLAVE_PIC_MASK_PORT: u16 = 0xa1;
+const MASK_ALL_IRQS: u8 = 0xff;
+const INIT_DELAY_US: u64 = 10_000;
+const SIPI_DELAY_US: u64 = 200;
+const SIPI_COUNT: usize = 2;
+const AP_RESTORE_POLL_COUNT: usize = 10_000;
+const AP_RESTORE_POLL_INTERVAL_US: u64 = 100;
+
+/// FXSAVE and FXRSTOR require a 16-byte-aligned operand.
 #[repr(C, align(16))]
-struct FxSaveArea([u8; 512]);
+struct FxSaveArea([u8; FXSAVE_BYTES]);
 
 /// Storage shared with the reset trampoline. Assembly offsets follow this layout.
 #[repr(C, align(16))]
@@ -91,7 +105,7 @@ impl SavedCpu {
             tr: 0,
             cr2: 0,
             cr8: 0,
-            fxsave: FxSaveArea([0; 512]),
+            fxsave: FxSaveArea([0; FXSAVE_BYTES]),
         }
     }
 
@@ -159,7 +173,7 @@ impl WakePage {
             acpi::find_facs_address_from_init().ok_or(KError::OperationNotSupported)?,
         )
         .map_err(|_| KError::OperationNotSupported)?;
-        if address & 63 != 0 {
+        if !address.is_multiple_of(FACS_ALIGNMENT) {
             return Err(KError::InvalidInput);
         }
         let facs = p2v(pa!(address)).as_mut_ptr();
@@ -167,7 +181,7 @@ impl WakePage {
         // boot keeps ACPI reserved memory mapped throughout platform operation.
         let header = unsafe { core::slice::from_raw_parts(facs, 8) };
         if &header[..4] != b"FACS"
-            || u32::from_le_bytes([header[4], header[5], header[6], header[7]]) < 64
+            || u32::from_le_bytes([header[4], header[5], header[6], header[7]]) < FACS_MIN_LENGTH
         {
             return Err(KError::InvalidInput);
         }
@@ -345,21 +359,20 @@ static IRQS: IrqStorage = IrqStorage(UnsafeCell::new(None));
 
 fn context_address(cpu: usize) -> *mut SavedCpu {
     assert!(cpu < CPU_COUNT);
-    // SAFETY: the checked CPU index selects fixed static storage. No reference
-    // to the whole array is formed while other CPUs own distinct elements.
-    unsafe { ptr::addr_of_mut!((*CPU_CONTEXTS.0.get())[cpu]) }
+    // Keep the array's provenance without borrowing slots owned by other CPUs.
+    CPU_CONTEXTS.0.get().cast::<SavedCpu>().wrapping_add(cpu)
 }
 
 fn restore_local_apic() {
-    if khal::percpu::this_cpu_id().as_usize() == 0 {
+    if khal::percpu::this_cpu_id().as_usize() == BOOT_CPU {
         // SAFETY: after firmware wake, mask both legacy PICs before re-enabling
         // local IRQs; runtime exclusively uses the restored APIC routing.
         unsafe {
-            core::arch::asm!("out dx, al", in("dx") 0x21u16, in("al") 0xffu8);
+            core::arch::asm!("out dx, al", in("dx") MASTER_PIC_MASK_PORT, in("al") MASK_ALL_IRQS);
         }
         // SAFETY: the slave PIC has the same fixed platform I/O ownership.
         unsafe {
-            core::arch::asm!("out dx, al", in("dx") 0xa1u16, in("al") 0xffu8);
+            core::arch::asm!("out dx, al", in("dx") SLAVE_PIC_MASK_PORT, in("al") MASK_ALL_IRQS);
         }
     }
     // SAFETY: assembly restored APIC-base access and this CPU's slot base;
@@ -408,7 +421,13 @@ impl kplat::sys::SystemSleepIf {
     }
 
     unsafe fn prepare(sleep_types: [u8; 2]) -> KResult {
-        if khal::percpu::this_cpu_id().as_usize() != 0 || !karch::local_irq_enabled() {
+        X86SleepHardware::prepare(sleep_types)
+    }
+}
+
+impl X86SleepHardware {
+    fn prepare(sleep_types: [u8; 2]) -> KResult {
+        if khal::percpu::this_cpu_id().as_usize() != BOOT_CPU || !karch::local_irq_enabled() {
             return Err(KError::InvalidInput);
         }
         // This backend implements QEMU/SeaBIOS S3, including its retained RAM
@@ -416,11 +435,12 @@ impl kplat::sys::SystemSleepIf {
         // preparation/wake methods rather than inheriting these assumptions.
         let (_, fadt) = acpi::find_table(*b"FACP").ok_or(KError::OperationNotSupported)?;
         let pm1 = acpi::find_pm1a_control_block_from_init().ok_or(KError::OperationNotSupported)?;
+        let [pm1a_sleep_type, pm1b_sleep_type] = sleep_types;
         if fadt.oem_id != *b"BOCHS "
             || &fadt.oem_table_id[..4] != b"BXPC"
             || pm1.length != 2
-            || sleep_types[0] > 7
-            || sleep_types[0] != sleep_types[1]
+            || pm1a_sleep_type > 7
+            || pm1a_sleep_type != pm1b_sleep_type
         {
             log::warn!(
                 "S3 unsupported firmware: OEM {:?}/{:?}, PM1 length {}, types {:?}",
@@ -445,7 +465,7 @@ impl kplat::sys::SystemSleepIf {
         ACTIVE
             .compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed)
             .map_err(|_| KError::ResourceBusy)?;
-        let control = PM1_SCI_EN | (u32::from(sleep_types[0]) << PM1_SLP_TYP_SHIFT) | PM1_SLP_EN;
+        let control = PM1_SCI_EN | (u32::from(pm1a_sleep_type) << PM1_SLP_TYP_SHIFT) | PM1_SLP_EN;
         S3_REQUEST.store(
             u32::from(pm1.port) | (control << u16::BITS),
             Ordering::Relaxed,
@@ -463,7 +483,7 @@ impl kplat::sys::SystemSleepIf {
             }
         };
         // SAFETY: ACTIVE owns wake resources and the BSP slot until join.
-        let result = unsafe { WakePage::install(context_address(0)) };
+        let result = unsafe { WakePage::install(context_address(BOOT_CPU)) };
         match result {
             Ok(wake) => {
                 // No AP has been started for this owned transaction. Stop-work
@@ -487,13 +507,16 @@ impl kplat::sys::SystemSleepIf {
             }
         }
     }
+}
 
+#[kiface::provide]
+impl kplat::sys::SystemSleepIf {
     unsafe fn park_cpu(wait: extern "C" fn(*mut ()), argument: *mut ()) {
         // Ownership is checked here, not acquired. The BSP initialized its
         // resources before queueing Stop work; that queue publishes AP state.
         assert!(ACTIVE.load(Ordering::Relaxed) && !karch::local_irq_enabled());
         let cpu = khal::percpu::this_cpu_id().as_usize();
-        assert!(cpu != 0);
+        assert!(cpu != BOOT_CPU);
         khal::quiesce_nmi();
         // SAFETY: this pinned Stop task owns its static CPU slot and callback
         // stack. The coordinator retains both until the stopper returns.
@@ -508,6 +531,16 @@ impl kplat::sys::SystemSleepIf {
     }
 
     unsafe fn enter() -> KResult {
+        X86SleepHardware::enter()
+    }
+}
+
+// Only the legacy contracted interface and the coordinator's sealed entry
+// phases below can reach the saved-context operations.
+struct X86SleepHardware;
+
+impl X86SleepHardware {
+    fn enter() -> KResult {
         // Ownership is checked here, not acquired. The BSP initialized its
         // resources before queueing Stop work; that queue publishes AP state.
         assert!(ACTIVE.load(Ordering::Relaxed) && !karch::local_irq_enabled());
@@ -523,7 +556,7 @@ impl kplat::sys::SystemSleepIf {
         // SAFETY: the coordinator parked remote CPUs and disabled local IRQs.
         unsafe { state.mask_all() };
         // SAFETY: the pinned boot-CPU slot is exclusively owned through join.
-        let context = unsafe { &mut *context_address(0) };
+        let context = unsafe { &mut *context_address(BOOT_CPU) };
         // SAFETY: all producers/events are excluded and the wake vector is live.
         unsafe {
             context.save_and_call(
@@ -538,20 +571,29 @@ impl kplat::sys::SystemSleepIf {
         // SAFETY: all remote saved stacks belong to the active PM barrier;
         // no AP has resumed kernel execution or been released yet.
         unsafe { x86_apic::send_init_ipi_all_but_self() }?;
-        raw_delay(10_000);
+        raw_delay(INIT_DELAY_US);
         log::debug!("S3_RESUME: boot CPU context restored");
         // SAFETY: controller mappings are retained and remote CPUs remain reset.
         unsafe { state.restore_masked() };
         Ok(())
     }
+}
 
+#[kiface::provide]
+impl kplat::sys::SystemSleepIf {
     unsafe fn restore_cpus() -> KResult {
+        X86SleepHardware::restore_cpus()
+    }
+}
+
+impl X86SleepHardware {
+    fn restore_cpus() -> KResult {
         // Ownership is checked here, not acquired. The BSP initialized its
         // resources before queueing Stop work; that queue publishes AP state.
         assert!(ACTIVE.load(Ordering::Relaxed) && !karch::local_irq_enabled());
         let mut result = Ok(());
         kcpu_id_map::for_each_present_logical_cpu(|_, cpu, _| {
-            if cpu.as_usize() == 0 || result.is_err() {
+            if cpu.as_usize() == BOOT_CPU || result.is_err() {
                 return;
             }
             result = (|| {
@@ -579,31 +621,65 @@ impl kplat::sys::SystemSleepIf {
                 // SAFETY: the PM barrier retains this reset AP's context and wake
                 // page while the BSP serializes recovery through INIT/SIPI.
                 unsafe { x86_apic::send_init_ipi_raw(raw) }?;
-                raw_delay(10_000);
+                raw_delay(INIT_DELAY_US);
                 let vector =
                     (crate::peripherals::bootmem::ap_trampoline_page_paddr() / PAGE_SIZE_4K) as u8;
-                for _ in 0..2 {
+                for _ in 0..SIPI_COUNT {
                     // SAFETY: the complete wake page was installed before INIT;
                     // the barrier retains it and the saved stack until AP join.
                     unsafe { x86_apic::send_startup_ipi_raw(vector, raw) }?;
-                    raw_delay(200);
+                    raw_delay(SIPI_DELAY_US);
                 }
-                for _ in 0..10_000 {
+                for _ in 0..AP_RESTORE_POLL_COUNT {
                     // Pair with the AP's Release after context/LAPIC restoration;
                     // the AP no longer reads the shared low-memory wake image.
                     if CPU_RESTORED[cpu.as_usize()].load(Ordering::Acquire) {
                         log::debug!("S3_RESUME: CPU {} context restored", cpu.as_usize());
                         return Ok(());
                     }
-                    raw_delay(100);
+                    raw_delay(AP_RESTORE_POLL_INTERVAL_US);
                 }
                 Err(KError::TimedOut)
             })();
         });
         result
     }
+}
 
+#[kiface::provide]
+impl kpm::guest_entry::GuestEntryIf {
+    fn enter(_phase: &mut kpm::guest_entry::QuiescedGuest<'_>) -> KResult {
+        X86SleepHardware::enter()
+    }
+
+    fn restart(_phase: &mut kpm::guest_entry::ReturnedGuest<'_>) -> KResult {
+        X86SleepHardware::restore_cpus()
+    }
+}
+
+#[kiface::provide]
+impl kplat::sys::SystemSleepIf {
     unsafe fn finish() {
+        X86SleepHardware::finish()
+    }
+}
+
+#[kiface::provide]
+impl ktask::cpu_park::system_sleep::GuestWakeIf {
+    fn prepare(
+        _phase: &mut ktask::cpu_park::system_sleep::PreparingWake<'_>,
+        sleep_types: [u8; 2],
+    ) -> KResult {
+        X86SleepHardware::prepare(sleep_types)
+    }
+
+    fn finish(_phase: &mut ktask::cpu_park::system_sleep::FinishingWake<'_>) {
+        X86SleepHardware::finish()
+    }
+}
+
+impl X86SleepHardware {
+    fn finish() {
         assert_eq!(khal::percpu::this_cpu_id().as_usize(), 0);
         // SAFETY: the caller joined all AP callbacks; no CPU can execute or
         // read the temporary wake page again after it restores the vector.

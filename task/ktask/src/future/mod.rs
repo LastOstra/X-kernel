@@ -135,6 +135,13 @@ impl PreparedTaskWait {
         if !crate::is_sleepable_context() || self.task.user_runtime().is_some() {
             return Err(crate::freezer::FreezeError::InvalidContext);
         }
+        self.park_at_pm_checkpoint()
+    }
+
+    // The dedicated suspend syscall waits here holding only its reply slot
+    // and prepared waker. Unlike an arbitrary userspace syscall wait, this
+    // stack can freeze without retaining a resource needed for recovery.
+    pub(crate) fn park_at_pm_checkpoint(&mut self) -> Result<(), crate::freezer::FreezeError> {
         self.validate_park();
         let _registration = FreezerWait::new(&self.task.is_freezer_wait);
         crate::freezer::checkpoint()?;

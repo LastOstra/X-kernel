@@ -265,3 +265,13 @@ and models device availability with a fixture-owned atomic. Three rounds verify
 pending work and wake retention, deferred activation and recovery before thaw.
 A duplicate-queue failure exercises task/queue rollback and successful retry.
 No real device is powered down and no firmware sleep is entered.
+
+### x86 guest suspend
+
+The suspend syscall requests a dedicated PID-less boot-CPU task and waits at
+a freezer checkpoint. The coordinator borrows the freezer gate while preparing
+wake resources, freezes the normal service queue, and obtains a suspended device
+snapshot. CPU rendezvous retains the callback storage across the firmware reset.
+The boot CPU settles RTC sleep time and resumes devices while the APs remain
+parked. Once they have joined, the platform releases its wake resources, queues
+restart and the requesting task receives the suspend result.

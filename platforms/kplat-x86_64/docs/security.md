@@ -39,3 +39,11 @@ its own stack. Its transfer callback never returns through the C ABI; it jumps
 into the production restore entry with a live aligned SavedCpu. Tests exclude
 IRQs/migration and retain both stacks/context until the wrapper returns. No
 Rust frame observes the intentionally corrupted callee-saved values.
+
+The guest path in `suspend.rs` shares the private hardware routines with the
+legacy system sleep interface. The linked task provider lends different
+credentials to prepare and finish. The entry provider requires a
+`QuiescedGuest` borrowing parked CPUs, the suspended device snapshot, clock,
+timer and IRQ guard. Only the coordinator can construct the subsequent
+`ReturnedGuest` that admits an AP restart. The raw FACS and saved-context
+accesses stay within the existing platform implementation.

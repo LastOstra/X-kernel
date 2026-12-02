@@ -1038,3 +1038,21 @@ Stop callback excludes softirq execution. PM restores them before CPU release
 without acquiring locks retained by the daemon. In `src/stop_machine.rs`,
 the pinned Stop thread owns the CPU rendezvous and runs its callbacks with
 interrupts disabled. Recovery must not acquire resources held by that thread.
+
+### Scoped x86 guest sleep
+
+`cpu_park::system_sleep::request_guest_sleep` creates an unpublished PID-less
+worker, sets its mask to the boot CPU and activates it. Only this worker lends
+`SleepTask` to the linked system coordinator. The requester retains its own
+affinity. Its prepared wait registers with the freezer only after dropping the
+reply-slot lock. A wake racing with park is retained by the prepared waker.
+
+`SleepTask::prepare` borrows both the task credential and the active freezer
+guard. The platform receives separate, non-constructible credentials for wake
+storage installation and disposal. `PreparedWake::transition` owns the Stop
+callbacks, disables local IRQs, pauses the local event and freezes monotonic
+time. On pre-entry clock failure it restores and resumes that event. After
+firmware returns it restores monotonic time and local event hardware before
+allowing local scheduling. The coordinator keeps the guard through device
+recovery. Its destructor joins every callback before issuing the finish
+credential. A timeout during acquisition follows the same join rule.

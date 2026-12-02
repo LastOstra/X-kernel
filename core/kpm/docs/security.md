@@ -161,3 +161,18 @@ guard as evidence that shared clocks or hardware may be stopped violates its
 contract. Serial integration fixtures use a test-only authoritative task snapshot
 for explicit infrastructure exemptions; no production exemption discovery API
 or name-based rule is introduced.
+
+### Guest suspend on the boot CPU
+
+The coordinator obtains the permanent RCU worker directly from its launch
+provider. It keeps the worker runnable during freezer preparation; the Stop
+callbacks exclude it during hardware loss. Device and CPU recovery must never
+wait for a grace period or a lock retained by that worker.
+
+Only the coordinator constructs `guest_entry::QuiescedGuest`. It borrows the
+acknowledged remote CPU guard, suspended device snapshot, local timer and clock
+credentials and IRQ guard simultaneously. After the boot CPU returns, the same
+scope issues `ReturnedGuest` for AP restart, including on a recoverable entry
+error. Failure to restart an AP is fatal: that CPU might still own a saved
+stack. The coordinator resumes devices before releasing CPUs and platform
+storage, then thaws queues and tasks.
