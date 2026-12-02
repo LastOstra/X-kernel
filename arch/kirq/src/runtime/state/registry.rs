@@ -522,8 +522,20 @@ impl IrqState {
         Some(desc)
     }
 
+    /// Retires and withdraws a synthetic fixture Line from both namespaces.
+    ///
+    /// The `(domain, hwirq)` binding is withdrawn only when this very Line still
+    /// owns that key, proven by `Arc::ptr_eq` against the retained original-Line
+    /// identity (the same-ness doctrine the registry already relies on in
+    /// [`Self::commit_resolution`]). A fixture whose descriptor collides with a
+    /// live device's mapping therefore cannot unlink the production entry: it is
+    /// still retired and removed from `descs`, but the domain index keeps the
+    /// owning Line. Withdrawal of a fixture's own binding is unaffected.
     #[cfg(unittest)]
     pub(in crate::runtime) fn remove_test_line(&mut self, virq: Virq) -> Option<Arc<IrqLine>> {
+        // `descs.get` returns a retained owner, so `line` is an owned Arc that
+        // does not borrow `self`; the domain closure may capture it while it
+        // mutably borrows the index through `with_domain_index_mut`.
         let line = self.descs.get(&virq)?;
         let desc = {
             let mut entry = line.lock();
@@ -532,7 +544,15 @@ impl IrqState {
         };
         if let Some(domain) = desc.domain {
             self.with_domain_index_mut(domain, |index| {
-                index.remove(&desc.hwirq);
+                // Ownership guard (IKYSOU): delete the domain key only when the
+                // Line it maps is the one being torn down, never a live device
+                // that merely shares this `(domain, hwirq)`.
+                if index
+                    .get(&desc.hwirq)
+                    .is_some_and(|mapped| Arc::ptr_eq(&mapped, &line))
+                {
+                    index.remove(&desc.hwirq);
+                }
             });
         }
         self.descs.remove(&virq)
@@ -553,6 +573,20 @@ impl IrqState {
 
     /// Caller preflight precedes exclusion. Close admission before either
     /// index is withdrawn and return all retirement rights for unlocked submit.
+    ///
+    /// Ownership of the domain binding is enforced in capability form, not with
+    /// an `Arc::ptr_eq` recheck as the unittest `remove_test_line` teardown does:
+    /// this Line was
+    /// published through the `publish_msi_reservation`/`commit_resolution`
+    /// transaction that inserted its `(domain, hwirq)` binding together with the
+    /// non-clonable `MsiReservation` it holds here, and the backend recovers the
+    /// vector only *after* that reservation is released. So while this Line still
+    /// owns the reservation, no other Line can have claimed the key, and a
+    /// `ptr_eq` comparison against this Line would be unfailable by construction;
+    /// the `reservation.hwirq() == desc.hwirq` check below is that identity made
+    /// explicit. This is a capability-guarded withdrawal, not a missing guard.
+    /// WARNING: revisit this invariant whenever the publish/free ordering changes,
+    /// otherwise the guard can stop holding.
     ///
     /// # Safety
     /// The caller successfully preflighted before registry exclusion and must

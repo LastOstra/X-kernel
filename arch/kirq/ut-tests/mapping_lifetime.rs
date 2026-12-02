@@ -287,6 +287,69 @@ fn bare_preparation_survives_action_removal_and_startup_reregistration() {
     }
 }
 
+#[def_test]
+fn remove_test_line_releases_a_fixture_owned_domain_binding() {
+    // A fixture published through the normal mapping channel owns both its
+    // `descs` identity and its `(domain, hwirq)` binding. The ownership guard
+    // in `remove_test_line` must let that teardown withdraw both, so legitimate
+    // cleanup keeps working and the guard never blocks a genuine removal.
+    let hwirq = 0x5f80;
+    let desc = IrqDesc::from_hwirq(hwirq).with_domain(TEST_DOMAIN);
+    let line = Arc::new(IrqLine::new(IrqStateDesc::test_new(desc)));
+    let mut state = IrqState::new();
+    let virq = state
+        .try_resolve_desc(desc, Some(&line))
+        .unwrap()
+        .into_desc()
+        .logical_irq()
+        .unwrap();
+    assert_eq!(state.domain_virq(TEST_DOMAIN, hwirq), Some(virq));
+    assert!(Arc::ptr_eq(&state.descs.get(&virq).unwrap(), &line));
+
+    let removed = state.remove_test_line(virq);
+    assert!(removed.is_some());
+    assert!(state.descs.get(&virq).is_none());
+    assert_eq!(state.domain_virq(TEST_DOMAIN, hwirq), None);
+}
+
+#[def_test]
+fn remove_test_line_keeps_a_domain_binding_owned_by_another_line() {
+    // Regression gate for IKYSOU. A live device owns `(TEST_DOMAIN, hwirq)`.
+    // A fixture then installs a different Line under the same `hwirq` straight
+    // into `descs` (it never takes the domain binding), exactly as the affinity
+    // SPI-36 fixture does against the real GIC root. Tearing the fixture down
+    // must leave the production mapping intact: without the ownership guard the
+    // domain key is blindly removed, orphaning the real device's dispatch.
+    let hwirq = 0x5f81;
+    let device = IrqDesc::from_hwirq(hwirq).with_domain(TEST_DOMAIN);
+    let device_line = Arc::new(IrqLine::new(IrqStateDesc::test_new(device)));
+    let mut state = IrqState::new();
+    let device_virq = state
+        .try_resolve_desc(device, Some(&device_line))
+        .unwrap()
+        .into_desc()
+        .logical_irq()
+        .unwrap();
+    assert_eq!(state.domain_virq(TEST_DOMAIN, hwirq), Some(device_virq));
+
+    let fixture_virq = device_virq + 0x500;
+    assert!(state.descs.get(&fixture_virq).is_none());
+    let fixture_line = Arc::new(IrqLine::new(IrqStateDesc::test_new(
+        IrqDesc::from_hwirq(hwirq).with_domain(TEST_DOMAIN),
+    )));
+    state.descs.insert(fixture_virq, fixture_line.clone());
+    // The domain key still belongs to the device, not to the colliding fixture.
+    assert_eq!(state.domain_virq(TEST_DOMAIN, hwirq), Some(device_virq));
+
+    let removed = state.remove_test_line(fixture_virq);
+    assert!(removed.is_some());
+    // The fixture is withdrawn from the primary namespace...
+    assert!(state.descs.get(&fixture_virq).is_none());
+    // ...but the production mapping survives the ownership guard.
+    assert_eq!(state.domain_virq(TEST_DOMAIN, hwirq), Some(device_virq));
+    assert!(Arc::ptr_eq(&state.descs.get(&device_virq).unwrap(), &device_line));
+}
+
 #[def_test(serial)]
 fn empty_claim_keeps_prepared_bare_line_for_startup_registration() {
     let virq = crate::DYNAMIC_VIRQ_BASE + 0x5fad;

@@ -601,19 +601,49 @@ fn query_does_not_fabricate_initial_route_and_setter_checks_context() {
     assert_eq!(irq_affinity(virq).unwrap(), IrqAffinitySnapshot::default());
 }
 
+// Test-only synthetic SPI inside the GICv3 standard routing window
+// (32..1020, `drivers/platform/irq/src/gic/gicv3/affinity.rs::checked_intid`).
+// Re-keying the affinity fixture off GSI 36 is mitigation, not cure: the real
+// affinity chip programs the physical GICD keyed on `desc.hwirq` alone, so
+// domain membership never rescues a colliding number and a synthetic domain
+// would not help either. Root isolation (a UT-owned provider) is tracked as a
+// separate fixture-isolation engineering ticket; the companion guard test below
+// keeps this number out of live device GSI space in the meantime.
+const TEST_SPI: usize = 1000;
+
 #[def_test(serial)]
 fn trusted_setter_routes_mapped_actionless_spi_line_before_action() {
-    let virq = crate::DYNAMIC_VIRQ_BASE + 0x6f21;
     let mut state = entry(&ACCEPT_MASKED);
     // A mapped Fasteoi SPI Line with no action and no configured/enabled
-    // hardware generation. Routing must work before either publication or
-    // enable, which is the PMU SPI activation order.
-    state.desc = crate::gic_level_irq_desc(36);
+    // hardware generation. Routing must work before either action publication
+    // or enable, which is the PMU SPI activation order. Mapping publication
+    // itself is orthogonal to that admission and goes through the registry.
+    let desc = crate::gic_level_irq_desc(TEST_SPI);
+    state.desc = desc;
     assert!(!state.has_actions());
     assert!(!state.is_enabled_for_tests());
     assert_eq!(state.configured_generation_for_tests(), None);
-    let fixture = QueryFixture { virq, line: Arc::new(IrqLine::new(state)) };
-    IRQ_STATE.lock().descs.insert(virq, fixture.line.clone());
+    // IKYSOU precondition: this synthetic GSI belongs to no live device.
+    assert_eq!(
+        IRQ_STATE
+            .lock()
+            .mapping_to_prepare(crate::IrqSpec::Desc(desc)),
+        Some((crate::GIC_ROOT_DOMAIN, TEST_SPI)),
+    );
+    let line = Arc::new(IrqLine::new(state));
+    // Publish through the mapping channel instead of a bare `descs.insert`:
+    // the Line then owns both its `descs` identity and the
+    // `(GIC_ROOT_DOMAIN, TEST_SPI)` binding, and the resolver assigns the
+    // logical number. A fixture that merely squats in `descs` would leave the
+    // teardown guard a domain key it never owned.
+    let virq = IRQ_STATE
+        .lock()
+        .try_resolve_desc(desc, Some(&line))
+        .unwrap()
+        .into_desc()
+        .logical_irq()
+        .unwrap();
+    let fixture = QueryFixture { virq, line };
 
     let owner = cpu_mask(0);
     let snapshot = set_irq_affinity(virq, &owner).unwrap();
@@ -624,6 +654,25 @@ fn trusted_setter_routes_mapped_actionless_spi_line_before_action() {
     assert_eq!(fixture.line.lock().action_count(), 0);
     assert!(!fixture.line.lock().is_enabled_for_tests());
     assert_eq!(fixture.line.lock().configured_generation_for_tests(), None);
+}
+
+#[def_test(serial)]
+fn synthetic_test_spi_does_not_occupy_a_live_device_gsi() {
+    // Regression guard for the IKYSOU rule "fixture numbers must not sit in a
+    // live device's address space": the synthetic SPI above must be genuinely
+    // unmapped in the GIC root index before any fixture maps it. `mapping_to_prepare`
+    // reports the real `domain_virq` vacancy, so it is the correct probe here:
+    // the public `translate_hwirq` cannot be used because the GIC root is an
+    // identity domain, whose `resolve_unmapped` fallback returns every in-space
+    // hwirq whether or not a Line actually owns it. On aarch64 real virtio/
+    // platform GSIs cluster at low SPI numbers (1000 stays free); on x86 the
+    // GIC index has no producer. Both fixtures are serial and drop their
+    // mapping, so this cannot interleave with a fixture-owned mapping.
+    let desc = crate::gic_level_irq_desc(TEST_SPI);
+    assert_eq!(
+        IRQ_STATE.lock().mapping_to_prepare(crate::IrqSpec::Desc(desc)),
+        Some((crate::GIC_ROOT_DOMAIN, TEST_SPI)),
+    );
 }
 
 #[def_test(serial)]
