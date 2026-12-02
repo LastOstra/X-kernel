@@ -323,10 +323,10 @@ impl Transport for QueueTransport {
 // are reclaimed. The integration tests pin that ring-full shape.
 type DiskOps = OpsShell<QueueTransport, TrackedHal, StaticHal<TrackedHal>>;
 type Disk = VirtIoBlkDev<DiskOps>;
-// The completion-budget test submits 2×COMPLETION_BATCH_TRANSFERS indirect
-// requests that must all be dispatchable at once; it advertises the production
-// ceiling (blk::MAX_QUEUE_SIZE) so the ring is 256 deep. Same shell type —
-// only the advertised depth differs (a run-time property now).
+// The drain-to-termination test submits more indirect requests than the old
+// per-pass completion budget (64) and requires them all dispatchable at once;
+// it advertises the production ceiling (blk::MAX_QUEUE_SIZE) so the ring is 256
+// deep. Same shell type — only the advertised depth differs (run-time property).
 type DeepDisk = Disk;
 /// The shared fake disk's advertised backlog depth.
 const FAKE_DISK_DEPTH: u32 = 16;
@@ -415,8 +415,8 @@ pub fn block_test_disk_try_with(
     build_test_disk(FAKE_DISK_DEPTH, features, is_immediate, irq, provider, signal)
 }
 
-/// Deep-ring fake disk for the completion-budget test: every one of the
-/// 2×budget indirect requests must reach the device before the first
+/// Deep-ring fake disk for the drain-to-termination test: every one of the
+/// 2×(old budget) indirect requests must reach the device before the first
 /// completion pass, which a depth-16 ring cannot hold.
 fn deep_disk(features: u64, is_immediate: bool) -> (Arc<DeepDisk>, Arc<SpinNoIrq<Hardware>>) {
     build_test_disk(
@@ -555,10 +555,11 @@ fn polling_requests_reclaim_split_transfers_without_interrupts() {
     );
     let disk = Arc::new(Disk::try_new(ops).unwrap());
     assert!(!disk.state.lock().is_irq_driven);
-    assert_eq!(
-        disk.limits.max_segments,
-        MAX_DATA_SEGMENTS
-    );
+    // Depth 16 without an indirect table: a chain is header + segments + status,
+    // so the ring caps max_segments at queue_depth - 2 = 14, below
+    // MAX_DATA_SEGMENTS. That cap is exactly what makes the 16 KiB / 1024-byte
+    // bio split into two transfers (the assertion the ring-full path relies on).
+    assert_eq!(disk.limits.max_segments, (FAKE_DISK_DEPTH as usize) - 2);
     let device = view(&disk);
     for operation in [BioOperation::Read, BioOperation::Write] {
         let before = hardware.lock().completed;
@@ -795,11 +796,15 @@ fn request_immediate_completion_and_noop_flush() {
     reason = "CG-049-no-std-box-in-kernel-tests: BioVec uses the production Box<[u8]> constructor \
               and retains that owner until DMA retirement and terminal completion"
 )]
-fn completion_budget_keeps_unprocessed_dma_owned_and_close_waiting() {
+fn completion_drain_retires_all_transfers_in_one_pass() {
     let (disk, hardware) = deep_disk(1 << 28, false);
     let device = view(&disk);
     let returned = Arc::new(AtomicUsize::new(0));
-    let count = COMPLETION_BATCH_TRANSFERS * 2;
+    // Twice the fixed budget this path used to impose (64). Under the old
+    // shape the first pass retired only the budget and reported MorePending,
+    // serializing a deep ring across re-raised softirq rounds. B2 drains to
+    // termination like virtblk_done, so a single pass retires all of them.
+    let count = 128;
     for _ in 0..count {
         let returned = returned.clone();
         device.submit_bio(block::Bio::new(
@@ -815,26 +820,26 @@ fn completion_budget_keeps_unprocessed_dma_owned_and_close_waiting() {
         ));
     }
     assert_eq!(hardware.lock().complete_pending(), count);
-    assert_eq!(
-        disk.process_completed_requests(),
-        BlockCompletionStatus::MorePending
-    );
-    assert_eq!(returned.load(Ordering::Relaxed), COMPLETION_BATCH_TRANSFERS);
-    assert_eq!(
-        disk.state.lock().active_requests,
-        COMPLETION_BATCH_TRANSFERS
-    );
-    assert!(MAPPINGS.load(Ordering::Relaxed) > 0);
-    let drained = Arc::new(Signals::default());
-    disk.begin_close(drained.clone());
-    assert_eq!(drained.completion.load(Ordering::Relaxed), 0);
+    // One completion pass now drains every retired transfer (no budget) and
+    // reports CaughtUp -- the used ring was emptied, then re-armed with no
+    // further work waiting.
     assert_eq!(
         disk.process_completed_requests(),
         BlockCompletionStatus::CaughtUp
     );
     assert_eq!(returned.load(Ordering::Relaxed), count);
+    assert_eq!(disk.state.lock().active_requests, 0);
+    // Every retired chain unmapped: no DMA stays owned behind a budget cap.
     assert_eq!(MAPPINGS.load(Ordering::Relaxed), 0);
+    // With the queue already empty, close retires immediately (no drain wait)
+    // and a redundant completion pass is a no-op.
+    let drained = Arc::new(Signals::default());
+    disk.begin_close(drained.clone());
     assert_eq!(drained.completion.load(Ordering::Relaxed), 1);
+    assert_eq!(
+        disk.process_completed_requests(),
+        BlockCompletionStatus::CaughtUp
+    );
     disk.finish_close();
 }
 

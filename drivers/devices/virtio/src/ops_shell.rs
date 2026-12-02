@@ -185,7 +185,15 @@ where
     }
 
     fn has_used(&mut self) -> bool {
-        !self.inner.is_empty()
+        // "The device reports used buffers" == a used-ring entry is ready to
+        // pop, which is the vendor's `can_pop()` (`last_used_idx != used->idx`,
+        // queue.rs:686). This mirrors Linux `virtqueue_enable_cb`, whose return
+        // `virtblk_done` loops on. NOT `!is_empty()`: `num_used` counts
+        // descriptors still *owned by the device* (submitted, awaiting recycle),
+        // so it is non-zero for a freshly dispatched chain that has not completed
+        // -- using it here would report "used available" for every in-flight
+        // request and spin the completion drain forever.
+        self.inner.can_pop()
     }
 
     unsafe fn add_chain<'r: 'w, 'w>(

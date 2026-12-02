@@ -127,13 +127,15 @@ pub(super) struct BlkLimits {
 /// prefix + re-dispatch path, as before.
 ///
 /// This is NOT the per-chain ceiling the device imposes: the effective
-/// `max_segments` is `min(config.seg_max, MAX_DATA_SEGMENTS)` (blk.rs). The
-/// old value (14 = smallest ring depth 16 - 2) conflated the two, clamping a
-/// device that advertised far more (QEMU seg_max = 128) down to a ring-size
-/// artifact, and forcing a 128 KiB scatter write into ~3 chains when an
-/// indirect table (negotiated) carries the whole list in one slot. A deeper
-/// ring raises concurrency; it never raised this chain ceiling, and neither
-/// should the old cap have lowered it.
+/// `max_segments` is `min(config.seg_max, MAX_DATA_SEGMENTS, queue_depth - 2)`
+/// (blk.rs) -- the last term is the Linux `sg_elems = min(seg_max, num_free)`
+/// bound, since a chain without an indirect table needs a descriptor per
+/// segment plus header and status. The old value (14) conflated this SG
+/// capacity with the *smallest* ring depth (16 - 2), clamping a device that
+/// advertised far more (QEMU seg_max = 128) down to a min-ring artifact and
+/// forcing a 128 KiB scatter write into ~3 chains even when an indirect table
+/// (negotiated) carries the whole list in one slot. A deeper ring raises this
+/// ceiling toward the device seg_max; a shallow one still splits, as it must.
 pub(super) const MAX_DATA_SEGMENTS: usize = 32;
 
 // Layout and value pins (c3b ruling): sizes per spec, constants mirrored

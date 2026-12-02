@@ -248,10 +248,12 @@ impl<D: VirtioDeviceOps> VirtIoBlkDev<D> {
         } else {
             1
         };
-        let limits = BlkLimits {
+        let mut limits = BlkLimits {
             // Take the device-advertised seg_max (VIRTIO_BLK_F_SEG_MAX), capped
-            // only by this driver's own SG-list capacity; the old clamp to
-            // "ring depth - 2" silently discarded a device that advertised more.
+            // by this driver's own SG-list capacity here; the negotiated ring
+            // depth caps it again below. The old code clamped to a hardcoded
+            // "min ring depth - 2" (14) regardless of the device, discarding a
+            // larger advertised seg_max.
             max_segments: (seg_max as usize).clamp(1, MAX_DATA_SEGMENTS),
             max_segment_size: size_max as usize,
             supports_flush: negotiated & (1 << 9) != 0,
@@ -289,6 +291,16 @@ impl<D: VirtioDeviceOps> VirtIoBlkDev<D> {
         // fallible context, so an OOM retires the probe cleanly instead of
         // aborting; queue/ops drop (returning the vqs) on the `?` path.
         let queue_depth = queue.queue_depth();
+        // Linux sizes the segment limit by the ring too (`sg_elems = min(seg_max,
+        // vq->num_free)`): a chain without an indirect table needs one descriptor
+        // per segment plus header and status, so at most queue_depth - 2 segments
+        // fit. With the ring depth now a run-time value, this is the real bound
+        // rather than the old hardcoded min-ring 14; a deep ring (256) leaves the
+        // device seg_max / SG capacity in force, a shallow one (16) splits.
+        limits.max_segments = limits
+            .max_segments
+            .min((queue_depth as usize).saturating_sub(2))
+            .max(1);
         let requests = BlockRequests::new(queue_depth)?;
         ops.finish_init();
         let index = VD_INDEX.fetch_add(1, Ordering::Relaxed);

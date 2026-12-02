@@ -29,13 +29,6 @@ use crate::ops::VirtqueueOps;
 /// used depth is the established ring's `queue_depth()`, never larger.
 const MAX_QUEUE_SIZE: usize = super::MAX_QUEUE_SIZE;
 
-// Bound one softirq pass independently of the negotiated hardware queue
-// size. This counts retired transfers, not whole BIOs or a guaranteed
-// time limit. Linux virtblk drains with a 64-request budget per
-// interrupt (virtblk_done); match that shape so a deep queue does not
-// serialize completions into one re-raised softirq round per transfer.
-const COMPLETION_BATCH_TRANSFERS: usize = 64;
-
 pub(super) struct VirtioRequest {
     links: LinkedListAtomicLink,
     header: BlkReq,
@@ -558,14 +551,18 @@ impl BlockRequests {
         }
     }
 
+    // Drain every retired transfer, bounded only by the used ring reaching
+    // empty -- like Linux virtblk_done, which has no fixed budget. The worst
+    // case is the whole ring (queue_depth <= MAX_QUEUE_SIZE), the same bound
+    // virtblk accepts with IRQs off; a budget smaller than the ring just
+    // serialized deep completions into repeated re-raised softirq rounds.
     fn reclaim<Q: VirtqueueOps>(
         &mut self,
         queue: &mut Q,
         limits: &BlkLimits,
         completed: &mut RequestList,
-        budget: usize,
     ) -> DriverResult {
-        for _ in 0..budget {
+        loop {
             let slot = match queue.peek_used() {
                 Ok(Some(slot)) => slot,
                 Ok(None) => break,
@@ -706,9 +703,7 @@ impl<D: VirtioDeviceOps> block::BlkMqOperations for VirtIoBlkDev<D> {
                     // violation, and force-retire every outstanding node
                     // with Io so the boot submitter's BIO never dangles;
                     // the ring stays leak-clean for the sentinel log.
-                    if requests
-                        .reclaim(queue, &limits, &mut completed, usize::MAX)
-                        .is_err()
+                    if requests.reclaim(queue, &limits, &mut completed).is_err()
                     {
                         log::error!(
                             "virtio block: boot polling hit a ring violation; retiring \
@@ -743,28 +738,42 @@ impl<D: VirtioDeviceOps> BlockCompletionOperations for VirtIoBlkDev<D> {
                 return BlockCompletionStatus::CaughtUp;
             };
             let limits = self.limits;
-            // A reclaim error (unattributable used head) is a ring contract
-            // violation: surface CaughtUp, keep the tables untouched, and let
-            // the host's error path retire the device — never guess.
-            if let Err(error) =
-                requests.reclaim(queue, &limits, &mut completed, COMPLETION_BATCH_TRANSFERS)
-            {
-                log::error!("virtio block: reclaim failed: {error:?}");
-                // c8/r4: mark the violation so begin_close force-retires
-                // instead of deadlocking on the drain (L36d806b175). The
-                // nodes reclaim already took out of the tables can never
-                // be re-driven: retire them below (outside the lock) so
-                // their BIO waiters do not dangle either.
-                *ring_violated = true;
-                drop(state);
-                self.finish_requests(completed);
-                return BlockCompletionStatus::CaughtUp;
+            // Mirror Linux virtblk_done: mask delivery, drain the used ring to
+            // empty, re-arm, and if a completion retired while we were unarmed,
+            // drain again. The state lock serializes reclaimers, so this loop
+            // bounds the un-armed interval rather than a work quota -- the
+            // worst-case IRQ-off window is the ring depth, exactly the shape
+            // virtblk accepts (it has no fixed completion budget).
+            loop {
+                queue.mask_interrupt();
+                // A reclaim error (unattributable used head) is a ring contract
+                // violation: surface CaughtUp, keep the tables untouched, and let
+                // the host's error path retire the device — never guess.
+                if let Err(error) = requests.reclaim(queue, &limits, &mut completed) {
+                    log::error!("virtio block: reclaim failed: {error:?}");
+                    // c8/r4: mark the violation so begin_close force-retires
+                    // instead of deadlocking on the drain (L36d806b175). The
+                    // nodes reclaim already took out of the tables can never
+                    // be re-driven: retire them below (outside the lock) so
+                    // their BIO waiters do not dangle either.
+                    *ring_violated = true;
+                    drop(state);
+                    self.finish_requests(completed);
+                    return BlockCompletionStatus::CaughtUp;
+                }
+                // reclaim returned with the used ring empty at its last peek;
+                // re-arm and re-check for a completion that raced in during the
+                // unarmed window (Linux reads enable_cb's return for this).
+                queue.arm_interrupt();
+                if !queue.has_used() {
+                    break;
+                }
             }
             // Replenishment uses existing request nodes and nonblocking
             // transport operations. No submitting task has to wake just to
             // advance the FIFO.
             requests.dispatch(queue, &limits, &mut completed);
-            status = if queue.peek_used().ok().flatten().is_some() {
+            status = if queue.has_used() {
                 BlockCompletionStatus::MorePending
             } else {
                 BlockCompletionStatus::CaughtUp
