@@ -8,6 +8,10 @@
 daily-v2 那一套作业还有**第二条执行路径**：`starry-test-harness`
 （口径说明见 §1.5，四路交叉验证见 §2.12，产物索引见 §5.3）。
 
+harness 这条路径后来又做了三轮 A/B：**QEMU 版本**（§2.13）、**X-Kernel 提交**
+（§2.14）、**Linux 基线内核版本**（§2.15），数据集编号与口径见 §1.6。
+另有一套稳态纯缓冲写口径 nftb（§2.16）。
+
 本目录下所有 `*.json` / `*.csv` / `*.console.log` 是原始证据，本文件里的每张表
 都注明了数据源。
 
@@ -87,9 +91,30 @@ daily-v2 那一套作业还有**第二条执行路径**：`starry-test-harness`
 §2.11 的两份 CSV 是**本仓库自有测试框架**跑出来的。同一批 daily-v2 作业也可以由
 `fs/filesystems/kext4/starry-test-harness` 跑（§2.12）。两者关系：
 
-- **作业文件逐字节相同**：harness 的 `tests/daily/suite.toml` 提供
-  `ext4-daily-v2.fio` / `ext4-daily-prepare.fio`，自有框架移植的就是它。
-  两侧 `results.json` 的 `job_sha256=8b3a22b7…` / `prepare_sha256=3807c7ba…` 一致。
+- **作业文件：参数一致，但不是逐字节相同**（⚠️ 此处修正本文件早期版本的
+  「作业文件逐字节相同」表述）。harness 的 `tests/daily/suite.toml` 提供
+  `ext4-daily-v2.fio` / `ext4-daily-prepare.fio`，自有框架的
+  [`../fio/kext4-dailyv2.fio`](../fio/kext4-dailyv2.fio) /
+  [`../fio/kext4-dailyprep.fio`](../fio/kext4-dailyprep.fio) 是它的移植版：
+
+  | | 本地 sha256 | harness sha256 | 参数 diff（去掉注释与空行后） |
+  |---|---|---|---|
+  | 主测 | `5b6a7fb9…` | `8b3a22b7…` | **无差异** |
+  | prepare | `b7a7365b…` | `3807c7ba…` | **2 处真实差异**：本地缺 `invalidate=0`；本地多 `overwrite=1` |
+
+  → **sha 不同主要来自注释**（本地版把注释换成了中文说明）；主测参数确实逐项一致，
+  但 prepare 有上述 2 处参数出入。`kext4-dailyprep.fio` 第 3 行写的
+  「参数与原始文件逐字节一致」**是不准确的**，此处按实证修正（原文件未改动）。
+  prepare 只负责造两个 32 MiB 文件、且随后主测每作业自带 `pre_read=1` /
+  `overwrite=1`，因此这 2 处差异对 §2.11 结论的影响很小，但**口径上必须披露**。
+  harness 侧 ③④ 之间 `job_sha256` / `prepare_sha256` 完全一致（同一个文件），
+  这一条不受影响。
+- **rootfs 镜像不同**（新增披露）：harness 用
+  `starry-test-harness/.cache/rootfs/rootfs-aarch64-xkernel-musl.img`
+  （sha256 `f20f7b41…`，2 GiB）；自有框架的 Linux 侧用
+  `/tmp/disk-linux-fio.img`（2 GiB，源自 `$REPO/disk.img`，当前 sha256
+  `9c0fd486…`）。两者**内容不同**，所以「跨框架一致性 0.99~1.22x」这一列
+  除框架本身外还含 rootfs 这个变量，见 §2.12。
 - **命令码相同**：Linux 与 X-Kernel 走的是**同一条** `fio_baseline`
   （`cd /root/fio && chmod +x fio run.sh && sh run.sh`），解析器同为
   `tests/fio/parse_daily.py`。harness 的 `tests/linux-baseline/suite.toml`
@@ -98,11 +123,72 @@ daily-v2 那一套作业还有**第二条执行路径**：`starry-test-harness`
   自有框架用的是 `fio-3.36`。
 - **单位不同**：harness 的 `results.json` 主指标是 **IOPS**，但每条 metric 同时带
   `bw_bytes`，除以 1048576 即得 MiB/s，可与 §2.11 直接对齐。
+  `fsync-*/sync` 这两条 metric **没有** `bw_bytes`（值为 `null`），它的 `index`
+  是**平均延迟 µs（越低越好）**，不是 IOPS，读表时别混。
 
 ⚠️ **harness 跑 Linux 时 `accel` 默认是 `tcg`**
 （`tests/linux-baseline/platforms.toml`），必须显式设 `LINUX_QEMU_ACCEL=kvm`，
 否则慢约 25 倍（实测 score 11,350 vs 280,953），**那份数据不可用于对比**；
 tcg 下 harness 还会主动丢弃 `-cpu host`。
+
+### 1.6 QEMU 版本口径与六个数据集（A~F）
+
+宿主机上现在**并存两个 QEMU**，二者互不覆盖：
+
+| QEMU | 路径 | 来源 | 备注 |
+|---|---|---|---|
+| 8.2.2 | `/usr/bin/qemu-system-aarch64` | Debian 包 `1:8.2.2+ds-ok7k0.5` | 系统版，**未被替换**，仍在原位 |
+| 11.0.2 | `~/.local/qemu-11.0.2/bin/qemu-system-aarch64` | 本地源码编译 | 120,112,448 字节，mtime 2026-10-10 16:01 |
+
+harness 的 X-Kernel 侧默认从 `PATH` 取 `qemu-system-aarch64`（即 8.2.2），
+要用 11.0.2 必须显式给出绝对路径；Linux 基线侧则由
+`tests/linux-baseline/common.py` 解析，`results.json` 的
+`baseline_source.qemu_version` 会**如实记录**用到的版本串。
+
+六个数据集（§2.13~§2.15 全部基于它们）：
+
+| 编号 | 内核 | 内核标识 | QEMU | 数据源（相对本目录） |
+|---|---|---|---|---|
+| **A** | X-Kernel 10.0.0 | commit `e663e2deb` | 8.2.2 | `../../starry-test-harness/logs/daily/20261009-160143/artifacts/fio-ext4-baseline/results.json` |
+| **B** | X-Kernel 10.0.0 | commit `a3a6dd0d9` | 8.2.2 | `…/20261010-144729/…/results.json` |
+| **C** | X-Kernel 10.0.0 | commit `a3a6dd0d9` | **11.0.2** | `…/20261010-160319/…/results.json` |
+| **D** | Linux 7.3.0-rc3（自编 `-dirty`） | `Image` sha `98509ab0…` | 8.2.2 | `../../starry-test-harness/daily-linux-baselines/linux/fio-ext4-baseline/aarch64/results.json` |
+| **E** | Linux 6.6.142-0-virt（**Alpine 发行版**） | `vmlinuz` sha `67413f32…` | 8.2.2 | `git show HEAD:…/linux-66-harness/fio-ext4-baseline/aarch64/results.json` |
+| **F** | Linux 6.6.142-0-virt（**Alpine 发行版**） | `vmlinuz` sha `67413f32…` | **11.0.2** | `linux-66-harness/fio-ext4-baseline/aarch64/results.json`（工作区） |
+
+与 §2.12 的编号对应关系：**③ = A，④ = D**。
+
+三份 X-Kernel 数据集（A/B/C）的 `workload_contract` 完全相同
+（`fio_sha256=75b658bf…` / `job_sha256=8b3a22b7…` / `prepare_sha256=3807c7ba…`，
+fio-3.38），三份 Linux 数据集（D/E/F）的 `baseline_source` 除
+`kernel_sha256` 与 `qemu_version` 外也完全相同
+（`profile_sha256=8d69f3dd…` / `rootfs_sha256=f20f7b41…` /
+`workload_sha256=092d97a7…` / `command_sha256=312a346f…`，
+`profile` 同为 `machine=virt,gic-version=3 / cpu=host / accel=kvm / memory=1g /
+smp=4 / virtio_bus=pci`）。**所以每对 A/B 的变量都被夹住了。**
+
+⚠️ **内核 commit 的归属是推断的，不是产物里记录的。** harness 的 daily 流程每轮
+都会先 `build_xkernel.sh` 重建 `xkernel_aarch64-qemu.bin`，但该二进制与
+`results.json` 都**不含 git sha**。推断依据是提交时间戳与构建耗时：
+
+- `e663e2deb` 提交于 2026-09-28 15:43，`1fb9adcf9` / `a3a6dd0d9` 提交于
+  2026-10-10 14:27 / 14:29；
+- A 跑于 10-09 16:01（`build=78.6s` 全量）→ 当时 HEAD 只能是 `e663e2deb`；
+- B 跑于 10-10 14:47（`build=118.1s` 全量）→ 当时 HEAD 已是 `a3a6dd0d9`；
+- C 跑于 10-10 16:03（`build=11.6s` **增量命中**）→ 源码树自 B 之后未变，
+  **B 与 C 是同一份内核二进制**，B→C 因此是一次干净的「只换 QEMU」A/B。
+
+⚠️ **11.0.2 上有两轮失败运行**：`logs/daily/20261010-155045` 与
+`…/20261010-155308`，报错
+`network backend 'user' is not compiled into this binary`
+（首次编译未启用 slirp，而 harness 的 qemu 命令行固定带 `-netdev user`）。
+16:01 重新编译补上 slirp 后，16:03 那轮（= C）才成功。这两轮**无有效数据**，
+仅作为构建过程的记录保留。
+
+⚠️ **E 的原始目录已被 F 覆盖**：Linux 基线的输出目录固定，跑 11.0.2 时把
+8.2.2 那份冲掉了。E 的全量数据是事后用 `git show HEAD:<path>` 从版本库里取回的
+（`results.json` 内 `qemu_version` 仍为 `QEMU emulator version 8.2.2 (Debian
+1:8.2.2+ds-ok7k0.5)`，可自证）。**数据完整，无损失。**
 
 ---
 
@@ -351,6 +437,11 @@ Linux 开 5 个作业，总吞吐是单流的近 3 倍。**但严谨结论请以
 | ③ | harness | X-Kernel 10.0.0 | 3.38 | `../../starry-test-harness/logs/daily/20261009-160143/artifacts/fio-ext4-baseline/results.json` |
 | ④ | harness | Linux 7.3.0-rc3 | 3.38 | `../../starry-test-harness/daily-linux-baselines/linux/fio-ext4-baseline/aarch64/results.json` |
 
+> **本节 ③ 指的是数据集 A（20261009-160143 那一轮，X-Kernel `e663e2de` @ QEMU 8.2.2）。**
+> 此后 ③ 又有两个新版本：B（`a3a6dd0d9` @ QEMU 8.2.2）与 C（`a3a6dd0d9` @ QEMU 11.0.2），
+> 三者的完整定义见 §1.6，A→B 的提交对比见 §2.14，B→C 的 QEMU 对比见 §2.13。
+> 本节表格中的数字保持不变（仍为 A vs D 的原始快照），未随新版本刷新。
+
 **③④ 是本文件所有对比中口径最严的一对**，逐项核对一致：
 `machine=virt,gic-version=3` / `cpu=host` / `accel=kvm` / `memory=1g` / `smp=4` /
 `virtio_bus=pci` / `fio-3.38` / `rootfs_sha256=f20f7b41…` / 同 job 文件 /
@@ -359,6 +450,13 @@ Linux 开 5 个作业，总吞吐是单流的近 3 倍。**但严谨结论请以
 `QEMU acceleration: kvm (auto-selected; /dev/kvm is usable)`；
 ④ 取自 `baseline_source.profile`。）
 下面的内核结论一律以 ③④ 为准。
+
+> **跨框架对比时的 rootfs 变量披露**：上述「口径最严」只在 ③④ 之间成立
+> （二者同用 harness rootfs `f20f7b41…`）。当把 ①② 与 ③④ 放在一起比较时，
+> 除了框架/fio 版本差异外还多一个变量：自有框架 Linux 侧用的是
+> `/tmp/disk-linux-fio.img`（源 `disk.img`，sha `9c0fd486…`），
+> 与 harness rootfs **内容不同**，详见 §1.5。因此「XK 跨框架」「LX 跨框架」
+> 两列衡量的是框架+rootfs 的联合效应，不能单独归因给框架。
 
 **吞吐四路对照（MiB/s；③④ 由 `bw_bytes / 1048576` 换算）：**
 
@@ -421,6 +519,196 @@ harness 的 `score`（rand-read-4k IOPS）：③ **280,953.1** vs ④ **802,457.
 3. **`fsync=64` 的 27~29x 是全场最大差距，且已被独立复现**（§2.11 的 28.0x
    不再是孤证）。拆解见 §3.9(1)。
 4. **数据面差距读写对称**，且随块大小放大。这两条修正了此前的表述，见 §3.9(2)(3)。
+
+---
+
+### 2.13 QEMU 8.2.2 → 11.0.2 四组 A/B（同一内核二进制，只换 QEMU）
+
+**目的**：宿主 QEMU 从 8.2.2 升级到源码编译的 11.0.2（`~/.local/qemu-11.0.2`，
+二者并存、未替换系统版），验证 QEMU 版本本身对成绩的影响，并确认
+X-Kernel 的 fsync 瓶颈不在 QEMU flush 层。
+
+**方法**：同一内核二进制分别在两个 QEMU 上各跑一轮 harness daily-v2，
+构成两组干净的「只换 QEMU」A/B：
+
+- **X-Kernel 组**：B（`a3a6dd0d9` @ 8.2.2）↔ C（`a3a6dd0d9` @ 11.0.2）。
+  C 的 `build=11.6s` 为增量命中、B 为 `118.1s` 全量，证明 B→C 之间源码树未变，
+  是同一内核二进制。
+- **Linux 6.6 组**：E（6.6.142-Alpine @ 8.2.2）↔ F（6.6.142-Alpine @ 11.0.2）。
+
+（数据集 A~F 完整定义见 §1.6。注意本节的 Linux 侧是 **6.6.142-Alpine 发行版内核**，
+与 §2.12 的 ④=D 的自编 7.3.0-rc3 不是同一内核，二者不可混用。）
+
+**吞吐对照（MiB/s = `bw_bytes / 1048576`）：**
+
+| 作业 | B XK@8.2.2 | C XK@11.0.2 | XK 变化 | E LX@8.2.2 | F LX@11.0.2 | LX 变化 |
+|---|---:|---:|---:|---:|---:|---:|
+| seq-read-4k | 1218.43 | 1213.90 | −0.37% | 4047.09 | 3958.48 | −2.19% |
+| seq-write-4k | 954.29 | 953.96 | −0.03% | 2507.42 | 2445.35 | −2.48% |
+| seq-read-128k | 3206.24 | 3236.15 | +0.93% | 12300.79 | 11799.72 | −4.07% |
+| seq-write-128k | 2334.48 | 2303.45 | −1.33% | 5003.48 | 4918.16 | −1.71% |
+| rand-read-4k | 1114.38 | 1114.97 | +0.05% | 2653.27 | 2623.18 | −1.13% |
+| rand-write-4k | 917.79 | 927.18 | +1.02% | 2212.24 | 2190.15 | −1.00% |
+| mixed-rw-70 读 | 717.89 | 718.73 | +0.12% | 1688.34 | 1674.38 | −0.83% |
+| mixed-rw-70 写 | 307.58 | 307.92 | +0.11% | 723.71 | 717.71 | −0.83% |
+| fsync-every-write | 0.952 | 1.033 | **+8.57%** | 2.780 | 3.322 | **+19.5%** |
+| fsync-every-64 | 3.635 | 3.622 | −0.35% | 76.05 | 106.12 | **+39.5%** |
+| j4 读（4 线程） | 1001.53 | 990.82 | −1.07% | 5038.57 | 4832.11 | −4.10% |
+| j4 写（4 线程） | 429.60 | 425.03 | −1.06% | 2160.28 | 2071.79 | −4.10% |
+
+**fsync 平均延迟（`fsync-*/sync` 的 `index`，单位 µs，越低越好）：**
+
+| 作业 | B XK@8.2.2 | C XK@11.0.2 | XK 变化 | E LX@8.2.2 | F LX@11.0.2 | LX 变化 |
+|---|---:|---:|---:|---:|---:|---:|
+| fsync-every-write/sync | 4086.7 | 3763.3 | −7.91% | 1395.3 | 1166.2 | −16.42% |
+| fsync-every-64/sync | 68335.6 | 68578.0 | +0.35% | 3089.1 | 2173.4 | −29.64% |
+
+**score（rand-read-4k IOPS）**：B 285287.3 → C 285437.1；E 679251.9 → F 671539.4。
+
+**四个要点：**
+
+1. **X-Kernel 对 QEMU 版本基本不敏感。** 常规吞吐项全部落在 ±1.3% 内，
+   属 run-to-run 抖动量级；换 QEMU 没有带来系统性收益或损失。
+2. **Linux 6.6 常规吞吐在 11.0.2 上普降 −0.8%~−4.1%**（大块与多线程项降幅最大，
+   seq-read-128k −4.07%、j4 −4.10%），但两个 fsync 项反而大涨
+   （every-write +19.5%、every-64 +39.5%），方向与常规项相反。
+3. **关键不对称——fsync-every-64 的 XK/LX 差距在 11.0.2 上被拉大：**
+   - 吞吐比值 B/E = 3.635/76.05 = **0.048** → C/F = 3.622/106.12 = **0.034**；
+   - 延迟比值 B/E = **22.12x** → C/F = **31.55x**。
+   Linux 侧 fsync 随 QEMU 升级显著变快，而 X-Kernel 侧几乎不动
+   （吞吐 −0.35%、延迟 +0.35%）。
+4. **结论：X-Kernel 的 fsync 瓶颈在 kext4 提交路径自身，不在 QEMU flush 层。**
+   若瓶颈在 QEMU 的 flush/屏障实现，换 QEMU 后 XK 应与 LX 同向改善；
+   实测 XK 纹丝不动而 LX 大幅改善，说明差距来源是内核侧 fsync 提交逻辑，
+   QEMU 版本只是改变了 Linux 这一侧的对照基准。
+
+---
+
+### 2.14 X-Kernel 提交 A/B（e663e2de → a3a6dd0d9，同 QEMU 8.2.2）
+
+**目的**：在 QEMU 8.2.2 不变的前提下，对比 X-Kernel 两个提交快照的成绩，
+定位读/写路径的回归或改进。
+
+**方法**：A（`e663e2de` @ 8.2.2，= §2.12 的 ③）↔ B（`a3a6dd0d9` @ 8.2.2）。
+二者是**分叉快照而非祖先关系**：merge-base 为 `4dcf6eeb1`，
+`A..B` 共 58 个提交（其中 56 个为上游 `!NNN` 合并）、`B..A` 仅 2 个；
+全树 diff 1334 文件 +74608/−29369，其中 33 个提交触碰 `fs/ mm/ drivers/`，
+`kext4/src` 差 30 文件 +300/−197。因此本对比是「两个快照」而非「单提交 bisect」，
+归因到具体提交需结合下方候选列表人工确认。
+
+**吞吐对照（MiB/s）：**
+
+| 作业 | A e663e2de | B a3a6dd0d9 | 变化 |
+|---|---:|---:|---:|
+| seq-read-4k | 1184.89 | 1218.43 | +2.83% |
+| seq-write-4k | 971.21 | 954.29 | −1.74% |
+| **seq-read-128k** | **2246.20** | **3206.24** | **+42.74%** |
+| seq-write-128k | 2376.32 | 2334.48 | −1.76% |
+| rand-read-4k | 1097.47 | 1114.38 | +1.54% |
+| rand-write-4k | 920.71 | 917.79 | −0.32% |
+| mixed-rw-70 读 | 706.30 | 717.89 | +1.64% |
+| mixed-rw-70 写 | 302.65 | 307.58 | +1.63% |
+| fsync-every-write | 1.003 | 0.952 | −5.12% |
+| fsync-every-64 | 3.368 | 3.635 | +7.93% |
+| j4 读（4 线程） | 1026.77 | 1001.53 | −2.46% |
+| j4 写（4 线程） | 440.41 | 429.60 | −2.45% |
+
+**fsync 平均延迟（µs，越低越好）**：every-write 3873.6 → 4086.7（+5.50%，变差）；
+every-64 73764.8 → 68335.6（−7.36%，改善）。
+**score（rand-read-4k IOPS）**：280953.1 → 285287.3（+1.54%）。
+
+**要点：**
+
+1. **唯一大幅提升项是 seq-read-128k +42.74%**（2246→3206 MiB/s），
+   远超 run-to-run 抖动，是 A→B 之间最显著的改进。
+2. seq-read-4k 小幅 +2.83%；写侧普遍略降（seq-write-4k/128k 约 −1.7%、j4 −2.5%），
+   幅度仍在抖动边缘。
+3. **候选读路径提交**（按触碰 `fs/ mm/ drivers/` 且与读相关排序，需人工 bisect 确认）：
+   `!832` / `!888` / `!843`；其余相关上游合并 `!870` / `!861` / `!875` / `!728` /
+   `!911` / `!874` / `!852` / `!917`。
+4. fsync-every-64 吞吐 +7.93%、延迟 −7.36% 同向改善，但 every-write 反向变差，
+   样本量小（io_count 数千级），不足以判定为系统性变化。
+
+---
+
+### 2.15 Linux 基线内核 A/B（7.3.0-rc3 自编 vs 6.6.142-Alpine，同 QEMU 8.2.2）
+
+**目的**：确认 Linux 基线侧本身的版本差异，避免把「基线内核不同」误读成
+X-Kernel 的相对变化。
+
+**方法**：D（Linux 7.3.0-rc3 自编 `-dirty` defconfig @ 8.2.2，= §2.12 的 ④）
+↔ E（Linux 6.6.142-Alpine 预编译发行版内核 @ 8.2.2）。
+
+> **重要披露：本对比含两个变量，不是纯版本 A/B。**
+> D 是源码自编的 defconfig `-dirty` 内核，E 是 Alpine 发行版预编译内核
+> （`linux-virt-6.6.142-r0.apk`），二者的**内核版本与编译配置同时不同**，
+> 成熟度不对等。下方差距不能全部归因于 6.6→7.3 的版本演进。
+
+**吞吐对照（MiB/s）：**
+
+| 作业 | D 7.3.0-rc3 | E 6.6.142 | D/E |
+|---|---:|---:|---:|
+| seq-read-4k | 4587.72 | 4047.09 | 1.134 |
+| seq-write-4k | 3049.95 | 2507.42 | 1.216 |
+| seq-read-128k | 14680.48 | 12300.79 | 1.193 |
+| **seq-write-128k** | **15368.83** | **5003.48** | **3.072** |
+| rand-read-4k | 3134.60 | 2653.27 | 1.181 |
+| rand-write-4k | 2685.10 | 2212.24 | 1.214 |
+| mixed-rw-70 读 | 1942.72 | 1688.34 | 1.151 |
+| mixed-rw-70 写 | 832.43 | 723.71 | 1.150 |
+| fsync-every-write | 2.766 | 2.780 | 0.995 |
+| fsync-every-64 | 91.10 | 76.05 | 1.198 |
+| j4 读（4 线程） | 5304.28 | 5038.57 | 1.053 |
+| j4 写（4 线程） | 2273.91 | 2160.28 | 1.053 |
+
+**fsync 平均延迟（µs）**：every-write 1400.1 vs 1395.3（基本持平）；
+every-64 2564.1（D）vs 3089.1（E），E 比 D 慢 +20.5%。
+**score（rand-read-4k IOPS）**：D 802457.3 vs E 679251.9。
+
+**要点：**
+
+1. **7.3.0-rc3（D）普遍快于 6.6.142（E），常规项 D/E ≈ 1.13~1.22x。**
+2. **seq-write-128k 异常：D/E = 3.072**，远超其它项，疑似 6.6 发行版内核在
+   大块顺序写上的配置/回写策略差异，或该轮 E 的 run-to-run 抖动，需复测确认。
+3. fsync-every-64 延迟 E 比 D 慢 +20.5%，与吞吐 D/E=1.198 方向一致。
+4. **对 X-Kernel 对比的影响**：§2.12 用 D 作 Linux 基线、§2.13 用 E/F 作基线，
+   两者成绩不同（D 更快）。跨节引用 Linux 基线时必须标明用的是 D 还是 E/F，
+   否则 XK/LX 比值会被基线版本污染。
+
+---
+
+### 2.16 nftb 稳态纯缓冲写口径（无 fsync，time_based）
+
+**目的**：在**不含 fsync/日志提交**的纯缓冲写路径上对比 X-Kernel 与 Linux，
+剥离 §2.12/§2.13 中 fsync 项的干扰，单独衡量数据面（page cache → 块层）写吞吐。
+
+**方法**：作业文件 `test/fio/kext4-nftb.fio`，参数 `time_based=1` / `runtime=30` /
+`size=8m` / `fsync=0`，**无 stonewall**，5 个写作业并发执行。
+两侧均为 fio-3.36、Linux 7.3.0-rc3 基线。数据源：
+`guest-fio-nftb.csv`（X-Kernel）与 `linux-fio-nftb.csv`（Linux）。
+CSV 末列即 MiB/s（= `bw_bytes / 1048576 / runtime`）。
+
+**吞吐对照（MiB/s）：**
+
+| 作业 | X-Kernel | Linux | Linux/XK |
+|---|---:|---:|---:|
+| seqwrite-4k-nf | 355.17 | 997.33 | 2.81x |
+| seqwrite-16k-nf | 705.23 | 2111.48 | 2.99x |
+| seqwrite-64k-nf | 929.02 | 4101.64 | 4.42x |
+| seqwrite-128k-nf | 983.20 | 5320.63 | **5.41x** |
+| randwrite-4k-nf | 344.29 | 703.55 | 2.04x |
+
+**要点：**
+
+1. **纯缓冲写下 Linux 全面领先，且块越大差距越大**：
+   4k→128k 顺序写的 Linux/XK 从 2.81x 单调放大到 5.41x。
+   说明 X-Kernel 的瓶颈随块增大而加剧，指向大块写的内存拷贝/页映射/块层提交路径，
+   而非固定每 I/O 开销（否则比值应随块增大而收敛）。
+2. **randwrite-4k-nf 差距最小（2.04x）**，与顺序 4k（2.81x）相比，
+   随机写并未额外恶化，瓶颈不在随机寻址而在吞吐带宽本身。
+3. 本口径**不含 fsync**，因此与 §2.13 的 fsync-every-64（XK/LX 吞吐比 0.034）
+   不是同一回事：§2.13 的巨差来自日志提交/flush，本节的 2~5x 来自纯数据面写。
+   两者叠加才是 X-Kernel 写侧的完整差距画像。
 
 ---
 
@@ -569,6 +857,10 @@ KExt4 的问题**不是 ext4 语义实现慢**，而是四条互相独立的开�
 | 「IO 越小越慢、大块摊薄固定开销」（§3.6 形状论） | **限定为原口径**：daily-v2 暖缓存下形状相反，块越大差距越大 | §2.11 + §2.12 双框架一致：读 3.98x→7.40x、写 2.34x→6.28x（自有）；读 3.87x→6.54x、写 3.14x→6.47x（harness）→ §3.9(2) |
 | 「差距集中在读侧」（易被误读的表述） | **限定：daily-v2 文件 IO 路径上读写差距对称** | §2.12 ③/④：4k 读 3.87x vs 写 3.14x，128k 读 6.54x vs 写 6.47x，j4 读 5.17x vs 写 5.16x，mixed-rw-70 读写同为 2.75x → §3.9(3)。⚠️ §3.2 讲的是 `/dev/vda` 裸设备直读，与此无关，仍然成立 |
 | 「`fsync=64` 的 28.0x 是孤证」（原 §4.8） | **已被 harness 独立复现（28.77x），并拆解出每页成本 60x** | §2.12 / §3.9(1)，不同框架、不同 fio 版本、不同轮次 |
+| 「⑤（Linux 6.6 @8.2.2）数据已被覆盖、永久丢失」 | **修正：已由 `git show HEAD:<path>` 完整取回，数据无损** | E 已提交，取回 JSON 内 `qemu_version=8.2.2` 可自证 → §4.14 |
+| 「XK/L6.6 fsync-every-64 比值 20.9x→29.3x」 | **修正为实测 B/E=22.12x → C/F=31.55x** | 旧数字不精确；以 §2.13 实测为准，且须绑定基线（E/F 是发行版 6.6，D 是自编 7.3）→ §3.10(2) |
+| 「30 个上游提交碰 `fs/ mm/ drivers/`」 | **修正为 33 个** | `git log A..B -- fs/ mm/ drivers/` 实测计数 → §2.14 |
+| 「fsync 差距可能含 QEMU flush 层因素」 | **排除：瓶颈在 kext4 提交路径自身** | §2.13 只换 QEMU 后 XK fsync 纹丝不动而 LX 大幅改善 → §3.10(1) |
 
 ### 3.9 双框架交叉验证（§2.12）带来的三条新结论
 
@@ -638,15 +930,64 @@ j4 读 5.17x / 写 5.16x，mixed-rw-70 读写同为 2.75x。
 4. **挂载点写锁的并发放大**（§3.4）：单线程 2.75x → 4 线程 5.17x，约 1.9x 放大器
 5. **随机写块分配路径**（§3.5）与 **bdev 读路径**（§3.2）：口径专属，不在 daily-v2 里暴露
 
+### 3.10 QEMU / 提交 / 基线三组 A/B（§2.13~§2.16）带来的新结论
+
+**(1) X-Kernel 的 fsync 瓶颈不在 QEMU flush 层，而在 kext4 提交路径自身。**
+
+§2.13 的「只换 QEMU」A/B 给出决定性证据：宿主 QEMU 8.2.2→11.0.2 后，
+Linux 6.6 的 fsync-every-64 吞吐 +39.5%、延迟 −29.64%，而 X-Kernel 同一项
+吞吐 −0.35%、延迟 +0.35%，**纹丝不动**。若瓶颈在 QEMU 的 flush/屏障实现，
+XK 应与 LX 同向改善；实测没有 → 病灶在内核侧 fsync 提交逻辑。
+这与 §3.9(1)「每页回写成本 60x、无批量」完全自洽，且把「QEMU 拖后腿」
+这一备选解释**排除**了。
+
+**(2) XK/LX 的 fsync 差距会随基线环境变化，引用时必须绑定数据集。**
+
+fsync-every-64 的 XK/LX 延迟比值在 8.2.2 上是 22.12x（B/E），到 11.0.2 上
+变成 31.55x（C/F）——**不是 X-Kernel 退步，而是 Linux 基线变快了**。
+同理 §2.12 的 28.77x 用的是 D（自编 7.3）基线。三处数字（22x / 29x / 32x）
+都对，但分属不同基线，**不可混用、不可直接比较**。
+
+**(3) X-Kernel 对 QEMU 版本不敏感，可放心用 11.0.2 作后续基线。**
+
+§2.13 中 XK 常规吞吐项全部落在 ±1.3%（run-to-run 抖动量级），换 QEMU 无系统
+性影响。后续测试统一到 11.0.2 不会引入 XK 侧偏差，但 Linux 基线需重测
+（LX 常规项在 11.0.2 上普降 0.8%~4.1%）。
+
+**(4) A→B 的 seq-read-128k +42.74% 是真实改进，候选提交已圈定。**
+
+§2.14 中唯一远超抖动的项是大块顺序读（2246→3206 MiB/s）。因 A/B 是分叉快照
+（58 提交、33 个碰 `fs/ mm/ drivers/`），归因需人工 bisect，候选 `!832`/`!888`/
+`!843` 优先。其余项（写侧 −1.7%、j4 −2.5%）仍在抖动边缘，不单独下结论。
+
+**(5) 纯缓冲写（无 fsync）的差距随块增大单调放大，指向大块数据搬运。**
+
+§2.16 nftb 口径下 Linux/XK 从 4k 的 2.81x 单调升到 128k 的 5.41x，
+与 §3.9(2)「暖缓存下差距随块放大」同形状、互相印证：瓶颈含一层与数据量
+成正比、效率更低的开销（大块拷贝 / 页映射 / 分段提交），而非纯固定每 IO 开销。
+注意 nftb（2~5x，纯数据面）与 fsync-every-64（~30x，日志提交）是**两个独立
+瓶颈**，叠加才是写侧完整画像。
+
+**(6) Linux 基线内核版本本身有 1.13~1.22x 差异，跨节引用须标明 D 还是 E/F。**
+
+§2.15 中自编 7.3.0-rc3（D）普遍快于发行版 6.6.142（E），seq-write-128k 甚至
+差 3.07x（异常，待复测）。这意味着「XK/LX 比值」的分母随基线版本浮动，
+任何跨节比较都必须先对齐基线身份。
+
 ---
 
 ## 4. 局限与披露
 
 1. **样本规模小**：`size=8m`，单次运行 0.013~6.6 s。Linux 侧只跑了 1 轮，
    KExt4 串行 A/B 跑了 3 轮。量化精度问题见 §1.3。
-2. **两边内核成熟度不同**：Linux 是 `-dirty` 的 7.3.0-rc3（`#1 SMP PREEMPT`，
-   defconfig，无额外调优），KExt4 侧是 X-Kernel 当前工作树。两边都不是发行版
-   调优配置，属于「同等未调优」，但严格说不是同一成熟度级别。
+2. **两边内核成熟度不同，且 Linux 基线内部也不止一种成熟度**：
+   - KExt4 侧是 X-Kernel 当前工作树（非发行版调优）。
+   - Linux 基线有**两类**：②④=D 是 `-dirty` 的自编 7.3.0-rc3（defconfig，
+     无额外调优，「同等未调优」）；⑤⑥=E/F 是 **Alpine 预编译发行版内核
+     6.6.142**（`linux-virt-6.6.142-r0.apk`，带发行版调优）。
+   - 因此 §2.15 的 D vs E **同时含版本与配置两个变量**，不是纯版本 A/B；
+     引用 Linux 基线时必须标明用的是 D（自编 7.3）还是 E/F（发行版 6.6），
+     二者成熟度与成绩都不对等（详见 §2.15 披露框）。
 3. **`direct=0`（buffered IO）是刻意的**：X-Kernel 对 `O_DIRECT` 是静默假阳性
    （不报错但走的还是缓存路径），用 `direct=1` 会得到一个假的「KExt4 很快」。
    代价是两边都含页缓存，但这正是同口径对比的意义所在。同理放弃了
@@ -699,8 +1040,32 @@ j4 读 5.17x / 写 5.16x，mixed-rw-70 读写同为 2.75x。
     没有一次真正触达块设备。** 这套口径量的是「文件系统 + 页缓存 + 回写」，
     **不能用来评价 bdev / virtio-blk 驱动本身**（那是 §2.4 / §3.2 的口径）。
     反过来，§2.4 / §3.2 的裸设备结论也不能用来解释 §2.12 的读写对称性。
-13. **④ 的 Linux 是 `-dirty` 的自编 7.3.0-rc3**（与 ② 同一个内核树），
+13. **④ 的 Linux 是 `-dirty` 的自编 7.3.0-rc3**（与 ② 同一个内核树，
+    二者共用同一 Image 二进制，sha256 `98509ab0…`），
     ③ 的 X-Kernel 是 10.0.0 工作树；两者与 ①② 不是同一轮次编译产物。
+14. **⑤（E）@8.2.2 的数据曾被 ⑥（F）覆盖，后由 `git show HEAD:<path>` 取回。**
+    harness 的 Linux 基线输出目录固定，跑 F（11.0.2）时覆盖了工作区里 E（8.2.2）
+    的 `results.json`。所幸 E 已提交，用 `git show HEAD:fs/filesystems/kext4/test/
+    results/linux-66-harness/fio-ext4-baseline/aarch64/results.json` 完整取回，
+    **数据无损**；取回的 JSON 内 `qemu_version` 字段仍为 8.2.2，可自证身份。
+15. **⑥（F）@11.0.2 是当前工作区版本**，位于
+    `test/results/linux-66-harness/fio-ext4-baseline/aarch64/results.json`，
+    其 `qemu_version=11.0.2`。E 与 F 同目录、靠 git 历史区分，引用时务必核对
+    `qemu_version` 字段而非路径。
+16. **QEMU 11.0.2 首轮因缺 slirp 失败两次**：`20261010-155045` 与
+    `20261010-155308` 两轮均报 `network backend 'user' is not compiled into
+    this binary`（源码编译时未启用 slirp）。16:01 重新配置编译后，16:03 那轮
+    （= C）才成功。这两轮失败数据**不进任何对比表**。
+17. **跨框架对比含 rootfs 变量**：harness 用 `rootfs-aarch64-xkernel-musl.img`
+    （sha `f20f7b41…`），自有框架 Linux 侧用 `/tmp/disk-linux-fio.img`
+    （源 `disk.img`，sha `9c0fd486…`），**两者内容不同**。因此 ①②↔③④ 的
+    跨框架差异是「框架 + fio 版本 + rootfs」的联合效应，不能单独归因给框架
+    （详见 §1.5、§2.12 披露框）。
+18. **内核 commit 归属是推断而非记录**：harness 的二进制与 `results.json`
+    均不含 git sha。A/B/C 与 `e663e2de`/`a3a6dd0d9` 的对应关系靠**提交时间戳 +
+    构建耗时**推断（A 全量 78.6s、B 全量 118.1s、C 增量 11.6s；C 的增量命中
+    证明其源码树与 B 相同）。该推断有合理依据但非直接证据，严格归因需复跑时
+    显式记录 sha。
 
 ---
 
@@ -741,21 +1106,38 @@ CSV 隔离原因：串行版单独写 `linux-fio-serial.csv`、daily-v2 单独�
 `linux-fio-daily.csv` / `guest-fio-daily.csv`，避免与并发版的同名作业行
 （都叫 `seqwrite-4k`）混在一张表里无法区分。
 
-### 5.3 harness 框架侧数据（③④，不在本目录，见 §2.12）
+### 5.3 harness 框架侧数据（数据集 A~F，不在本目录，见 §1.6 / §2.12~§2.15）
 
-相对本目录的路径前缀为 `../../starry-test-harness/`。
+相对本目录的路径前缀为 `../../starry-test-harness/`（A~D），
+Linux 6.6 基线（E/F）在本目录的 `linux-66-harness/` 下。
+
+| 数据集 | 文件 | 内容 |
+|---|---|---|
+| **A** = ③ | `logs/daily/20261009-160143/artifacts/fio-ext4-baseline/results.json` | harness + X-Kernel `e663e2de` @ QEMU 8.2.2：14 条 metric（`index`=IOPS、`bw_bytes`、`lat_avg_us`、`lat_p99_us`、`io_count`），`score=280953.1`，`job_config`/`prepare_config` 内嵌完整作业文件 |
+| A 辅助 | `logs/daily/20261009-160143/cases/fio-ext4-baseline.log` | A 的串口日志，含 qemu 命令行与 `QEMU acceleration: kvm` |
+| A 辅助 | `logs/daily/20261009-160143/artifacts/fio-ext4-baseline/fio-raw.json` | A 的 fio 原始 JSON（需要 p50/max 分布时取） |
+| **B** | `logs/daily/20261010-144729/artifacts/fio-ext4-baseline/results.json` | harness + X-Kernel `a3a6dd0d9` @ QEMU 8.2.2，`score=285287.3`（§2.14 的 B） |
+| **C** | `logs/daily/20261010-160319/artifacts/fio-ext4-baseline/results.json` | harness + X-Kernel `a3a6dd0d9` @ QEMU 11.0.2，`score=285437.1`，`build=11.6s` 增量命中（§2.13 的 C） |
+| **D** = ④ | `daily-linux-baselines/linux/fio-ext4-baseline/aarch64/results.json` | harness + Linux 7.3.0-rc3 自编 @ QEMU 8.2.2，`score=802457.3`；`baseline_source` 记录 QEMU profile 与 rootfs/kernel/workload/command 的 sha256 |
+| **E** = ⑤ | `linux-66-harness/fio-ext4-baseline/aarch64/results.json`（**经 `git show HEAD:` 取回**） | harness + Linux 6.6.142-Alpine @ QEMU 8.2.2，`score=679251.9`；工作区曾被 F 覆盖，靠 git 历史恢复（§4.14） |
+| **F** = ⑥ | `linux-66-harness/fio-ext4-baseline/aarch64/results.json`（**当前工作区**） | harness + Linux 6.6.142-Alpine @ QEMU 11.0.2，`score=671539.4`；与 E 同路径，靠 `qemu_version` 字段区分（§4.15） |
+| 框架 | `tests/linux-baseline/{run.py,common.py,suite.toml,platforms.toml}` | D/E/F 的执行框架；`suite.toml` 只选 case，命令与资产复用 `tests/daily/` |
+| 框架 | `tests/daily/suite.toml` / `tests/fio/parse_daily.py` | A~F 共用的命令码与解析器 |
+| initrd | [`../../../linux/harness-initrd/build-initrd.py`](../../../linux/harness-initrd/build-initrd.py) + `initrd.cpio.gz` | 为 Linux 基线自造的极简 initrd，背景见 §4.9 |
+
+> **失败轮次（不进对比表）**：`logs/daily/20261010-155045` 与 `20261010-155308`
+> 因 QEMU 11.0.2 缺 slirp 报错 `network backend 'user' is not compiled into
+> this binary`，见 §4.16。
+
+### 5.4 nftb 稳态纯缓冲写数据（§2.16，在本目录）
 
 | 文件 | 内容 |
 |---|---|
-| `logs/daily/20261009-160143/artifacts/fio-ext4-baseline/results.json` | ③ harness + X-Kernel：14 条 metric（`index`=IOPS、`bw_bytes`、`lat_avg_us`、`lat_p99_us`、`io_count`），`score=280953.1`（rand-read-4k IOPS），`job_config` / `prepare_config` 内嵌完整作业文件 |
-| `logs/daily/20261009-160143/cases/fio-ext4-baseline.log` | ③ 的串口日志，含 qemu 命令行（`-machine virt,gic-version=3 -cpu host -m 1g -smp 4 -device virtio-blk-pci`）与 `QEMU acceleration: kvm` |
-| `logs/daily/20261009-160143/artifacts/fio-ext4-baseline/fio-raw.json` | ③ 的 fio 原始 JSON（需要 p50/max 分布时从这里取） |
-| `daily-linux-baselines/linux/fio-ext4-baseline/aarch64/results.json` | ④ harness + Linux：同结构，`score=802457.3`；`baseline_source` 记录 QEMU profile 与 rootfs / kernel / workload / command 的 sha256、qemu 版本 |
-| `tests/linux-baseline/{run.py,common.py,suite.toml,platforms.toml}` | ④ 的执行框架；`suite.toml` 只选 case，命令与资产复用 `tests/daily/` |
-| `tests/daily/suite.toml` / `tests/fio/parse_daily.py` | ③④ 共用的命令码与解析器 |
-| [`../../../linux/harness-initrd/build-initrd.py`](../../../linux/harness-initrd/build-initrd.py) + `initrd.cpio.gz` | 为 ④ 自造的极简 initrd（构建脚本与产物），背景见 §4.9 |
+| `guest-fio-nftb.csv` | X-Kernel nftb 口径，5 行（seqwrite-4k/16k/64k/128k-nf + randwrite-4k-nf），末列即 MiB/s |
+| `linux-fio-nftb.csv` | Linux 7.3.0-rc3 nftb 口径，同 5 行 |
+| `../fio/kext4-nftb.fio` | nftb 作业文件（`time_based=1`/`runtime=30`/`size=8m`/`fsync=0`，无 stonewall，5 作业并发） |
 
-### 5.4 不属于这两项测试的文件
+### 5.5 不属于这两项测试的文件
 
 `all.csv` / `rsext4.csv` / `ext4_rs.csv` / `kext4.csv` / `kext4.log` 属于父目录
 那套组件级 bench，见 [`../README.md`](../README.md)。

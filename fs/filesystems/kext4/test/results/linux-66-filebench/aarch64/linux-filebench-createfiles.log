@@ -1,0 +1,20 @@
+Filebench Version 1.5-alpha3
+0.000: Allocated 8MB of shared memory
+0.000: No cvar directory; using builtin cvar-gamma
+0.001: Createfiles Version 3.0 personality successfully loaded
+0.001: Populating and pre-allocating filesets
+0.002: bigfileset populated: 2000 files, avg. dir. width = 50, avg. dir. depth = 1.9, 0 leafdirs, 31.250MB total size
+0.002: Removing bigfileset tree (if exists)
+0.003: Pre-allocating directories in bigfileset tree
+0.006: Pre-allocating files in bigfileset tree
+0.006: Waiting for pre-allocation to finish (in case of a parallel pre-allocation)
+0.006: Population and pre-allocation of filesets completed
+0.006: Starting 1 filecreate instances
+1.007: Running...
+2.007: Run took 1 seconds...
+2.007: Per-Operation Breakdown
+closefile1           1997ops     1997ops/s   0.0mb/s    0.001ms/op [0.001ms - 0.019ms]
+writefile1           1998ops     1998ops/s  31.2mb/s    0.012ms/op [0.008ms - 0.080ms]
+createfile1          2000ops     2000ops/s   0.0mb/s    0.025ms/op [0.011ms - 0.303ms]
+2.007: IO Summary:  5995 ops 5994.305 ops/s 0/1998 rd/wr  31.2mb/s 0.013ms/op
+2.007: Shutting down processes

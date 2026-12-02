@@ -1,0 +1,21 @@
+Could not disable ASLR
+Filebench Version 1.5-alpha3
+0.000: cannot set mutex attr PTHREAD_PRIO_INHERIT on this platform around line 1
+0.000: cannot set mutex attr PTHREAD_PRIO_INHERIT on this platform around line 1
+0.000: Allocated 8MB of shared memory
+0.001: No cvar directory; using builtin cvar-gamma
+0.001: Random Write Version 3.0 personality successfully loaded
+0.001: Populating and pre-allocating filesets
+0.002: Removing largefile1 tree (if exists)
+0.012: Pre-allocating directories in largefile1 tree
+0.014: Pre-allocating files in largefile1 tree
+0.084: Waiting for pre-allocation to finish (in case of a parallel pre-allocation)
+0.084: Population and pre-allocation of filesets completed
+0.084: Starting 1 rand-write instances
+Could not disable ASLR
+1.088: Running...
+31.091: Run took 30 seconds...
+31.091: Per-Operation Breakdown
+rand-write1          3131183ops   104363ops/s 815.3mb/s    0.008ms/op [0.006ms - 0.152ms]
+31.091: IO Summary: 3131183 ops 104363.186 ops/s 0/104363 rd/wr 815.3mb/s 0.008ms/op
+31.091: Shutting down processes

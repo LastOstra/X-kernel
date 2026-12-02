@@ -5,160 +5,200 @@
   "workload_contract": {
     "profile": "fio-daily-v2",
     "fio_sha256": "75b658bf30ac90ca1f5b0155ddb5af98198e5168c726dae8be1232f4d596e27a",
-    "job_sha256": "8b3a22b7f1d4429cab15a7dfaa6ca0945a4f439b02352a0de7819c5315d63726",
+    "job_sha256": "f8dd3e46be7d36f1fb15e611b8f32d7e2bd671e17a6530688b28c9f961b4ce78",
     "prepare_sha256": "3807c7baad3a4312e786b8870f836c433b2f1028a266f2c57ccbe923ea7ddbbe"
   },
   "samples": 1,
   "log_protocol_copies": 1,
-  "score": 679251.858271,
+  "score": 680512.816239,
   "score_metric": "rand-read-4k/read",
   "score_type": "rand-read-4k IOPS (higher is better; fio-daily-v2)",
   "baseline_delta_pct": null,
   "metrics": [
     {
       "name": "seq-read-4k/read",
-      "index": 1036298.590047,
+      "index": 1031121.462618,
       "unit": "IOPS",
       "direction": "higher",
-      "bw_bytes": 4244679024,
-      "lat_avg_us": 0.72574554,
-      "lat_p99_us": 1.1280000000000001,
-      "io_count": 31089994
+      "bw_bytes": 4223473510,
+      "lat_avg_us": 0.729857671,
+      "lat_p99_us": 1.1440000000000001,
+      "io_count": 30934675
     },
     {
       "name": "seq-write-4k/write",
-      "index": 641892.100706,
+      "index": 638412.415079,
       "unit": "IOPS",
       "direction": "higher",
-      "bw_bytes": 2629190044,
-      "lat_avg_us": 1.288517811,
+      "bw_bytes": 2614937252,
+      "lat_avg_us": 1.294562534,
       "lat_p99_us": 1.688,
-      "io_count": 19274736
+      "io_count": 19170248
     },
     {
       "name": "seq-read-128k/read",
-      "index": 98405.419819,
+      "index": 96492.616913,
       "unit": "IOPS",
       "direction": "higher",
-      "bw_bytes": 12898195186,
-      "lat_avg_us": 9.904630295,
-      "lat_p99_us": 12.48,
-      "io_count": 2952261
+      "bw_bytes": 12647480283,
+      "lat_avg_us": 10.099587271,
+      "lat_p99_us": 14.016,
+      "io_count": 2894875
     },
     {
       "name": "seq-write-128k/write",
-      "index": 40027.64747,
+      "index": 38632.964911,
       "unit": "IOPS",
       "direction": "higher",
-      "bw_bytes": 5246503809,
-      "lat_avg_us": 24.1314369,
-      "lat_p99_us": 34.048,
-      "io_count": 1203111
+      "bw_bytes": 5063699976,
+      "lat_avg_us": 25.031468792000002,
+      "lat_p99_us": 36.608000000000004,
+      "io_count": 1160457
     },
     {
       "name": "rand-read-4k/read",
-      "index": 679251.858271,
+      "index": 680512.816239,
       "unit": "IOPS",
       "direction": "higher",
-      "bw_bytes": 2782215611,
-      "lat_avg_us": 1.196933938,
+      "bw_bytes": 2787380495,
+      "lat_avg_us": 1.194069698,
       "lat_p99_us": 1.608,
-      "io_count": 20378235
+      "io_count": 20416065
     },
     {
       "name": "rand-write-4k/write",
-      "index": 566346.687981,
+      "index": 567965.798588,
       "unit": "IOPS",
       "direction": "higher",
-      "bw_bytes": 2319756033,
-      "lat_avg_us": 1.4524145670000002,
+      "bw_bytes": 2326387911,
+      "lat_avg_us": 1.445555125,
       "lat_p99_us": 1.848,
-      "io_count": 17005692
+      "io_count": 17054877
     },
     {
       "name": "mixed-rw-70/read",
-      "index": 432225.245629,
+      "index": 429520.514187,
       "unit": "IOPS",
       "direction": "higher",
-      "bw_bytes": 1770394606,
-      "lat_avg_us": 1.251485737,
-      "lat_p99_us": 1.6560000000000001,
-      "io_count": 12977563
+      "bw_bytes": 1759316026,
+      "lat_avg_us": 1.262132095,
+      "lat_p99_us": 1.688,
+      "io_count": 12897642
     },
     {
       "name": "mixed-rw-70/write",
-      "index": 185278.800999,
+      "index": 184110.163847,
       "unit": "IOPS",
       "direction": "higher",
-      "bw_bytes": 758901968,
-      "lat_avg_us": 1.451823021,
+      "bw_bytes": 754115231,
+      "lat_avg_us": 1.456584582,
       "lat_p99_us": 1.864,
-      "io_count": 5562996
+      "io_count": 5528460
     },
     {
       "name": "fsync-every-write/write",
-      "index": 711.642945,
+      "index": 838.010799,
       "unit": "IOPS",
       "direction": "higher",
-      "bw_bytes": 2914889,
-      "lat_avg_us": 6.5165601870000005,
-      "lat_p99_us": 22.144000000000002,
-      "io_count": 21350
+      "bw_bytes": 3432492,
+      "lat_avg_us": 6.845395752000001,
+      "lat_p99_us": 23.424,
+      "io_count": 25142
     },
     {
       "name": "fsync-every-write/sync",
-      "index": 1395.2515381730002,
+      "index": 1182.8996643070002,
       "unit": "us",
       "direction": "lower",
       "bw_bytes": null,
-      "lat_avg_us": 1395.2515381730002,
-      "lat_p99_us": 2637.824,
-      "io_count": 21350
+      "lat_avg_us": 1182.8996643070002,
+      "lat_p99_us": 2310.1440000000002,
+      "io_count": 25142
     },
     {
       "name": "fsync-every-64/write",
-      "index": 19468.986435,
+      "index": 25999.333378,
       "unit": "IOPS",
       "direction": "higher",
-      "bw_bytes": 79744968,
-      "lat_avg_us": 2.5183171840000003,
-      "lat_p99_us": 11.200000000000001,
-      "io_count": 584128
+      "bw_bytes": 106493269,
+      "lat_avg_us": 2.421321869,
+      "lat_p99_us": 8.032,
+      "io_count": 780032
     },
     {
       "name": "fsync-every-64/sync",
-      "index": 3089.051714693,
+      "index": 2271.736545783,
       "unit": "us",
       "direction": "lower",
       "bw_bytes": null,
-      "lat_avg_us": 3089.051714693,
-      "lat_p99_us": 6389.76,
-      "io_count": 9127
+      "lat_avg_us": 2271.736545783,
+      "lat_p99_us": 5603.328,
+      "io_count": 12188
     },
     {
       "name": "mixed-rw-70-j4/read",
-      "index": 1289898.452322,
+      "index": 1241087.867084,
       "unit": "IOPS",
       "direction": "higher",
-      "bw_bytes": 5283424060,
-      "lat_avg_us": 1.433838951,
-      "lat_p99_us": 2.096,
-      "io_count": 38754999
+      "bw_bytes": 5083495903,
+      "lat_avg_us": 1.472379466,
+      "lat_p99_us": 2.128,
+      "io_count": 37274833
     },
     {
       "name": "mixed-rw-70-j4/write",
-      "index": 552982.958895,
+      "index": 532123.393487,
       "unit": "IOPS",
       "direction": "higher",
-      "bw_bytes": 2265018199,
-      "lat_avg_us": 2.603517515,
-      "lat_p99_us": 5.408,
-      "io_count": 16614373
+      "bw_bytes": 2179577419,
+      "lat_avg_us": 2.7940996100000004,
+      "lat_p99_us": 5.728,
+      "io_count": 15981794
+    },
+    {
+      "name": "seq-read-1m/read",
+      "index": 12665.044499,
+      "unit": "IOPS",
+      "direction": "higher",
+      "bw_bytes": 13280261700,
+      "lat_avg_us": 78.607082934,
+      "lat_p99_us": 102.912,
+      "io_count": 379964
+    },
+    {
+      "name": "seq-write-1m/write",
+      "index": 4753.903519,
+      "unit": "IOPS",
+      "direction": "higher",
+      "bw_bytes": 4984829136,
+      "lat_avg_us": 200.257675376,
+      "lat_p99_us": 238.592,
+      "io_count": 142793
+    },
+    {
+      "name": "seq-read-4m/read",
+      "index": 1728.609046,
+      "unit": "IOPS",
+      "direction": "higher",
+      "bw_bytes": 7250311837,
+      "lat_avg_us": 577.029759738,
+      "lat_p99_us": 716.8000000000001,
+      "io_count": 51860
+    },
+    {
+      "name": "seq-write-4m/write",
+      "index": 961.736988,
+      "unit": "IOPS",
+      "direction": "higher",
+      "bw_bytes": 4033817293,
+      "lat_avg_us": 977.229576177,
+      "lat_p99_us": 1105.92,
+      "io_count": 28880
     }
   ],
   "fio_version": "fio-3.38",
-  "guest_environment": "fio-3.38\n75b658bf30ac90ca1f5b0155ddb5af98198e5168c726dae8be1232f4d596e27a  /root/fio/fio\n3807c7baad3a4312e786b8870f836c433b2f1028a266f2c57ccbe923ea7ddbbe  /root/fio/jobs/ext4-daily-prepare.fio\n8b3a22b7f1d4429cab15a7dfaa6ca0945a4f439b02352a0de7819c5315d63726  /root/fio/jobs/ext4-daily-v2.fio\nLinux (none) 6.6.142-0-virt #1-Alpine SMP PREEMPT_DYNAMIC 2026-06-04 05:37:20 aarch64 GNU/Linux\n/dev/vda / ext4 rw,relatime 0 0\nproc /proc proc rw,relatime 0 0\nsysfs /sys sysfs rw,relatime 0 0\ndevtmpfs /dev devtmpfs rw,relatime,size=461636k,nr_inodes=115409,mode=755,inode64 0 0\nMemTotal:         928024 kB\nMemFree:          874824 kB\nMemAvailable:     848456 kB\nBuffers:             944 kB\nCached:            13256 kB\nSwapCached:            0 kB\nActive:             8500 kB\nInactive:           6000 kB\nActive(anon):        700 kB\nInactive(anon):        0 kB\nActive(file):       7800 kB\nInactive(file):     6000 kB\nUnevictable:           0 kB\nMlocked:               0 kB\nSwapTotal:             0 kB\nSwapFree:              0 kB\nZswap:                 0 kB\nZswapped:              0 kB\nDirty:                 0 kB\nWriteback:             0 kB\nAnonPages:           800 kB\nMapped:             2200 kB\nShmem:                 0 kB\nKReclaimable:       1048 kB\nSlab:              10456 kB\nSReclaimable:       1048 kB\nSUnreclaim:         9408 kB\nKernelStack:        1180 kB\nPageTables:          100 kB\nSecPageTables:         0 kB\nNFS_Unstable:          0 kB\nBounce:                0 kB\nWritebackTmp:          0 kB\nCommitLimit:      464012 kB\nCommitted_AS:       1964 kB\nVmallocTotal:   133141626880 kB\nVmallocUsed:        3424 kB\nVmallocChunk:          0 kB\nPercpu:              544 kB\nAnonHugePages:         0 kB\nShmemHugePages:        0 kB\nShmemPmdMapped:        0 kB\nFileHugePages:         0 kB\nFilePmdMapped:         0 kB\nHugePages_Total:       0\nHugePages_Free:        0\nHugePages_Rsvd:        0\nHugePages_Surp:        0\nHugepagesize:       2048 kB\nHugetlb:               0 kB\n",
-  "job_config": "; fio-daily-v2: buffered, prepared files; one daily sample, not a thesis repeat set.\n[global]\nioengine=psync\niodepth=1\ndirect=0\ninvalidate=0\ndirectory=/root/fio-daily-v2\nsize=32m\nnumjobs=1\ngroup_reporting=1\nfallocate=none\nrandrepeat=1\nrandseed=20260908\nruntime=30\nramp_time=5\ntime_based=1\nallow_file_create=0\noverwrite=1\nend_fsync=1\nstonewall\n\n[seq-read-4k]\nfilename=data.single\nrw=read\nbs=4k\npre_read=1\n\n[seq-write-4k]\nfilename=data.single\nrw=write\nbs=4k\n\n[seq-read-128k]\nfilename=data.single\nrw=read\nbs=128k\npre_read=1\n\n[seq-write-128k]\nfilename=data.single\nrw=write\nbs=128k\n\n[rand-read-4k]\nfilename=data.single\nrw=randread\nbs=4k\npre_read=1\n\n[rand-write-4k]\nfilename=data.single\nrw=randwrite\nbs=4k\n\n[mixed-rw-70]\nfilename=data.single\nrw=randrw\nrwmixread=70\nbs=4k\n\n[fsync-every-write]\nfilename=data.single\nrw=randwrite\nbs=4k\nfsync=1\n\n[fsync-every-64]\nfilename=data.single\nrw=randwrite\nbs=4k\nfsync=64\n\n[mixed-rw-70-j4]\nfilename=data.concurrent\nsize=8m\noffset_increment=8m\nnumjobs=4\nrw=randrw\nrwmixread=70\nbs=4k\n",
+  "guest_environment": "fio-3.38\n75b658bf30ac90ca1f5b0155ddb5af98198e5168c726dae8be1232f4d596e27a  /root/fio/fio\n3807c7baad3a4312e786b8870f836c433b2f1028a266f2c57ccbe923ea7ddbbe  /root/fio/jobs/ext4-daily-prepare.fio\nf8dd3e46be7d36f1fb15e611b8f32d7e2bd671e17a6530688b28c9f961b4ce78  /root/fio/jobs/ext4-daily-v2.fio\nLinux (none) 6.6.142-0-virt #1-Alpine SMP PREEMPT_DYNAMIC 2026-06-04 05:37:20 aarch64 GNU/Linux\n/dev/vda / ext4 rw,relatime 0 0\nproc /proc proc rw,relatime 0 0\nsysfs /sys sysfs rw,relatime 0 0\ndevtmpfs /dev devtmpfs rw,relatime,size=461636k,nr_inodes=115409,mode=755,inode64 0 0\nMemTotal:         928024 kB\nMemFree:          875296 kB\nMemAvailable:     848880 kB\nBuffers:             944 kB\nCached:            13256 kB\nSwapCached:            0 kB\nActive:             8600 kB\nInactive:           6000 kB\nActive(anon):        800 kB\nInactive(anon):        0 kB\nActive(file):       7800 kB\nInactive(file):     6000 kB\nUnevictable:           0 kB\nMlocked:               0 kB\nSwapTotal:             0 kB\nSwapFree:              0 kB\nZswap:                 0 kB\nZswapped:              0 kB\nDirty:                 0 kB\nWriteback:             0 kB\nAnonPages:           800 kB\nMapped:             2300 kB\nShmem:                 0 kB\nKReclaimable:        952 kB\nSlab:              10396 kB\nSReclaimable:        952 kB\nSUnreclaim:         9444 kB\nKernelStack:        1152 kB\nPageTables:          100 kB\nSecPageTables:         0 kB\nNFS_Unstable:          0 kB\nBounce:                0 kB\nWritebackTmp:          0 kB\nCommitLimit:      464012 kB\nCommitted_AS:       1964 kB\nVmallocTotal:   133141626880 kB\nVmallocUsed:        3392 kB\nVmallocChunk:          0 kB\nPercpu:              544 kB\nAnonHugePages:         0 kB\nShmemHugePages:        0 kB\nShmemPmdMapped:        0 kB\nFileHugePages:         0 kB\nFilePmdMapped:         0 kB\nHugePages_Total:       0\nHugePages_Free:        0\nHugePages_Rsvd:        0\nHugePages_Surp:        0\nHugepagesize:       2048 kB\nHugetlb:               0 kB\n",
+  "job_config": "; fio-daily-v2: buffered, prepared files; one daily sample, not a thesis repeat set.\n[global]\nioengine=psync\niodepth=1\ndirect=0\ninvalidate=0\ndirectory=/root/fio-daily-v2\nsize=32m\nnumjobs=1\ngroup_reporting=1\nfallocate=none\nrandrepeat=1\nrandseed=20260908\nruntime=30\nramp_time=5\ntime_based=1\nallow_file_create=0\noverwrite=1\nend_fsync=1\nstonewall\n\n[seq-read-4k]\nfilename=data.single\nrw=read\nbs=4k\npre_read=1\n\n[seq-write-4k]\nfilename=data.single\nrw=write\nbs=4k\n\n[seq-read-128k]\nfilename=data.single\nrw=read\nbs=128k\npre_read=1\n\n[seq-write-128k]\nfilename=data.single\nrw=write\nbs=128k\n\n[rand-read-4k]\nfilename=data.single\nrw=randread\nbs=4k\npre_read=1\n\n[rand-write-4k]\nfilename=data.single\nrw=randwrite\nbs=4k\n\n[mixed-rw-70]\nfilename=data.single\nrw=randrw\nrwmixread=70\nbs=4k\n\n[fsync-every-write]\nfilename=data.single\nrw=randwrite\nbs=4k\nfsync=1\n\n[fsync-every-64]\nfilename=data.single\nrw=randwrite\nbs=4k\nfsync=64\n\n[mixed-rw-70-j4]\nfilename=data.concurrent\nsize=8m\noffset_increment=8m\nnumjobs=4\nrw=randrw\nrwmixread=70\nbs=4k\n\n; Large-block sections reuse the prepared 32 MiB files: allow_file_create=0\n; forbids new names and run.sh asserts both files stay exactly 32 MiB.\n; direct stays 0 because X-Kernel accounts O_DIRECT without honouring it.\n; 32 MiB is an exact multiple of 1m and 4m, so short_ios stays zero.\n\n[seq-read-1m]\nfilename=data.single\nrw=read\nbs=1m\npre_read=1\n\n[seq-write-1m]\nfilename=data.single\nrw=write\nbs=1m\n\n[seq-read-4m]\nfilename=data.single\nrw=read\nbs=4m\npre_read=1\n\n[seq-write-4m]\nfilename=data.single\nrw=write\nbs=4m\n",
   "prepare_config": "[global]\nioengine=psync\niodepth=1\ndirect=0\ninvalidate=0\ndirectory=/root/fio-daily-v2\nsize=32m\nnumjobs=1\ngroup_reporting=1\nfallocate=none\nrandrepeat=1\nrandseed=20260908\nrw=write\nbs=128k\nend_fsync=1\nstonewall\n\n[prepare-single]\nfilename=data.single\n\n[prepare-concurrent]\nfilename=data.concurrent\n",
   "baseline_source": {
     "kind": "linux",
@@ -178,7 +218,7 @@
     "profile_sha256": "8d69f3dd7197c0e0eab53ab9ec55ab00e11c6c4a7d99a276d160d46a8d258bd8",
     "kernel_sha256": "67413f32aa2b03b6f9e0cb67642fbc324a051cb08e5748264733865ac97fe15d",
     "rootfs_sha256": "f20f7b41fa52aa38bda79e918e7c10651f35f6495e7826864cc863c7424e17ca",
-    "workload_sha256": "092d97a7b66cfa5274ce716e40e92e844d62349dfa27595b8623c20bfc7330ed",
+    "workload_sha256": "00a26b7170a7a6ac1e15112019af6fab3c9e48f1bb014e6c5a51bd8556d78737",
     "command_sha256": "312a346fee0cbfe9f342e7608bcb17917c918a73f5633b6cfd2f4491da8a6f05",
     "qemu_version": "QEMU emulator version 8.2.2 (Debian 1:8.2.2+ds-ok7k0.5)"
   }

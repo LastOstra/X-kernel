@@ -1,0 +1,34 @@
+Could not disable ASLR
+Filebench Version 1.5-alpha3
+0.000: cannot set mutex attr PTHREAD_PRIO_INHERIT on this platform around line 1
+0.000: cannot set mutex attr PTHREAD_PRIO_INHERIT on this platform around line 1
+0.000: Allocated 8MB of shared memory
+0.001: No cvar directory; using builtin cvar-gamma
+0.002: Varmail Version 3.0 personality successfully loaded
+0.002: Populating and pre-allocating filesets
+0.003: bigfileset populated: 200 files, avg. dir. width = 1000000, avg. dir. depth = 0.4, 0 leafdirs, 2.973MB total size
+0.003: Removing bigfileset tree (if exists)
+0.014: Pre-allocating directories in bigfileset tree
+0.017: Pre-allocating files in bigfileset tree
+0.090: Waiting for pre-allocation to finish (in case of a parallel pre-allocation)
+0.090: Population and pre-allocation of filesets completed
+0.091: Starting 1 filereader instances
+Could not disable ASLR
+1.096: Running...
+31.098: Run took 30 seconds...
+31.108: Per-Operation Breakdown
+closefile4           1089ops       36ops/s   0.0mb/s    8.317ms/op [0.004ms - 56.586ms]
+readfile4            1089ops       36ops/s   0.5mb/s    0.024ms/op [0.011ms - 0.504ms]
+openfile4            1089ops       36ops/s   0.0mb/s    0.079ms/op [0.048ms - 0.706ms]
+closefile3           1089ops       36ops/s   0.0mb/s    3.187ms/op [0.008ms - 41.873ms]
+fsyncfile3           1090ops       36ops/s   0.0mb/s   12.813ms/op [2.201ms - 80.006ms]
+appendfilerand3      1090ops       36ops/s   0.3mb/s    8.650ms/op [0.016ms - 57.174ms]
+readfile3            1090ops       36ops/s   0.5mb/s    0.023ms/op [0.011ms - 0.076ms]
+openfile3            1090ops       36ops/s   0.0mb/s    0.078ms/op [0.047ms - 0.480ms]
+closefile2           1090ops       36ops/s   0.0mb/s    2.355ms/op [0.008ms - 62.283ms]
+fsyncfile2           1091ops       36ops/s   0.0mb/s   12.514ms/op [2.752ms - 60.868ms]
+appendfilerand2      1091ops       36ops/s   0.3mb/s    6.824ms/op [0.022ms - 52.878ms]
+createfile2          1091ops       36ops/s   0.0mb/s   17.952ms/op [0.393ms - 97.297ms]
+deletefile1          1092ops       36ops/s   0.0mb/s   36.895ms/op [7.714ms - 122.081ms]
+31.123: IO Summary: 14171 ops 472.186 ops/s 73/73 rd/wr   1.6mb/s 8.446ms/op
+31.123: Shutting down processes

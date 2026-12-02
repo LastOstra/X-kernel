@@ -1,0 +1,56 @@
+Could not disable ASLR
+Filebench Version 1.5-alpha3
+0.000: cannot set mutex attr PTHREAD_PRIO_INHERIT on this platform around line 1
+0.000: cannot set mutex attr PTHREAD_PRIO_INHERIT on this platform around line 1
+0.000: Allocated 8MB of shared memory
+0.001: No cvar directory; using builtin cvar-gamma
+0.003: Web-server Version 3.1 personality successfully loaded
+0.003: Populating and pre-allocating filesets
+0.003: logfiles populated: 1 files, avg. dir. width = 20, avg. dir. depth = 0.0, 0 leafdirs, 0.002MB total size
+0.003: Removing logfiles tree (if exists)
+0.015: Pre-allocating directories in logfiles tree
+0.017: Pre-allocating files in logfiles tree
+0.018: bigfileset populated: 200 files, avg. dir. width = 20, avg. dir. depth = 1.8, 0 leafdirs, 3.097MB total size
+0.018: Removing bigfileset tree (if exists)
+0.028: Pre-allocating directories in bigfileset tree
+0.047: Pre-allocating files in bigfileset tree
+0.127: Waiting for pre-allocation to finish (in case of a parallel pre-allocation)
+0.127: Population and pre-allocation of filesets completed
+0.128: Starting 1 filereader instances
+Could not disable ASLR
+1.133: Running...
+9.136: Run took 8 seconds...
+9.137: Per-Operation Breakdown
+appendlog            29541ops     3692ops/s  29.0mb/s    0.147ms/op [0.001ms - 12.333ms]
+closefile10          29533ops     3691ops/s   0.0mb/s    0.012ms/op [0.003ms - 5.104ms]
+readfile10           29533ops     3691ops/s  56.9mb/s    0.034ms/op [0.009ms - 6.459ms]
+openfile10           29534ops     3691ops/s   0.0mb/s    0.133ms/op [0.040ms - 13.094ms]
+closefile9           29534ops     3691ops/s   0.0mb/s    0.012ms/op [0.003ms - 5.732ms]
+readfile9            29534ops     3691ops/s  56.8mb/s    0.034ms/op [0.009ms - 12.121ms]
+openfile9            29535ops     3691ops/s   0.0mb/s    0.136ms/op [0.040ms - 8.142ms]
+closefile8           29535ops     3691ops/s   0.0mb/s    0.011ms/op [0.003ms - 5.852ms]
+readfile8            29535ops     3691ops/s  57.0mb/s    0.034ms/op [0.008ms - 5.551ms]
+openfile8            29535ops     3691ops/s   0.0mb/s    0.137ms/op [0.040ms - 14.464ms]
+closefile7           29535ops     3691ops/s   0.0mb/s    0.013ms/op [0.003ms - 6.062ms]
+readfile7            29535ops     3691ops/s  57.5mb/s    0.039ms/op [0.009ms - 6.352ms]
+openfile7            29536ops     3691ops/s   0.0mb/s    0.141ms/op [0.040ms - 7.619ms]
+closefile6           29536ops     3691ops/s   0.0mb/s    0.012ms/op [0.003ms - 6.079ms]
+readfile6            29536ops     3691ops/s  57.3mb/s    0.035ms/op [0.009ms - 8.894ms]
+openfile6            29536ops     3691ops/s   0.0mb/s    0.134ms/op [0.039ms - 14.285ms]
+closefile5           29536ops     3691ops/s   0.0mb/s    0.010ms/op [0.003ms - 6.028ms]
+readfile5            29536ops     3691ops/s  57.2mb/s    0.033ms/op [0.008ms - 10.970ms]
+openfile5            29536ops     3691ops/s   0.0mb/s    0.136ms/op [0.040ms - 12.828ms]
+closefile4           29536ops     3691ops/s   0.0mb/s    0.011ms/op [0.003ms - 5.428ms]
+readfile4            29536ops     3691ops/s  57.4mb/s    0.033ms/op [0.009ms - 5.877ms]
+openfile4            29538ops     3691ops/s   0.0mb/s    0.129ms/op [0.039ms - 8.719ms]
+closefile3           29538ops     3691ops/s   0.0mb/s    0.012ms/op [0.003ms - 6.381ms]
+readfile3            29538ops     3691ops/s  57.1mb/s    0.033ms/op [0.009ms - 6.399ms]
+openfile3            29538ops     3691ops/s   0.0mb/s    0.140ms/op [0.039ms - 9.338ms]
+closefile2           29538ops     3691ops/s   0.0mb/s    0.013ms/op [0.003ms - 5.513ms]
+readfile2            29538ops     3691ops/s  56.9mb/s    0.036ms/op [0.009ms - 5.558ms]
+openfile2            29540ops     3691ops/s   0.0mb/s    0.140ms/op [0.041ms - 9.641ms]
+closefile1           29540ops     3691ops/s   0.0mb/s    0.011ms/op [0.003ms - 4.182ms]
+readfile1            29540ops     3691ops/s  57.5mb/s    0.034ms/op [0.009ms - 6.483ms]
+openfile1            29541ops     3692ops/s   0.0mb/s    0.136ms/op [0.042ms - 10.793ms]
+9.137: IO Summary: 915632 ops 114420.646 ops/s 36909/3692 rd/wr 600.6mb/s 0.064ms/op
+9.137: Shutting down processes

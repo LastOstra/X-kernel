@@ -1,0 +1,18 @@
+Filebench Version 1.5-alpha3
+0.000: Allocated 8MB of shared memory
+0.000: No cvar directory; using builtin cvar-gamma
+0.001: File-server Version 3.0 personality successfully loaded
+0.001: Populating and pre-allocating filesets
+0.001: bigfileset populated: 500 files, avg. dir. width = 20, avg. dir. depth = 2.1, 0 leafdirs, 29.300MB total size
+0.001: Removing bigfileset tree (if exists)
+0.003: Pre-allocating directories in bigfileset tree
+0.004: Pre-allocating files in bigfileset tree
+0.039: Waiting for pre-allocation to finish (in case of a parallel pre-allocation)
+0.039: Population and pre-allocation of filesets completed
+0.039: Starting 1 filereader instances
+1.040: Running...
+3.869: WARNING! Run stopped early:
+                flowop createfile1-1 could not obtain a file. Please
+                reduce runtime, increase fileset entries ($nfiles), or switch modes.
+4.044: Run took 3 seconds...
+4.044: Shutting down processes

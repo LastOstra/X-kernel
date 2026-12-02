@@ -1,0 +1,21 @@
+Could not disable ASLR
+Filebench Version 1.5-alpha3
+0.000: cannot set mutex attr PTHREAD_PRIO_INHERIT on this platform around line 1
+0.000: cannot set mutex attr PTHREAD_PRIO_INHERIT on this platform around line 1
+0.000: Allocated 8MB of shared memory
+0.001: No cvar directory; using builtin cvar-gamma
+0.002: Single Stream Read Version 3.0 personality successfully loaded
+0.002: Populating and pre-allocating filesets
+0.002: Removing largefile1 tree (if exists)
+0.014: Pre-allocating directories in largefile1 tree
+0.017: Pre-allocating files in largefile1 tree
+0.080: Waiting for pre-allocation to finish (in case of a parallel pre-allocation)
+0.080: Population and pre-allocation of filesets completed
+0.080: Starting 1 seqread instances
+Could not disable ASLR
+1.084: Running...
+31.087: Run took 30 seconds...
+31.087: Per-Operation Breakdown
+seqread              82425ops     2747ops/s 2664.0mb/s    0.362ms/op [0.004ms - 0.538ms]
+31.087: IO Summary: 82425 ops 2747.269 ops/s 2747/0 rd/wr 2664.0mb/s 0.362ms/op
+31.087: Shutting down processes

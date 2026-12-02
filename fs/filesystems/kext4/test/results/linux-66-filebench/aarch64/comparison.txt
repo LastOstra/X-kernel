@@ -1,0 +1,14 @@
+WORKLOAD              X-KERNEL ops/s   LINUX ops/s     ops比  X-KERNEL mb/s  LINUX mb/s    mb/s比
+-----------------------------------------------------------------------------------------------
+smoke                         1025.9        1025.8    1.00x           64.1        64.0    1.00x
+fileserver                    1221.9     NO_RESULT        -           14.6   NO_RESULT        -
+varmail                        472.2        6015.4    0.08x            1.6        22.4    0.07x
+webserver                   114420.6      772516.7    0.15x          600.6      4054.3    0.15x
+singlestreamwrite               45.5         202.1    0.23x          363.7      1616.8    0.22x
+singlestreamread              2747.3        5254.6    0.52x         2664.0      5095.4    0.52x
+randomwrite                 104363.2      275685.8    0.38x          815.3      2153.8    0.38x
+randomread                  131131.1      472669.6    0.28x         1024.5      3692.7    0.28x
+createfiles                   5992.9        5994.3    1.00x           31.2        31.2    1.00x
+
+比值 = X-Kernel / Linux；>1 表示 X-Kernel 更快。
+X-Kernel 数据源：test/results/guest-filebench-*.log

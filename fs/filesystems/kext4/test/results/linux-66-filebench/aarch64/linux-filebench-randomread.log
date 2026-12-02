@@ -1,0 +1,17 @@
+Filebench Version 1.5-alpha3
+0.000: Allocated 8MB of shared memory
+0.000: No cvar directory; using builtin cvar-gamma
+0.001: Random Read Version 3.0 personality successfully loaded
+0.001: Populating and pre-allocating filesets
+0.001: Removing largefile1 tree (if exists)
+0.003: Pre-allocating directories in largefile1 tree
+0.003: Pre-allocating files in largefile1 tree
+0.019: Waiting for pre-allocation to finish (in case of a parallel pre-allocation)
+0.019: Population and pre-allocation of filesets completed
+0.019: Starting 1 rand-read instances
+1.020: Running...
+31.025: Run took 30 seconds...
+31.025: Per-Operation Breakdown
+rand-read1           14182436ops   472670ops/s 3692.7mb/s    0.002ms/op [0.001ms - 0.073ms]
+31.025: IO Summary: 14182436 ops 472669.608 ops/s 472670/0 rd/wr 3692.7mb/s 0.002ms/op
+31.025: Shutting down processes

@@ -1,0 +1,17 @@
+Filebench Version 1.5-alpha3
+0.000: Allocated 8MB of shared memory
+0.000: No cvar directory; using builtin cvar-gamma
+0.001: Single Stream Read Version 3.0 personality successfully loaded
+0.001: Populating and pre-allocating filesets
+0.001: Removing largefile1 tree (if exists)
+0.003: Pre-allocating directories in largefile1 tree
+0.003: Pre-allocating files in largefile1 tree
+0.024: Waiting for pre-allocation to finish (in case of a parallel pre-allocation)
+0.024: Population and pre-allocation of filesets completed
+0.024: Starting 1 seqread instances
+1.024: Running...
+31.028: Run took 30 seconds...
+31.028: Per-Operation Breakdown
+seqread              157659ops     5255ops/s 5095.4mb/s    0.190ms/op [0.170ms - 0.384ms]
+31.028: IO Summary: 157659 ops 5254.637 ops/s 5255/0 rd/wr 5095.4mb/s 0.190ms/op
+31.028: Shutting down processes

@@ -1,0 +1,451 @@
+[    0.000000] Booting Linux on physical CPU 0x0000000000 [0x700f8620]
+[    0.000000] Linux version 6.6.142-0-virt (buildozer@build-3-20-aarch64) (gcc (Alpine 13.2.1_git20240309) 13.2.1 20240309, GNU ld (GNU Binutils) 2.42) #1-Alpine SMP PREEMPT_DYNAMIC 2026-06-04 05:37:20
+[    0.000000] random: crng init done
+[    0.000000] Machine model: linux,dummy-virt
+[    0.000000] efi: UEFI not found.
+[    0.000000] NUMA: No NUMA configuration found
+[    0.000000] NUMA: Faking a node at [mem 0x0000000040000000-0x000000007fffffff]
+[    0.000000] NUMA: NODE_DATA [mem 0x7fbecc80-0x7fbeefff]
+[    0.000000] Zone ranges:
+[    0.000000]   DMA      [mem 0x0000000040000000-0x000000007fffffff]
+[    0.000000]   DMA32    empty
+[    0.000000]   Normal   empty
+[    0.000000] Movable zone start for each node
+[    0.000000] Early memory node ranges
+[    0.000000]   node   0: [mem 0x0000000040000000-0x000000007fffffff]
+[    0.000000] Initmem setup node 0 [mem 0x0000000040000000-0x000000007fffffff]
+[    0.000000] psci: probing for conduit method from DT.
+[    0.000000] psci: PSCIv1.1 detected in firmware.
+[    0.000000] psci: Using standard PSCI v0.2 function IDs
+[    0.000000] psci: Trusted OS migration not required
+[    0.000000] psci: SMC Calling Convention v1.1
+[    0.000000] smccc: KVM: hypervisor services detected (0x00000000 0x00000000 0x00000000 0x00000003)
+[    0.000000] percpu: Embedded 31 pages/cpu s89576 r8192 d29208 u126976
+[    0.000000] Detected PIPT I-cache on CPU0
+[    0.000000] CPU features: detected: GIC system register CPU interface
+[    0.000000] CPU features: detected: Hardware dirty bit management
+[    0.000000] CPU features: detected: Spectre-v4
+[    0.000000] CPU features: detected: Spectre-BHB
+[    0.000000] alternatives: applying boot alternatives
+[    0.000000] Kernel command line: root=/dev/vda rw console=ttyAMA0 panic=-1
+[    0.000000] Dentry cache hash table entries: 131072 (order: 8, 1048576 bytes, linear)
+[    0.000000] Inode-cache hash table entries: 65536 (order: 7, 524288 bytes, linear)
+[    0.000000] Fallback order for Node 0: 0 
+[    0.000000] Built 1 zonelists, mobility grouping on.  Total pages: 258048
+[    0.000000] Policy zone: DMA
+[    0.000000] mem auto-init: stack:all(zero), heap alloc:on, heap free:off
+[    0.000000] software IO TLB: area num 4.
+[    0.000000] software IO TLB: mapped [mem 0x000000007a980000-0x000000007e980000] (64MB)
+[    0.000000] Memory: 923276K/1048576K available (11776K kernel code, 1836K rwdata, 7148K rodata, 3264K init, 9347K bss, 125300K reserved, 0K cma-reserved)
+[    0.000000] SLUB: HWalign=64, Order=0-3, MinObjects=0, CPUs=4, Nodes=1
+[    0.000000] Dynamic Preempt: none
+[    0.000000] rcu: Preemptible hierarchical RCU implementation.
+[    0.000000] rcu: 	RCU restricting CPUs from NR_CPUS=4096 to nr_cpu_ids=4.
+[    0.000000] 	Trampoline variant of Tasks RCU enabled.
+[    0.000000] 	Tracing variant of Tasks RCU enabled.
+[    0.000000] rcu: RCU calculated value of scheduler-enlistment delay is 10 jiffies.
+[    0.000000] rcu: Adjusting geometry for rcu_fanout_leaf=16, nr_cpu_ids=4
+[    0.000000] NR_IRQS: 64, nr_irqs: 64, preallocated irqs: 0
+[    0.000000] GICv3: 256 SPIs implemented
+[    0.000000] GICv3: 0 Extended SPIs implemented
+[    0.000000] Root IRQ handler: gic_handle_irq
+[    0.000000] GICv3: GICv3 features: 16 PPIs, DirectLPI
+[    0.000000] GICv3: CPU0: found redistributor 0 region 0:0x00000000080a0000
+[    0.000000] ITS [mem 0x08080000-0x0809ffff]
+[    0.000000] ITS@0x0000000008080000: allocated 8192 Devices @42500000 (indirect, esz 8, psz 64K, shr 1)
+[    0.000000] ITS@0x0000000008080000: allocated 8192 Interrupt Collections @42510000 (flat, esz 8, psz 64K, shr 1)
+[    0.000000] GICv3: using LPI property table @0x0000000042520000
+[    0.000000] GICv3: CPU0: using allocated LPI pending table @0x0000000042530000
+[    0.000000] rcu: srcu_init: Setting srcu_struct sizes based on contention.
+[    0.000000] arch_timer: cp15 timer(s) running at 50.00MHz (virt).
+[    0.000000] clocksource: arch_sys_counter: mask: 0xffffffffffffff max_cycles: 0xb8812736b, max_idle_ns: 440795202655 ns
+[    0.000000] sched_clock: 56 bits at 50MHz, resolution 20ns, wraps every 4398046511100ns
+[    0.000019] arm-pv: using stolen time PV
+[    0.000187] kfence: initialized - using 2097152 bytes for 255 objects at 0x(____ptrval____)-0x(____ptrval____)
+[    0.000222] Console: colour dummy device 80x25
+[    0.000251] Calibrating delay loop (skipped), value calculated using timer frequency.. 100.00 BogoMIPS (lpj=500000)
+[    0.000254] pid_max: default: 32768 minimum: 301
+[    0.000290] LSM: initializing lsm=lockdown,capability,landlock,integrity
+[    0.000320] landlock: Up and running.
+[    0.000347] Mount-cache hash table entries: 2048 (order: 2, 16384 bytes, linear)
+[    0.000349] Mountpoint-cache hash table entries: 2048 (order: 2, 16384 bytes, linear)
+[    0.000938] cacheinfo: Unable to detect cache hierarchy for CPU 0
+[    0.001104] RCU Tasks: Setting shift to 2 and lim to 1 rcu_task_cb_adjust=1 rcu_task_cpu_ids=4.
+[    0.001125] RCU Tasks Trace: Setting shift to 2 and lim to 1 rcu_task_cb_adjust=1 rcu_task_cpu_ids=4.
+[    0.001217] rcu: Hierarchical SRCU implementation.
+[    0.001218] rcu: 	Max phase no-delay instances is 1000.
+[    0.001438] Platform MSI: its@8080000 domain created
+[    0.001450] PCI/MSI: /intc@8000000/its@8080000 domain created
+[    0.001454] EFI services will not be available.
+[    0.001557] smp: Bringing up secondary CPUs ...
+[    0.001796] Detected PIPT I-cache on CPU1
+[    0.001826] GICv3: CPU1: found redistributor 1 region 0:0x00000000080c0000
+[    0.001852] GICv3: CPU1: using allocated LPI pending table @0x0000000042540000
+[    0.001880] CPU1: Booted secondary processor 0x0000000001 [0x700f8620]
+[    0.002284] Detected PIPT I-cache on CPU2
+[    0.002310] GICv3: CPU2: found redistributor 2 region 0:0x00000000080e0000
+[    0.002335] GICv3: CPU2: using allocated LPI pending table @0x0000000042550000
+[    0.002359] CPU2: Booted secondary processor 0x0000000002 [0x700f8620]
+[    0.002785] Detected PIPT I-cache on CPU3
+[    0.002813] GICv3: CPU3: found redistributor 3 region 0:0x0000000008100000
+[    0.002838] GICv3: CPU3: using allocated LPI pending table @0x0000000042560000
+[    0.002862] CPU3: Booted secondary processor 0x0000000003 [0x700f8620]
+[    0.006620] smp: Brought up 1 node, 4 CPUs
+[    0.006624] SMP: Total of 4 processors activated.
+[    0.006626] CPU features: detected: 32-bit EL0 Support
+[    0.006628] CPU features: detected: Data cache clean to the PoU not required for I/D coherence
+[    0.006629] CPU features: detected: Common not Private translations
+[    0.006630] CPU features: detected: CRC32 instructions
+[    0.006632] CPU features: detected: RCpc load-acquire (LDAPR)
+[    0.006632] CPU features: detected: LSE atomic instructions
+[    0.006634] CPU features: detected: Privileged Access Never
+[    0.006635] CPU features: detected: RAS Extension Support
+[    0.006638] CPU features: detected: Speculative Store Bypassing Safe (SSBS)
+[    0.006689] CPU: All CPU(s) started at EL1
+[    0.006692] alternatives: applying system-wide alternatives
+[    0.008048] devtmpfs: initialized
+[    0.008697] clocksource: jiffies: mask: 0xffffffff max_cycles: 0xffffffff, max_idle_ns: 19112604462750000 ns
+[    0.008704] futex hash table entries: 1024 (order: 4, 65536 bytes, linear)
+[    0.008749] pinctrl core: initialized pinctrl subsystem
+[    0.008832] DMI not present or invalid.
+[    0.008955] NET: Registered PF_NETLINK/PF_ROUTE protocol family
+[    0.009084] DMA: preallocated 128 KiB GFP_KERNEL pool for atomic allocations
+[    0.009098] DMA: preallocated 128 KiB GFP_KERNEL|GFP_DMA pool for atomic allocations
+[    0.009109] DMA: preallocated 128 KiB GFP_KERNEL|GFP_DMA32 pool for atomic allocations
+[    0.009118] audit: initializing netlink subsys (disabled)
+[    0.009154] audit: type=2000 audit(0.000:1): state=initialized audit_enabled=0 res=1
+[    0.009205] thermal_sys: Registered thermal governor 'step_wise'
+[    0.009217] cpuidle: using governor ladder
+[    0.009220] cpuidle: using governor menu
+[    0.009234] hw-breakpoint: found 6 breakpoint and 4 watchpoint registers.
+[    0.009284] ASID allocator initialised with 65536 entries
+[    0.009316] Serial: AMBA PL011 UART driver
+[    0.010299] 9000000.pl011: ttyAMA0 at MMIO 0x9000000 (irq = 13, base_baud = 0) is a PL011 rev1
+[    0.010322] printk: console [ttyAMA0] enabled
+[    0.053582] Modules: 24368 pages in range for non-PLT usage
+[    0.053584] Modules: 515888 pages in range for PLT usage
+[    0.054513] HugeTLB: registered 1.00 GiB page size, pre-allocated 0 pages
+[    0.055225] HugeTLB: 0 KiB vmemmap can be freed for a 1.00 GiB page
+[    0.055589] HugeTLB: registered 32.0 MiB page size, pre-allocated 0 pages
+[    0.055980] HugeTLB: 0 KiB vmemmap can be freed for a 32.0 MiB page
+[    0.056345] HugeTLB: registered 2.00 MiB page size, pre-allocated 0 pages
+[    0.056748] HugeTLB: 0 KiB vmemmap can be freed for a 2.00 MiB page
+[    0.057107] HugeTLB: registered 64.0 KiB page size, pre-allocated 0 pages
+[    0.057500] HugeTLB: 0 KiB vmemmap can be freed for a 64.0 KiB page
+[    0.068495] ACPI: Interpreter disabled.
+[    0.068757] iommu: Default domain type: Translated
+[    0.069032] iommu: DMA domain TLB invalidation policy: lazy mode
+[    0.069929] clocksource: Switched to clocksource arch_sys_counter
+[    0.071018] VFS: Disk quotas dquot_6.6.0
+[    0.071268] VFS: Dquot-cache hash table entries: 512 (order 0, 4096 bytes)
+[    0.071817] pnp: PnP ACPI: disabled
+[    0.073313] NET: Registered PF_INET protocol family
+[    0.073625] IP idents hash table entries: 16384 (order: 5, 131072 bytes, linear)
+[    0.074301] tcp_listen_portaddr_hash hash table entries: 512 (order: 1, 8192 bytes, linear)
+[    0.074795] Table-perturb hash table entries: 65536 (order: 6, 262144 bytes, linear)
+[    0.075246] TCP established hash table entries: 8192 (order: 4, 65536 bytes, linear)
+[    0.075714] TCP bind hash table entries: 8192 (order: 6, 262144 bytes, linear)
+[    0.076194] TCP: Hash tables configured (established 8192 bind 8192)
+[    0.076601] MPTCP token hash table entries: 1024 (order: 3, 24576 bytes, linear)
+[    0.077030] UDP hash table entries: 512 (order: 2, 16384 bytes, linear)
+[    0.077435] UDP-Lite hash table entries: 512 (order: 2, 16384 bytes, linear)
+[    0.077886] NET: Registered PF_UNIX/PF_LOCAL protocol family
+[    0.078213] NET: Registered PF_XDP protocol family
+[    0.078491] PCI: CLS 0 bytes, default 64
+[    0.078812] Unpacking initramfs...
+[    0.084906] kvm [1]: HYP mode not available
+[    0.085646] Initialise system trusted keyrings
+[    0.086139] workingset: timestamp_bits=44 max_order=18 bucket_order=0
+[    0.086818] zbud: loaded
+[    0.096345] Key type asymmetric registered
+[    0.096734] Asymmetric key parser 'x509' registered
+[    0.097220] Block layer SCSI generic (bsg) driver version 0.4 loaded (major 249)
+[    0.097980] io scheduler mq-deadline registered
+[    0.098404] io scheduler kyber registered
+[    0.098790] io scheduler bfq registered
+[    0.099523] pci-host-generic 4010000000.pcie: host bridge /pcie@10000000 ranges:
+[    0.100216] pci-host-generic 4010000000.pcie:       IO 0x003eff0000..0x003effffff -> 0x0000000000
+[    0.101042] pci-host-generic 4010000000.pcie:      MEM 0x0010000000..0x003efeffff -> 0x0010000000
+[    0.101870] pci-host-generic 4010000000.pcie:      MEM 0x8000000000..0xffffffffff -> 0x8000000000
+[    0.102704] pci-host-generic 4010000000.pcie: Memory resource size exceeds max for 32 bits
+[    0.103462] pci-host-generic 4010000000.pcie: ECAM at [mem 0x4010000000-0x401fffffff] for [bus 00-ff]
+[    0.104355] pci-host-generic 4010000000.pcie: PCI host bridge to bus 0000:00
+[    0.105006] pci_bus 0000:00: root bus resource [bus 00-ff]
+[    0.105431] pci_bus 0000:00: root bus resource [io  0x0000-0xffff]
+[    0.105985] pci_bus 0000:00: root bus resource [mem 0x10000000-0x3efeffff]
+[    0.106632] pci_bus 0000:00: root bus resource [mem 0x8000000000-0xffffffffff]
+[    0.107336] pci 0000:00:00.0: [1b36:0008] type 00 class 0x060000
+[    0.108152] pci 0000:00:01.0: [1af4:1001] type 00 class 0x010000
+[    0.108749] pci 0000:00:01.0: BAR 0 [io  0x0000-0x007f]
+[    0.109245] pci 0000:00:01.0: BAR 1 [mem 0x00000000-0x00000fff]
+[    0.109837] pci 0000:00:01.0: BAR 4 [mem 0x00000000-0x00003fff 64bit pref]
+[    0.110406] Freeing initrd memory: 1484K
+[    0.111038] pci 0000:00:02.0: [1af4:1000] type 00 class 0x020000
+[    0.111653] pci 0000:00:02.0: BAR 0 [io  0x0000-0x001f]
+[    0.112167] pci 0000:00:02.0: BAR 1 [mem 0x00000000-0x00000fff]
+[    0.112773] pci 0000:00:02.0: BAR 4 [mem 0x00000000-0x00003fff 64bit pref]
+[    0.113417] pci 0000:00:02.0: ROM [mem 0x00000000-0x0007ffff pref]
+[    0.114390] pci 0000:00:02.0: ROM [mem 0x10000000-0x1007ffff pref]: assigned
+[    0.115043] pci 0000:00:01.0: BAR 4 [mem 0x8000000000-0x8000003fff 64bit pref]: assigned
+[    0.115799] pci 0000:00:02.0: BAR 4 [mem 0x8000004000-0x8000007fff 64bit pref]: assigned
+[    0.116557] pci 0000:00:01.0: BAR 1 [mem 0x10080000-0x10080fff]: assigned
+[    0.117183] pci 0000:00:02.0: BAR 1 [mem 0x10081000-0x10081fff]: assigned
+[    0.117807] pci 0000:00:01.0: BAR 0 [io  0x1000-0x107f]: assigned
+[    0.118371] pci 0000:00:02.0: BAR 0 [io  0x1080-0x109f]: assigned
+[    0.119175] virtio-pci 0000:00:01.0: enabling device (0000 -> 0003)
+[    0.121278] virtio-pci 0000:00:02.0: enabling device (0000 -> 0003)
+[    0.123595] Serial: 8250/16550 driver, 4 ports, IRQ sharing enabled
+[    0.126108] rtc-pl031 9010000.pl031: registered as rtc0
+[    0.126436] rtc-pl031 9010000.pl031: setting system clock to 2026-11-03T02:21:00 UTC (1793672460)
+[    0.136350] NET: Registered PF_INET6 protocol family
+[    0.137020] Segment Routing with IPv6
+[    0.137247] In-situ OAM (IOAM) with IPv6
+[    0.145480] registered taskstats version 1
+[    0.145908] Loading compiled-in X.509 certificates
+[    0.148426] Loaded X.509 cert 'alpinelinux.org: Alpine Linux kernel key: 87fa969a47f3e2a6aa35859eb932a17c95abcd82'
+[    0.150834] Key type .fscrypt registered
+[    0.151075] Key type fscrypt-provisioning registered
+[    0.151622] clk: Disabling unused clocks
+[    0.151926] uart-pl011 9000000.pl011: no DMA platform data
+[    0.152696] Freeing unused kernel memory: 3264K
+[    0.152979] Run /init as init process
+[    0.185571] virtio_blk virtio0: 4/0/0 default/read/poll queues
+[    0.187339] virtio_blk virtio0: [vda] 4194304 512-byte logical blocks (2.15 GB/2.00 GiB)
+[    0.199518] EXT4-fs (vda): mounted filesystem 405b1e4b-cf52-447d-a28a-1ac8ac63c9b0 r/w with ordered data mode. Quota mode: none.
+LINUX_FILEBENCH_BEGIN
+FB_START smoke fileserver varmail webserver singlestreamwrite singlestreamread randomwrite randomread createfiles
+FB_ENV kernel=6.6.142-0-virt
+FB_ENV mem=MemTotal:         928024 kB
+FB_ENV smp=4
+FB_ENV mount=/dev/vda / ext4 rw,relatime 0 0
+FB_START smoke
+Filebench Version 1.5-alpha3
+0.000: Allocated 8MB of shared memory
+0.000: No cvar directory; using builtin cvar-gamma
+0.001: Smoke personality successfully loaded
+0.001: Populating and pre-allocating filesets
+0.001: Removing smokefile tree (if exists)
+0.003: Pre-allocating directories in smokefile tree
+0.004: Pre-allocating files in smokefile tree
+0.004: Waiting for pre-allocation to finish (in case of a parallel pre-allocation)
+0.004: Population and pre-allocation of filesets completed
+0.004: Starting 1 writer instances
+1.005: Running...
+2.005: Run took 1 seconds...
+2.005: Per-Operation Breakdown
+finish               1025ops     1025ops/s   0.0mb/s    0.000ms/op [0.000ms - 0.001ms]
+smokewrite           1026ops     1026ops/s  64.0mb/s    0.079ms/op [0.013ms - 6.387ms]
+2.005: IO Summary:  1026 ops 1025.782 ops/s 0/1026 rd/wr  64.0mb/s 0.079ms/op
+2.005: Shutting down processes
+FB_DONE smoke rc=0 OK
+FB_START fileserver
+Filebench Version 1.5-alpha3
+0.000: Allocated 8MB of shared memory
+0.000: No cvar directory; using builtin cvar-gamma
+0.001: File-server Version 3.0 personality successfully loaded
+0.001: Populating and pre-allocating filesets
+0.001: bigfileset populated: 500 files, avg. dir. width = 20, avg. dir. depth = 2.1, 0 leafdirs, 29.300MB total size
+0.001: Removing bigfileset tree (if exists)
+0.003: Pre-allocating directories in bigfileset tree
+0.004: Pre-allocating files in bigfileset tree
+0.039: Waiting for pre-allocation to finish (in case of a parallel pre-allocation)
+0.039: Population and pre-allocation of filesets completed
+0.039: Starting 1 filereader instances
+1.040: Running...
+3.869: WARNING! Run stopped early:
+                flowop createfile1-1 could not obtain a file. Please
+                reduce runtime, increase fileset entries ($nfiles), or switch modes.
+4.044: Run took 3 seconds...
+4.044: Shutting down processes
+FB_DONE fileserver rc=1 NO_RESULT
+FB_START varmail
+Filebench Version 1.5-alpha3
+0.000: Allocated 8MB of shared memory
+0.000: No cvar directory; using builtin cvar-gamma
+0.001: Varmail Version 3.0 personality successfully loaded
+0.001: Populating and pre-allocating filesets
+0.001: bigfileset populated: 200 files, avg. dir. width = 1000000, avg. dir. depth = 0.4, 0 leafdirs, 2.973MB total size
+0.001: Removing bigfileset tree (if exists)
+0.003: Pre-allocating directories in bigfileset tree
+0.003: Pre-allocating files in bigfileset tree
+0.017: Waiting for pre-allocation to finish (in case of a parallel pre-allocation)
+0.017: Population and pre-allocation of filesets completed
+0.017: Starting 1 filereader instances
+1.018: Running...
+31.020: Run took 30 seconds...
+31.020: Per-Operation Breakdown
+closefile4           13881ops      463ops/s   0.0mb/s    0.001ms/op [0.000ms - 0.221ms]
+readfile4            13881ops      463ops/s   7.1mb/s    0.022ms/op [0.001ms - 1.977ms]
+openfile4            13881ops      463ops/s   0.0mb/s    0.009ms/op [0.003ms - 0.168ms]
+closefile3           13881ops      463ops/s   0.0mb/s    0.003ms/op [0.001ms - 0.106ms]
+fsyncfile3           13881ops      463ops/s   0.0mb/s    4.256ms/op [2.617ms - 878.842ms]
+appendfilerand3      13883ops      463ops/s   3.6mb/s    0.019ms/op [0.003ms - 1.442ms]
+readfile3            13883ops      463ops/s   8.0mb/s    0.021ms/op [0.002ms - 4.154ms]
+openfile3            13883ops      463ops/s   0.0mb/s    0.008ms/op [0.003ms - 0.245ms]
+closefile2           13883ops      463ops/s   0.0mb/s    0.002ms/op [0.001ms - 0.164ms]
+fsyncfile2           13883ops      463ops/s   0.0mb/s    4.160ms/op [2.467ms - 878.850ms]
+appendfilerand2      13885ops      463ops/s   3.6mb/s    0.015ms/op [0.006ms - 1.175ms]
+createfile2          13885ops      463ops/s   0.0mb/s    0.024ms/op [0.012ms - 3.236ms]
+deletefile1          13885ops      463ops/s   0.0mb/s    0.091ms/op [0.022ms - 4.189ms]
+31.020: IO Summary: 180475 ops 6015.396 ops/s 925/926 rd/wr  22.4mb/s 0.664ms/op
+31.020: Shutting down processes
+FB_DONE varmail rc=0 OK
+FB_START webserver
+Filebench Version 1.5-alpha3
+0.000: Allocated 8MB of shared memory
+0.000: No cvar directory; using builtin cvar-gamma
+0.001: Web-server Version 3.1 personality successfully loaded
+0.001: Populating and pre-allocating filesets
+0.001: logfiles populated: 1 files, avg. dir. width = 20, avg. dir. depth = 0.0, 0 leafdirs, 0.002MB total size
+0.001: Removing logfiles tree (if exists)
+0.003: Pre-allocating directories in logfiles tree
+0.004: Pre-allocating files in logfiles tree
+0.004: bigfileset populated: 200 files, avg. dir. width = 20, avg. dir. depth = 1.8, 0 leafdirs, 3.097MB total size
+0.004: Removing bigfileset tree (if exists)
+0.005: Pre-allocating directories in bigfileset tree
+0.006: Pre-allocating files in bigfileset tree
+0.021: Waiting for pre-allocation to finish (in case of a parallel pre-allocation)
+0.021: Population and pre-allocation of filesets completed
+0.021: Starting 1 filereader instances
+1.022: Running...
+9.027: Run took 8 seconds...
+9.027: Per-Operation Breakdown
+appendlog            199478ops    24920ops/s 194.6mb/s    0.033ms/op [0.001ms - 16.784ms]
+closefile10          199470ops    24919ops/s   0.0mb/s    0.001ms/op [0.000ms - 5.510ms]
+readfile10           199470ops    24919ops/s 385.3mb/s    0.005ms/op [0.001ms - 9.852ms]
+openfile10           199470ops    24919ops/s   0.0mb/s    0.010ms/op [0.001ms - 11.413ms]
+closefile9           199471ops    24919ops/s   0.0mb/s    0.001ms/op [0.000ms - 4.693ms]
+readfile9            199471ops    24919ops/s 386.4mb/s    0.005ms/op [0.001ms - 7.959ms]
+openfile9            199471ops    24919ops/s   0.0mb/s    0.010ms/op [0.002ms - 6.552ms]
+closefile8           199471ops    24919ops/s   0.0mb/s    0.001ms/op [0.000ms - 2.290ms]
+readfile8            199471ops    24919ops/s 386.4mb/s    0.005ms/op [0.001ms - 6.056ms]
+openfile8            199472ops    24920ops/s   0.0mb/s    0.010ms/op [0.001ms - 13.823ms]
+closefile7           199472ops    24920ops/s   0.0mb/s    0.001ms/op [0.000ms - 4.469ms]
+readfile7            199473ops    24920ops/s 386.4mb/s    0.005ms/op [0.001ms - 4.777ms]
+openfile7            199474ops    24920ops/s   0.0mb/s    0.011ms/op [0.002ms - 7.750ms]
+closefile6           199474ops    24920ops/s   0.0mb/s    0.001ms/op [0.000ms - 2.734ms]
+readfile6            199474ops    24920ops/s 387.2mb/s    0.005ms/op [0.001ms - 4.593ms]
+openfile6            199474ops    24920ops/s   0.0mb/s    0.010ms/op [0.002ms - 8.782ms]
+closefile5           199474ops    24920ops/s   0.0mb/s    0.001ms/op [0.000ms - 2.899ms]
+readfile5            199474ops    24920ops/s 384.9mb/s    0.005ms/op [0.001ms - 5.283ms]
+openfile5            199474ops    24920ops/s   0.0mb/s    0.010ms/op [0.002ms - 7.859ms]
+closefile4           199475ops    24920ops/s   0.0mb/s    0.001ms/op [0.000ms - 2.261ms]
+readfile4            199476ops    24920ops/s 383.4mb/s    0.005ms/op [0.001ms - 4.935ms]
+openfile4            199477ops    24920ops/s   0.0mb/s    0.010ms/op [0.002ms - 6.679ms]
+closefile3           199477ops    24920ops/s   0.0mb/s    0.001ms/op [0.000ms - 2.719ms]
+readfile3            199477ops    24920ops/s 382.6mb/s    0.005ms/op [0.001ms - 4.890ms]
+openfile3            199477ops    24920ops/s   0.0mb/s    0.010ms/op [0.002ms - 18.977ms]
+closefile2           199478ops    24920ops/s   0.0mb/s    0.001ms/op [0.000ms - 2.385ms]
+readfile2            199478ops    24920ops/s 388.9mb/s    0.005ms/op [0.001ms - 4.833ms]
+openfile2            199478ops    24920ops/s   0.0mb/s    0.010ms/op [0.002ms - 9.982ms]
+closefile1           199478ops    24920ops/s   0.0mb/s    0.001ms/op [0.000ms - 6.910ms]
+readfile1            199478ops    24920ops/s 388.2mb/s    0.005ms/op [0.001ms - 9.070ms]
+openfile1            199478ops    24920ops/s   0.0mb/s    0.010ms/op [0.002ms - 10.003ms]
+9.028: IO Summary: 6183705 ops 772516.707 ops/s 249199/24920 rd/wr 4054.3mb/s 0.006ms/op
+9.028: Shutting down processes
+FB_DONE webserver rc=0 OK
+FB_START singlestreamwrite
+Filebench Version 1.5-alpha3
+0.000: Allocated 8MB of shared memory
+0.000: No cvar directory; using builtin cvar-gamma
+0.001: Single Stream Write Version 3.0 personality successfully loaded
+0.001: Populating and pre-allocating filesets
+0.001: seqfile populated: 1 files, avg. dir. width = 20, avg. dir. depth = 0.0, 0 leafdirs, 32.000MB total size
+0.001: Removing seqfile tree (if exists)
+0.003: Pre-allocating directories in seqfile tree
+0.003: Pre-allocating files in seqfile tree
+0.003: Waiting for pre-allocation to finish (in case of a parallel pre-allocation)
+0.003: Population and pre-allocation of filesets completed
+0.003: Starting 1 seqwrite instances
+1.004: Running...
+31.009: Run took 30 seconds...
+31.009: Per-Operation Breakdown
+deletefile1          1516ops       51ops/s   0.0mb/s    4.924ms/op [4.770ms - 7.163ms]
+closefile1           1516ops       51ops/s   0.0mb/s    0.005ms/op [0.004ms - 0.035ms]
+wrtfile1             1516ops       51ops/s 1616.8mb/s   14.802ms/op [14.461ms - 19.685ms]
+createfile1          1517ops       51ops/s   0.0mb/s    0.041ms/op [0.035ms - 0.458ms]
+31.009: IO Summary:  6065 ops 202.136 ops/s 0/51 rd/wr 1616.8mb/s 4.942ms/op
+31.009: Shutting down processes
+FB_DONE singlestreamwrite rc=0 OK
+FB_START singlestreamread
+Filebench Version 1.5-alpha3
+0.000: Allocated 8MB of shared memory
+0.000: No cvar directory; using builtin cvar-gamma
+0.001: Single Stream Read Version 3.0 personality successfully loaded
+0.001: Populating and pre-allocating filesets
+0.001: Removing largefile1 tree (if exists)
+0.003: Pre-allocating directories in largefile1 tree
+0.003: Pre-allocating files in largefile1 tree
+0.024: Waiting for pre-allocation to finish (in case of a parallel pre-allocation)
+0.024: Population and pre-allocation of filesets completed
+0.024: Starting 1 seqread instances
+1.024: Running...
+31.028: Run took 30 seconds...
+31.028: Per-Operation Breakdown
+seqread              157659ops     5255ops/s 5095.4mb/s    0.190ms/op [0.170ms - 0.384ms]
+31.028: IO Summary: 157659 ops 5254.637 ops/s 5255/0 rd/wr 5095.4mb/s 0.190ms/op
+31.028: Shutting down processes
+FB_DONE singlestreamread rc=0 OK
+FB_START randomwrite
+Filebench Version 1.5-alpha3
+0.000: Allocated 8MB of shared memory
+0.000: No cvar directory; using builtin cvar-gamma
+0.001: Random Write Version 3.0 personality successfully loaded
+0.001: Populating and pre-allocating filesets
+0.001: Removing largefile1 tree (if exists)
+0.003: Pre-allocating directories in largefile1 tree
+0.003: Pre-allocating files in largefile1 tree
+0.019: Waiting for pre-allocation to finish (in case of a parallel pre-allocation)
+0.019: Population and pre-allocation of filesets completed
+0.019: Starting 1 rand-write instances
+1.019: Running...
+31.023: Run took 30 seconds...
+31.023: Per-Operation Breakdown
+rand-write1          8271466ops   275686ops/s 2153.8mb/s    0.003ms/op [0.001ms - 0.583ms]
+31.023: IO Summary: 8271466 ops 275685.805 ops/s 0/275686 rd/wr 2153.8mb/s 0.003ms/op
+31.023: Shutting down processes
+FB_DONE randomwrite rc=0 OK
+FB_START randomread
+Filebench Version 1.5-alpha3
+0.000: Allocated 8MB of shared memory
+0.000: No cvar directory; using builtin cvar-gamma
+0.001: Random Read Version 3.0 personality successfully loaded
+0.001: Populating and pre-allocating filesets
+0.001: Removing largefile1 tree (if exists)
+0.003: Pre-allocating directories in largefile1 tree
+0.003: Pre-allocating files in largefile1 tree
+0.019: Waiting for pre-allocation to finish (in case of a parallel pre-allocation)
+0.019: Population and pre-allocation of filesets completed
+0.019: Starting 1 rand-read instances
+1.020: Running...
+31.025: Run took 30 seconds...
+31.025: Per-Operation Breakdown
+rand-read1           14182436ops   472670ops/s 3692.7mb/s    0.002ms/op [0.001ms - 0.073ms]
+31.025: IO Summary: 14182436 ops 472669.608 ops/s 472670/0 rd/wr 3692.7mb/s 0.002ms/op
+31.025: Shutting down processes
+FB_DONE randomread rc=0 OK
+FB_START createfiles
+Filebench Version 1.5-alpha3
+0.000: Allocated 8MB of shared memory
+0.000: No cvar directory; using builtin cvar-gamma
+0.001: Createfiles Version 3.0 personality successfully loaded
+0.001: Populating and pre-allocating filesets
+0.002: bigfileset populated: 2000 files, avg. dir. width = 50, avg. dir. depth = 1.9, 0 leafdirs, 31.250MB total size
+0.002: Removing bigfileset tree (if exists)
+0.003: Pre-allocating directories in bigfileset tree
+0.006: Pre-allocating files in bigfileset tree
+0.006: Waiting for pre-allocation to finish (in case of a parallel pre-allocation)
+0.006: Population and pre-allocation of filesets completed
+0.006: Starting 1 filecreate instances
+1.007: Running...
+2.007: Run took 1 seconds...
+2.007: Per-Operation Breakdown
+closefile1           1997ops     1997ops/s   0.0mb/s    0.001ms/op [0.001ms - 0.019ms]
+writefile1           1998ops     1998ops/s  31.2mb/s    0.012ms/op [0.008ms - 0.080ms]
+createfile1          2000ops     2000ops/s   0.0mb/s    0.025ms/op [0.011ms - 0.303ms]
+2.007: IO Summary:  5995 ops 5994.305 ops/s 0/1998 rd/wr  31.2mb/s 0.013ms/op
+2.007: Shutting down processes
+FB_DONE createfiles rc=0 OK
+FB_END
+LINUX_FILEBENCH_EXIT 0
+[  181.804071] reboot: Power down

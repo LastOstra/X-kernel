@@ -1,0 +1,18 @@
+Filebench Version 1.5-alpha3
+0.000: Allocated 8MB of shared memory
+0.000: No cvar directory; using builtin cvar-gamma
+0.001: Smoke personality successfully loaded
+0.001: Populating and pre-allocating filesets
+0.001: Removing smokefile tree (if exists)
+0.003: Pre-allocating directories in smokefile tree
+0.004: Pre-allocating files in smokefile tree
+0.004: Waiting for pre-allocation to finish (in case of a parallel pre-allocation)
+0.004: Population and pre-allocation of filesets completed
+0.004: Starting 1 writer instances
+1.005: Running...
+2.005: Run took 1 seconds...
+2.005: Per-Operation Breakdown
+finish               1025ops     1025ops/s   0.0mb/s    0.000ms/op [0.000ms - 0.001ms]
+smokewrite           1026ops     1026ops/s  64.0mb/s    0.079ms/op [0.013ms - 6.387ms]
+2.005: IO Summary:  1026 ops 1025.782 ops/s 0/1026 rd/wr  64.0mb/s 0.079ms/op
+2.005: Shutting down processes

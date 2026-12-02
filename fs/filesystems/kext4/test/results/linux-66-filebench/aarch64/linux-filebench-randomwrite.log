@@ -1,0 +1,17 @@
+Filebench Version 1.5-alpha3
+0.000: Allocated 8MB of shared memory
+0.000: No cvar directory; using builtin cvar-gamma
+0.001: Random Write Version 3.0 personality successfully loaded
+0.001: Populating and pre-allocating filesets
+0.001: Removing largefile1 tree (if exists)
+0.003: Pre-allocating directories in largefile1 tree
+0.003: Pre-allocating files in largefile1 tree
+0.019: Waiting for pre-allocation to finish (in case of a parallel pre-allocation)
+0.019: Population and pre-allocation of filesets completed
+0.019: Starting 1 rand-write instances
+1.019: Running...
+31.023: Run took 30 seconds...
+31.023: Per-Operation Breakdown
+rand-write1          8271466ops   275686ops/s 2153.8mb/s    0.003ms/op [0.001ms - 0.583ms]
+31.023: IO Summary: 8271466 ops 275685.805 ops/s 0/275686 rd/wr 2153.8mb/s 0.003ms/op
+31.023: Shutting down processes

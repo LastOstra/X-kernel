@@ -1,0 +1,21 @@
+Filebench Version 1.5-alpha3
+0.000: Allocated 8MB of shared memory
+0.000: No cvar directory; using builtin cvar-gamma
+0.001: Single Stream Write Version 3.0 personality successfully loaded
+0.001: Populating and pre-allocating filesets
+0.001: seqfile populated: 1 files, avg. dir. width = 20, avg. dir. depth = 0.0, 0 leafdirs, 32.000MB total size
+0.001: Removing seqfile tree (if exists)
+0.003: Pre-allocating directories in seqfile tree
+0.003: Pre-allocating files in seqfile tree
+0.003: Waiting for pre-allocation to finish (in case of a parallel pre-allocation)
+0.003: Population and pre-allocation of filesets completed
+0.003: Starting 1 seqwrite instances
+1.004: Running...
+31.009: Run took 30 seconds...
+31.009: Per-Operation Breakdown
+deletefile1          1516ops       51ops/s   0.0mb/s    4.924ms/op [4.770ms - 7.163ms]
+closefile1           1516ops       51ops/s   0.0mb/s    0.005ms/op [0.004ms - 0.035ms]
+wrtfile1             1516ops       51ops/s 1616.8mb/s   14.802ms/op [14.461ms - 19.685ms]
+createfile1          1517ops       51ops/s   0.0mb/s    0.041ms/op [0.035ms - 0.458ms]
+31.009: IO Summary:  6065 ops 202.136 ops/s 0/51 rd/wr 1616.8mb/s 4.942ms/op
+31.009: Shutting down processes

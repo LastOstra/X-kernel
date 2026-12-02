@@ -1,0 +1,30 @@
+Filebench Version 1.5-alpha3
+0.000: Allocated 8MB of shared memory
+0.000: No cvar directory; using builtin cvar-gamma
+0.001: Varmail Version 3.0 personality successfully loaded
+0.001: Populating and pre-allocating filesets
+0.001: bigfileset populated: 200 files, avg. dir. width = 1000000, avg. dir. depth = 0.4, 0 leafdirs, 2.973MB total size
+0.001: Removing bigfileset tree (if exists)
+0.003: Pre-allocating directories in bigfileset tree
+0.003: Pre-allocating files in bigfileset tree
+0.017: Waiting for pre-allocation to finish (in case of a parallel pre-allocation)
+0.017: Population and pre-allocation of filesets completed
+0.017: Starting 1 filereader instances
+1.018: Running...
+31.020: Run took 30 seconds...
+31.020: Per-Operation Breakdown
+closefile4           13881ops      463ops/s   0.0mb/s    0.001ms/op [0.000ms - 0.221ms]
+readfile4            13881ops      463ops/s   7.1mb/s    0.022ms/op [0.001ms - 1.977ms]
+openfile4            13881ops      463ops/s   0.0mb/s    0.009ms/op [0.003ms - 0.168ms]
+closefile3           13881ops      463ops/s   0.0mb/s    0.003ms/op [0.001ms - 0.106ms]
+fsyncfile3           13881ops      463ops/s   0.0mb/s    4.256ms/op [2.617ms - 878.842ms]
+appendfilerand3      13883ops      463ops/s   3.6mb/s    0.019ms/op [0.003ms - 1.442ms]
+readfile3            13883ops      463ops/s   8.0mb/s    0.021ms/op [0.002ms - 4.154ms]
+openfile3            13883ops      463ops/s   0.0mb/s    0.008ms/op [0.003ms - 0.245ms]
+closefile2           13883ops      463ops/s   0.0mb/s    0.002ms/op [0.001ms - 0.164ms]
+fsyncfile2           13883ops      463ops/s   0.0mb/s    4.160ms/op [2.467ms - 878.850ms]
+appendfilerand2      13885ops      463ops/s   3.6mb/s    0.015ms/op [0.006ms - 1.175ms]
+createfile2          13885ops      463ops/s   0.0mb/s    0.024ms/op [0.012ms - 3.236ms]
+deletefile1          13885ops      463ops/s   0.0mb/s    0.091ms/op [0.022ms - 4.189ms]
+31.020: IO Summary: 180475 ops 6015.396 ops/s 925/926 rd/wr  22.4mb/s 0.664ms/op
+31.020: Shutting down processes

@@ -1,0 +1,25 @@
+Could not disable ASLR
+Filebench Version 1.5-alpha3
+0.000: cannot set mutex attr PTHREAD_PRIO_INHERIT on this platform around line 1
+0.000: cannot set mutex attr PTHREAD_PRIO_INHERIT on this platform around line 1
+0.000: Allocated 8MB of shared memory
+0.002: No cvar directory; using builtin cvar-gamma
+0.004: Single Stream Write Version 3.0 personality successfully loaded
+0.004: Populating and pre-allocating filesets
+0.004: seqfile populated: 1 files, avg. dir. width = 20, avg. dir. depth = 0.0, 0 leafdirs, 32.000MB total size
+0.004: Removing seqfile tree (if exists)
+0.037: Pre-allocating directories in seqfile tree
+0.040: Pre-allocating files in seqfile tree
+0.040: Waiting for pre-allocation to finish (in case of a parallel pre-allocation)
+0.040: Population and pre-allocation of filesets completed
+0.040: Starting 1 seqwrite instances
+Could not disable ASLR
+1.045: Running...
+31.047: Run took 30 seconds...
+31.047: Per-Operation Breakdown
+deletefile1          341ops       11ops/s   0.0mb/s   32.769ms/op [23.670ms - 150.775ms]
+closefile1           341ops       11ops/s   0.0mb/s    0.010ms/op [0.009ms - 0.013ms]
+wrtfile1             341ops       11ops/s 363.7mb/s   54.660ms/op [52.652ms - 76.089ms]
+createfile1          342ops       11ops/s   0.0mb/s    0.458ms/op [0.395ms - 0.808ms]
+31.047: IO Summary:  1365 ops 45.496 ops/s 0/11 rd/wr 363.7mb/s 21.959ms/op
+31.047: Shutting down processes

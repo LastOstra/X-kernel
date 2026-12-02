@@ -1,0 +1,32 @@
+Could not disable ASLR
+Filebench Version 1.5-alpha3
+0.000: cannot set mutex attr PTHREAD_PRIO_INHERIT on this platform around line 1
+0.000: cannot set mutex attr PTHREAD_PRIO_INHERIT on this platform around line 1
+0.000: Allocated 8MB of shared memory
+0.001: No cvar directory; using builtin cvar-gamma
+0.003: File-server Version 3.0 personality successfully loaded
+0.003: Populating and pre-allocating filesets
+0.004: bigfileset populated: 500 files, avg. dir. width = 20, avg. dir. depth = 2.1, 0 leafdirs, 29.300MB total size
+0.004: Removing bigfileset tree (if exists)
+0.037: Pre-allocating directories in bigfileset tree
+0.063: Pre-allocating files in bigfileset tree
+0.268: Waiting for pre-allocation to finish (in case of a parallel pre-allocation)
+0.268: Population and pre-allocation of filesets completed
+0.269: Starting 1 filereader instances
+Could not disable ASLR
+1.274: Running...
+31.276: Run took 30 seconds...
+31.279: Per-Operation Breakdown
+statfile1            3329ops      111ops/s   0.0mb/s    0.078ms/op [0.041ms - 0.377ms]
+deletefile1          3330ops      111ops/s   0.0mb/s   34.175ms/op [3.012ms - 178.573ms]
+closefile3           3331ops      111ops/s   0.0mb/s    8.576ms/op [0.004ms - 66.647ms]
+readfile1            3332ops      111ops/s   7.2mb/s    0.047ms/op [0.012ms - 0.210ms]
+openfile2            3332ops      111ops/s   0.0mb/s    0.080ms/op [0.038ms - 0.374ms]
+closefile2           3333ops      111ops/s   0.0mb/s    4.607ms/op [0.004ms - 66.985ms]
+appendfilerand1      3335ops      111ops/s   0.9mb/s    3.008ms/op [0.012ms - 53.607ms]
+openfile1            3335ops      111ops/s   0.0mb/s    0.081ms/op [0.039ms - 0.346ms]
+closefile1           3335ops      111ops/s   0.0mb/s    4.895ms/op [0.004ms - 66.458ms]
+wrtfile1             3335ops      111ops/s   6.6mb/s    9.229ms/op [0.020ms - 62.998ms]
+createfile1          3337ops      111ops/s   0.0mb/s    6.913ms/op [0.387ms - 103.646ms]
+31.279: IO Summary: 36664 ops 1221.945 ops/s 111/222 rd/wr  14.6mb/s 6.515ms/op
+31.279: Shutting down processes

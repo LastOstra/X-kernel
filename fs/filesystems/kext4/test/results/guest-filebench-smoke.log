@@ -1,0 +1,22 @@
+Could not disable ASLR
+Filebench Version 1.5-alpha3
+0.000: cannot set mutex attr PTHREAD_PRIO_INHERIT on this platform around line 1
+0.001: cannot set mutex attr PTHREAD_PRIO_INHERIT on this platform around line 1
+0.001: Allocated 8MB of shared memory
+0.003: No cvar directory; using builtin cvar-gamma
+0.005: Smoke personality successfully loaded
+0.005: Populating and pre-allocating filesets
+0.006: Removing smokefile tree (if exists)
+0.040: Pre-allocating directories in smokefile tree
+0.043: Pre-allocating files in smokefile tree
+0.048: Waiting for pre-allocation to finish (in case of a parallel pre-allocation)
+0.048: Population and pre-allocation of filesets completed
+0.048: Starting 1 writer instances
+Could not disable ASLR
+1.053: Running...
+2.053: Run took 1 seconds...
+2.053: Per-Operation Breakdown
+finish               1025ops     1025ops/s   0.0mb/s    0.001ms/op [0.001ms - 0.018ms]
+smokewrite           1026ops     1026ops/s  64.1mb/s    0.112ms/op [0.030ms - 1.188ms]
+2.053: IO Summary:  1026 ops 1025.860 ops/s 0/1026 rd/wr  64.1mb/s 0.112ms/op
+2.053: Shutting down processes
