@@ -2240,6 +2240,29 @@ fn one(fence: &Arc<DmaFence>) -> Arc<FenceList> {
 }
 
 #[def_test(serial)]
+fn elapsed_fence_deadline_precedes_a_ready_operation() {
+    let deadline = khal::time::monotonic_time();
+    let result =
+        crate::sync::wait::block_on_with_deadline(core::future::ready(Ok(())), Some(deadline));
+    assert!(matches!(result, Ok(Err(DrmError::TimedOut))));
+}
+
+#[def_test(serial)]
+fn fence_deadline_wins_when_the_task_wakes_to_a_ready_operation() {
+    let deadline = khal::time::monotonic_time() + TimeSpan::from_millis(10);
+    let operation = core::future::poll_fn(|_| {
+        if khal::time::monotonic_time() >= deadline {
+            core::task::Poll::Ready(Ok(()))
+        } else {
+            core::task::Poll::Pending
+        }
+    });
+    let result = crate::sync::wait::block_on_with_deadline(operation, Some(deadline));
+    assert!(matches!(result, Ok(Err(DrmError::TimedOut))));
+    assert!(khal::time::monotonic_time() >= deadline);
+}
+
+#[def_test(serial)]
 fn a_fence_signals_once_and_keeps_its_first_outcome() {
     let (fence, signal) = new_anonymous_fence();
     assert!(!fence.is_signaled());

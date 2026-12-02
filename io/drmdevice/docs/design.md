@@ -349,8 +349,9 @@ signal and an expired timeout are successful waits (no `first_signaled` index),
 `EINVAL` for the infinite wait. `timeout_nsec` accepts all three forms the ABI
 defines: `-1` waits forever, `0` polls, a positive value waits that long, and
 `DRM_TIME_ABSTIME` treats the value as an absolute CLOCK_MONOTONIC instant. The
-deadline is enforced by one sleeping timer per wait (`sync/wait.rs`), the same
-mechanism that honours a `dma_fence_set_deadline` hint a producer published.
+bounded wait in `sync/wait.rs` uses `ktask::future::timeout_at` to wake the
+task at its deadline. Each poll checks expiry before polling the fence. The
+same helper handles a deadline published by a fence producer.
 `HANDLE_TO_FD` names the descriptor after the object, `FD_TO_HANDLE` keeps its
 own reference so the descriptor can be closed at once, and `QUERY` reports the
 newest available timeline point. A binary replacement is

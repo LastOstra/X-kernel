@@ -29,8 +29,7 @@ use core::{
 };
 
 use khal::time::monotonic_time;
-use kspin::SpinNoIrq;
-use ktask::{Expiration, Timer, TimerControl, TimerHandler, future::block_on_interruptible};
+use ktask::future::{block_on_interruptible, timeout_at};
 use ktime_types::MonotonicInstant;
 
 use super::{
@@ -77,10 +76,8 @@ pub(crate) fn wait_for_fences(fences: &Arc<FenceList>) -> DrmResult<()> {
 
 /// Runs `future` until it completes, a signal ends it, or `deadline` passes.
 ///
-/// A deadline is enforced by one sleeping timer that rouses the task: the
-/// future re-polls, and the deadline that has passed turns into
-/// [`DrmError::TimedOut`]. Without a deadline this is the runtime's
-/// interruptible park and nothing else.
+/// A bounded wait checks its absolute deadline before polling the operation.
+/// The task runtime wakes it on expiry or interruption.
 ///
 /// # Errors
 ///
@@ -97,84 +94,18 @@ where
     let Some(at) = deadline else {
         return block_on_interruptible(future);
     };
-    let mut timer = Deadline::new(at);
     let mut inner = pin!(future.into_future());
-    block_on_interruptible(poll_fn(|cx| {
+    let operation = poll_fn(|cx| {
+        // timeout_at polls the operation first. DRM gives an elapsed deadline
+        // precedence even when the fence became ready before this repoll.
         if monotonic_time() >= at {
-            return Poll::Ready(Err(DrmError::TimedOut));
+            Poll::Ready(Err(DrmError::TimedOut))
+        } else {
+            inner.as_mut().poll(cx)
         }
-        match inner.as_mut().poll(cx) {
-            Poll::Ready(result) => Poll::Ready(result),
-            Poll::Pending => {
-                timer.arm(cx.waker());
-                Poll::Pending
-            }
-        }
-    }))
-}
-
-/// The timer of one wait that must end at a known instant.
-///
-/// The timer exists only so a fence whose producer stopped reporting cannot
-/// park the task forever; it is created once per wait and re-armed from every
-/// poll. When the deadline has already passed, the task is roused at once
-/// instead of sleeping until a timer that fires immediately.
-struct Deadline {
-    at: MonotonicInstant,
-    timer: Timer<DeadlineWake>,
-}
-
-impl Deadline {
-    fn new(at: MonotonicInstant) -> Self {
-        Self {
-            at,
-            timer: Timer::new(DeadlineWake {
-                waker: SpinNoIrq::new(None),
-            }),
-        }
-    }
-
-    /// Makes the timer wake the parked task at the deadline.
-    fn arm(&mut self, waker: &core::task::Waker) {
-        *self.timer.handler().waker.lock() = Some(waker.clone());
-        if monotonic_time() >= self.at {
-            rouse(&self.timer);
-            return;
-        }
-        // SAFETY: the handler only takes a waker and wakes the task, so it
-        // neither sleeps nor re-enters timer dispatch. Every fence wait runs in
-        // sleepable syscall context on an initialized CPU, which satisfies
-        // `Timer::start`'s execution-context contract.
-        if unsafe { self.timer.start(self.at) }.is_err() {
-            // A timer that cannot be armed must not strand the task: it is
-            // woken at once and re-evaluates against the clock.
-            rouse(&self.timer);
-        }
-    }
-}
-
-/// Wakes the task parked behind `timer`, if any.
-fn rouse(timer: &Timer<DeadlineWake>) {
-    let waker = timer.handler().waker.lock().take();
-    if let Some(waker) = waker {
-        waker.wake();
-    }
-}
-
-/// Timer handler that rouses the parked wait.
-struct DeadlineWake {
-    waker: SpinNoIrq<Option<core::task::Waker>>,
-}
-
-impl TimerHandler for DeadlineWake {
-    fn on_expiration(&self, _: TimerControl<'_>, _: Expiration) {
-        // The waker may take scheduler locks, so it is taken out first and
-        // called after the guard is released.
-        let waker = self.waker.lock().take();
-        if let Some(waker) = waker {
-            waker.wake();
-        }
-    }
+    });
+    block_on_interruptible(timeout_at(Some(at), operation))
+        .map(|result| result.unwrap_or(Err(DrmError::TimedOut)))
 }
 
 /// Reports whether any fence of `fences` failed, without waiting.

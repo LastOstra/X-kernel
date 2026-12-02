@@ -29,15 +29,13 @@ display handle is trusted kernel state supplied by devfs.
 
 ## Unsafe code
 
-The crate has three unsafe sites, none of which touches memory the resource
-model does not already own. Hardware access is delegated through the
+Hardware access is delegated through the
 `DisplayDevice` contract and user memory is accessed through `UserRead`,
 `UserWrite` and `UserPtr`.
 
 | site | invariant | enforced by |
 |---|---|---|
 | `model/device.rs::DrmDevice::finish_flip` → `take_reservation` | The lifetime-erased `EventReservation<'static>` only outlives its borrow of the card's event queue for as long as the card lives. | The card owns the event queue and the flip queue; every reservation is published or dropped by the card, and the card cannot be released while an open file exists. |
-| `sync/wait.rs::Expiry::arm` → `Timer::start` | The timer runs on an initialized CPU from sleepable syscall context, and its handler only takes a waker. | Every fence wait is entered from an ioctl or a descriptor read; the handler does one `SpinNoIrq` take and one `Waker::wake`. |
 | `ut-tests` (test builds only) | A `PageRef`-owned page stays mapped while the test reads it. | The test keeps the owner alive for the read; excluded from production builds. |
 
 A fence's callback list is an IRQ-safe spinlock: a device or a timer may
