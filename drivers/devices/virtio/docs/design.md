@@ -194,6 +194,14 @@ minimum of the device `seg_max`, the driver's own scatter-gather array capacity,
 and `queue_depth - 2` (the header and status descriptors of the chain), matching
 Linux `virtblk_max_size` taking `min(seg_max, num_free)`.
 
+The vendored queue keeps this run-time sizing in its `alloc` build (the block
+path, where the rings and driver-side bookkeeping are `Box` slices sized to the
+device `num`). The `alloc`-disabled build of that crate — consumers that use only
+the transport types, never a queue — has no heap to size a ring from, so it keeps
+a fixed-capacity fallback array validated against `num`. This split preserves the
+crate's no-`alloc` build without reintroducing any compile-time shape into the
+run-time block path.
+
 ### GPU Scanout Resource State
 
 ```text

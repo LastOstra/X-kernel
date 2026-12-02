@@ -7,6 +7,7 @@
 #[cfg(feature = "alloc")]
 mod owning;
 
+#[cfg(feature = "alloc")]
 use alloc::{boxed::Box, vec};
 #[cfg(test)]
 use core::cmp::min;
@@ -44,6 +45,15 @@ pub struct SyncError {
     /// The published token, if publication had already happened.
     pub token: Option<u16>,
 }
+
+/// Capacity of the driver-side bookkeeping arrays in the `#[cfg(not(feature = "alloc"))]`
+/// build. A run-time-sized ring needs a heap; without `alloc` there is no heap, so the
+/// no-`alloc` build (used by consumers that only need the transport/`Descriptor` types, not an
+/// actual queue) keeps a fixed-capacity fallback and validates `num` against it. The `alloc`
+/// build — the block device path — sizes these arrays to the run-time `num` instead, so this
+/// constant never constrains the runtime rings Linux-style.
+#[cfg(not(feature = "alloc"))]
+const NOALLOC_QUEUE_CAP: usize = 256;
 
 /// The mechanism for bulk data transport on virtio devices.
 ///
@@ -90,10 +100,18 @@ pub struct VirtQueue<H: Hal, B: DmaBackend = StaticHal<H>> {
     free_head: u16,
     /// Per-head in-flight state. This is the single authority for whether a
     /// head's buffers are still owned by the device; `num_used` only counts
-    /// descriptors and cannot answer that. Length `num`.
+    /// descriptors and cannot answer that. Length `num` (or the fixed fallback
+    /// capacity in the no-`alloc` build).
+    #[cfg(feature = "alloc")]
     in_use: Box<[bool]>,
-    /// Our trusted copy of `desc` that the device can't access. Length `num`.
+    #[cfg(not(feature = "alloc"))]
+    in_use: [bool; NOALLOC_QUEUE_CAP],
+    /// Our trusted copy of `desc` that the device can't access. Length `num`
+    /// (or the fixed fallback capacity in the no-`alloc` build).
+    #[cfg(feature = "alloc")]
     desc_shadow: Box<[Descriptor]>,
+    #[cfg(not(feature = "alloc"))]
+    desc_shadow: [Descriptor; NOALLOC_QUEUE_CAP],
     /// Our trusted copy of `avail.idx`.
     avail_idx: u16,
     /// Successful additions since the last notification decision.
@@ -161,7 +179,10 @@ impl<H: Hal, B: DmaBackend> VirtQueue<H, B> {
         #[cfg(not(feature = "alloc"))]
         let _ = indirect;
 
-        if !num.is_power_of_two() || num == 0 || num > u16::MAX {
+        // `num` is a run-time `u16`; a power of two already excludes 0, and the
+        // type guarantees it fits in `u16`. Linux's `vring_create_virtqueue`
+        // likewise just requires a power-of-two ring size.
+        if !num.is_power_of_two() {
             return Err(Error::InvalidParam);
         }
         if transport.queue_used(idx) {
@@ -172,6 +193,13 @@ impl<H: Hal, B: DmaBackend> VirtQueue<H, B> {
         }
         let size = num;
         let count = usize::from(num);
+        // Without `alloc` the bookkeeping arrays are fixed-capacity, so a run-time `num`
+        // larger than that fallback cannot be served. This bound does not apply to the
+        // `alloc` build, where the arrays are sized to `num` itself.
+        #[cfg(not(feature = "alloc"))]
+        if count > NOALLOC_QUEUE_CAP {
+            return Err(Error::InvalidParam);
+        }
 
         let layout = if transport.requires_legacy_layout() {
             VirtQueueLayout::allocate_legacy(size, access_platform, backend.clone())?
@@ -192,8 +220,11 @@ impl<H: Hal, B: DmaBackend> VirtQueue<H, B> {
         let avail = layout.avail_vaddr().cast();
         let used = layout.used_vaddr().cast();
 
+        #[cfg(feature = "alloc")]
         let mut desc_shadow: Box<[Descriptor]> =
             <[Descriptor]>::new_box_zeroed_with_elems(count).map_err(|_| Error::DmaError)?;
+        #[cfg(not(feature = "alloc"))]
+        let mut desc_shadow: [Descriptor; NOALLOC_QUEUE_CAP] = FromZeros::new_zeroed();
         // Link descriptors together.
         for i in 0..(size - 1) {
             desc_shadow[i as usize].next = i + 1;
@@ -214,7 +245,10 @@ impl<H: Hal, B: DmaBackend> VirtQueue<H, B> {
             num,
             num_used: 0,
             free_head: 0,
+            #[cfg(feature = "alloc")]
             in_use: vec![false; count].into_boxed_slice(),
+            #[cfg(not(feature = "alloc"))]
+            in_use: [false; NOALLOC_QUEUE_CAP],
             desc_shadow,
             avail_idx: 0,
             num_added: 0,
@@ -289,8 +323,15 @@ impl<H: Hal, B: DmaBackend> VirtQueue<H, B> {
             return Err(Error::InvalidParam);
         }
         let count = usize::from(self.num);
-        self.desc_shadow =
-            <[Descriptor]>::new_box_zeroed_with_elems(count).map_err(|_| Error::DmaError)?;
+        #[cfg(feature = "alloc")]
+        {
+            self.desc_shadow =
+                <[Descriptor]>::new_box_zeroed_with_elems(count).map_err(|_| Error::DmaError)?;
+        }
+        #[cfg(not(feature = "alloc"))]
+        {
+            self.desc_shadow = FromZeros::new_zeroed();
+        }
         for index in 0..(self.num - 1) {
             self.desc_shadow[usize::from(index)].next = index + 1;
         }
