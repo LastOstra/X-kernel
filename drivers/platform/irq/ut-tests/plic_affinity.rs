@@ -104,6 +104,7 @@ fn state(target_context: Option<usize>) -> PlicSourceState {
         target_context,
         configured_priority: Some(6),
         is_masked: false,
+        route_enabled: false,
     }
 }
 
@@ -496,6 +497,7 @@ fn preserve_migration_keeps_masked_nondefault_priority_policy() {
         target_context: Some(2),
         configured_priority: Some(17),
         is_masked: true,
+        route_enabled: true,
     };
     let _ = apply(
         &mut model,

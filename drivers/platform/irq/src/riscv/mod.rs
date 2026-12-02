@@ -59,6 +59,7 @@ struct PlicState {
     sources: KBox<[PlicSourceState]>,
     /// CPUs whose local context preparation completed successfully.
     prepared: KCpuMask,
+    firmware_contexts: usize,
 }
 
 #[derive(Clone, Copy, Default)]
@@ -66,6 +67,7 @@ struct PlicSourceState {
     target_context: Option<usize>,
     configured_priority: Option<u32>,
     is_masked: bool,
+    route_enabled: bool,
 }
 
 impl PlicSourceState {
@@ -104,6 +106,7 @@ impl PlicSourceState {
         source: NonZeroU32,
         enabled: bool,
     ) {
+        self.route_enabled = enabled;
         if enabled {
             self.set_priority(registers, source, 6);
         }
@@ -464,6 +467,7 @@ pub fn init_primary(root: FwNode<'static>) {
             registers: plic,
             sources: source_state,
             prepared: KCpuMask::new(),
+            firmware_contexts: 0,
         }),
     });
 }
@@ -557,39 +561,29 @@ pub fn init_current_cpu_context() -> Result<(), &'static str> {
     )
 }
 
-/// Preserve the local supervisor interrupt routes across an SBI transition.
-/// Firmware warm initialization can clear every enable bit and raise the
-/// context threshold. A retained affinity binding alone does not imply that
-/// the driver had the source enabled. Snapshot the live enable bits instead.
-/// The firmware operation runs with local interrupts masked and without the
-/// PLIC lock so other harts can enter or leave their own firmware calls.
+/// Rebuild the local routes from the current controller policy after firmware
+/// returns. Other harts may enable or disable sources during the transition.
+/// Affinity changes require hardware readback and resume after all contexts return.
 pub fn with_retained_context<T>(body: impl FnOnce() -> T) -> T {
     let _critical = kspin::NoPreemptIrqSave::new();
     let controller = plic();
     let context = this_context();
-    const WORD_BITS: usize = u32::BITS as usize;
-    let mut enabled = [0u32; (MAX_SOURCE as usize + 1).div_ceil(WORD_BITS)];
-    {
-        let state = controller.state.lock();
-        for source in (1..=controller.sources.last).filter_map(NonZeroU32::new) {
-            let index = source.get() as usize;
-            if state.registers.is_enabled(source, context) {
-                enabled[index / WORD_BITS] |= 1 << (index % WORD_BITS);
-            }
-        }
-    }
+    controller.state.lock().firmware_contexts += 1;
     let result = body();
     let mut state = controller.state.lock();
+    let PlicState {
+        registers, sources, ..
+    } = &mut *state;
     for source in (1..=controller.sources.last).filter_map(NonZeroU32::new) {
-        let index = source.get() as usize;
-        state.registers.set_enabled(
+        let route = &sources[source.get() as usize];
+        registers.set_enabled(
             source,
             context,
-            enabled[index / WORD_BITS] & (1 << (index % WORD_BITS)) != 0,
+            route.target_context == Some(context) && route.route_enabled,
         );
     }
-    // Initialized supervisor contexts use threshold zero for normal delivery.
-    state.registers.init_by_context(context);
+    registers.init_by_context(context);
+    state.firmware_contexts -= 1;
     result
 }
 

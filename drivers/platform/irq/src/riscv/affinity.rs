@@ -52,22 +52,30 @@ fn apply(
         .ok_or(IrqAffinityApplyError::Rejected)?;
 
     let mut state = controller.state.lock();
+    if state.firmware_contexts != 0 {
+        return Err(IrqAffinityApplyError::Rejected);
+    }
     let PlicState {
         registers,
         sources,
         prepared,
+        ..
     } = &mut *state;
     let source_state = sources
         .get_mut(desc.hwirq)
         .ok_or(IrqAffinityApplyError::Rejected)?;
-    apply_locked(
+    let result = apply_locked(
         registers,
         source_state,
         source,
         candidates,
         delivery,
         |cpu| prepared_context(&controller.contexts, prepared, cpu),
-    )
+    );
+    source_state.route_enabled = source_state
+        .target_context
+        .is_some_and(|context| registers.is_enabled(source, context));
+    result
 }
 
 /// Production candidate filter: readiness alone is not enough; the CPU must

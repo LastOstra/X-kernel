@@ -155,3 +155,16 @@ callers or unavailable mechanisms before entering KIRQ's per-CPU preparation
 protocol. The mechanism interface exposes no IRQ-promotion hook. Existing KIRQ
 admission, disabled/inactive PPI checks and retry obligations are unchanged;
 source arming and activation still prepare before enabling delivery.
+
+## Firmware system sleep
+
+The QEMU virt provider admits the GICv3 machine after probing PSCI system
+suspend. It relies on the virtual distributor and redistributors retaining their
+state. The PM owner enters on the boot CPU after the secondary CPUs have stopped.
+Each CPU borrows its own aligned stack frame for the synchronous assembly call.
+The request layout, register offsets and resume label in `src/suspend.S` must
+match `src/suspend.rs`. Firmware receives physical addresses because translation
+may be off on wake. The resume trampoline restores translation and CPU state
+before returning to the original stack. Recovery must confirm return of every
+accepted secondary callback before releasing the parked tasks or their frames.
+A firmware failure that prevents this confirmation requires fail-stop recovery.

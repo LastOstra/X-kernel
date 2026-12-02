@@ -177,6 +177,12 @@ impl RtcClock {
         is_supported.then_some(Self { config })
     }
 
+    /// No device-tree clock is available when the platform selects no MMIO RTC.
+    #[cfg(not(any(feature = "pl031", feature = "goldfish")))]
+    pub fn from_device_tree() -> Option<Self> {
+        None
+    }
+
     /// Discovers and maps the selected device once, for repeated PM samples.
     /// Requires initialized firmware metadata and device mapping services; run
     /// during platform preparation, before a no-allocation suspend boundary.
