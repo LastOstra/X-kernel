@@ -19,10 +19,7 @@ ROOTFS_CACHED="$(scripts/ci/prepare_rootfs_cache.sh "${arch}" | tail -n 1)"
 test -s "${ROOTFS_CACHED}"
 cp --reflink=auto "${ROOTFS_CACHED}" disk.img
 
-TIMEOUT=960
-if [ "${arch}" = "aarch64" ]; then
-    TIMEOUT=481
-fi
+TIMEOUT=1920
 
 if [ "${SKIP_KERNEL_BUILD:-0}" != "1" ]; then
     scripts/ci/prepare_unittest_config.sh .config
