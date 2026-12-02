@@ -184,6 +184,16 @@ request owns the transfer cursor; the private node owns only
 protocol/transport resources. Terminal callbacks run after descriptor and DMA
 retirement, outside the device lock.
 
+The submitted-token table is sized at the runtime ring depth the device
+advertises (the same value the queue is built with), not a fixed capacity, and
+is allocated with the driver rather than chosen from a compile-time ladder. Slot
+allocation is O(1) through a free-slot stack that mirrors the Linux blk-mq tag
+pool: a token is on the stack exactly when its slot is empty, so submit pops and
+completion pushes with no linear scan. The per-request segment bound is the
+minimum of the device `seg_max`, the driver's own scatter-gather array capacity,
+and `queue_depth - 2` (the header and status descriptors of the chain), matching
+Linux `virtblk_max_size` taking `min(seg_max, num_free)`.
+
 ### GPU Scanout Resource State
 
 ```text
@@ -320,10 +330,14 @@ Idle ──request──> Waiting ──device response──> ResponseReady ─
 
 `BlkMqOperations::queue_rq` accepts the common `Request`, prepares its protocol
 node, and enqueues it. `QueueFull` retains the node in FIFO order. Completion
-reclaims a finite used batch and refills from pending requests without caller
-intervention. A successful transfer prefix advances the request cursor. Only
-the final prefix or an error completes the common request. A no-op flush
-completes without a token.
+follows the Linux `virtblk_done` shape: mask the used-ring notification, drain
+every retired transfer until the used ring reads empty, re-arm, and if a
+completion arrived while un-armed, drain again. The pass is bounded by the ring
+depth, not a fixed batch budget, so a deep queue completes in one IRQ-off
+window instead of one re-raised softirq round per transfer. Refill then runs
+from pending requests without caller intervention. A successful transfer prefix
+advances the request cursor. Only the final prefix or an error completes the
+common request. A no-op flush completes without a token.
 
 The library's scatter submission and completion APIs preserve byte ranges
 through virtqueue descriptors. Segment count and size are negotiated; requests
@@ -547,11 +561,12 @@ maximum payload of 8148 bytes.
    to negotiate features and allocate VirtIO queues. Actually registering the
    IRQ handler and enabling the interrupt line is the integration layer's job;
    the constructor only makes the capability available.
-2. It creates a `VsockTxBufPool` from `drivers/contracts/vsock` with
-   `QUEUE_SIZE` fixed-size slots in one contiguous allocation, each large
-   enough for the 44-byte virtio-vsock header plus a 64 KiB payload. The
-   contract owns the generic buffer/pool abstraction; the virtio adapter
-   chooses the queue-sized slot count and packet geometry.
+2. It creates a `VsockTxBufPool` from `drivers/contracts/vsock` with the vsock
+   `QUEUE_SIZE` fixed-size slots (the `virtio_drivers::device::socket` queue
+   constant, unrelated to the block device's `MAX_QUEUE_SIZE`) in one
+   contiguous allocation, each large enough for the 44-byte virtio-vsock header
+   plus a 64 KiB payload. The contract owns the generic buffer/pool abstraction;
+   the virtio adapter chooses the queue-sized slot count and packet geometry.
 3. It preallocates every slot into `VsockTxBufState::free_tx_bufs`. The
    `SpinNoPreempt<VsockTxBufState<QUEUE_SIZE>>` lock owns the free list,
    the `tx_bufs[token]` in-flight table, and the `pending_controls` deferred-control queue.
