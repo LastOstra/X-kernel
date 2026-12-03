@@ -277,30 +277,53 @@ def cjk_ratio(body: list[str]) -> float:
 
 
 def entries(body: list[str], prefix: str) -> dict[str, tuple[int, str]]:
-    """Parse `**QR-01 — title**` style records: id -> (line, title)."""
+    """Parse record headings: id -> (line, title).
+
+    The standard allows both shapes: a bold `**QR-01 — title**` line for requirement
+    records, and a `### D-01 title` heading for design decisions.
+    """
     out = {}
-    pat = re.compile(rf"\*\*({prefix}-\d+)\s*[—-]\s*(.*?)\*\*")
+    bold = re.compile(rf"\*\*({prefix}-\d+)\s*[—-]\s*(.*?)\*\*")
+    head = re.compile(rf"^#{{2,4}}\s+({prefix}-\d+)\s+(.*?)\s*$")
     for i, line in enumerate(body, start=1):
-        m = pat.search(line)
+        m = head.match(line) or bold.search(line)
         if m:
             out[m.group(1)] = (i, m.group(2).strip())
     return out
 
 
 def entry_fields(body: list[str], entry_id: str) -> dict[str, str]:
-    """Fields of one record, from its heading to the next record heading."""
-    pat = re.compile(rf"\*\*{re.escape(entry_id)}\b")
-    start = next((i for i, l in enumerate(body) if pat.search(l)), None)
+    """Fields of one record, from its heading to the next record heading.
+
+    Only bullet lines are fields; wrapped prose that happens to contain a colon is
+    content of the previous field, not a new one.
+    """
+    prefix = entry_id.split("-")[0]
+    start_pat = re.compile(rf"(?:^#+\s+{re.escape(entry_id)}\s|\*\*{re.escape(entry_id)}\s*[—-])")
+    next_pat = re.compile(rf"^(?:#+\s+{prefix}-\d+\s|\*\*{prefix}-\d+\s*[—-])")
+    field_pat2 = re.compile(r"^\s*([A-Z][A-Za-z ()/-]*?):\s*(.+)\s*$")
+    start = next((i for i, l in enumerate(body) if start_pat.search(l)), None)
     if start is None:
         return {}
-    nxt = re.compile(r"^\*\*[A-Z]{2}-\d+\s*[—-]")
-    end = next((i for i in range(start + 1, len(body)) if nxt.match(body[i])), len(body))
-    fields = {}
+    end = next((i for i in range(start + 1, len(body)) if next_pat.match(body[i])), len(body))
+    fields: dict[str, str] = {}
+    pending: str | None = None
+    continuable = False
     for line in body[start + 1 : end]:
-        for part in line.strip().lstrip("-").split("|"):
-            m = re.match(r"\s*([A-Za-z][A-Za-z0-9 ()/._-]*?):\s*(.+)\s*$", part)
-            if m:
-                fields[m.group(1).strip()] = m.group(2).strip()
+        bullet = re.match(r"^\s*-\s+(.*)$", line)
+        if bullet:
+            parts = bullet.group(1).split("|")
+            pending = None
+            for part in parts:
+                m = field_pat2.match(part)
+                if m:
+                    fields[m.group(1).strip()] = m.group(2).strip()
+                    pending = m.group(1).strip()
+            continuable = len(parts) == 1 and pending is not None
+        elif pending and continuable and line.strip() and not line.strip().startswith(("#", "*", "|", "-")):
+            fields[pending] += " " + line.strip()
+        else:
+            pending, continuable = None, False
     return fields
 
 
@@ -368,7 +391,9 @@ def code_model(crate: Path) -> CodeModel:
     if manifest.is_file():
         text = manifest.read_text(encoding="utf-8", errors="replace")
         body = text.split("[dependencies]", 1)[-1]
-        for m in re.finditer(r"^([A-Za-z0-9_-]+)\s*=", body, re.M):
+        # Workspace dependencies are written as `foo.workspace = true`, so the key is a
+        # dotted path; the crate name is its first segment.
+        for m in re.finditer(r"^([A-Za-z0-9_-]+)(?:\.[A-Za-z0-9_-]+)*\s*=", body, re.M):
             name = m.group(1)
             if name not in MANIFEST_KEYS and not name.startswith("target"):
                 deps.add(name.replace("-", "_"))
@@ -659,8 +684,14 @@ def dd_decisions(ctx: Ctx, path: Path, lines: list[str]) -> None:
         for field in required:
             if not fields.get(field):
                 ctx.add("DD-021", path, line + offset, f"{ident} has no {field}")
-        if fields.get("Context") and not re.search(r"\b(IR|AR|SR)-\d+", fields["Context"]):
-            ctx.add("DD-021", path, line + offset, f"{ident} Context names no requirement it serves")
+        if fields.get("Context") and not re.search(
+            r"\b(IR|AR|SR)-\d+|precondition|does not serve a requirement|test-only",
+            fields["Context"], re.I,
+        ):
+            ctx.add(
+                "DD-021", path, line + offset,
+                f"{ident} Context names no requirement and cites no caller precondition",
+            )
 
 
 def dd_prose(ctx: Ctx, path: Path, lines: list[str]) -> None:
@@ -1387,14 +1418,25 @@ def audit_coverage(levels: dict[str, str], executors: dict[str, str]) -> int:
     return 1 if problems else 0
 
 
-def git_diff(refs: list[str]) -> set[str]:
+def git_diff(refs: list[str], base: str | None = None) -> set[str]:
+    """Names of files this worktree adds or changes relative to a base.
+
+    `base` must be a merge base, not a branch tip: diffing against a tip that has
+    advanced would report upstream's own changes as ours, reversed, and a PR would be
+    blamed for legacy documents it never touched. Callers pass a ref; this resolves it.
+    """
     import subprocess
 
-    out = subprocess.run(
-        ["git", "-C", str(REPO), "diff", "--name-only", *refs],
-        capture_output=True, text=True, check=False,
-    )
-    return {line.strip() for line in out.stdout.splitlines() if line.strip()}
+    def run(args: list[str]) -> str:
+        out = subprocess.run(
+            ["git", "-C", str(REPO), *args], capture_output=True, text=True, check=False
+        )
+        return out.stdout
+
+    if base:
+        resolved = run(["merge-base", base, "HEAD"]).strip() or base
+        return {line.strip() for line in run(["diff", "--name-only", resolved]).splitlines() if line.strip()}
+    return {line.strip() for line in run(["diff", "--name-only", *refs]).splitlines() if line.strip()}
 
 
 def crates_for(paths: set[str]) -> list[Path]:
@@ -1445,7 +1487,7 @@ def run_crate(
 ) -> list[Finding]:
     grade = compute_grade(crate)
     ctx = Ctx(crate=crate, grade=grade, levels=levels, findings=[], model=code_model(crate), changed=changed)
-    picked = {"QR", "DD", "SD", "RD"} if full else lanes_for(crate, changed or set(), lanes)
+    picked = lanes or ({"QR", "DD", "SD", "RD"} if full else lanes_for(crate, changed or set(), None))
     if "QR" in picked:
         check_qr(ctx, crate / "docs" / "requirements.md")
     if "DD" in picked:
@@ -1486,7 +1528,7 @@ def main() -> int:
             print("no crate documents changed in this commit")
             return 0
     elif args.diff_base:
-        changed = git_diff([args.diff_base])
+        changed = git_diff([], base=args.diff_base)
         crates = crates_for(changed)
         if not crates:
             print(f"no crate documents changed against {args.diff_base}")
