@@ -415,6 +415,22 @@ header:
 check_lints: check_hooks
 	@$(XKMAKE) hygiene lints
 
+# Deterministic module-document checkpoints (docs/ai/review/module-docs).
+# check_docs exports the workbook, asserts every script-tagged rule has an
+# implementation, then audits only the documents staged for commit. For a pull
+# request, use `check_docs.py --diff-base <merge-base>`. `docs_summary` prints the
+# repo-wide baseline and never fails.
+.PHONY: check_docs check_docs_coverage docs_summary
+check_docs: check_docs_coverage
+	@python3 docs/ai/review/module-docs/export_checkpoints.py --check
+	@python3 docs/ai/review/module-docs/check_docs.py --staged
+
+check_docs_coverage:
+	@python3 docs/ai/review/module-docs/check_docs.py --audit-coverage
+
+docs_summary:
+	@python3 docs/ai/review/module-docs/check_docs.py --all --summary
+
 .PHONY: check_hooks
 check_hooks:
 	@bash .githooks/tests/pre-commit.sh

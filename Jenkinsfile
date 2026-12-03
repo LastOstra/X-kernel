@@ -1302,6 +1302,23 @@ def runDocStage(String arch) {
 cp ${defconfigFor(arch)} .config
 make defconfig
 """)
+            // Deterministic module-document checkpoints (docs/ai/review/module-docs).
+            // A pull request gates only the crates it touched; a branch build reports
+            // the repo-wide baseline without failing, because legacy documents still
+            // carry pre-standard section names.
+            def docsBaseRef = ''
+            if (env.giteePullRequestIid?.trim()) {
+                def remote = isForkPullRequest() ? 'upstream' : 'origin'
+                docsBaseRef = "${remote}/${env.giteeTargetBranch ?: env.DEFAULT_BRANCH}"
+            }
+            def docsGate = docsBaseRef
+                ? "python3 docs/ai/review/module-docs/check_docs.py --diff-base ${docsBaseRef}"
+                : "python3 docs/ai/review/module-docs/check_docs.py --all --summary"
+            ciSh(stageName, "Module-document checkpoints ${arch}", """
+python3 docs/ai/review/module-docs/export_checkpoints.py --check
+python3 docs/ai/review/module-docs/check_docs.py --audit-coverage
+${docsGate}
+""")
             runDocs(stageName)
             copyDocArtifactsToWorkspace(docTargetDir, arch)
         }

@@ -8,6 +8,7 @@
 # Escape hatches (set for a single commit):
 #   SKIP_FMT=1     git commit ...   # skip `make fmt`
 #   SKIP_CLIPPY=1  git commit ...   # skip `make clippy`
+#   SKIP_DOCS=1    git commit ...   # skip `make check_docs`
 #   SKIP_ALL=1     git commit ...   # skip all checks, including test layout
 #
 # This hook is enabled automatically by the Makefile on any
@@ -30,6 +31,18 @@ if [ "${#STAGED_RS[@]}" -eq 0 ] || [ "${SKIP_CLIPPY:-0}" = "1" ] || [ ! -f .conf
 	if ! make check_test_layout; then
 		echo "pre-commit: layout check could not pass. See the diagnostics above for source or toolchain/setup errors." >&2
 		echo "    Repair the failure; SKIP_ALL=1 explicitly bypasses local checks only, not CI." >&2
+		exit 1
+	fi
+fi
+
+# ---- module-document checkpoints: gate crates whose docs changed ----
+mapfile -t STAGED_DOC < <(git diff --cached --name-only --diff-filter=ACMR \
+	-- '*/docs/requirements.md' '*/docs/design.md' '*/docs/security.md' '*.rs' \
+	| grep -E '(docs/(requirements|design|security)\.md)$' || true)
+if [ "${SKIP_DOCS:-0}" != "1" ] && [ "${#STAGED_DOC[@]}" -gt 0 ]; then
+	if ! make check_docs; then
+		echo "❌ pre-commit: deterministic document checkpoints failed (docs/ai/review/module-docs)." >&2
+		echo "   Fix the sections or records named by the rule ids; SKIP_DOCS=1 bypasses this check only." >&2
 		exit 1
 	fi
 fi
