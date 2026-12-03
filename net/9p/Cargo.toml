@@ -19,6 +19,8 @@ unittest.workspace = true
 
 [features]
 default = []
+# Expose packet/dirent parsers for isolated WFUZZ harnesses.
+fuzz = []
 
 [lints]
 workspace = true

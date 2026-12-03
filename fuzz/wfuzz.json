@@ -1,5 +1,5 @@
 {
-    "project": "x_kernel",
+    "project": "x-kernel-930-3",
     "product": "code",
     "language": "rust",
     "build": {
@@ -22,7 +22,344 @@
                         "arguments": []
                     }
                 ]
+            },
+            {
+                "name": "fdt_typed_helpers",
+                "binary": "fdt_typed_helpers",
+                "isDefault": true,
+                "arguments": [
+                    {
+                        "typeid": "&[u8]",
+                        "generator": "<bytes>",
+                        "arguments": []
+                    }
+                ]
+            },
+            {
+                "name": "fdt_property_walk",
+                "binary": "fdt_property_walk",
+                "isDefault": true,
+                "arguments": [
+                    {
+                        "typeid": "&[u8]",
+                        "generator": "<bytes>",
+                        "arguments": []
+                    }
+                ]
+            },
+            {
+                "name": "kernel_elf_parse",
+                "binary": "kernel_elf_parse",
+                "isDefault": true,
+                "arguments": [
+                    {
+                        "typeid": "&[u8]",
+                        "generator": "<bytes>",
+                        "arguments": []
+                    }
+                ]
+            },
+            {
+                "name": "user_elf_parse",
+                "binary": "user_elf_parse",
+                "isDefault": true,
+                "arguments": [
+                    {
+                        "typeid": "&[u8]",
+                        "generator": "<bytes>",
+                        "arguments": []
+                    }
+                ]
+            },
+            {
+                "name": "kbpf_vm_run",
+                "binary": "kbpf_vm_run",
+                "isDefault": true,
+                "arguments": [
+                    {
+                        "typeid": "&[u8]",
+                        "generator": "<bytes>",
+                        "arguments": []
+                    }
+                ]
+            },
+            {
+                "name": "firmware_handoff_memmap",
+                "binary": "firmware_handoff_memmap",
+                "isDefault": true,
+                "arguments": [
+                    {
+                        "typeid": "&[u8]",
+                        "generator": "<bytes>",
+                        "arguments": []
+                    }
+                ]
+            },
+            {
+                "name": "fs9p_dirent",
+                "binary": "fs9p_dirent",
+                "isDefault": true,
+                "arguments": [
+                    {
+                        "typeid": "&[u8]",
+                        "generator": "<bytes>",
+                        "arguments": []
+                    }
+                ]
+            },
+            {
+                "name": "fs9p_path",
+                "binary": "fs9p_path",
+                "isDefault": true,
+                "arguments": [
+                    {
+                        "typeid": "&[u8]",
+                        "generator": "<bytes>",
+                        "arguments": []
+                    }
+                ]
+            },
+            {
+                "name": "fs9p_msg",
+                "binary": "fs9p_msg",
+                "isDefault": true,
+                "arguments": [
+                    {
+                        "typeid": "&[u8]",
+                        "generator": "<bytes>",
+                        "arguments": []
+                    }
+                ]
+            },
+            {
+                "name": "tee_sm2_sec1",
+                "binary": "tee_sm2_sec1",
+                "isDefault": true,
+                "arguments": [
+                    {
+                        "typeid": "&[u8]",
+                        "generator": "<bytes>",
+                        "arguments": []
+                    }
+                ]
+            },
+            {
+                "name": "tee_sm2_pkcs8",
+                "binary": "tee_sm2_pkcs8",
+                "isDefault": true,
+                "arguments": [
+                    {
+                        "typeid": "&[u8]",
+                        "generator": "<bytes>",
+                        "arguments": []
+                    }
+                ]
+            },
+            {
+                "name": "tee_sm2_verify_sec1",
+                "binary": "tee_sm2_verify_sec1",
+                "isDefault": true,
+                "arguments": [
+                    {
+                        "typeid": "&[u8]",
+                        "generator": "<bytes>",
+                        "arguments": []
+                    }
+                ]
+            },
+            {
+                "name": "tee_sm2_verify_digest_sec1",
+                "binary": "tee_sm2_verify_digest_sec1",
+                "isDefault": true,
+                "arguments": [
+                    {
+                        "typeid": "&[u8]",
+                        "generator": "<bytes>",
+                        "arguments": []
+                    }
+                ]
+            },
+            {
+                "name": "tee_rsa_pkcs1",
+                "binary": "tee_rsa_pkcs1",
+                "isDefault": true,
+                "arguments": [
+                    {
+                        "typeid": "&[u8]",
+                        "generator": "<bytes>",
+                        "arguments": []
+                    }
+                ]
+            },
+            {
+                "name": "tee_rsa_spki",
+                "binary": "tee_rsa_spki",
+                "isDefault": true,
+                "arguments": [
+                    {
+                        "typeid": "&[u8]",
+                        "generator": "<bytes>",
+                        "arguments": []
+                    }
+                ]
+            },
+            {
+                "name": "tee_rsa_pkcs8",
+                "binary": "tee_rsa_pkcs8",
+                "isDefault": true,
+                "arguments": [
+                    {
+                        "typeid": "&[u8]",
+                        "generator": "<bytes>",
+                        "arguments": []
+                    }
+                ]
+            },
+            {
+                "name": "tee_rsa_pkcs1_priv",
+                "binary": "tee_rsa_pkcs1_priv",
+                "isDefault": true,
+                "arguments": [
+                    {
+                        "typeid": "&[u8]",
+                        "generator": "<bytes>",
+                        "arguments": []
+                    }
+                ]
+            },
+            {
+                "name": "tee_p256_spki",
+                "binary": "tee_p256_spki",
+                "isDefault": true,
+                "arguments": [
+                    {
+                        "typeid": "&[u8]",
+                        "generator": "<bytes>",
+                        "arguments": []
+                    }
+                ]
+            },
+            {
+                "name": "tee_p256_pkcs8",
+                "binary": "tee_p256_pkcs8",
+                "isDefault": true,
+                "arguments": [
+                    {
+                        "typeid": "&[u8]",
+                        "generator": "<bytes>",
+                        "arguments": []
+                    }
+                ]
+            },
+            {
+                "name": "tee_ed25519_verify",
+                "binary": "tee_ed25519_verify",
+                "isDefault": true,
+                "arguments": [
+                    {
+                        "typeid": "&[u8]",
+                        "generator": "<bytes>",
+                        "arguments": []
+                    }
+                ]
+            },
+            {
+                "name": "tee_ed25519_verify_variant",
+                "binary": "tee_ed25519_verify_variant",
+                "isDefault": true,
+                "arguments": [
+                    {
+                        "typeid": "&[u8]",
+                        "generator": "<bytes>",
+                        "arguments": []
+                    }
+                ]
+            },
+            {
+                "name": "tee_bignum_from_bytes",
+                "binary": "tee_bignum_from_bytes",
+                "isDefault": true,
+                "arguments": [
+                    {
+                        "typeid": "&[u8]",
+                        "generator": "<bytes>",
+                        "arguments": []
+                    }
+                ]
+            },
+            {
+                "name": "tee_bigint_from_bytes",
+                "binary": "tee_bigint_from_bytes",
+                "isDefault": true,
+                "arguments": [
+                    {
+                        "typeid": "&[u8]",
+                        "generator": "<bytes>",
+                        "arguments": []
+                    }
+                ]
+            },
+            {
+                "name": "tee_ecc_verify_p256",
+                "binary": "tee_ecc_verify_p256",
+                "isDefault": true,
+                "arguments": [
+                    {
+                        "typeid": "&[u8]",
+                        "generator": "<bytes>",
+                        "arguments": []
+                    }
+                ]
+            },
+            {
+                "name": "tee_pkix_cert_der",
+                "binary": "tee_pkix_cert_der",
+                "isDefault": true,
+                "arguments": [
+                    {
+                        "typeid": "&[u8]",
+                        "generator": "<bytes>",
+                        "arguments": []
+                    }
+                ]
+            },
+            {
+                "name": "build_info_decode",
+                "binary": "build_info_decode",
+                "isDefault": true,
+                "arguments": [
+                    {
+                        "typeid": "&[u8]",
+                        "generator": "<bytes>",
+                        "arguments": []
+                    }
+                ]
+            },
+            {
+                "name": "xdice_cbor_read",
+                "binary": "xdice_cbor_read",
+                "isDefault": true,
+                "arguments": [
+                    {
+                        "typeid": "&[u8]",
+                        "generator": "<bytes>",
+                        "arguments": []
+                    }
+                ]
+            },
+            {
+                "name": "xdice_handover_parse",
+                "binary": "xdice_handover_parse",
+                "isDefault": true,
+                "arguments": [
+                    {
+                        "typeid": "&[u8]",
+                        "generator": "<bytes>",
+                        "arguments": []
+                    }
+                ]
             }
         ]
     }
 }
+

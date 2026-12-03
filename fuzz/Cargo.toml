@@ -11,11 +11,217 @@ cargo-fuzz = true
 
 [dependencies]
 libfuzzer-sys = "0.4"
+der = { version = "0.8", default-features = false, features = ["alloc"] }
 rs_fdtree = { path = "../drivers/firmware/rs-fdtree" }
+kernel-elf-loader = { path = "../boot/kernel-elf-loader" }
+kernel-elf-parser = { path = "../boot/kernel_elf_parser" }
+kbpf = { path = "../core/kbpf" }
+firmware-handoff = { path = "../boot/firmware-handoff" }
+# Crate package name is `p9` on rc2; keep dep alias `fs9p` for existing targets.
+fs9p = { package = "p9", path = "../net/9p", features = ["fuzz"] }
+tee_crypto = { path = "../tee/tee_crypto", features = ["pkix"] }
+kernel-image-metadata = { path = "../boot/kernel-image-metadata" }
+xdice = { path = "../tee/xdice" }
 
 [[bin]]
 name = "fdt_parse"
 path = "fuzz_targets/fdt_parse.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fdt_typed_helpers"
+path = "fuzz_targets/fdt_typed_helpers.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fdt_property_walk"
+path = "fuzz_targets/fdt_property_walk.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "kernel_elf_parse"
+path = "fuzz_targets/kernel_elf_parse.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "user_elf_parse"
+path = "fuzz_targets/user_elf_parse.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "kbpf_vm_run"
+path = "fuzz_targets/kbpf_vm_run.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "firmware_handoff_memmap"
+path = "fuzz_targets/firmware_handoff_memmap.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fs9p_dirent"
+path = "fuzz_targets/fs9p_dirent.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fs9p_path"
+path = "fuzz_targets/fs9p_path.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fs9p_msg"
+path = "fuzz_targets/fs9p_msg.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "tee_sm2_sec1"
+path = "fuzz_targets/tee_sm2_sec1.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "tee_sm2_pkcs8"
+path = "fuzz_targets/tee_sm2_pkcs8.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "tee_sm2_verify_sec1"
+path = "fuzz_targets/tee_sm2_verify_sec1.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "tee_sm2_verify_digest_sec1"
+path = "fuzz_targets/tee_sm2_verify_digest_sec1.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "tee_rsa_pkcs1"
+path = "fuzz_targets/tee_rsa_pkcs1.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "tee_rsa_spki"
+path = "fuzz_targets/tee_rsa_spki.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "tee_rsa_pkcs8"
+path = "fuzz_targets/tee_rsa_pkcs8.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "tee_rsa_pkcs1_priv"
+path = "fuzz_targets/tee_rsa_pkcs1_priv.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "tee_p256_spki"
+path = "fuzz_targets/tee_p256_spki.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "tee_p256_pkcs8"
+path = "fuzz_targets/tee_p256_pkcs8.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "tee_ed25519_verify"
+path = "fuzz_targets/tee_ed25519_verify.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "tee_ed25519_verify_variant"
+path = "fuzz_targets/tee_ed25519_verify_variant.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "tee_bignum_from_bytes"
+path = "fuzz_targets/tee_bignum_from_bytes.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "tee_bigint_from_bytes"
+path = "fuzz_targets/tee_bigint_from_bytes.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "tee_ecc_verify_p256"
+path = "fuzz_targets/tee_ecc_verify_p256.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "tee_pkix_cert_der"
+path = "fuzz_targets/tee_pkix_cert_der.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "build_info_decode"
+path = "fuzz_targets/build_info_decode.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "xdice_cbor_read"
+path = "fuzz_targets/xdice_cbor_read.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "xdice_handover_parse"
+path = "fuzz_targets/xdice_handover_parse.rs"
 test = false
 doc = false
 bench = false

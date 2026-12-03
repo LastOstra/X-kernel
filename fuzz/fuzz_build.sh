@@ -45,4 +45,5 @@ python3 extract_entrypoints_list.py wfuzz.json entrypoints_list.txt
 echo ""
 echo "build complete"
 echo "  entrypoints: $(tr '\n' ' ' < entrypoints_list.txt)"
-echo "  run:         WFUZZ_TEST_ENTRYPOINT=fdt_parse wfuzz fuzz"
+echo "  run:         WFUZZ_TEST_ENTRYPOINT=<name> wfuzz fuzz"
+echo "  names:       fdt_* kernel_elf_parse user_elf_parse kbpf_vm_run firmware_handoff_memmap fs9p_* tee_*"

@@ -1010,23 +1010,7 @@ impl P9ClientState {
             .filter(|end| *end <= response.len())
             .ok_or(KError::InvalidData)?;
         let data = &response[offset..end];
-
-        let mut entries = Vec::new();
-        let mut offset = 0;
-        while offset < data.len() {
-            let qid = read_qid(data, &mut offset)?;
-            let entry_offset = read_u64(data, &mut offset)?;
-            let entry_type = read_u8(data, &mut offset)?;
-            let name = read_str(data, &mut offset)?;
-            validate_dir_entry_name(&name)?;
-            entries.push(P9DirEntry {
-                qid,
-                offset: entry_offset,
-                entry_type,
-                name,
-            });
-        }
-        Ok(entries)
+        decode_readdir_entries(data)
     }
 
     fn fsync(&mut self, fid: u32, data_only: bool) -> KResult<()> {
@@ -1140,7 +1124,31 @@ impl P9ClientState {
     }
 }
 
-fn validate_names(names: &[&str]) -> KResult<()> {
+/// Decode a 9P2000.L `RREADDIR` payload.
+///
+/// This is the decoder used by [`P9Fid::read_dir`]. A short or malformed
+/// entry, or a name that is empty, longer than 255 bytes, or contains `/` or
+/// NUL, fails the whole payload.
+pub(crate) fn decode_readdir_entries(data: &[u8]) -> KResult<Vec<P9DirEntry>> {
+    let mut entries = Vec::new();
+    let mut offset = 0;
+    while offset < data.len() {
+        let qid = read_qid(data, &mut offset)?;
+        let entry_offset = read_u64(data, &mut offset)?;
+        let entry_type = read_u8(data, &mut offset)?;
+        let name = read_str(data, &mut offset)?;
+        validate_dir_entry_name(&name)?;
+        entries.push(P9DirEntry {
+            qid,
+            offset: entry_offset,
+            entry_type,
+            name,
+        });
+    }
+    Ok(entries)
+}
+
+pub(crate) fn validate_names(names: &[&str]) -> KResult<()> {
     if names.len() > P9_MAXWELEM {
         return Err(KError::InvalidInput);
     }
@@ -1150,7 +1158,8 @@ fn validate_names(names: &[&str]) -> KResult<()> {
     Ok(())
 }
 
-fn validate_name(name: &str) -> KResult<()> {
+/// Reject a walk component that is empty, `.`, `..`, too long, or contains `/` or NUL.
+pub(crate) fn validate_name(name: &str) -> KResult<()> {
     validate_string(name)?;
     if name.is_empty() || name == "." || name == ".." || name.contains('/') {
         return Err(KError::InvalidInput);
