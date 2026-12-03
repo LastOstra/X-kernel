@@ -17,6 +17,9 @@ skill covers the rest of the PR workflow. xreview reads its rules from
 `docs/code-guidelines/CG-*.md` and `docs/ai/review/` on the PR head, so rule
 changes apply to the PR that makes them.
 
+At the start of a task that will become a PR, you may register an intent kit
+with xreview; see "Intent kit" in the `pr-ci-review` skill.
+
 ## Project Overview
 
 X-Kernel is a multi-architecture Rust OS/kernel project.

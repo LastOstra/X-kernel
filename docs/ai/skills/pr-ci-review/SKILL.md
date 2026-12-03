@@ -1,12 +1,14 @@
 ---
 name: pr-ci-review
-description: Use when creating or updating a Gitee Pull Request for X-Kernel, checking the latest CI status of a PR (Jenkins x-kernel-ci-test), checking a PR's xreview AI review, or when asked to request an AI review or respond to an AI finding. AI review state comes from xreview's status API; human opinions and CI reports from the Gitee PR comment area.
+description: Use when starting a task that will become an X-Kernel PR (optional intent kit registration with xreview), when creating or updating a Gitee Pull Request for X-Kernel, checking the latest CI status of a PR (Jenkins x-kernel-ci-test), checking a PR's xreview AI review, or when asked to request an AI review or respond to an AI finding. AI review state comes from xreview's status API; human opinions and CI reports from the Gitee PR comment area.
 ---
 
 # PR CI and Review Tracking
 
 Use this skill when an AI agent needs to:
 
+- register an optional intent kit at the start of a task that will become
+  a PR;
 - create or update a Pull Request against `openkylin/x-kernel`;
 - find the latest Jenkins CI build for a given PR number;
 - check whether the CI build is still running, what stage it is on, or why it failed;
@@ -75,6 +77,58 @@ numbers. The list is ordered newest first, so take the first match for "latest".
 
 ## Standard Workflow
 
+### Intent kit
+
+An intent kit (意图锦囊) records the user's task request with xreview before
+any code exists, so review can compare the PR with what was asked. It is
+optional. A PR without one gets the same review under the same rules, and
+contributors who commit by hand never need one. If a call fails (network,
+xreview down, `429`), skip the kit and carry on. Do not retry until
+blocked, and do not ask the user to confirm or edit the text.
+
+1. After creating the task branch and before writing code, register the
+   user's request in their own words, not your summary or the diff.
+   Redact it first: drop pasted blocks and code; replace secrets, tokens,
+   passwords, IP addresses, internal host names, email addresses, and local
+   paths (`/home/<user>/...` becomes `~/...`). Keep it under 4 KB.
+2. Store the returned id and token in the branch's local git config, as
+   below. The `commit-msg` hook reads only this config and adds
+   `Intent: <kit_id>` to every commit on the branch. It blocks a malformed
+   `Intent:` trailer or one naming another kit; `Intent: none` marks a
+   commit outside the kit. It skips a message of only `#` lines, so do not
+   start the subject with `#`. Without the repository hooks (`make hooks`),
+   add the trailer yourself.
+3. When the user changes the task, post a revision with the new request,
+   redacted the same way, and a one-line reason.
+4. If the id is lost, look it up by repo, branch, and author key (SHA-256
+   of the lower-cased `git config user.email`). If the token is lost too,
+   register again.
+
+agent.md lists the exact calls; in short:
+
+```bash
+KITS=https://review.x-kernel.com:57482/api/v1/kits
+H='X-Xreview-Client: <agent>/<version>'
+J='Content-Type: application/json'
+B=$(git branch --show-current)
+AK=$(git config user.email | tr '[:upper:]' '[:lower:]' | tr -d '\n' \
+  | sha256sum | cut -d' ' -f1)
+# $REQUEST holds the redacted request.
+KIT=$(jq -n --arg text "$REQUEST" --arg b "$B" --arg ak "$AK" \
+    '{repo: "openkylin/x-kernel", branch: $b, author_key: $ak,
+      source: "agent-skill", text: $text}' \
+  | curl -sf -X POST "$KITS" -H "$H" -H "$J" -d @-) &&
+  git config "branch.$B.xreviewKit" "$(jq -r .kit_id <<<"$KIT")" &&
+  git config "branch.$B.xreviewKitToken" "$(jq -r .token <<<"$KIT")"
+curl -s -G "$KITS" --data-urlencode repo=openkylin/x-kernel \
+  --data-urlencode "branch=$B" --data-urlencode "author_key=$AK"  # look up
+jq -n --arg text "$REQUEST" --arg reason "<why the task changed>" \
+    '{text: $text, reason: $reason}' \
+  | curl -s -X POST "$KITS/$(git config "branch.$B.xreviewKit")/revisions" \
+    -H "$H" -H "$J" -d @- \
+    -H "Authorization: Bearer $(git config "branch.$B.xreviewKitToken")"
+```
+
 ### A. Create or update a PR
 
 1. Branch from the latest `main`, make the change, and push to Gitee (needs
@@ -109,6 +163,19 @@ reference related issues with 'Fixes #IJSXXX' if any." \
    Verify creation with `ge pr view --repo openkylin/x-kernel` or the
    pull's `number` in the response. The raw API call behind `ge pr create`
    is in the reference ("Gitee API v5: create a PR").
+
+   Write the body so it passes xreview's description checklist,
+   [`docs/ai/review/description.md`](../../review/description.md):
+
+   - The "why" comes from the user's task request, the same words
+     registered in the intent kit when there is one. Never derive it from
+     the diff. If the request gives no reason, do not invent one.
+   - The "what" (modules, behaviour, flows, impact, verification) comes
+     from the diff, the commits, and the code you read, not from the title.
+   - The first paragraph of `## 概述` is the author's intent paragraph.
+     Write it from the request, polished into clear prose. When you edit
+     the body later, keep what it says the change is for and update the
+     rest.
 
 3. After the PR is open, the Gitee webhook automatically triggers:
    - Jenkins `x-kernel-ci-test` (build pipeline);

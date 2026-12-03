@@ -1,0 +1,119 @@
+#!/bin/sh
+# x-kernel shared commit-msg hook: carry the branch's xreview intent kit.
+#
+# A branch opts in when an agent has registered an intent kit for its task
+# and stored the id with `git config branch.<branch>.xreviewKit <kit_id>`
+# (docs/ai/skills/pr-ci-review/SKILL.md, "Intent kit"). On such a branch the
+# hook appends `Intent: <kit_id>` to every message without an Intent trailer,
+# except a message of only comment lines, which it leaves alone and warns about.
+#
+# It blocks a commit only when the message has an Intent trailer that is
+# malformed or names a kit other than the branch's. `Intent: none` marks a
+# commit that deliberately carries no kit. Branches without a kit and
+# messages without the trailer always pass: the kit is optional.
+#
+# The hook reads local git config only and never touches the network. When
+# its own git calls fail it lets the commit through.
+#
+# Skip for one commit: SKIP_KIT=1 git commit ...   (or SKIP_ALL=1, kept in
+# sync with pre-commit). Output goes to stderr, matching the other hooks.
+
+[ "${SKIP_KIT:-0}" = "1" ] || [ "${SKIP_ALL:-0}" = "1" ] && exit 0
+
+msg_file=$1
+[ -n "$msg_file" ] && [ -f "$msg_file" ] || exit 0
+
+# The xreview kit id format: "kit-" and 10 Crockford base32 characters.
+# Case-insensitive, as Crockford decoding is.
+is_kit_id() {
+	case $1 in
+	kit-??????????) ;;
+	*) return 1 ;;
+	esac
+	case ${1#kit-} in
+	*[!0123456789ABCDEFGHJKMNPQRSTVWXYZabcdefghjkmnpqrstvwxyz]*) return 1 ;;
+	esac
+	return 0
+}
+
+lower() {
+	printf '%s' "$1" | tr 'ABCDEFGHIJKLMNOPQRSTUVWXYZ' 'abcdefghijklmnopqrstuvwxyz'
+}
+
+# Reword and edit steps of a rebase commit on a detached HEAD; the rebased
+# branch is recorded in head-name.
+branch=$(git symbolic-ref --quiet --short HEAD 2>/dev/null) || branch=
+if [ -z "$branch" ]; then
+	for state in rebase-merge rebase-apply; do
+		head_name=$(git rev-parse --git-path "$state/head-name" 2>/dev/null) || continue
+		[ -f "$head_name" ] || continue
+		IFS= read -r ref <"$head_name" || continue
+		case $ref in
+		refs/heads/*) branch=${ref#refs/heads/} ;;
+		esac
+		break
+	done
+fi
+
+kit=
+if [ -n "$branch" ]; then
+	kit=$(git config --get "branch.$branch.xreviewKit" 2>/dev/null) || kit=
+fi
+if [ -n "$kit" ] && ! is_kit_id "$kit"; then
+	echo "warning: commit-msg: ignoring branch.$branch.xreviewKit=\"$kit\": not a kit id (kit- and 10 base32 characters)." >&2
+	kit=
+fi
+
+# Only the trailer block counts; git stops at comments and the scissors line
+# and normalizes "Intent : x" to "Intent: x".
+trailers=$(git interpret-trailers --parse "$msg_file" 2>/dev/null) || exit 0
+values=$(printf '%s\n' "$trailers" | sed -n 's/^[Ii][Nn][Tt][Ee][Nn][Tt]:[[:space:]]*/=/p')
+
+has_intent=0
+is_blocked=0
+while IFS= read -r line; do
+	[ -n "$line" ] || continue
+	has_intent=1
+	value=$(printf '%s' "${line#=}" | sed 's/[[:space:]]*$//')
+	if [ "$(lower "$value")" = none ]; then
+		continue
+	fi
+	if ! is_kit_id "$value"; then
+		echo "error: commit-msg: malformed trailer \"Intent: $value\"; expected Intent: kit-<10 base32 characters>, or Intent: none." >&2
+		is_blocked=1
+	elif [ -n "$kit" ] && [ "$(lower "$value")" != "$(lower "$kit")" ]; then
+		echo "error: commit-msg: \"Intent: $value\" does not match this branch's intent kit $kit." >&2
+		is_blocked=1
+	fi
+done <<EOF
+$values
+EOF
+
+if [ "$is_blocked" = 1 ]; then
+	if [ -n "$kit" ]; then
+		echo "   use: Intent: $kit   (or Intent: none for a commit outside the kit)" >&2
+	fi
+	echo "   commit anyway: SKIP_KIT=1 git commit ..." >&2
+	exit 1
+fi
+
+[ -n "$kit" ] && [ "$has_intent" = 0 ] || exit 0
+
+# Leave an empty or comment-only message alone. Git cleans the message after
+# this hook, and whether it drops "#" lines depends on --cleanup, which the
+# hook cannot see; a trailer on a message git then strips to nothing would
+# turn an abandoned commit into a real one. Without an editor (git sets
+# GIT_EDITOR=":" for hooks) such a message is usually kept, so say so.
+content=$(sed '/ -\{24\} >8 -\{24\}$/,$d' "$msg_file" | git stripspace --strip-comments 2>/dev/null) || content=
+if [ -z "$content" ]; then
+	if [ "${GIT_EDITOR-}" = ":" ] && [ -n "$(git stripspace <"$msg_file" 2>/dev/null)" ]; then
+		echo "warning: commit-msg: the message has only \"#\" lines; \"Intent: $kit\" was not added. Add it by hand if git keeps the message." >&2
+	fi
+	exit 0
+fi
+
+git interpret-trailers --in-place --where end --if-exists doNothing \
+	--if-missing add --trailer "Intent: $kit" "$msg_file" 2>/dev/null || {
+	echo "warning: commit-msg: could not add \"Intent: $kit\"; add it by hand if this commit belongs to the kit." >&2
+}
+exit 0
