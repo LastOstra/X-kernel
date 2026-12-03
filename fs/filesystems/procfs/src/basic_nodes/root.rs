@@ -188,13 +188,11 @@ pub(crate) fn add_root_entries(root: &mut DirMapping, fs: Arc<SimpleFs>) {
     root.add(
         "stat",
         SimpleFile::new_regular(fs.clone(), || {
-            // Linux exposes aggregate CPU time in USER_HZ ticks. This kernel
-            // does not yet account per-thread CPU time (`TaskStat::utime` and
-            // `stime` stay zero), so the aggregate reports no busy time and
-            // idle is wall-clock uptime times the CPU count. `intr`, `ctxt`,
-            // `processes` and `softirq` are not tracked either and stay zero;
-            // `procs_running` is sampled from task state. The per-CPU lines a
-            // full SMP kernel prints are not synthesized here.
+            // Aggregate busy time is the sum of every thread's `stat` CPU-time
+            // columns (USER_HZ ticks); idle is wall-clock uptime times the CPU
+            // count minus that busy time. `intr`, `ctxt`, `processes` and
+            // `softirq` are not tracked and stay zero; `procs_running` is
+            // sampled from task state. Per-CPU lines are not synthesized here.
             const USER_HZ: u64 = 100;
             let mut user = 0u64;
             let mut system = 0u64;

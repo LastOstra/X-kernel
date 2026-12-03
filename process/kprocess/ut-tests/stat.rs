@@ -7,7 +7,7 @@ use alloc::string::String;
 use ktask::KtaskRef;
 use unittest::{assert_eq, def_test};
 
-use super::{TaskStat, starttime_ticks};
+use super::{TaskStat, clock_ticks};
 use crate::AsThread;
 
 #[def_test]
@@ -108,12 +108,12 @@ fn test_taskstat_display_prints_zero_vsize_without_address_space() {
 }
 
 #[def_test]
-fn test_starttime_ticks_conversion() {
+fn test_clock_ticks_conversion() {
     // USER_HZ=100: one tick per 10 ms.
-    assert_eq!(starttime_ticks(0), 0);
-    assert_eq!(starttime_ticks(9_999_999), 0);
-    assert_eq!(starttime_ticks(10_000_000), 1);
-    assert_eq!(starttime_ticks(118_490_000_000), 11_849);
+    assert_eq!(clock_ticks(0), 0);
+    assert_eq!(clock_ticks(9_999_999), 0);
+    assert_eq!(clock_ticks(10_000_000), 1);
+    assert_eq!(clock_ticks(118_490_000_000), 11_849);
 }
 
 #[def_test(user)]

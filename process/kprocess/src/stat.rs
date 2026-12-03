@@ -5,7 +5,7 @@
 use alloc::{fmt, string::String, sync::Arc};
 
 use ksignal::api::SignalMasks;
-use ktask::{TaskInner, TaskState};
+use ktask::{KtaskRef, TaskState};
 
 use crate::{AsThread, PidNamespace, Process};
 
@@ -19,10 +19,11 @@ const TASK_COMM_LEN: usize = 16;
 /// bits of the 64-bit masks, so signals 32-64 cannot leak into those columns.
 const STAT_SIGNAL_MASK: u64 = 0x7fff_ffff;
 
-/// Converts a monotonic nanoseconds-since-boot timestamp into the
-/// `/proc/[pid]/stat` `starttime` representation (clock ticks since boot).
-fn starttime_ticks(start_time_ns: u64) -> u64 {
-    start_time_ns / (NSEC_PER_SEC / USER_HZ)
+/// Converts nanoseconds into USER_HZ clock ticks, the unit of every
+/// `/proc/[pid]/stat` duration column (`starttime` and the CPU-time fields).
+/// One tick is 10 ms; a sub-tick remainder truncates to zero.
+fn clock_ticks(ns: u64) -> u64 {
+    ns / (NSEC_PER_SEC / USER_HZ)
 }
 
 /// Represents the `/proc/[pid]/stat` file.
@@ -150,13 +151,26 @@ pub struct TaskStat {
 }
 
 impl TaskStat {
-    /// Creates a new [`TaskStat`] from a [`TaskInner`].
+    /// Renders the per-thread stat view (`/proc/<pid>/task/<tid>/stat`): the
+    /// CPU-time columns report this task's own adjusted user/system split.
     ///
     /// # Panics
     ///
     /// Panics when the task has no Thread runtime.
-    pub fn from_thread(task: &TaskInner) -> Self {
+    pub fn from_thread(task: &KtaskRef) -> Self {
         Self::sample_thread(task).0
+    }
+
+    /// Renders the process-wide stat view (`/proc/<pid>/stat`): identity fields
+    /// come from the group-leader task, while the CPU-time columns aggregate the
+    /// whole thread group's adjusted split rather than that one task.
+    ///
+    /// # Panics
+    ///
+    /// Panics when the task has no Thread runtime.
+    pub fn from_process(task: &KtaskRef) -> Self {
+        let masks = task.as_thread().signal_manager().masks();
+        Self::from_task_with_signal_masks(task, masks, true)
     }
 
     /// Projects the process-wide PID fields into `observer_ns`.
@@ -201,12 +215,14 @@ impl TaskStat {
     ///
     /// Panics when the task has no Thread runtime.
     #[must_use]
-    pub fn sample_thread(task: &TaskInner) -> (Self, SignalMasks) {
+    pub fn sample_thread(task: &KtaskRef) -> (Self, SignalMasks) {
         let masks = task.as_thread().signal_manager().masks();
-        (Self::from_thread_with_signal_masks(task, masks), masks)
+        (Self::from_task_with_signal_masks(task, masks, false), masks)
     }
 
-    fn from_thread_with_signal_masks(task: &TaskInner, masks: SignalMasks) -> Self {
+    /// Fills one stat view. `whole` selects the process-wide CPU-time aggregate
+    /// over the per-thread split; every other field describes `task` itself.
+    fn from_task_with_signal_masks(task: &KtaskRef, masks: SignalMasks, whole: bool) -> Self {
         let thread = task.as_thread();
         let proc = thread.process();
 
@@ -236,12 +252,23 @@ impl TaskStat {
         // it against persisted state to decide whether a process is still the
         // one they spawned; tasks started inside the first tick still report 0,
         // matching Linux's own truncation.
-        let starttime = starttime_ticks(task.start_time_ns());
+        let starttime = clock_ticks(task.start_time_ns());
         let (sigignore, sigcatch) = thread.signal_manager().disposition_masks();
         // Keep "no address space" distinct from a mapped size of zero so
         // `status` can apply Linux's `if (mm)` rule; `stat` still renders the
         // positional field as zero.
         let vsize = proc.virtual_memory_size();
+        // The process view aggregates the group's adjusted user/system split;
+        // the thread view scales this task's own raw split against its committed
+        // scheduler runtime. Both reuse the monotonic adjustment behind `times`,
+        // `getrusage` and wait, so procfs reports the same time those calls do.
+        // Child time is the process's reaped-children total in either view.
+        let (utime, stime) = if whole {
+            proc.process_cpu_times()
+        } else {
+            thread.cpu_time_adjusted(task.sum_exec_runtime_ns())
+        };
+        let (cutime, cstime) = proc.child_time();
         // `clone(CLONE_THREAD)` tasks do not notify a parent individually and
         // Linux marks their `exit_signal` as -1. The group leader keeps the
         // process-wide wait contract, including a custom clone signal.
@@ -271,6 +298,10 @@ impl TaskStat {
             sigcatch: sigcatch.bits(),
             exit_signal,
             exit_code: proc.exit_code(),
+            utime: clock_ticks(utime.as_nanos_u64_saturating()),
+            stime: clock_ticks(stime.as_nanos_u64_saturating()),
+            cutime: clock_ticks(cutime.as_nanos_u64_saturating()),
+            cstime: clock_ticks(cstime.as_nanos_u64_saturating()),
             ..Default::default()
         }
     }
