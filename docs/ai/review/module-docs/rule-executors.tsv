@@ -1,0 +1,105 @@
+规则 ID	执行方	承载	判定性质
+QR-001	script	check_docs.py	CJK 字符占比阈值，确定性
+QR-002	script	check_docs.py	分级信号可数（unsafe、锁与原子、被依赖）
+QR-003	script	check_docs.py	canonical 节名与分级要求是枚举
+QR-004	script	check_docs.py	版本、批准状态、免责声明为必现文本
+QR-005	ai	x-review	"判据是否调用方可观测"是语义判断
+QR-006	ai	x-review	script 只能列出私有标识符候选，是否构成机制约束需判断
+QR-007	script	check_docs.py	Non-Goals 至少一条且非占位
+QR-008	script	check_docs.py	节存在且含数值+条件或显式"不设目标"
+QR-009	script	check_docs.py	ID 唯一、格式、空洞可枚举
+QR-010	script	check_docs.py	引用的路径与标识符在树中是否存在，确定性
+QR-011	ai	x-review	动机是否越界到 design 需语义判断
+QR-012	ai	x-review	历史/对比证据是否被当作成立理由需判断
+QR-013	ai	x-review	script 只能验证被指认产物存在，状态是否如实需判断
+QR-014	ai	x-review	角色与能力归属一致性需判断
+QR-015	script	check_docs.py	指针文件路径是否解析，确定性
+QR-016	script	check_docs.py	IR→AR→SR 双向闭合是图遍历
+DD-001	script	check_docs.py	同 QR-001
+DD-002	script	check_docs.py	存在且非空
+DD-003	script	check_docs.py	引用实体在树中解析
+DD-004	script	check_docs.py	模块清单与 src 实际模块比对
+DD-005	ai	x-review	依赖与方向的准确性需判断，反引号词与 crate 名无法可靠对应
+DD-006	script	check_docs.py	状态类型与枚举 variant 名比对源码
+DD-007	ai	x-review	迁移起点终点语义是否正确
+DD-008	script	check_docs.py	字段、variant、关联类型名比对源码
+DD-009	script	check_docs.py	错误类型名比对源码
+DD-010	script	check_docs.py	Scope 清单路径存在性
+DD-011	script	check_docs.py	职责与不负责边界小节存在且非占位
+DD-012	ai	x-review	交互方与方向是否说清需判断
+DD-013	script	check_docs.py	变更模块是否在文档出现
+DD-014	ai	x-review	跨 crate 接口角色描述是否充分
+DD-015	ai	x-review	调用与数据交接说明是否充分
+DD-016	script	check_docs.py	有状态枚举却无状态节，可确定性判定
+DD-017	script	check_docs.py	锁与原子清单 vs design 提及集合
+DD-018	ai	x-review	执行上下文约束是否准确需结合调用方判断
+DD-019	ai	x-review	资源路径说明完整性需判断
+DD-020	script	check_docs.py	Limitations 节存在且非占位
+DD-021	script	check_docs.py	D-nn 记录字段齐备（结构），理由是否充分转 DD-023
+DD-022	script	check_docs.py	canonical 节名与顺序
+DD-023	ai	x-review	决策理由与被否选项是否成立
+DD-024	script	check_docs.py	图有无相邻散文与图例（可数）
+DD-025	script	check_docs.py	design.md 不粘贴签名与结构体定义
+DD-026	ai	x-review	已接受决策被原地改写需结合 diff 判断
+DD-027	ai	x-review	Revision History 是否记录复审与取代关系
+SD-001	script	check_docs.py	同 QR-001
+SD-002	script	check_docs.py	存在性与豁免条件（无 unsafe 无外部输入）
+SD-003	script	check_docs.py	威胁记录字段齐备（结构）
+SD-004	script	check_docs.py	响应字段非空
+SD-005	script	check_docs.py	unsafe/FFI/asm 站点数与清单条目数比对
+SD-006	script	check_docs.py	条目引用的 file 与 symbol 是否解析
+SD-007	script	check_docs.py	前提与 SAFETY 注释存在性交叉核对
+SD-008	script	check_docs.py	diff 触及 unsafe 边界而文档未改，可确定性判定
+SD-009	script	check_docs.py	unsafe impl 条目字段齐备
+SD-010	ai	x-review	ABI 与寄存器约束是否记全需判断
+SD-011	script	check_docs.py	措施引用的实体解析
+SD-012	ai	x-review	拒绝、重试、降级结果描述是否完整
+SD-013	script	check_docs.py	"无 unsafe"声明与实际计数矛盾，确定性
+SD-014	script	check_docs.py	范围与责任边界小节存在
+SD-015	script	check_docs.py	A-nn 资产清单存在且非空
+SD-016	ai	x-review	信任方向是否说清需判断
+SD-017	script	check_docs.py	外部输入入口清单 vs 公开 API 中带指针/句柄的签名
+SD-018	ai	x-review	校验属性与失败结果是否描述充分
+SD-019	ai	x-review	授权与访问控制说明需判断
+SD-020	script	check_docs.py	缓解引用的代码实体解析
+SD-021	script	check_docs.py	状态枚举合法、接受类必带 owner
+SD-022	script	check_docs.py	Verification 字段非空且测试名可解析
+SD-023	script	check_docs.py	Document Control 三要素
+SD-024	ai	x-review	威胁事件是否可行动需判断
+SD-025	ai	x-review	不变量论证是否成立需判断
+SD-027	script	check_docs.py	canonical 节名与顺序是枚举
+SD-026	ai	x-review	script 只查 owner 与复评日期是否存在（已并入 SD-021）；残余风险表述是否诚实需判断
+RD-001	script	check_docs.py	文档注释正文 CJK 占比
+RD-002	clippy	rustdoc::missing_crate_level_docs	已由编译器承担，撤出 AI 轨道
+RD-003	clippy	missing_docs	同上，需从 warn 提到 deny
+RD-004	clippy	missing_docs	同上
+RD-005	clippy	missing_docs	同上
+RD-006	ai	x-review	旧名称与旧类型事实需与当前 API 比对语义
+RD-007	clippy	clippy::missing_safety_doc（deny，check-private-items=true，Cargo.toml:92、clippy.toml:8）	已强制，撤出 AI 轨道
+RD-008	ai	x-review	前提内容是否完整需判断
+RD-009	rustdoc	cargo test --doc	已强制
+RD-010	rustdoc	rustdoc::broken_intra_doc_links	已默认 warn，需 -D warnings
+RD-011	rustdoc	rustdoc::private_intra_doc_links	同上
+RD-012	rustdoc	rustdoc::invalid_codeblock_attributes 等	同上
+RD-013	clippy	unreachable_pub 与 missing_docs	部分由编译器承担
+RD-014	ai	x-review	crate 概览是否讲清用途与入口
+RD-015	script	check_docs.py	lib.rs 是否含可运行示例块（存在性）
+RD-016	ai	x-review	模块概述质量
+RD-017	script	check_docs.py	首句长度与时态可用正则近似判定，仅告警
+RD-018	clippy	clippy::missing_errors_doc	应启用，替代 AI 判据
+RD-019	ai	x-review	错误条件描述是否具体
+RD-020	clippy	clippy::missing_panics_doc	应启用，替代 AI 判据
+RD-021	ai	x-review	panic 条件与 panic 后状态是否写清
+RD-022	ai	x-review	顺序与配置前提类 API 是否需要示例
+RD-023	rustdoc	doctest 属性与执行结果	由 cargo test --doc 承担
+RD-024	script	check_docs.py	裸 URL 未成链，正则可判
+RD-025	script	check_docs.py	反引号内为已知条目却未成链，可用清单比对
+RD-026	ai	x-review	宏文档语法与示例质量
+RD-027	ai	x-review	不可恢复终止路径是否被识别
+RD-028	ai	x-review	示例意图是否服务于读者
+RD-029	script	check_docs.py	条目文档节名必须落在 RFC 1574 闭集内
+RD-030	ai	x-review	# Safety 句式是否使用标准契约开头
+RD-031	script	check_docs.py	有 unsafe impl Send/Sync 的类型必须有说明，可枚举
+RD-032	ai	x-review	性能声明是否 hedge 且给出条件
+QR-017	script	check_docs.py	禁用词与占位符是正则可判
+QR-018	script	check_docs.py	属性取值是固定词表枚举
