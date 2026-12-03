@@ -10,10 +10,7 @@ use khal::time::monotonic_time;
 use kspin::SpinRwNoIrq;
 use ktime_types::{MonotonicInstant, TimeSpan};
 
-use super::{
-    CHANGE_ID, ClockReading, SleepTimeError, TIMEKEEPER, Timekeeper, change, observer,
-    prepare_clock_update,
-};
+use super::{CHANGE_ID, ClockReading, SleepTimeError, TIMEKEEPER, Timekeeper, commit_clock_update};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(super) struct SuspendState {
@@ -218,12 +215,7 @@ pub fn resume_suspend_accounting(
     if delta.is_zero() {
         return Ok(());
     }
-    crate::COARSE.publish(timekeeper.correlation);
-    let update = prepare_clock_update(&timekeeper, true);
-    let wake = change::publish(true);
-    drop(timekeeper);
-    observer::notify(update);
-    change::wake(wake);
+    commit_clock_update(timekeeper, true);
     Ok(())
 }
 

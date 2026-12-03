@@ -22,10 +22,10 @@
 //! - before any persistent clock is sampled, realtime falls back to the Unix
 //!   epoch plus elapsed monotonic time and injected sleep intervals;
 //! - [`set_realtime_checked`] re-bases the correlation so a caller-supplied
-//!   wall-clock timestamp takes effect immediately. Range validation (the Linux
-//!   rule that the wall clock may not move before `CLOCK_MONOTONIC`, plus an
-//!   upper bound keeping the clock able to advance) is enforced atomically
-//!   inside the timekeeper, so callers only need to perform permission checks.
+//!   wall-clock timestamp takes effect immediately. Range validation (the wall
+//!   clock may not move before `CLOCK_MONOTONIC`, plus an upper bound keeping
+//!   the clock able to advance) is enforced atomically inside the timekeeper, so
+//!   callers only need to perform permission checks.
 
 #![no_std]
 #![deny(unsafe_code)]
@@ -35,7 +35,7 @@ extern crate alloc;
 use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering, fence};
 
 use khal::time::monotonic_time;
-use kspin::SpinRwNoIrq;
+use kspin::{SpinRwNoIrq, SpinRwNoIrqWriteGuard};
 
 mod change;
 mod observer;
@@ -53,8 +53,7 @@ pub use suspend::{
     resume_suspend_accounting,
 };
 
-/// Largest settable wall-clock second value, mirroring Linux `KTIME_SEC_MAX`
-/// (`include/linux/time64.h`): the upper bound `timespec64_valid()` accepts.
+/// Largest settable wall-clock second value.
 ///
 /// Values at or beyond this would make the monotonic-to-realtime addition in
 /// [`ClockCorrelation::realtime_at`] saturate at [`SystemTime::MAX`] on the
@@ -259,6 +258,9 @@ impl CoarseCorrelation {
 
     /// Returns the base pair of the last completed publication.
     ///
+    /// Retries whole [`CoarseWindow`]s until one commits, so a publication that
+    /// interleaves the base loads is discarded rather than converted.
+    ///
     /// Returns: the published correlation, or [`ClockCorrelation::FALLBACK`]
     /// before the first publication.
     ///
@@ -267,57 +269,117 @@ impl CoarseCorrelation {
     /// Locking: lock-free and valid in interrupt context; spins only while a
     /// publisher sits between its sequence bumps.
     fn snapshot(&self) -> ClockCorrelation {
-        self.snapshot_with(|| {})
+        loop {
+            if let Some(correlation) = self.window().commit() {
+                return correlation;
+            }
+        }
     }
 
-    /// Returns the base pair of the last completed publication, running
-    /// `after_bases` once the pair is loaded and before the sequence re-check.
+    /// Opens a lock-free read window over the published base pair.
     ///
-    /// - `after_bases`: runs inside the read window. Production
-    ///   [`Self::snapshot`] passes a no-op that monomorphizes away; unit tests
-    ///   use it to interleave a publish and prove the re-check drops the torn
-    ///   pair.
+    /// Waits for an even sequence, then loads both bases. The trailing acquire
+    /// fence is a load-load barrier: the sequence load only pins accesses after
+    /// itself, so the two base loads need it to stay ahead of the re-check on a
+    /// weakly ordered CPU.
     ///
-    /// Returns: the published correlation, or [`ClockCorrelation::FALLBACK`]
-    /// before the first publication.
+    /// Returns: a window holding the base pair and the sequence it was loaded
+    /// under.
     ///
     /// Errors: none.
     ///
     /// Locking: lock-free and valid in interrupt context; spins only while a
     /// publisher sits between its sequence bumps.
-    #[inline]
-    fn snapshot_with(&self, mut after_bases: impl FnMut()) -> ClockCorrelation {
-        let (monotonic_base_ns, realtime_base_ns) = loop {
+    fn window(&self) -> CoarseWindow<'_> {
+        loop {
             let seq = self.seq.load(Ordering::Acquire);
-            if seq & 1 != 0 {
-                core::hint::spin_loop();
-                continue;
+            if seq & 1 == 0 {
+                let monotonic_base_ns = self.monotonic_base_ns.load(Ordering::Relaxed);
+                let realtime_base_ns = self.realtime_base_ns.load(Ordering::Relaxed);
+                fence(Ordering::Acquire);
+                return CoarseWindow {
+                    coarse: self,
+                    monotonic_base_ns,
+                    realtime_base_ns,
+                    seq,
+                };
             }
-            let monotonic_base_ns = self.monotonic_base_ns.load(Ordering::Relaxed);
-            let realtime_base_ns = self.realtime_base_ns.load(Ordering::Relaxed);
-            after_bases();
-            // The acquire load above only pins accesses after it, so the two
-            // base loads need this load-load barrier to stay ahead of the
-            // re-check on a weakly ordered CPU.
-            fence(Ordering::Acquire);
-            if self.seq.load(Ordering::Relaxed) == seq {
-                break (monotonic_base_ns, realtime_base_ns);
-            }
-        };
-        ClockCorrelation::new(
-            MonotonicInstant::from_span_since_origin(TimeSpan::from_nanos(monotonic_base_ns)),
-            SystemTime::from_unix_nanos(realtime_base_ns as i128).unwrap_or(SystemTime::MAX),
-        )
+            core::hint::spin_loop();
+        }
+    }
+
+    /// Opens a read window, then publishes `next` behind it.
+    ///
+    /// The result is a window a test can hand to [`CoarseWindow::commit`] to
+    /// show a superseded base pair does not survive validation.
+    ///
+    /// Returns: a window that [`CoarseWindow::retry`] reports as interleaved.
+    ///
+    /// Errors: none.
+    ///
+    /// Locking: none; see [`Self::window`] and [`Self::publish`].
+    #[cfg(unittest)]
+    fn stale_window(&self, next: ClockCorrelation) -> CoarseWindow<'_> {
+        let window = self.window();
+        self.publish(next);
+        window
+    }
+}
+
+/// One lock-free read window over a [`CoarseCorrelation`].
+///
+/// The window carries the sequence that bracketed its base loads, and
+/// [`Self::commit`] is the only way to turn a window into a correlation: it
+/// yields `None` when a publication interleaved, so a torn base pair has no
+/// path to a reader.
+struct CoarseWindow<'a> {
+    coarse: &'a CoarseCorrelation,
+    monotonic_base_ns: u64,
+    realtime_base_ns: u64,
+    seq: u32,
+}
+
+impl CoarseWindow<'_> {
+    /// Reports whether a publication interleaved since the window opened.
+    ///
+    /// Returns: `true` when the sequence moved, meaning the loaded pair was torn
+    /// and has to be read again.
+    ///
+    /// Errors: none.
+    ///
+    /// Locking: lock-free and valid in interrupt context.
+    fn retry(&self) -> bool {
+        self.coarse.seq.load(Ordering::Relaxed) != self.seq
+    }
+
+    /// Commits the window, discarding the sample when a publication interleaved.
+    ///
+    /// Returns: the sampled correlation, or `None` when the window was torn. A
+    /// wall-clock base that cannot be represented saturates at
+    /// [`SystemTime::MAX`].
+    ///
+    /// Errors: none.
+    ///
+    /// Locking: none; reads the sequence and converts the pair.
+    fn commit(self) -> Option<ClockCorrelation> {
+        (!self.retry()).then(|| {
+            ClockCorrelation::new(
+                MonotonicInstant::from_span_since_origin(TimeSpan::from_nanos(
+                    self.monotonic_base_ns,
+                )),
+                SystemTime::from_unix_nanos(self.realtime_base_ns as i128)
+                    .unwrap_or(SystemTime::MAX),
+            )
+        })
     }
 }
 
 static COARSE: CoarseCorrelation = CoarseCorrelation::new();
 
-/// Duration of one kernel tick in nanoseconds, rounded like Linux `TICK_NSEC`.
+/// Duration of one kernel tick in nanoseconds, rounded to nearest.
 ///
-/// The rate is `TICKS_PER_SECOND`, the x-kernel analogue of Linux `CONFIG_HZ`.
-/// Timekeeping owns the interval so CPU-time accounting and the coarse wall
-/// clock share one definition.
+/// The rate comes from `TICKS_PER_SECOND`. Timekeeping owns the interval so
+/// CPU-time accounting and the coarse clocks share one definition.
 ///
 /// Panics: at compile time when the configured rate is zero or exceeds one
 /// second in nanoseconds.
@@ -327,8 +389,8 @@ pub const TICK_NS: u64 = {
     (NANOS_PER_SEC + ticks_per_second / 2) / ticks_per_second
 };
 
-/// Returns the first tick boundary strictly after `now_ns`, phase-aligned to
-/// the kernel tick like Linux `TICK_NSEC` boundaries in timekeeping.
+/// Returns the first tick boundary strictly after `now_ns`, aligned to the
+/// kernel tick grid.
 ///
 /// - `now_ns`: monotonic nanoseconds.
 ///
@@ -361,21 +423,15 @@ pub fn initialize_realtime(sample: SystemTime) {
         // matches the correlation we publish.
         let monotonic_base = monotonic_time();
         timekeeper.correlation = ClockCorrelation::new(monotonic_base, sample);
-        COARSE.publish(timekeeper.correlation);
         REALTIME_INITIALIZED.store(true, Ordering::Release);
-        let update = prepare_clock_update(&timekeeper, false);
-        let wake = change::publish(false);
-        drop(timekeeper);
-        observer::notify(update);
-        change::wake(wake);
+        commit_clock_update(timekeeper, false);
     }
 }
 
 /// The requested wall-clock value is outside the settable range.
 ///
 /// Returned by [`set_realtime_checked`] when the value would move the wall
-/// clock before `CLOCK_MONOTONIC` (Linux 4.3+ rule) or beyond
-/// [`MAX_SETTABLE_UNIX_SECONDS`] (Linux `KTIME_SEC_MAX`).
+/// clock before `CLOCK_MONOTONIC` or beyond [`MAX_SETTABLE_UNIX_SECONDS`].
 #[derive(Debug)]
 pub struct RealtimeOutOfRange;
 
@@ -387,8 +443,8 @@ pub struct RealtimeOutOfRange;
 /// - a concurrent reader can never observe a torn [`ClockSnapshot`] whose
 ///   `realtime` was derived from a correlation written *after* its `monotonic`
 ///   was sampled;
-/// - the Linux `wall_to_monotonic` constraint (`realtime >=
-///   UNIX_EPOCH + monotonic`) cannot be violated by a gap between validation
+/// - the constraint that the wall clock stays at or after
+///   `UNIX_EPOCH + monotonic` cannot be violated by a gap between validation
 ///   and commit.
 ///
 /// Syscall layers keep only the privilege check and map the error to `EINVAL`.
@@ -396,8 +452,7 @@ pub struct RealtimeOutOfRange;
 /// # Errors
 ///
 /// Returns [`RealtimeOutOfRange`] when `sample` would move the wall clock
-/// before `CLOCK_MONOTONIC` or beyond [`MAX_SETTABLE_UNIX_SECONDS`]
-/// (Linux `KTIME_SEC_MAX`).
+/// before `CLOCK_MONOTONIC` or beyond [`MAX_SETTABLE_UNIX_SECONDS`].
 pub fn set_realtime_checked(sample: SystemTime) -> Result<(), RealtimeOutOfRange> {
     let mut timekeeper = TIMEKEEPER.write();
     // Sample monotonic under the write lock so validation and the recorded
@@ -405,13 +460,8 @@ pub fn set_realtime_checked(sample: SystemTime) -> Result<(), RealtimeOutOfRange
     let monotonic_base = monotonic_time();
 
     timekeeper.set_realtime_checked(sample, monotonic_base)?;
-    COARSE.publish(timekeeper.correlation);
     REALTIME_INITIALIZED.store(true, Ordering::Release);
-    let update = prepare_clock_update(&timekeeper, false);
-    let wake = change::publish(false);
-    drop(timekeeper);
-    observer::notify(update);
-    change::wake(wake);
+    commit_clock_update(timekeeper, false);
     Ok(())
 }
 
@@ -447,12 +497,35 @@ pub fn realtime() -> SystemTime {
     snapshot().realtime
 }
 
+/// Returns the monotonic clock at tick granularity.
+///
+/// Floors the monotonic reading to the kernel tick so both coarse clocks share
+/// one tick grid, and lets `sys_clock_getres` report the same interval that the
+/// coarse values step on.
+///
+/// Deriving the value at read time is sound while nothing adjusts the clock
+/// rate: monotonic only moves forward, so flooring it cannot make a coarse clock
+/// step backwards. A frequency adjustment would break that argument, and the
+/// coarse value would then have to be maintained when the clocks are updated
+/// rather than derived here.
+///
+/// Returns: the tick-aligned monotonic instant.
+///
+/// Errors: none.
+///
+/// Locking: lock-free and valid in interrupt context; see [`realtime_coarse`].
+pub fn monotonic_coarse() -> MonotonicInstant {
+    let now_ns = monotonic_time()
+        .span_since_origin()
+        .as_nanos_u64_saturating();
+    MonotonicInstant::from_span_since_origin(TimeSpan::from_nanos(now_ns - now_ns % TICK_NS))
+}
+
 /// Returns the wall clock at tick granularity, derived from the timekeeper
 /// correlation.
 ///
 /// While the correlation is unchanged, repeated reads inside one tick return
-/// the same value, which lets callers recognize an unchanged timestamp, as
-/// Linux `current_time` does on its `ktime_get_coarse_real_ts64` path. Absent a
+/// the same value, which lets callers recognize an unchanged timestamp. Absent a
 /// concurrent correlation commit the result trails [`realtime`] by less than one
 /// tick; a read that races a commit may observe the previous correlation until
 /// the next read. It keeps full sub-second precision and reflects a wall-clock
@@ -467,12 +540,7 @@ pub fn realtime() -> SystemTime {
 /// through a seqlock, then samples monotonic time without the timekeeper lock.
 /// Does not sleep and is valid in interrupt context.
 pub fn realtime_coarse() -> SystemTime {
-    let correlation = COARSE.snapshot();
-    let monotonic = monotonic_time();
-    let now_ns = monotonic.span_since_origin().as_nanos_u64_saturating();
-    let floored =
-        MonotonicInstant::from_span_since_origin(TimeSpan::from_nanos(now_ns - now_ns % TICK_NS));
-    correlation.realtime_at(floored)
+    COARSE.snapshot().realtime_at(monotonic_coarse())
 }
 
 /// Returns the current wall-clock seconds at full precision.
@@ -480,7 +548,9 @@ pub fn realtime_coarse() -> SystemTime {
 /// Takes the whole-second part of [`realtime`]. Within the tick window after a
 /// second boundary it can read one second ahead of the coarse base, so
 /// whole-second values that must compare consistently with filesystem
-/// timestamps use [`realtime_coarse_seconds`] instead.
+/// timestamps use [`realtime_coarse_seconds`] instead. It is the
+/// full-precision counterpart of that function, and nothing in the tree needs
+/// its precision today.
 ///
 /// Returns: whole seconds since the Unix epoch.
 ///
@@ -559,12 +629,7 @@ pub fn inject_sleeptime(delta: TimeSpan) -> Result<(), SleepTimeError> {
     }
     let mut timekeeper = TIMEKEEPER.write();
     timekeeper.inject_sleeptime(delta, monotonic_time())?;
-    COARSE.publish(timekeeper.correlation);
-    let update = prepare_clock_update(&timekeeper, true);
-    let wake = change::publish(true);
-    drop(timekeeper);
-    observer::notify(update);
-    change::wake(wake);
+    commit_clock_update(timekeeper, true);
     Ok(())
 }
 
@@ -596,6 +661,28 @@ pub fn boottime_deadline_to_monotonic(deadline: BoottimeInstant) -> MonotonicIns
 }
 
 unittest::path_mod_test!(tests, "../ut-tests/lib.rs");
+
+/// Publishes a committed clock update to every consumer of the clocks.
+///
+/// Takes the write guard so the lock-free coarse reader, the change identity,
+/// and the notification payload are all derived from the same committed state:
+/// a caller that moved the clocks cannot refresh one representation and forget
+/// another. The lock is released before any callback runs.
+///
+/// Returns: nothing.
+///
+/// Errors: none; the update is already committed.
+///
+/// Locking: consumes the TIMEKEEPER write guard and drops it, then runs observer
+/// and waker callbacks outside the lock.
+fn commit_clock_update(timekeeper: SpinRwNoIrqWriteGuard<'_, Timekeeper>, includes_boottime: bool) {
+    COARSE.publish(timekeeper.correlation);
+    let update = prepare_clock_update(&timekeeper, includes_boottime);
+    let wake = change::publish(includes_boottime);
+    drop(timekeeper);
+    observer::notify(update);
+    change::wake(wake);
+}
 
 fn prepare_clock_update(timekeeper: &Timekeeper, includes_boottime: bool) -> ClockUpdate {
     // Serialized by TIMEKEEPER; readers sample this identity under its read lock.

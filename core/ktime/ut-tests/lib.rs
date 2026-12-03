@@ -273,9 +273,9 @@ fn coarse_correlation_sequence_brackets_publication() {
 
 #[def_test]
 fn coarse_correlation_rejects_a_torn_read() {
-    // Interleave a publish between the base loads and the sequence re-check.
-    // Dropping the re-check, or the publisher's sequence brackets, would let
-    // the stale first pair survive, so `observed` would differ from `second`.
+    // Validation lives in one place: a window commits to the pair it loaded
+    // while nothing published, and to nothing at all once a publication
+    // interleaved. `snapshot` reaches a correlation only through that commit.
     let coarse = CoarseCorrelation::new();
     let first = ClockCorrelation::new(
         MonotonicInstant::from_span_since_origin(TimeSpan::from_secs(4)),
@@ -286,12 +286,11 @@ fn coarse_correlation_rejects_a_torn_read() {
         SystemTime::from_unix_seconds(2_000),
     );
     coarse.publish(first);
-    let mut injected = false;
-    let observed = coarse.snapshot_with(|| {
-        if !injected {
-            injected = true;
-            coarse.publish(second);
-        }
-    });
-    assert_eq!(observed, second);
+    assert_eq!(coarse.window().commit(), Some(first));
+
+    let stale = coarse.stale_window(second);
+    assert!(stale.retry());
+    assert_eq!(stale.commit(), None);
+    assert_eq!(coarse.window().commit(), Some(second));
+    assert_eq!(coarse.snapshot(), second);
 }

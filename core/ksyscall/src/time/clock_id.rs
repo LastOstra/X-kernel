@@ -12,7 +12,7 @@ use linux_raw_sys::general::{
     CLOCK_THREAD_CPUTIME_ID,
 };
 
-/// Parse supported Linux clock IDs without unsigned wrapping.
+/// Parse supported clock IDs without unsigned wrapping.
 /// Negative FD-encoded clocks and unknown positive IDs remain unsupported.
 pub(super) fn parse_clock_id(raw: __kernel_clockid_t) -> Option<ClockId> {
     match raw {
@@ -34,7 +34,7 @@ pub(super) fn parse_clock_id(raw: __kernel_clockid_t) -> Option<ClockId> {
     }
 }
 
-/// Decodes the target PID of a Linux process scheduler clock.
+/// Decodes the target PID of a process scheduler clock.
 fn process_sched_clock_target(raw: i32) -> Option<u32> {
     const CPUCLOCK_SCHED: i32 = 2;
     const CPUCLOCK_KIND_MASK: i32 = 0b111;

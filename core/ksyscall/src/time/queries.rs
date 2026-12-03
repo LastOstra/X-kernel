@@ -44,8 +44,12 @@ pub(crate) fn sys_clock_gettime(
             ktime::boottime().span_since_origin(),
             time_ns.boottime_offset(),
         )?,
-        ClockId::Monotonic | ClockId::MonotonicRaw | ClockId::MonotonicCoarse => offset_clock(
+        ClockId::Monotonic | ClockId::MonotonicRaw => offset_clock(
             monotonic_time().span_since_origin(),
+            time_ns.monotonic_offset(),
+        )?,
+        ClockId::MonotonicCoarse => offset_clock(
+            ktime::monotonic_coarse().span_since_origin(),
             time_ns.monotonic_offset(),
         )?,
         ClockId::ProcessCpu => {
@@ -79,9 +83,9 @@ fn set_wall_time(value: SystemTime) -> KResult<isize> {
     if !kprocess::current_cred().has_cap(kcred::CAP_SYS_TIME) {
         return Err(KError::OperationNotPermitted);
     }
-    // Range validation (the Linux rule that the wall clock may not move before
-    // CLOCK_MONOTONIC, plus an upper bound keeping the clock able to advance)
-    // is enforced atomically inside the timekeeper under a single write lock.
+    // Range validation (the wall clock may not move before CLOCK_MONOTONIC,
+    // plus an upper bound keeping the clock able to advance) is enforced
+    // atomically inside the timekeeper under a single write lock.
     ktime::set_realtime_checked(value).map_err(|_| KError::InvalidInput)?;
     Ok(0)
 }
@@ -91,12 +95,11 @@ pub(crate) fn sys_settimeofday(
     ts: UserConstPtr<timeval>,
     timezone: UserConstPtr<timezone>,
 ) -> KResult<isize> {
-    // Linux no longer allows setting the timezone; a non-NULL one is rejected.
+    // Setting the timezone is not supported; a non-NULL one is rejected.
     if timezone.check_non_null().is_some() {
         return Err(KError::InvalidInput);
     }
-    // A NULL `tv` leaves the clock unchanged and needs no privilege check,
-    // matching Linux `do_sys_settimeofday64()`.
+    // A NULL `tv` leaves the clock unchanged and needs no privilege check.
     let Some(ts) = ts.check_non_null() else {
         return Ok(0);
     };
@@ -108,7 +111,7 @@ pub(crate) fn sys_clock_settime(
     clock_id: __kernel_clockid_t,
     ts: UserConstPtr<timespec>,
 ) -> KResult<isize> {
-    // Coarse clocks are query-only on Linux, even though gettime accepts them.
+    // Coarse clocks are query-only, even though gettime accepts them.
     let clock = parse_clock_id(clock_id).ok_or(KError::InvalidInput)?;
     if clock != ClockId::Realtime {
         return Err(KError::InvalidInput);
@@ -130,8 +133,12 @@ pub(crate) fn sys_clock_getres(
     })?;
     if let Some(res) = res.check_non_null() {
         let resolution = match clock {
-            ClockId::ProcessCpu | ClockId::ThreadCpu => TimeSpan::from_nanos(1),
-            _ => TimeSpan::from_micros(1),
+            // Coarse clocks step on the kernel tick; report the same interval
+            // the coarse values sample at.
+            ClockId::RealtimeCoarse | ClockId::MonotonicCoarse => {
+                TimeSpan::from_nanos(ktime::TICK_NS)
+            }
+            _ => TimeSpan::from_nanos(1),
         };
         res.write_vm(timespec::from_time_span(resolution))?;
     }

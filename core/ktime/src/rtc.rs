@@ -84,10 +84,10 @@ impl FreezeBoundary {
 /// Owns one stable persistent-clock binding and its quantization calibration.
 ///
 /// PM first prefers a trustworthy nonstop/persistent source. This is the RTC
-/// fallback, not a source-discovery registry. Like Linux rtc_suspend/resume, it
-/// removes running time and keeps a cross-cycle phase reference to avoid adding
-/// a fresh rounding error every cycle. BOOTTIME replaces Linux's wall-clock
-/// sample so settimeofday does not perturb the running-time calculation.
+/// fallback, not a source-discovery registry. It removes running time and keeps
+/// a cross-cycle phase reference to avoid adding a fresh rounding error every
+/// cycle. BOOTTIME replaces the wall-clock sample so `settimeofday` does not
+/// perturb the running-time calculation.
 /// No production PM or host protocol is installed by constructing this value.
 #[derive(Debug)]
 pub struct RtcSleepAccounting<C> {
@@ -324,8 +324,9 @@ fn estimate(
         .duration_since(before.rtc)
         .map_err(|_| RtcSleepError::RtcWentBackwards)?;
     let offset = span_ns(before.clocks.boottime.span_since_origin()) - before.rtc.unix_nanos();
-    // Linux resets its second-resolution RTC phase reference on a ~2s change.
-    // Scale that rule with the declared quantum and bounded sampling windows.
+    // Past roughly twice the sampling window a shift is as likely to be a
+    // clock step as accumulated drift, so the phase reference is discarded.
+    // Scale that threshold with the declared quantum and bounded sampling windows.
     let phase_limit = 2 * (span_ns(policy.resolution) + span_ns(policy.max_read_span));
     let phase = previous_phase
         .filter(|old| (offset - *old).abs() < phase_limit)
