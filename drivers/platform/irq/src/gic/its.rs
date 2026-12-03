@@ -15,6 +15,7 @@ use lazyinit::LazyInit;
 use memaddr::PhysAddr;
 
 const ITS_COMPATIBLE: &str = "arm,gic-v3-its";
+mod device;
 mod queue;
 mod runtime;
 mod tables;
@@ -668,6 +669,7 @@ pub(super) fn select_lpi_flow(desc: kirq::IrqDesc) -> Option<kirq::IrqFlow> {
 }
 
 unittest::path_mod_test!(tests, "../../ut-tests/gic_its.rs");
+unittest::path_mod_test!(device_tests, "../../ut-tests/gic_its_device.rs");
 unittest::path_mod_test!(queue_tests, "../../ut-tests/gic_its_queue.rs");
 unittest::path_mod_test!(table_tests, "../../ut-tests/gic_its_tables.rs");
 unittest::path_mod_test!(runtime_tests, "../../ut-tests/gic_its_runtime.rs");

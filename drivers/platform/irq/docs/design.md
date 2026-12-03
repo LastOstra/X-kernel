@@ -1220,6 +1220,43 @@ Mask/unmask is separate from EOI: Linux `its_mask_irq`/`its_unmask_irq`
 (`arm-gic-v3.h` L260-L261). B2d submits the same `INV` + `SYNC` pair and
 waits on CREADR; DirectLPI (`GICR_INVLPIR`/`GICR_SYNCR`) remains out of scope.
 
+### B2d [2] devid/event ownership and teardown
+
+The allocator in `gic/its/device.rs` is the only producer of a hardware
+devid/eventid. Its contract is deliberately stricter than Linux's IDA:
+
+1. **Devid 0 is never allocated.** `DeviceAllocator::new` marks bit 0 used,
+   `alloc_devid` starts at 1 and asserts `devid != 0`; the unit test allocates
+   the full 1..255 space and proves the value is never returned. Linux sizes
+   the device namespace from `device_ids(its)` (L135) and uses
+   `its_alloc_device_table`/`its_create_device` (L3411-L3530); reserving 0 is
+   our stricter test-fixture boundary because QEMU's CPU `GITS_TRANSLATER`
+   requester ID is 0. It is not a general-purpose "start at zero" pattern.
+2. **Event claim/release is interlocked with the binding gate.** A device must
+   be `Bound`/`Active` before `alloc_event`; `release_event` refuses unless the
+   device is `Quiescing`. `release_devid` refuses while any event remains. The
+   flow gate still requires the persistent LPI binding, so event release cannot
+   open a mapping without a chip. Linux allocates the LPI/event region at
+   `its_alloc_device_irq` (L3555-L3565) and discards the event in
+   `its_irq_domain_deactivate` (L3741-L3750).
+3. **Transitions recognize completion only.** `Reserved -> Bound` after
+   MAPD+SYNC, `Bound -> Active` after MAPTI+SYNC; timeout/stall/protocol
+   follows B2c's three latched states and never advances the state. Linux
+   `its_send_mapd` (L1308-L1315) and the MAPTI builder (L748-L760) are queue
+   commands; the wait is in `its_send_single_command` (L1231-L1249).
+4. **Teardown order is fixed:**
+   property mask + clean -> `INV` + `SYNC` -> `DISCARD` + `SYNC` ->
+   `MAPD(invalid)` + `SYNC` -> release event/devid. The final SYNC is the
+   ownership release boundary. Linux builds DISCARD in
+   `its_build_discard_cmd` (L783-L799), sends it via `its_send_discard`
+   (L1352-L1360), and frees the device only after `its_send_mapd(dev, 0)` +
+   `its_free_device` (L3645-L3652). The property/INV part is
+   `lpi_write_config`/`its_send_inv` (L1511-L1543, L1298-L1305).
+5. **QEMU uses a real allocated devid.** The test calls
+   `DeviceAllocator::alloc_devid`; `TEST_DEVID=0` is reserved only for the
+   future CPU `GITS_TRANSLATER` injection path, never for a normal device
+   mapping.
+
 B2b deliberately does not choose a DISCARD/pending-table flow. The hardware has
 no per-line LPI mask register: masking an LPI needs the GICR LPI property table
 and `INVLPIR/INVALLR/SYNCR`, none of which this ticket builds. A no-op

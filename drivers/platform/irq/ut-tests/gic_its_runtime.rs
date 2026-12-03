@@ -6,16 +6,17 @@ use unittest::{assert_eq, def_test};
 
 use super::runtime;
 
-#[def_test]
+#[def_test(serial)]
 fn qemu_its_mapc_mapd_and_creadr_advance_on_real_hardware() {
-    if runtime::registered()
-        && let Some(itt_phys) = runtime::qemu_itt_phys(0)
-    {
+    if runtime::registered() {
+        let mut allocator = super::device::DeviceAllocator::new(256, 2);
+        let devid = allocator.alloc_devid(2).expect("nonzero test devid");
+        let itt_phys = runtime::qemu_itt_phys(devid).expect("ITT slot");
         runtime::qemu_mapc(0, 0).unwrap();
-        assert_eq!(runtime::qemu_mapd(0, 2).unwrap(), itt_phys);
+        assert_eq!(runtime::qemu_mapd(devid, 2).unwrap(), itt_phys);
         // B2d [1] flow gate: a binding is required before the LPI can select
         // Fasteoi. This is a software binding; real MAPTI lands in [2].
-        assert!(runtime::test_bind_lpi(8192, 0, 0));
+        assert!(runtime::test_bind_lpi(8192, devid, 0));
         assert!(runtime::lpi_flow(8192).is_some());
         let domain = super::registered_domain().expect("ITS domain").domain_id();
         let desc = kirq::IrqDesc::new(8192, kirq::IrqTrigger::Unknown(0))
@@ -36,7 +37,7 @@ fn qemu_its_mapc_mapd_and_creadr_advance_on_real_hardware() {
         assert_ne!(creadr, 0);
         assert_eq!(creadr & 1, 0, "CREADR.Stalled");
 
-        let entry = runtime::qemu_device_entry(0).unwrap();
+        let entry = runtime::qemu_device_entry(devid).unwrap();
         khal::kprintln!("ITS: test device entry={:#x}", entry);
         // KVM-backed QEMU can expose an ITS frame without a MAPD-backed device
         // table (the SET_DEVICE_ATTR failure path). CREADR still proves command
