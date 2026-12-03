@@ -403,6 +403,11 @@ impl ItsTables {
         self.sizing.lpi_count
     }
 
+    /// Device/vector capacity used by the hardware-key allocators.
+    pub(super) fn key_capacity(&self) -> (usize, usize) {
+        (self.sizing.max_devices, self.sizing.max_vectors)
+    }
+
     /// ITT slot physical base for one devid.
     #[cfg(unittest)]
     pub(super) fn itt_device_phys(&self, devid: usize) -> Option<usize> {

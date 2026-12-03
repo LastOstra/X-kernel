@@ -12,6 +12,7 @@ use lazyinit::LazyInit;
 use super::{
     super::lpi::LpiPropertyTable,
     ItsBoot,
+    event::EventPool,
     queue::{COMMAND_QUEUE_BYTES, CommandQueue, QueueError},
     tables::{ItsTablePolicy, ItsTableSizing, ItsTables, TableError},
 };
@@ -87,7 +88,9 @@ struct ItsRuntime {
     queue: SpinLock<NoOp, CommandQueue<'static, Its>>,
     property: LpiPropertyTable,
     lpi_bindings: SpinLock<NoOp, LpiBindings>,
+    events: SpinLock<NoOp, EventPool>,
     sync_target: u64,
+    translater_address: u64,
 }
 
 /// Builds the six contiguous tables, programs/verifies the ITS and GICR BASERs,
@@ -156,12 +159,17 @@ pub(super) fn init(boot: ItsBoot) -> Result<(), RuntimeError> {
     let status = queue.status();
     let (property_phys, property_bytes) = tables.property_window();
     let property = LpiPropertyTable::new(kaddr_layout::p2v(property_phys), property_bytes);
+    let (_, max_vectors) = tables.key_capacity();
+    let events = EventPool::new(max_vectors);
+    let translater_address = boot.descriptor.base + 0x10040;
     let runtime = ItsRuntime {
         tables,
         queue: SpinLock::new(queue),
         property,
         lpi_bindings: SpinLock::new(LpiBindings::new()),
+        events: SpinLock::new(events),
         sync_target,
+        translater_address,
     };
     // Read the guarded field in a separate statement so the lock guard is
     // dropped before console I/O (CG-013).
@@ -189,6 +197,11 @@ pub(super) fn init(boot: ItsBoot) -> Result<(), RuntimeError> {
     khal::kprintln!(
         "ITS: runtime table total={} bytes",
         runtime.tables.sizing().total_bytes().unwrap_or(0)
+    );
+    khal::kprintln!(
+        "ITS: event pool capacity={} translater={:#x}",
+        max_vectors,
+        translater_address
     );
     ITS_RUNTIME.init_once(runtime);
     Ok(())
@@ -381,4 +394,21 @@ pub(super) fn test_lpi_enabled(hwirq: usize) -> bool {
 #[cfg(unittest)]
 pub(super) fn test_bind_lpi(hwirq: usize, devid: u32, event: u32) -> bool {
     bind_lpi(hwirq, devid, event)
+}
+
+/// Allocates one device-visible event ID for the MSI backend.
+pub(super) fn alloc_event_id() -> Option<u32> {
+    ITS_RUNTIME.get()?.events.lock().alloc()
+}
+
+/// Releases an event ID after the ITS binding has completed DISCARD+SYNC.
+pub(super) fn free_event_id(event: u32) -> bool {
+    ITS_RUNTIME
+        .get()
+        .is_some_and(|runtime| runtime.events.lock().free(event))
+}
+
+/// Physical `GITS_TRANSLATER` address shared by every device.
+pub(super) fn translater_address() -> Option<u64> {
+    ITS_RUNTIME.get().map(|runtime| runtime.translater_address)
 }

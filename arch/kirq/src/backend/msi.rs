@@ -8,10 +8,12 @@
 //! backends own CPU-vector allocation and architecture-specific MSI message
 //! composition.
 
-#[cfg(target_arch = "x86_64")]
+use alloc::vec::Vec;
+
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 use crate::state;
 use crate::{Hwirq, IrqAffinity, Virq};
-#[cfg(target_arch = "x86_64")]
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 use crate::{IrqController, IrqDesc, IrqFlags, IrqTrigger, MSI_DOMAIN};
 
 /// Architecture-neutral MSI message programmed into a device.
@@ -52,7 +54,7 @@ pub struct MsiBackendToken {
 }
 
 impl MsiBackendToken {
-    #[cfg(target_arch = "x86_64")]
+    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
     const fn new() -> Self {
         Self { _private: () }
     }
@@ -106,6 +108,68 @@ impl MsiAllocation {
     }
 }
 
+/// Multiple MSI allocations owned by one device MSI-X transaction.
+///
+/// Entries are private; callers receive only opaque [`MsiAllocation`] handles.
+/// Allocation is all-or-nothing, and release is submitted as one batch by the
+/// caller after the device owner has stopped message production.
+#[derive(Debug)]
+pub struct MsiBatch {
+    allocations: Vec<MsiAllocation>,
+}
+
+impl MsiBatch {
+    /// Number of opaque allocations in this batch.
+    pub fn len(&self) -> usize {
+        self.allocations.len()
+    }
+
+    /// Whether the batch owns no allocations.
+    pub fn is_empty(&self) -> bool {
+        self.allocations.is_empty()
+    }
+
+    /// Iterates opaque allocations in allocation order.
+    pub fn iter(&self) -> impl Iterator<Item = &MsiAllocation> {
+        self.allocations.iter()
+    }
+}
+
+/// Allocates a batch of MSI-X allocations, rolling the whole batch back on any
+/// failure. No partial handle escapes.
+pub fn alloc_msix_batch(count: usize, affinity: IrqAffinity) -> Option<MsiBatch> {
+    if count == 0 {
+        return None;
+    }
+    let mut allocations: Vec<MsiAllocation> = Vec::with_capacity(count);
+    for _ in 0..count {
+        let Some(allocation) = alloc_msix(affinity) else {
+            for allocation in allocations.into_iter().rev() {
+                let _ = free_msix(allocation.virq());
+            }
+            return None;
+        };
+        allocations.push(allocation);
+    }
+    Some(MsiBatch { allocations })
+}
+
+/// Releases every allocation in a batch in reverse allocation order.
+///
+/// The caller must stop device message production and remove all actions
+/// first. Returns false if any release is rejected; already released entries
+/// remain retired, so the caller must retain the original batch identity for
+/// diagnostics rather than attempting to reuse a partial handle.
+pub fn free_msix_batch(batch: MsiBatch) -> bool {
+    let mut all = true;
+    for allocation in batch.allocations.into_iter().rev() {
+        if !free_msix(allocation.virq()) {
+            all = false;
+        }
+    }
+    all
+}
+
 /// Platform backend for MSI vector allocation and message composition.
 #[kiface::interface]
 pub trait MsiBackendIf {
@@ -152,12 +216,12 @@ pub trait MsiBackendIf {
 /// failure to prepare them follows this rollback path, not a later release.
 /// NMI callers are rejected before entering the backend allocator.
 pub fn alloc_msix(affinity: IrqAffinity) -> Option<MsiAllocation> {
-    #[cfg(target_arch = "x86_64")]
+    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
     {
         alloc_msi(MsiKind::PciMsix, affinity)
     }
 
-    #[cfg(not(target_arch = "x86_64"))]
+    #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
     {
         let _ = affinity;
         None
@@ -186,7 +250,7 @@ pub fn free_msix(virq: Virq) -> bool {
     free_msi(virq)
 }
 
-#[cfg(target_arch = "x86_64")]
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 fn alloc_msi(kind: MsiKind, affinity: IrqAffinity) -> Option<MsiAllocation> {
     if crate::context::is_in_interrupt_context() || krcu::is_reading() {
         return None;
@@ -215,12 +279,12 @@ fn alloc_msi(kind: MsiKind, affinity: IrqAffinity) -> Option<MsiAllocation> {
     Some(MsiAllocation { virq, message })
 }
 
-#[cfg(not(target_arch = "x86_64"))]
+#[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
 fn free_msi(_virq: Virq) -> bool {
     false
 }
 
-#[cfg(target_arch = "x86_64")]
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 fn free_msi(virq: Virq) -> bool {
     if crate::context::is_in_nmi() {
         false

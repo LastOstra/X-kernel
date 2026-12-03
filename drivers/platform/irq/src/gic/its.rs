@@ -15,7 +15,9 @@ use lazyinit::LazyInit;
 use memaddr::PhysAddr;
 
 const ITS_COMPATIBLE: &str = "arm,gic-v3-its";
-mod device;
+#[cfg(unittest)]
+pub mod device;
+mod event;
 mod queue;
 mod runtime;
 mod tables;
@@ -639,6 +641,21 @@ pub fn registered() -> bool {
 #[cfg(unittest)]
 pub(super) fn registered_domain() -> Option<&'static ItsDomain> {
     ITS_DOMAIN.get()
+}
+
+/// Allocates one event ID for the aarch64 MSI backend.
+pub(super) fn alloc_event_id() -> Option<u32> {
+    runtime::alloc_event_id()
+}
+
+/// Releases one event ID after binding teardown.
+pub(super) fn free_event_id(event: u32) -> bool {
+    runtime::free_event_id(event)
+}
+
+/// Composes the shared GITS_TRANSLATER MSI message for an event ID.
+pub(super) fn compose_msi(event: u32) -> Option<kirq::MsiMessage> {
+    Some(kirq::MsiMessage::new(runtime::translater_address()?, event))
 }
 
 /// Whether `hwirq` is inside the registered ITS child's LPI range.

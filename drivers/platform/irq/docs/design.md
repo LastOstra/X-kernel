@@ -1257,6 +1257,21 @@ devid/eventid. Its contract is deliberately stricter than Linux's IDA:
    future CPU `GITS_TRANSLATER` injection path, never for a normal device
    mapping.
 
+### B2d [3] MSI backend seam
+
+The ITS MSI message contains **no devid**: every device shares the
+`GITS_TRANSLATER` doorbell and the message payload is the eventid. The devid
+appears only in `MAPD`/`MAPTI`. Therefore `MsiBackendIf` on aarch64 allocates
+and releases event IDs and `compose_msi_message(hwirq, affinity)` composes
+`GITS_TRANSLATER + eventid` without a device parameter; the generic trait is
+not extended with a RID/devid key.
+
+`MsiBatch` is a KIRQ manager list of opaque `MsiAllocation` handles. Allocation
+is all-or-nothing: a failure frees every allocation already obtained in
+reverse order. Devid binding remains in the irq driver's ITS domain
+(`devid,eventid,icid`), never in KIRQ. `alloc_msix`'s architecture cfg now
+includes aarch64; the x86 transaction is unchanged.
+
 B2b deliberately does not choose a DISCARD/pending-table flow. The hardware has
 no per-line LPI mask register: masking an LPI needs the GICR LPI property table
 and `INVLPIR/INVALLR/SYNCR`, none of which this ticket builds. A no-op

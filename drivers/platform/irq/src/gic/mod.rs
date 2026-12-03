@@ -879,3 +879,33 @@ impl kirq::IntrManagerIf {
         crate::gic::set_prio(irq, priority);
     }
 }
+
+#[cfg(target_arch = "aarch64")]
+#[kiface::provide]
+impl kirq::MsiBackendIf {
+    fn alloc_msi_vector(
+        _token: kirq::MsiBackendToken,
+        kind: kirq::MsiKind,
+        _affinity: kirq::IrqAffinity,
+    ) -> Option<kirq::Hwirq> {
+        match kind {
+            kirq::MsiKind::PciMsix => its::alloc_event_id().map(|event| event as usize),
+        }
+    }
+
+    fn free_msi_vector(reservation: kirq::MsiReservation) {
+        let event = reservation.hwirq() as u32;
+        assert!(
+            its::free_event_id(event),
+            "owned ITS event ID must still be allocated"
+        );
+    }
+
+    fn compose_msi_message(
+        _token: kirq::MsiBackendToken,
+        hwirq: kirq::Hwirq,
+        _affinity: kirq::IrqAffinity,
+    ) -> Option<kirq::MsiMessage> {
+        its::compose_msi(u32::try_from(hwirq).ok()?)
+    }
+}

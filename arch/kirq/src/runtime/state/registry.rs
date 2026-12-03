@@ -23,11 +23,11 @@ use kspin::{SpinNoIrq, static_lock};
 use super::{IrqLine, IrqStateDesc};
 #[cfg(unittest)]
 use crate::IrqFlags;
-#[cfg(any(target_arch = "x86_64", unittest))]
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64", unittest))]
 use crate::backend::msi::MsiReservation;
-#[cfg(any(target_arch = "x86_64", unittest))]
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64", unittest))]
 use crate::runtime::index::{PreparedWithdrawal, WithdrawnIndexes};
-#[cfg(any(target_arch = "x86_64", unittest))]
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64", unittest))]
 use crate::runtime::retirement::{RetirementAdapter, notify_retirements};
 use crate::{
     Hwirq, IrqDesc, IrqDescError, IrqDomainId, IrqSpec, Virq,
@@ -591,7 +591,7 @@ impl IrqState {
     /// # Safety
     /// The caller successfully preflighted before registry exclusion and must
     /// retire the returned records after restoring context, before other callbacks.
-    #[cfg(any(target_arch = "x86_64", unittest))]
+    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64", unittest))]
     pub(in crate::runtime) unsafe fn withdraw_msi(
         &mut self,
         virq: Virq,
@@ -717,7 +717,7 @@ pub(in crate::runtime) fn try_resolve_and_publish_locked(
     resolve_prepared_locked(state, spec, line, entry, &mut prepared)
 }
 
-#[cfg(any(target_arch = "x86_64", unittest))]
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64", unittest))]
 #[expect(
     clippy::expect_used,
     reason = "CG-021-no-panic-on-reachable-failure: a rejected private candidate retains its \
@@ -761,7 +761,7 @@ pub(crate) fn publish_msi_reservation(
     }
 }
 
-#[cfg(any(target_arch = "x86_64", unittest))]
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64", unittest))]
 pub(crate) fn free_msi_if_unused(
     virq: Virq,
     free_backend_vector_fn: impl FnOnce(MsiReservation),
