@@ -57,7 +57,45 @@ pipeline {
     }
 
     stages {
+        // Query draft before Prepare: no builder image, checkout, or Check Runs yet.
+        // A short Jenkins Build still exists; skipping Build entirely needs trigger-side filter.
+        // No stage-level when: Replay builds restore giteePullRequestIid inside the stage first.
+        stage('Gate: Draft PR') {
+            steps {
+                script {
+                    // restoreReplayGiteeEnv only touches currentBuild; no agent needed.
+                    restoreReplayGiteeEnv()
+                    if (!env.giteePullRequestIid?.trim()) {
+                        echo 'No PR context after replay restore; skip draft gate (manual / non-PR build)'
+                        return
+                    }
+                    node(floatingGuestAgentLabel()) {
+                        try {
+                            if (queryGiteePullRequestIsDraft()) {
+                                env.CI_DRAFT_SKIPPED = 'true'
+                                // NOT_BUILT: not a green "CI passed"; no new PR comment
+                                // (see finalizeDraftSkippedCiBuild — clears stale prior CI comments).
+                                currentBuild.result = 'NOT_BUILT'
+                                def tip = draftSkipHeadShaShort()
+                                currentBuild.description = tip
+                                    ? "PR#${env.giteePullRequestIid} 草稿，跳过 ${tip}"
+                                    : "PR#${env.giteePullRequestIid} 草稿，跳过"
+                                echo "PR#${env.giteePullRequestIid} is draft; skipping Prepare and Arch CI matrix (no new PR comment)"
+                            } else {
+                                echo "PR#${env.giteePullRequestIid} is not draft; continuing CI"
+                            }
+                        } finally {
+                            cleanCiNodeWorkspace()
+                        }
+                    }
+                }
+            }
+        }
+
         stage('Prepare') {
+            when {
+                expression { return !isDraftPrSkipped() }
+            }
             steps {
                 script {
                     withFloatingCiDocker('prepare') {
@@ -73,6 +111,9 @@ pipeline {
         }
 
         stage('Arch CI matrix') {
+            when {
+                expression { return !isDraftPrSkipped() }
+            }
             steps {
                 script {
                     def archBranches = ciArchLegBranches()
@@ -87,11 +128,23 @@ pipeline {
     post {
         always {
             script {
-                withFloatingCiDocker('post') {
-                    initializeCiWorkspace()
-                    restoreCiPostMetaFromStash()
-                    restoreStashedArchCiOutputs()
-                    finalizeCiBuild()
+                // post { always } still runs after FlowInterruptedException. An abort
+                // during the draft query must not fall through into the non-draft
+                // finalize (builder image, comment deletion, test reset).
+                if (env.CI_TERMINATED == 'true') {
+                    echo 'Build aborted or sandbox-rejected; skip draft cleanup and CI finalize'
+                    return
+                }
+                if (isDraftPrSkipped()) {
+                    // Quiet: no new comment / Check Runs. Still clears stale prior CI conclusions.
+                    finalizeDraftSkippedCiBuild()
+                } else {
+                    withFloatingCiDocker('post') {
+                        initializeCiWorkspace()
+                        restoreCiPostMetaFromStash()
+                        restoreStashedArchCiOutputs()
+                        finalizeCiBuild()
+                    }
                 }
             }
         }
@@ -771,6 +824,159 @@ def isCiAborted(Throwable error) {
         ex = ex.getCause()
     }
     return false
+}
+
+def isSandboxRejected(Throwable error) {
+    def ex = error
+    while (ex != null) {
+        if (ex instanceof org.jenkinsci.plugins.scriptsecurity.sandbox.RejectedAccessException) {
+            return true
+        }
+        ex = ex.getCause()
+    }
+    return false
+}
+
+/**
+ * Abort, step timeout, and Script Security rejections must leave the step.
+ * Only ordinary API / parse failures are retried or degraded by the caller.
+ * Workspace release stays in the caller's finally.
+ */
+def propagateCiTermination(Throwable error) {
+    if (error != null && (isCiAborted(error) || isSandboxRejected(error))) {
+        // Visible to post { always }, which Jenkins still enters after an abort.
+        env.CI_TERMINATED = 'true'
+        throw error
+    }
+}
+
+/** Single source of truth for draft skip (survives agent hops via env). */
+def isDraftPrSkipped() {
+    return env.CI_DRAFT_SKIPPED == 'true'
+}
+
+/**
+ * Resolve whether the current Gitee PR is a draft.
+ * Gitee GET /pulls/{number} returns boolean field `draft` (verified against openkylin/x-kernel).
+ * Only explicit draft=true skips CI. Ordinary query / parse failures continue as non-draft and
+ * record a meta issue — never silent-skip, never fail the whole pipeline on API jitter.
+ * Abort and timeout (FlowInterruptedException) are not retries: Jenkins stops the run
+ * only when that exception leaves this step. Script Security rejections propagate too.
+ */
+def queryGiteePullRequestIsDraft() {
+    def prNumber = env.giteePullRequestIid?.trim()
+    if (!prNumber) {
+        return false
+    }
+    def namespace = env.giteeTargetNamespace ?: 'openkylin'
+    def repo = env.giteeTargetRepoName ?: 'x-kernel'
+    def raw = ''
+    def lastErr = ''
+    def attempts = [1, 2, 3]
+    for (attempt in attempts) {
+        try {
+            withCredentials([string(credentialsId: 'gitee-token-secret', variable: 'GITEE_TOKEN')]) {
+                raw = sh(
+                    label: "Query Gitee PR draft status (attempt ${attempt}/3)",
+                    script: """#!/bin/bash
+set -uo pipefail
+curl -sS -G --fail --max-time 20 \\
+  'https://gitee.com/api/v5/repos/${namespace}/${repo}/pulls/${prNumber}' \\
+  --data-urlencode "access_token=\${GITEE_TOKEN}"
+""",
+                    returnStdout: true
+                ).trim()
+            }
+            if (raw) {
+                break
+            }
+            lastErr = 'empty body'
+        } catch (e) {
+            propagateCiTermination(e)
+            lastErr = e.message ?: e.toString()
+            echo "Gitee draft query attempt ${attempt}/3 failed: ${lastErr}"
+            raw = ''
+        }
+        if (attempt < 3 && !raw) {
+            sleep time: attempt * 2, unit: 'SECONDS'
+        }
+    }
+    if (!raw) {
+        recordCiMetaIssue("Gitee draft query failed for PR#${prNumber}; continuing as non-draft (${lastErr})")
+        return false
+    }
+    writeFile file: '.ci-draft-pr.json', text: raw
+    def data
+    try {
+        data = readJSON file: '.ci-draft-pr.json'
+    } catch (e) {
+        propagateCiTermination(e)
+        recordCiMetaIssue("Gitee draft query JSON parse failed for PR#${prNumber}; continuing as non-draft (${e.message})")
+        return false
+    }
+    if (!(data instanceof Map) || !data.containsKey('draft')) {
+        recordCiMetaIssue("Gitee PR API response missing draft field for PR#${prNumber}; continuing as non-draft")
+        return false
+    }
+    // Accept boolean true or string "true" from API serialization.
+    return data.draft == true || data.draft?.toString() == 'true'
+}
+
+/** Head SHA for draft-skip descriptions (env only — no agent / git). */
+def draftSkipHeadShaShort() {
+    def sha = (env.GIT_COMMIT ?: env.giteePullRequestLastCommit ?:
+        env.giteeAfterCommitSha ?: env.sha ?: '').trim()
+    return sha ? sha.take(8) : ''
+}
+
+/**
+ * Draft skip: quiet exit. Do not post a new PR comment or mark SUCCESS
+ * (that looked like CI passed). Still occupies a Jenkins Build number until
+ * the trigger filters drafts.
+ *
+ * If this PR previously ran CI as non-draft, old <!-- x-kernel-ci --> comments
+ * and Gitee test-pass status can linger and look like they cover the current tip.
+ * When a re-check still reports draft, clear those without publishing a new conclusion.
+ *
+ * That re-check is not an ownership lock. After it returns true the PR can still
+ * become ready, and a newer build can publish before deleteOldCiComments() and
+ * giteeTestReset(). Nothing serializes those updates per PR, head, or build, so a
+ * newer conclusion can still be removed. Further queries do not close that window.
+ */
+def finalizeDraftSkippedCiBuild() {
+    restoreReplayGiteeEnv()
+    def pr = env.giteePullRequestIid?.trim()
+    def tip = draftSkipHeadShaShort()
+    currentBuild.result = 'NOT_BUILT'
+    if (pr) {
+        currentBuild.description = tip ? "PR#${pr} 草稿，跳过 ${tip}" : "PR#${pr} 草稿，跳过"
+    } else {
+        currentBuild.description = tip ? "草稿，跳过 ${tip}" : '草稿，跳过'
+    }
+    echo "Draft PR${pr ? " #${pr}" : ''}: skipped CI (NOT_BUILT, no new Gitee comment / Check Run)"
+
+    if (!pr) {
+        return
+    }
+    // Brief agent lease: curl + Jenkins readJSON (same as Gate draft query; no
+    // docker / host python3). Re-query before mutating PR side-effects.
+    // false (including an ordinary query failure) leaves existing comments alone.
+    // true does not reserve the PR: a newer build can still publish first.
+    node(floatingGuestAgentLabel()) {
+        try {
+            if (!queryGiteePullRequestIsDraft()) {
+                echo "PR#${pr} is no longer draft (or draft re-check failed) at finalize; skip stale-CI cleanup"
+                return
+            }
+            deleteOldCiComments()
+            giteeTestReset()
+        } catch (e) {
+            propagateCiTermination(e)
+            echo "Draft-skip PR cleanup skipped: ${e.message}"
+        } finally {
+            cleanCiNodeWorkspace()
+        }
+    }
 }
 
 def buildFailureDetail(String stageName, String defaultDetail, Throwable error) {
@@ -2072,42 +2278,161 @@ def giteeTestPass() { giteePrApi('POST', 'test', 'pass', '--data-urlencode \'for
 
 def giteeTestReset() { giteePrApi('PATCH', 'testers', 'reset', '') }
 
+/**
+ * Normalize Gitee comment ids for DELETE URLs.
+ * readJSON may yield Integer, Long, BigDecimal, or Double. Double.toString()
+ * can produce scientific notation; keep only integral forms via plain string
+ * parsing so Script Security does not need approvals for Groovy numeric APIs
+ * (substring, isLong, size, multiply). BigDecimal(String) / toBigInteger() are
+ * avoided for the same reason.
+ */
+def giteeCommentIdString(Object id) {
+    if (id == null) {
+        return null
+    }
+    try {
+        // valueOf(Object) is whitelisted and calls toString() inside the JDK,
+        // so Double / BigDecimal string forms do not need their own approvals.
+        return normalizeIntegralCommentId(String.valueOf(id).trim())
+    } catch (e) {
+        propagateCiTermination(e)
+        return null
+    }
+}
+
+/** Plain digits, "123.0", or an integral scientific form. null if not an integer. */
+def normalizeIntegralCommentId(String raw) {
+    if (raw == null) {
+        return null
+    }
+    def s = raw.trim()
+    if (s.isEmpty() || s.startsWith('-') || s.size() > 64) {
+        return null
+    }
+    if (s.startsWith('+')) {
+        s = s.substring(1)
+    }
+    def digits = s.isLong() ? s : expandIntegralCommentId(s)
+    if (digits == null || !digits.isLong()) {
+        return null
+    }
+    def normalized = digits.replaceFirst('^0+', '')
+    return normalized.isEmpty() ? '0' : normalized
+}
+
+def expandIntegralCommentId(String s) {
+    def expMark = s.indexOf('e')
+    def expUpper = s.indexOf('E')
+    if (expMark < 0 || (expUpper >= 0 && expUpper < expMark)) {
+        expMark = expUpper
+    }
+    def mantissa = s
+    def exp = 0
+    if (expMark >= 0) {
+        if (expMark == 0) {
+            return null
+        }
+        mantissa = s.substring(0, expMark)
+        def expPart = s.substring(expMark + 1)
+        if (expPart.startsWith('+')) {
+            expPart = expPart.substring(1)
+        }
+        // Reject a minus exponent here; isInteger() would accept "-1".
+        if (expPart.isEmpty() || expPart.startsWith('-') || !expPart.isInteger()) {
+            return null
+        }
+        exp = expPart.toInteger()
+        if (exp > 18) {
+            return null
+        }
+    }
+    if (mantissa.isEmpty() || !mantissa.matches('[0-9]+(\\.[0-9]+)?')) {
+        return null
+    }
+    def dot = mantissa.indexOf('.')
+    def digits = mantissa
+    def fracLen = 0
+    if (dot >= 0) {
+        def whole = mantissa.substring(0, dot)
+        def frac = mantissa.substring(dot + 1)
+        digits = whole + frac
+        fracLen = frac.size()
+    }
+    def shift = exp - fracLen
+    if (shift < 0) {
+        def drop = -shift
+        def suffix = '0' * drop
+        if (!digits.endsWith(suffix)) {
+            return null
+        }
+        digits = digits.replaceFirst('0{' + drop + '}$', '')
+        if (digits.isEmpty()) {
+            digits = '0'
+        }
+    } else if (shift > 0) {
+        digits = digits + ('0' * shift)
+    }
+    return digits.matches('[0-9]+') ? digits : null
+}
+
 def deleteOldCiComments() {
     def ctx = giteePrContext()
     if (!ctx) return
     try {
         withCredentials([string(credentialsId: 'gitee-token-secret', variable: 'GITEE_TOKEN')]) {
-            def ids = sh(label: 'Find old Gitee CI comments', script: """#!/bin/bash
-curl -sS --max-time 15 \
+            // -G: --data-urlencode must be query params (GET list), same as draft query.
+            // curl + readJSON: works on bare agents and in the builder image.
+            def raw = sh(label: 'Fetch Gitee PR comments', script: """#!/bin/bash
+set -uo pipefail
+curl -sS -G --fail --max-time 15 \
   'https://gitee.com/api/v5/repos/${ctx.namespace}/${ctx.repo}/pulls/${ctx.pr}/comments?page=1&per_page=100' \
-  --data-urlencode "access_token=\${GITEE_TOKEN}" | \
-  python3 -c "
-import json, sys
-data = json.load(sys.stdin)
-comments = data if isinstance(data, list) else []
-for c in comments:
-    body = c.get('body', '')
-    user = c.get('user', {}).get('login', '')
-    ctype = c.get('comment_type', '')
-    if ctype == 'pr_comment' and '<!-- x-kernel-ci -->' in body:
-        print(c['id'])
-"
+  --data-urlencode "access_token=\${GITEE_TOKEN}"
 """, returnStdout: true).trim()
-
-            if (ids) {
-                ids.split('\n').each { commentId ->
-                    if (commentId?.trim()) {
-                        sh(label: 'Delete old Gitee CI comment', script: """#!/bin/bash
-curl -sS --max-time 10 -X DELETE \
-  'https://gitee.com/api/v5/repos/${ctx.namespace}/${ctx.repo}/pulls/comments/${commentId.trim()}' \
-  --data-urlencode "access_token=\${GITEE_TOKEN}" || true
-""")
-                        echo "Deleted old CI comment #${commentId.trim()}"
-                    }
+            if (!raw) {
+                echo 'deleteOldCiComments: empty comment list response'
+                return
+            }
+            writeFile file: '.ci-pr-comments.json', text: raw
+            def data = readJSON file: '.ci-pr-comments.json'
+            if (!(data instanceof List)) {
+                echo "deleteOldCiComments: expected JSON array, got ${data?.getClass()?.name ?: 'null'}"
+                return
+            }
+            def ids = []
+            data.each { c ->
+                if (!(c instanceof Map)) {
+                    return
+                }
+                def body = (c.body ?: '').toString()
+                def ctype = (c.comment_type ?: '').toString()
+                if (ctype != 'pr_comment' || !body.contains('<!-- x-kernel-ci -->')) {
+                    return
+                }
+                def commentId = giteeCommentIdString(c.id)
+                if (commentId) {
+                    ids << commentId
+                } else {
+                    echo "deleteOldCiComments: skip comment with non-integral id (${c.id})"
+                }
+            }
+            ids.each { commentId ->
+                def code = sh(label: 'Delete old Gitee CI comment', script: """#!/bin/bash
+set -uo pipefail
+resp=\$(curl -sS -w '\\n%{http_code}' --max-time 10 -X DELETE \
+  'https://gitee.com/api/v5/repos/${ctx.namespace}/${ctx.repo}/pulls/comments/${commentId}' \
+  --data-urlencode "access_token=\${GITEE_TOKEN}" 2>&1) || true
+code=\$(echo "\$resp" | tail -1)
+echo "\$code"
+""", returnStdout: true).trim()
+                if (code ==~ /^2[0-9][0-9]$/) {
+                    echo "Deleted old CI comment #${commentId} (HTTP ${code})"
+                } else {
+                    echo "Failed to delete CI comment #${commentId} (HTTP ${code ?: 'unknown'})"
                 }
             }
         }
     } catch (e) {
+        propagateCiTermination(e)
         echo "deleteOldCiComments skipped: ${e.message}"
     }
 }
