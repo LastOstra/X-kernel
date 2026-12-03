@@ -422,6 +422,7 @@ check_lints: check_hooks
 # repo-wide baseline and never fails.
 .PHONY: check_docs check_docs_coverage docs_summary
 check_docs: check_docs_coverage
+	@python3 docs/ai/review/module-docs/check_docs.py --self-test
 	@python3 docs/ai/review/module-docs/export_checkpoints.py --check
 	@python3 docs/ai/review/module-docs/check_docs.py --staged
 

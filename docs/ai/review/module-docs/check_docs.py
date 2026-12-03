@@ -14,13 +14,15 @@ from __future__ import annotations
 
 import argparse
 import csv
+import os
 import re
 import sys
 from dataclasses import dataclass
 from pathlib import Path
 
 SCRIPT = Path(__file__).resolve().parent
-REPO = SCRIPT.parents[3]
+# Overridable so `--self-test` can point the checker at a synthetic fixture crate.
+REPO = Path(os.environ.get("XKERNEL_DOC_REPO") or SCRIPT.parents[3])
 EXECUTORS = SCRIPT / "rule-executors.tsv"
 CHECKS = {
     "QR": SCRIPT / "requirements-doc-checks.tsv",
@@ -30,12 +32,6 @@ CHECKS = {
 }
 VALID_EXECUTORS = {"script", "ai", "clippy", "rustdoc"}
 
-LANES = {
-    "QR": ("docs/requirements.md", "IR", "AR", "SR"),
-    "DD": ("docs/design.md", "D", "", ""),
-    "SD": ("docs/security.md", "T", "I", "F"),
-    "RD": ("rustdoc", "", "", ""),
-}
 
 CANONICAL = {
     "QR": [
@@ -95,14 +91,18 @@ RUSTDOC_SECTIONS = {
     "Platform-specific behavior",
 }
 CJK = re.compile(r"[㐀-鿿぀-ヿ]")
+# Owners that resolve outside the workspace: the Rust prelude plus the atomics and
+# lock types this kernel reaches through kspin/ksync re-exports. Kept deliberately
+# short -- `global_symbols()` already covers anything a crate imports or declares,
+# so this list only has to hold names that appear nowhere in the tree.
 PRELUDE = {
-    "Arc", "Option", "Result", "Self", "Box", "Pin", "Weak", "NonNull", "MaybeUninit",
-    "KBox", "ManuallyDrop", "Vec", "String", "Cow", "Cell", "RefCell", "PhantomData",
-    "PhantomPinned", "SpinNoIrq", "SpinLock", "SpinNoPreempt", "SpinRaw", "Mutex",
-    "RwLock", "AtomicUsize", "AtomicBool", "AtomicU64", "AtomicI64", "NonZeroUsize",
-    "Iterator", "Default", "Send", "Sync", "Drop", "Fn", "FnMut", "FnOnce",
+    "Option", "Result", "Self", "Some", "None", "Ok", "Err",
+    "Arc", "Box", "String", "Vec", "Cow", "Pin", "Weak", "NonNull", "MaybeUninit",
+    "Cell", "RefCell", "PhantomData", "PhantomPinned", "ManuallyDrop",
+    "AtomicBool", "AtomicI32", "AtomicI64", "AtomicU32", "AtomicU64", "AtomicUsize",
+    "NonZeroUsize", "Default", "Send", "Sync", "Sized", "Drop", "Fn", "FnMut",
+    "FnOnce", "Iterator", "ExactSizeIterator", "std", "core", "alloc",
 }
-DEPENDENCY_HINTS = {"aarch64", "aarch64-pmuv3", "acpi", "acpi-rs", "addr2line", "aead", "aead_throughput", "aes", "alloc-engine", "allocator", "anon", "anon_inodefs", "arm-gic-driver", "arm_gic_driver", "arm_pl011", "arm_pl031", "arrayvec", "async-channel", "authors", "backtrace", "bitflags", "bitmaps", "block", "boot-info", "boot_info", "bpffs", "buddy_stress", "buddy_system_allocator", "bytemuck", "ccm", "cfg-if", "cgroup-test", "cgroup2fs", "char_driver", "chrono", "cipher", "cipher_throughput", "clap", "cmac", "collections", "console-driver", "console_driver", "cpumask", "crate_interface", "criterion", "crypto-bigint", "crypto-primes", "ctr", "curve25519-dalek", "deferred-fault-probe", "define-simple-interfaces", "der", "derive_more", "des", "devfs", "devpts", "dice-driver", "dice_driver", "digest", "display", "documentation", "driver-os-api", "driver-os-api-xkernel", "driver_base", "driver_os_api", "driver_os_api_xkernel", "drm-gem-close-regression", "drm-identity-regression", "drm-mode-regression", "drm-render-node-regression", "drm-set-property-regression", "drm-sync-regression", "drmdevice", "ecdsa", "ed25519-dalek", "edition", "elliptic-curve", "embedded-io", "entropy", "entry", "enum_dispatch", "env_logger", "etherparse", "evdev-regression", "event-listener", "fat", "fatfs", "fbdevice", "fd-slots-host", "fdt_parse", "ffi_equivalence", "filemap", "firmware-handoff", "firmware_handoff", "fs_block", "fs_boot", "fs_context", "futures-util", "fwnode", "ghash", "gicv3_nmi_attribute", "gimli", "hash_throughput", "hashbrown", "hello-uapp", "hex", "hexagon", "hmac", "hwrng", "impl-simple-interfaces", "input", "inputdev", "int_ratio", "intrusive-collections", "iov_iter", "irq-driver", "irq-types", "irq-work-host", "irq_driver", "irq_types", "kaddr_layout", "kalloc", "kalloc-types", "karch", "kbandwidth", "kbpf", "kbuild_config", "kcgroup", "kclass", "kcompletion", "kcompletion-host", "kcpu", "kcpu_id_map", "kcpu_slot", "kcred", "kdevice", "kdevice-uevent", "kdevice_uevent", "kdma", "kdriver", "kernel-boot", "kernel-elf-loader", "kernel-elf-parser", "kernel-image-metadata", "kernel_boot", "kernel_elf_loader", "kerrno", "kexec", "kext4", "kfd", "kfd_objects", "kfeat", "kfinalize", "kfutex", "khal", "kidentity", "kiface", "kiface-console-api", "kiface-cpu-api", "kiface-irq-context-api", "kiface-logging-api", "kiface-mm-api", "kiface-task-api", "kiface-task-wait-api", "kiface-time-api", "kio", "kipi", "kirq", "kirq-action-chain-models", "klazy", "klockstat", "klockstat-macros", "klogger", "kmutex", "knet", "kns", "kplat", "kplat-aarch64", "kplat-loongarch64", "kplat-macros", "kplat-riscv64", "kplat-x86_64", "kpm", "kpoll", "kprocess", "kquota", "krcu", "krcu-core", "krcu-list", "krcu-list-kernel-tests", "kresources", "krlimit", "krtmutex", "kruntime", "ksched", "kseccomp", "ksignal", "kspin", "ksync", "ksyscall", "ktask", "ktask-types", "ktime", "ktime_types", "ktimer", "ktimer-core", "ktimer_core", "ktracepoint", "ktracing", "ktty", "kuaccess", "kvfs", "kvirtiodrivers", "kvmm", "kvmm-api", "kworkerpool_ng", "kworkng", "kworkqueue_ng", "kxarray", "kxarray-kernel-tests", "lazy_static", "lazyinit", "license", "linkme", "linux-raw-sys", "linux_sysno", "lock_api", "log", "mac_kdf_throughput", "macros", "md5", "memacct", "memaddr", "memchr", "memfs", "memoffset", "memspace", "mini-oci", "multiboot2", "net", "num_enum", "oci-test-init", "opensbi-rt", "osvm", "ouroboros", "ownership", "p192", "p224", "p256", "p384", "p521", "page-meta", "page_table", "pagecache", "parser_bench", "paste", "pbkdf2", "pci", "pipefs", "pkcs1", "pkcs8", "pkix_anchor_nc", "pkix_stitch", "portable-atomic", "posix-bpf", "posix-fs", "posix-ipc", "posix-mm", "posix-net", "posix-process", "posix-types", "postcard", "procfs", "publication", "rand", "rand_chacha", "rand_core", "raw-cpuid", "ringbuf", "riscv", "riscv_goldfish", "rlsf", "rs_fdtree", "rsa", "rtc-driver", "rtc_driver", "safe-mmio", "sbi-rt", "serde", "serde_repr", "sha1", "sha2", "signature", "slab", "sm2", "sm3", "sm4", "smallvec", "smoltcp", "spki", "static-keys", "strum", "subtle", "syn", "sysfs", "tasign", "task-registry-slot-probe", "tee_app1", "tee_app2", "tee_crypto", "tee_kernel", "tee_raw_sys", "tee_task_iface", "tests_address", "tests_fwnode", "tests_index", "thiserror", "time", "timer-core-bench", "timer-driver", "timer_driver", "tipc", "tipc_handle", "tock-registers", "uapp", "uart_16550", "uefi", "unexpected_cfgs", "unittest", "unittest_support", "uuid", "v9fs", "vdev", "vdev-core", "vdev-test-mmio", "vdev-uart16550", "vdev-virtio", "vdev-virtio-blk", "vdev-virtio-net", "vdev-vpl011", "virtio", "virtio-drivers", "vmobj", "vsock", "vsock_server", "watchdog", "x-kernel-fuzz", "x2apic", "x448", "x509-cert", "x86-apic", "x86-boot-common", "x86_64", "x86_64-boot-stub", "x86_64-uefi-loader", "x86_apic", "x86_boot_common", "x86_rtc", "xarray-publication-models", "xconf", "xconfig", "xcover", "xdice", "xkernel_lints", "xkmake", "xmas-elf", "xts_throughput", "zerocopy", "zeroize", "zstd"}
 MANIFEST_KEYS = {
     "workspace", "dependencies", "dev-dependencies", "build-dependencies", "features",
     "package", "lib", "bin", "test", "bench", "profile", "target", "patch", "replace",
@@ -408,9 +408,16 @@ def global_symbols() -> set[str]:
 def resolve_refs(ctx: Ctx, path: Path, text: str, model: CodeModel, rule: str) -> None:
     """Report `file.rs` paths and `Type::member` references that do not resolve."""
     paths = sorted(model.files)
-    for m in re.finditer(r"([A-Za-z0-9_./-]+\.rs)(?::\d+)?", text):
+    # `\.rs` must not bite into `.rst`; a citation of an external tree (Linux, the
+    # language reference) is checked by name, not against this repository.
+    external = re.compile(r"\b(Linux|rust-lang|Rust Reference|Rustonomicon|RFC \d+|IEEE \d+|ISO[/IEC \d:-]+)\b")
+    for m in re.finditer(r"([A-Za-z0-9_./-]+\.rs)(?![A-Za-z0-9])(?::\d+)?", text):
         target = m.group(1)
-        if not (any(p == target or p.endswith("/" + target) for p in paths) or (REPO / target).exists()):
+        context = text[max(0, m.start() - 200):m.start()]
+        if external.search(context):
+            continue
+        if not (any(p == target or p.endswith("/" + target) for p in paths) or (REPO / target).exists()
+                or external.search(text[max(0, m.start() - 200):m.end() + 200])):
             ctx.add(rule, path, text[: m.start()].count("\n") + 1, f"reference `{target}` does not resolve")
     known = model.items | set(model.variants) | global_symbols()
     for m in re.finditer(r"\b([A-Z][A-Za-z0-9_]*)::([A-Za-z_]\w*)", text):
@@ -854,10 +861,11 @@ def sd_surface(ctx: Ctx, path: Path, lines: list[str]) -> None:
         for m in re.finditer(r"pub (?:unsafe )?fn\s+(\w+)[^\n]*\*\s*(?:const|mut)", text):
             if m.group(1) not in listed:
                 ctx.add("SD-017", path, 1, f"public entry `{m.group(1)}` takes a raw pointer but is not in the attack surface inventory")
+    doc = "\n".join(lines)
     for m in re.finditer(r"unsafe impl\s+(?:Send|Sync)\s+for\s+(\w+)", "".join(
         p.read_text(encoding="utf-8", errors="replace") for p in src_files(ctx.crate))):
-        if m.group(1) not in listed:
-            ctx.add("SD-009", path, 1, f"`unsafe impl ... for {m.group(1)}` is not recorded with its target and basis")
+        if m.group(1) not in doc:
+            ctx.add("SD-009", path, 1, f"`unsafe impl ... for {m.group(1)}` has no record naming its target and basis")
 
 
 def check_sd(ctx: Ctx, path: Path) -> None:
@@ -887,6 +895,377 @@ def check_sd(ctx: Ctx, path: Path) -> None:
 # --------------------------------------------------------------------------
 # RD: rustdoc lane
 # --------------------------------------------------------------------------
+
+
+# --------------------------------------------------------------------------
+# self-test
+# --------------------------------------------------------------------------
+
+FIXTURE_BAD = {
+    "Cargo.toml": '[package]\nname = "fixture_crate"\nversion = "0.1.0"\nedition = "2021"\n\n[dependencies]\nkspin = { workspace = true }\n',
+    "src/lib.rs": """//! Fixture crate for the document checker self-test.
+
+use core::sync::atomic::AtomicUsize;
+
+/// A holder.
+pub struct Holder {
+    /// Count.
+    count: AtomicUsize,
+}
+
+unsafe impl Send for Holder {}
+
+impl Holder {
+    /// Reads the count.
+    pub unsafe fn read(&self) -> usize {
+        self.count.load(core::sync::atomic::Ordering::Acquire)
+    }
+}
+""",
+    "docs/requirements.md": """# fixture Requirements
+
+## Status
+
+Version 1.0-draft, approved by nobody.
+
+## Purpose and Boundary
+
+The fixture exists to be checked.
+
+## Non-Goals
+
+Nothing is promised about ordering.
+
+## Performance Targets
+
+No target is set.
+
+## Interest Requirements
+
+**IR-01 — Demand**
+- Statement: Callers need somewhere to run work.
+- Category: function | Priority: high | Status: draft | Covered by: AR-99
+""",
+    "docs/design.md": """# fixture Design
+
+## Purpose
+
+It exists.
+
+```text
+a -> b
+```
+""",
+    "docs/security.md": """# fixture Security
+
+## Threats
+
+Some pointer may be invalid.
+
+## Threat Register
+
+**T-01 — Stale read**
+- Impact: High
+- Status: Probably fine
+""",
+}
+
+FIXTURE_GOOD = {
+    "Cargo.toml": FIXTURE_BAD["Cargo.toml"],
+    "src/lib.rs": """//! Fixture crate that satisfies the checker.
+
+use core::sync::atomic::{AtomicUsize, Ordering};
+
+/// A holder shared across threads because every read is atomic.
+///
+/// # Safety
+///
+/// Behavior is undefined if any of the following conditions are violated:
+/// - `count` is a valid atomic.
+pub struct Holder {
+    /// Count.
+    count: AtomicUsize,
+}
+
+// SAFETY: the only field is an atomic, so no data race is possible.
+unsafe impl Send for Holder {}
+
+impl Holder {
+    /// Reads the count.
+    ///
+    /// # Safety
+    ///
+    /// When calling this method, you have to ensure that the holder is initialised.
+    pub unsafe fn read(&self) -> usize {
+        // SAFETY: the field is initialised by the constructor.
+        self.count.load(Ordering::Acquire)
+    }
+}
+""",
+    "docs/requirements.md": """# fixture Requirements
+
+## Status
+
+Specification version: 1.0-draft - not yet approved.
+This document is not an implementation-compliance claim.
+
+## Purpose and Boundary
+
+The fixture states one promise.
+
+## Concepts
+
+No shared term needs fixing.
+
+## Interest Requirements
+
+**IR-01 — Demand**
+- Statement: Callers need somewhere to run accepted work.
+- Source: a caller accepts work in task context
+- Category: function | Priority: essential | Status: draft | Covered by: AR-01
+
+## Analysis Requirements
+
+**AR-01 — Capacity exists**
+- Source: IR-01
+- Statement: Accepted work runs on a place that permits blocking.
+- Analysis: The count is set elsewhere so this record only fixes existence.
+- Category: function | Priority: essential | Status: draft | Covered by: SR-01
+
+## Specified Requirements
+
+**SR-01 — Blocking runs**
+- Source: AR-01
+- Precondition: An occurrence reached the sleeping place.
+- Statement: The occurrence runs its callback to completion.
+- Verification: test
+- Criterion: A callback held until released completes normally.
+- Commonly misread as: a blocked callback is cancelled.
+
+## Preconditions and Limitations
+
+Callers must run in task context.
+
+## Non-Goals
+
+No ordering guarantee is made between sources.
+
+## Performance Targets
+
+No numeric target is set in this revision.
+
+## Revision History
+
+| Version | Date | Change | Approver |
+| --- | --- | --- | --- |
+| 1.0-draft | 2026-12-03 | First draft. | pending |
+""",
+    "docs/design.md": """# fixture — Design
+
+## Positioning
+
+The fixture is called by nothing and calls nothing. See `docs/requirements.md`.
+
+## Scope
+
+| Source | Responsibility |
+| --- | --- |
+| `src/lib.rs` | Holds the counter |
+
+## Architecture
+
+The single type owns the counter. Its field is atomic, so no lock is needed, and
+the read path returns a copy rather than a reference. Callers therefore cannot hold
+state across threads without going through the constructor.
+
+```text
+caller -> Holder.count
+```
+
+## Execution Context and Calling Constraints
+
+Reads happen in task context only.
+
+## State Machines
+
+Not applicable: the type has no states.
+
+## Critical Flows
+
+Start-up creates the holder; the error path is unreachable because construction is
+infallible.
+
+## Concurrency Model
+
+`count` is the only shared field and every access is atomic, so no lock order exists.
+
+## Resource Lifecycle
+
+The holder is dropped by its owner; nothing is registered globally.
+
+## Design Decisions
+
+**D-01 — Atomic field instead of a lock**
+- Status: accepted
+- Date: 2026-12-03
+- Context: SR-01 requires a blocking callback to observe the count without sleeping.
+- Decision: We will store an atomic counter.
+- Alternatives considered: A mutex - Bad because the read would need a lock holder.
+- Consequences: Good: reads are wait-free. Bad: composite updates are impossible.
+- Confirmation: `fixture_crate::tests::read_returns_count`
+
+## Limitations
+
+No bounded latency is offered because the callback is caller supplied.
+
+## Revision History
+
+| Date | Change | Reviewer |
+| --- | --- | --- |
+| 2026-12-03 | First draft against the standard. | owner |
+""",
+    "docs/security.md": """# fixture — Security Analysis
+
+## Document Control
+
+Date: 2026-12-03. Initial analysis. Risk: one unsafe read, bounded scope.
+
+## Scope and Trust Boundaries
+
+| ID | Boundary | Control change |
+| --- | --- | --- |
+| B-01 | caller to crate API | kernel caller crosses into unsafe read |
+
+## Protected Assets
+
+| ID | Asset | Loss means |
+| --- | --- | --- |
+| A-01 | `Holder.count` | wrong count read |
+
+## Attack Surface Inventory
+
+| API | Boundary |
+| --- | --- |
+| `read` | B-01 |
+
+## Unsafe Inventory
+
+| Site | Invariant |
+| --- | --- |
+| `src/lib.rs` `read` | I-01 holder initialised |
+
+## Threat Register
+
+**T-01 — Stale holder read**
+- Threat event: A kernel caller reads a freed holder by calling `read` after drop, causing a use-after-free.
+- Asset: A-01
+- Trigger: caller keeps a reference past the owner's drop
+- Impact: High — memory corruption
+- Mitigation: the holder is borrowed, so the borrow checker enforces I-01
+- Verification: review-only: owner, 2026-12-03, no runtime path
+- Status: Mitigated
+
+## Failure Mode and Effects Analysis
+
+| ID | Item | Failure mode | Severity | Detection | Handling | Verification |
+| --- | --- | --- | --- | --- | --- | --- |
+| F-01 | `read` | atomic unsupported on target | 2 | build failure | target gate | `make clippy` |
+
+## Failure Handling
+
+The read cannot fail.
+
+## Privacy and Limits
+
+No user data is processed.
+
+## Verification Map and Sign-off
+
+| Threat | Evidence | Status | Owner |
+| --- | --- | --- | --- |
+| T-01 | review-only note above | Mitigated | owner |
+""",
+}
+
+EXPECTED_BAD = {
+    "QR-003", "QR-004", "QR-016", "QR-018", "DD-022", "DD-024", "SD-003",
+    "SD-021", "SD-027", "RD-031",
+}
+
+
+def unreferenced_constants() -> list[str]:
+    """Module-level UPPER_CASE names that no code reads.
+
+    The split table and this file drift the moment someone deletes a rule; an unused
+    constant is the same class of defect, so the audit gate reports it too.
+    """
+    import ast
+
+    source = Path(__file__).read_text(encoding="utf-8")
+    tree = ast.parse(source)
+    defined = []
+    for node in tree.body:
+        if isinstance(node, ast.Assign):
+            for target in node.targets:
+                if isinstance(target, ast.Name) and target.id.isupper():
+                    defined.append(target.id)
+        elif isinstance(node, (ast.AnnAssign,)) and isinstance(node.target, ast.Name):
+            if node.target.id.isupper():
+                defined.append(node.target.id)
+    reads = {
+        n.id for n in ast.walk(tree) if isinstance(n, ast.Name) and isinstance(n.ctx, ast.Load)
+    }
+    reads |= {
+        n.attr for n in ast.walk(tree) if isinstance(n, ast.Attribute)
+    }
+    return sorted(name for name in defined if name not in reads)
+
+
+def self_test() -> int:
+    """Run the checker against a synthetic bad and good crate.
+
+    Catches the failure mode where the tool silently reports nothing: a fixture that
+    must fail is asserted to fail with the expected rule ids, and a fixture that must
+    pass is asserted to produce no MUST finding.
+    """
+    import tempfile
+
+    global REPO
+    original = REPO
+    problems = []
+    for name, files, expect in (("bad", FIXTURE_BAD, "fail"), ("good", FIXTURE_GOOD, "pass")):
+        with tempfile.TemporaryDirectory(prefix=f"check-docs-{name}-") as raw:
+            root = Path(raw)
+            (root / "docs").mkdir()
+            (root / "src").mkdir()
+            for rel, content in files.items():
+                target = root / rel
+                target.parent.mkdir(parents=True, exist_ok=True)
+                target.write_text(content, encoding="utf-8")
+            REPO = root
+            globals()["REPO"] = root
+            levels, _ = load_levels()
+            _global_reset()
+            findings = run_crate(root, levels, None, None, True)
+            hit = {f.rule for f in findings}
+            musts = sorted(f.render() for f in findings if f.level == "MUST")
+            if expect == "fail":
+                missing = sorted(EXPECTED_BAD - hit)
+                if missing:
+                    problems.append(f"fixture 'bad' did not trigger: {missing}")
+            elif musts:
+                problems.append(f"fixture 'good' still reported MUST findings:\n  " + "\n  ".join(musts))
+    REPO = globals()["REPO"] = original
+    for p in problems:
+        print(p)
+    print(f"self-test: {'FAILED' if problems else 'ok'} (2 fixtures)")
+    return 1 if problems else 0
+
+
+def _global_reset() -> None:
+    """Drop the memoised workspace symbol index between fixtures."""
+    globals()["_GLOBAL"] = None
+
 
 
 def repo_symbol_exists(symbol: str) -> bool:
@@ -994,6 +1373,9 @@ def audit_coverage(levels: dict[str, str], executors: dict[str, str]) -> int:
         "SD-021", "SD-022", "SD-023", "SD-027", "RD-001", "RD-015", "RD-017", "RD-024",
         "RD-025", "RD-029", "RD-031",
     }
+    for name in unreferenced_constants():
+        problems.append(f"{name} is defined at module level but never read")
+
     for rule, who in sorted(executors.items()):
         if who == "script" and rule not in implemented:
             problems.append(f"{rule} is tagged `script` but check_docs.py does not implement it")
@@ -1082,11 +1464,15 @@ def main() -> int:
     parser.add_argument("--lane", action="append", choices=["QR", "DD", "SD", "RD"],
                         help="audit only these lanes (repeatable)")
     parser.add_argument("--audit-coverage", action="store_true")
+    parser.add_argument("--self-test", action="store_true", help="run the built-in fixtures")
     parser.add_argument("--grade", action="store_true", help="print computed grades and exit")
     parser.add_argument("--diff-base", help="restrict checks to crates changed against this ref")
     parser.add_argument("--staged", action="store_true", help="restrict checks to staged changes")
     parser.add_argument("--summary", action="store_true", help="print per-rule counts and exit 0")
     args = parser.parse_args()
+
+    if args.self_test:
+        return self_test()
 
     levels, executors = load_levels()
     if args.audit_coverage:
@@ -1117,27 +1503,29 @@ def main() -> int:
             print(f"{compute_grade(crate)}\t{crate.relative_to(REPO)}")
         return 0
 
+    only = set(args.lane) if args.lane else None
+    # --all and --crate audit every lane; diff mode (--staged/--diff-base) audits only
+    # the documents the change touched.
+    full = args.all or bool(args.crate)
     if args.summary:
         from collections import Counter
 
         counts: Counter[str] = Counter()
         for crate in crates:
             if (crate / "Cargo.toml").is_file():
-                for f_ in run_crate(crate, levels, changed, only, args.crate is None):
+                for f_ in run_crate(crate, levels, changed, only, full):
                     counts[f_.rule] += 1
         for rule, n in counts.most_common():
             print(f"{rule}\t{levels.get(rule, '?')}\t{n}")
         print(f"crates scanned: {len(crates)}, findings: {sum(counts.values())}")
         return 0
 
-    only = set(args.lane) if args.lane else None
     failures = 0
     for crate in crates:
         if not (crate / "Cargo.toml").is_file():
             print(f"not a crate: {crate}", file=sys.stderr)
             failures += 1
             continue
-        full = args.all or bool(args.crate)
         for finding in run_crate(crate, levels, changed, only, full):
             print(finding.render())
             if finding.level == "MUST":

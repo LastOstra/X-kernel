@@ -1315,6 +1315,7 @@ make defconfig
                 ? "python3 docs/ai/review/module-docs/check_docs.py --diff-base ${docsBaseRef}"
                 : "python3 docs/ai/review/module-docs/check_docs.py --all --summary"
             ciSh(stageName, "Module-document checkpoints ${arch}", """
+python3 docs/ai/review/module-docs/check_docs.py --self-test
 python3 docs/ai/review/module-docs/export_checkpoints.py --check
 python3 docs/ai/review/module-docs/check_docs.py --audit-coverage
 ${docsGate}
