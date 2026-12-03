@@ -128,10 +128,14 @@ Default workflow:
 2. Review the patch against
    `docs/ai/skills/code-guidelines/SKILL.md`.
 3. Check whether the change requires documentation updates:
+   - crate-local `docs/requirements.md`
    - crate-local `docs/design.md`
    - crate-local `docs/security.md`
    - rustdoc on touched public APIs
    - shared skills or top-level docs if workflow or policy changed
+   The four-lane standard (sections, record fields, identifiers, grading) is
+   `docs/ai/review/module-docs/README.md`; write templates live in
+   `docs/ai/skills/module-docs/`.
 4. Update the required documentation before final validation.
 5. Run the relevant build, lint, and test commands from
    `docs/ai/skills/build-workflow/SKILL.md`.

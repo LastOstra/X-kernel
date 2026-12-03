@@ -26,6 +26,7 @@ Each documented crate should keep its docs under the crate directory:
 ├── src/
 ├── Cargo.toml
 └── docs/
+    ├── requirements.md
     ├── design.md
     └── security.md
 ```
@@ -37,6 +38,7 @@ util/klazy/
 ├── src/
 ├── Cargo.toml
 └── docs/
+    ├── requirements.md
     ├── design.md
     └── security.md
 ```
@@ -56,11 +58,27 @@ without first extracting the actual design from the code.
 
 ## Document Split
 
+The four lanes, their canonical section names, record fields, identifier scheme,
+grading signals and cross-lane ownership rules are normative in
+[`docs/ai/review/module-docs/README.md`](../../review/module-docs/README.md).
+This skill only shows how to write the documents; it does not define a second set of
+section names. Where the two disagree, the standard wins.
+
+### `docs/requirements.md`
+
+Use `requirements.md` for what callers need and what counts as satisfied,
+independently of any implementation. Each requirement must pass three questions:
+observable outcome, verifiable distinction from a violation, no prescribed
+internal mechanism. Source code is not a source of requirements; historical and
+comparison evidence stays out of normative clauses.
+Section names, grading and the full judgment criteria are normative in
+[CG-051](../../../code-guidelines/CG-051-crate-requirements-doc.md).
+
 ### `docs/design.md`
 
 Use `design.md` for:
 
-- module purpose and scope;
+- role in the dependency graph: which subsystems call it and which it calls;
 - architecture and component relationships;
 - execution-context and calling constraints;
 - state machines;
@@ -101,8 +119,15 @@ Rustdoc should carry:
 
 ## Required Rustdoc Coverage
 
-The following items should be documented in code comments
-rather than repeated in crate-local Markdown:
+Section names follow RFC 1574 as core/std actually use them: `Examples`, `Safety`,
+`Panics`, `Errors`, `Aborts`, `Notes`, `Performance`, `Platform-specific behavior`.
+Measured over `library/core/src`, `library/std/src` and `library/alloc/src`:
+`Examples` 3809, `Safety` 708, `Panics` 480, `Errors` 170, `Notes` 12, `Performance` 11,
+`Aborts` 5, `Arguments` 5, `Returns` 0, `Undefined Behavior` 0. Do not add
+`# Arguments`, `# Returns` or `# Undefined Behavior` sections: argument and return
+contracts are prose, and UB statements belong inside `# Safety`.
+
+Coverage expected in code comments rather than repeated in crate-local Markdown:
 
 - crate-level public API overview;
 - public functions and methods;
@@ -110,162 +135,108 @@ rather than repeated in crate-local Markdown:
 - unsafe usage contracts;
 - panic and error behavior.
 
-For important public APIs,
-rustdoc is expected to include:
+For important public APIs, rustdoc is expected to include:
 
-- a one-line purpose statement;
-- `# Arguments` when arguments need explanation;
-- `# Returns` when the return contract is non-trivial;
-- `# Errors` when returning `Result`;
-- `# Safety` for unsafe functions;
-- `# Panics` when panic is possible;
-- `# Example` for core APIs when practical.
+- a one-line summary in the third-person singular present ("Returns …", not "Return …");
+- prose for non-trivial parameter and return contracts, with each mentioned item linked
+  by an intra-doc link;
+- `# Errors` when the item returns `Result`;
+- `# Panics` with the exact trigger condition, and the post-panic state for stateful APIs;
+- `# Safety` on every `unsafe fn` and `unsafe trait`, opened with one of the standard
+  contracts ("Behavior is undefined if any of the following conditions are violated:",
+  "When calling this method, you have to ensure that …");
+- `# Examples` for the entry-point APIs; use `no_run` or `ignore (reason)` when the
+  kernel cannot run it, and `?` with a hidden `# fn main()` instead of top-level `unwrap`;
+- a thread-safety statement on every shared type: either a `## Thread Safety` block or a
+  note on the `unsafe impl Send`/`Sync` giving the condition and the reason;
+- performance claims hedged as "In the current implementation, …".
+
+Every `unsafe` block still needs a `// SAFETY:` comment: that comment is the discharge of
+the contract, while `# Safety` is the contract itself. See CG-016 and CG-026.
 
 ## `design.md` Structure
 
-Use this structure unless a section is truly inapplicable:
-
-```text
-# <module> — 设计文档
-## 定位
-## 背景
-## 范围
-## 架构
-## 调用约束 / 执行上下文
-## 状态机
-## 算法流程
-## 并发模型
-## 设计决策
-## Drop / 资源释放
-```
+Use the canonical section list and order from the standard
+(`Positioning`, `Scope`, `Architecture`, `Execution Context and Calling Constraints`,
+`State Machines`, `Critical Flows`, `Concurrency Model`, `Resource Lifecycle`,
+`Design Decisions`, `Limitations`, `Revision History`). Delete a section that does not
+apply instead of leaving an empty heading.
 
 Section guidance:
 
-- `定位`:
-  state the module's role in X-Kernel
-  and which subsystems depend on it.
-- `背景`:
-  explain why the module exists
-  and what environment or constraint it addresses.
-- `范围`:
-  list the relevant source files for the documented design.
-- `架构`:
-  include an ASCII diagram when it helps.
-- `调用约束 / 执行上下文`:
-  state where the module may run
-  and what execution assumptions callers must satisfy.
-- `状态机`:
-  keep only when the module truly has state transitions.
-- `算法流程`:
-  describe core flows step by step.
-- `并发模型`:
-  explain locks, atomics, reentrancy, and hot-path tradeoffs.
-- `设计决策`:
-  record important choices and rejected alternatives.
-- `Drop / 资源释放`:
-  explain resource lifetime and cleanup behavior
-  when it is not obvious from the types alone.
+- `Positioning`: state only dependency facts: which subsystems call it and which it
+  calls, plus one line referencing `docs/requirements.md`. Motivation belongs in the
+  requirements document.
+- `Scope`: list the source files this design covers, so that every piece of code can be
+  located in the architecture.
+- `Architecture`: static decomposition with a diagram that has a legend and at least
+  three sentences of prose; a black-box table per component (purpose, key interfaces by
+  name, code location).
+- `Execution Context and Calling Constraints`: state where the module may run and what
+  execution assumptions callers must satisfy. For kernel crates this must explicitly
+  consider: whether the API may run in interrupt context; whether it is valid during
+  early boot; whether it needs a current process thread or only an execution path;
+  whether it may sleep or block; whether it is reentrant; whether it depends on
+  CPU-local state, platform initialization, memory mappings or scheduler availability.
+- `State Machines`: keep only when the module truly has state transitions; a
+  state × event → result table plus the prose invariants.
+- `Critical Flows`: 2-5 scenarios that matter, in order. Must include a start-up or
+  stop scenario and an error or exception scenario.
+- `Concurrency Model`: locks, atomics and their ordering rationale, reentrancy rules and
+  hot-path tradeoffs.
+- `Resource Lifecycle`: ownership chain, drop behavior, and stop/join ordering when it
+  is not obvious from the types alone.
+- `Design Decisions`: one `D-nn` record per load-bearing choice, using the field schema
+  in the standard. This is the only lane allowed to carry solution-side "why not X"
+  reasoning, and its `Context` must name the `SR-nn` or `AR-nn` it serves.
+- `Limitations`: what this design deliberately does not provide at runtime, with the
+  reason. Caller-facing non-promises belong to `requirements.md` `Non-Goals`; reference
+  them, do not restate them.
 
-If a section does not apply,
-delete it instead of filling it with empty text.
-
-For kernel crates,
-the `调用约束 / 执行上下文` section should explicitly consider:
-
-- whether the API may run in interrupt context;
-- whether it is valid during early boot;
-- whether it requires a current process thread
-  or only an execution path;
-- whether it may sleep or block;
-- whether it is reentrant;
-- whether it depends on CPU-local state,
-  platform initialization,
-  memory mappings,
-  or scheduler availability.
+If the module has no unsafe code and no concurrency, merge `Concurrency Model` into
+`Architecture` rather than inventing content.
 
 ## `security.md` Structure
 
-Use this structure unless a section is truly inapplicable:
-
-```text
-# <module> — 安全与可靠性分析
-## 信任模型
-## 外部边界 / 攻击面
-## unsafe 代码清单
-## 内存安全不变量
-## 线程安全
-## 威胁分析
-## 故障模式与影响分析（FMEA）
-## 故障管理
-## 隐私分析
-## 已知限制
-## 审计清单
-```
+Use the canonical section list from the standard (`Document Control`, `Scope and Trust
+Boundaries`, `Protected Assets`, `Attack Surface Inventory`, `Unsafe Inventory`, `Threat
+Register`, `Failure Mode and Effects Analysis`, `Failure Handling`, `Privacy and Limits`,
+`Verification Map and Sign-off`).
 
 Section guidance:
 
-- `信任模型`:
-  show the boundary between callers and the module.
-- `外部边界 / 攻击面`:
-  identify what untrusted or partially trusted inputs
-  can reach the module.
-- `unsafe 代码清单`:
-  enumerate unsafe functions or blocks with real invariants,
-  safety reasoning, and guarded call paths.
-- `内存安全不变量`:
-  state the conditions that must always hold for soundness.
-- `线程安全`:
-  describe `Send`/`Sync` conditions and concurrency assumptions.
-- `故障管理`:
-  explain `Result`, panic, poisoning, retry, or recovery behavior.
-- `隐私分析`:
-  explicitly say when the module does not process user data.
-- `已知限制`:
-  list real technical constraints,
-  not aspirational future ideas.
-- `审计清单`:
-  convert module-specific pitfalls into reviewer checks.
+- `Document Control`: date, whether this is an initial or a triggered re-assessment and
+  what triggered it, plus one overall risk statement.
+- `Scope and Trust Boundaries`: name each boundary `B-nn` by the change of control it
+  represents, not by directory.
+- `Attack Surface Inventory`: the public API × boundary matrix. It is an inventory:
+  every public `unsafe fn`, every `unsafe impl Send`/`Sync`, and every externally
+  supplied pointer crosses a named boundary and appears here.
+- `Unsafe Inventory`: one entry per unsafe site with real invariants, the why-sound
+  argument, and the guards that enforce it. If the module has no unsafe code, shorten or
+  delete this section instead of fabricating content.
+- `Threat Register`: concrete threats derived from boundaries, each as a record with the
+  fields in the standard. Reference boundaries and assets by ID.
+- `Failure Mode and Effects Analysis`: operational failure modes only. Malicious threats
+  stay in the threat register; the two tables share asset IDs and never merge rows.
+- `Failure Handling`: `Result`, panic, poisoning, retry or recovery behavior.
+- `Privacy and Limits`: state explicitly when the module does not process user data, and
+  list what is assumed but not guaranteed.
+- `Verification Map and Sign-off`: threat ID → test name or `review-only` record →
+  status → accepting owner and re-review date.
 
-If the module has no unsafe code,
-remove or greatly shorten the unsafe-specific sections
-instead of fabricating content.
+For kernel crates, `Scope and Trust Boundaries` must check whether the module interacts
+with: user memory or user-provided pointers; MMIO or PIO registers; DMA buffers or
+device-owned memory; FFI, inline assembly or architecture-specific raw interfaces;
+bootloader, firmware, device tree or ACPI metadata; device input, interrupts or hardware
+status; file system, network, IPC or other externally sourced data. A relevant boundary
+is recorded as a boundary definition here; this section alone is not the threat analysis.
 
-For kernel crates,
-the `外部边界 / 攻击面` section should explicitly check
-whether the module interacts with:
-
-- user memory or user-provided pointers;
-- MMIO or PIO registers;
-- DMA buffers or device-owned memory;
-- FFI, inline assembly, or architecture-specific raw interfaces;
-- bootloader, firmware, device tree, ACPI, or other boot-time metadata;
-- device input, interrupts, or hardware status;
-- file-system, network, IPC, or other externally sourced data.
-
-If a boundary is relevant,
-record it here as a boundary definition.
-Do not rely on this section alone as the full threat analysis.
-
-Section split:
-
-- `外部边界 / 攻击面`:
-  define the risk sources and trust boundaries.
-- `威胁分析`:
-  enumerate concrete threats derived from those boundaries,
-  including trigger conditions, impact, and mitigations.
-- `故障模式与影响分析（FMEA）`:
-  analyze operational failure modes and their local/system effects.
-
-`威胁分析` should reference the identified boundaries directly
-instead of discussing only Rust-level `unsafe`.
-
-For the `应对措施` field in threat analysis:
-
-- first describe the controls already implemented in the code or design;
-- if current controls are incomplete, add the recommended hardening measures;
-- when a risk is intentionally accepted or only partially mitigated,
-  state the residual risk explicitly;
-- avoid vague phrases such as "加强校验" without naming the real control.
+For the mitigation field of a threat record: first describe the controls already
+implemented in code or design; if controls are incomplete, add the recommended
+hardening measure and the residual risk; when a risk is intentionally accepted, record
+the accepting role and the re-review date. Avoid phrases such as "add more validation"
+that name no real control.
 
 ## Unsafe Traceability
 
@@ -286,34 +257,39 @@ group them only when the shared invariant is explicit.
 
 ## Table Formats
 
-Threat analysis table:
+Threat records are field lists, one block per threat, so long values stay readable:
 
 ```markdown
-| 编号 | 威胁描述 | 影响等级 | 触发条件 | 应对措施 |
-|------|----------|----------|----------|----------|
-| T-01 | ...      | 高/中/低 | ...      | ...      |
+**T-01 — <short noun-phrase title>**
+- Threat event: A <actor> … by <means> … causing <harm>  (category: Tampering)
+- Asset / boundary: A-01 / B-05
+- Threat source: trusted-kernel-caller
+- Trigger: <concrete state or call sequence>
+- Impact: High — <what breaks>
+- Likelihood: Low | n/a (enforced by invariant I-02)
+- Mitigation: <control + `src/file.rs:symbol`>
+- Verification: `<module>::tests::<name>` | review-only: <who, when, why>
+- Status: Mitigated | Needs investigation | Open | Accepted with rationale | Not applicable
+- Acceptance: <residual risk, accepting role, re-review date> — required when status is
+  accepted or not applicable
 ```
 
-Severity guide:
+An optional index table may follow for scanning:
+`| ID | Threat event | Category | Impact | Status | Verification |`.
 
-- `高`: UB, memory corruption, privilege escalation
-- `中`: panic, service unavailability, inconsistent state
-- `低`: performance degradation, lost logs, degraded functionality
+Impact guide: `Critical` UB or security breach; `High` memory corruption, privilege
+escalation; `Medium` panic, service unavailability, inconsistent state; `Low` performance
+degradation, lost logs, degraded functionality.
 
-FMEA table:
+FMEA is a table, because the columns are short:
 
 ```markdown
-| 编号 | 故障模式 | 故障原因 | 局部影响 | 系统影响 | 严重度 | 应对措施 |
-|------|----------|----------|----------|----------|--------|----------|
-| F-01 | ...      | ...      | ...      | ...      | 1-4    | ...      |
+| ID | Item / function | Failure mode | Cause | Local effect | Final effect | Severity | Detection | Handling | Verification |
+|----|-----------------|--------------|-------|--------------|--------------|----------|-----------|----------|--------------|
+| F-01 | ... | ... | ... | ... | ... | 1-4 | ... | ... | ... |
 ```
 
-Severity guide:
-
-- `1`: fatal
-- `2`: serious
-- `3`: moderate
-- `4`: minor
+Severity guide: `1` fatal, `2` serious, `3` moderate, `4` minor.
 
 ## Generation Workflow
 
@@ -357,6 +333,8 @@ Documentation updates are usually required when the patch changes:
 
 Update targets:
 
+- `docs/requirements.md` for added or changed caller needs, observable criteria,
+  non-goals and performance-target statements;
 - `docs/design.md` for architecture, execution context,
   state, flow, concurrency, and lifecycle changes;
 - `docs/security.md` for trust boundaries, unsafe inventory,
@@ -382,13 +360,19 @@ Update targets:
 
 Before considering the docs complete, verify:
 
+- the four lanes exist at the grade the standard computes for the crate;
+- no requirement statement names an internal type, lock or algorithm;
+- no claim appears in two lanes without one of them referencing the other;
 - `docs/design.md` matches the current file layout and major types.
 - execution-context constraints match the actual callers and runtime model.
 - `docs/security.md` matches the current unsafe and failure behavior.
 - external boundaries and input sources are identified where relevant.
 - rustdoc covers the public APIs introduced or changed by the module.
 - no placeholder text such as `[模块名]` remains.
-- diagrams, tables, and section names use the crate's real terminology.
+- diagrams have legends and adjacent prose, and section names match the standard;
+- accepted `D-nn` decisions were not edited in place but superseded by a new record;
+- every threat record has a status from the fixed vocabulary, and every accepted or
+  not-applicable one names an accepting owner and re-review date.
 - design claims are consistent with current code,
   atomics, locks, state transitions, and drop behavior.
 - important unsafe paths are traceable from the doc back to code locations.
@@ -411,5 +395,8 @@ Examples:
 
 ## Related Repository Files
 
+- `docs/ai/review/module-docs/README.md` — the normative four-lane standard
+- `docs/ai/review/module-docs/{requirements,design,security,rustdoc}-doc-checks.tsv`
+  — executable checkpoints (QR / DD / SD / RD)
 - `util/klazy/docs/design.md`
 - `util/klazy/docs/security.md`
