@@ -20,6 +20,7 @@ DEFAULT_WORKBOOK = MODULE_DOCS_DIR / "check.xlsx"
 DEFAULT_OUTPUT = MODULE_DOCS_DIR
 HEADERS = ["规则 ID", "等级", "检查点", "合格标准", "问题判定", "错误示例"]
 SHEETS = {
+    "requirements": ("QR", "requirements-doc-checks.tsv"),
     "design": ("DD", "design-doc-checks.tsv"),
     "security": ("SD", "security-doc-checks.tsv"),
     "rustdoc": ("RD", "rustdoc-checks.tsv"),
@@ -83,7 +84,8 @@ def workbook_rows(path: Path) -> dict[str, list[list[str]]]:
             for relation in relationships.findall(qname(PKG_REL_NS, "Relationship"))
         }
         result: dict[str, list[list[str]]] = {}
-        for sheet in workbook.find(qname(MAIN_NS, "sheets")) or []:
+        sheet_list = workbook.find(qname(MAIN_NS, "sheets"))
+        for sheet in (sheet_list.findall(qname(MAIN_NS, "sheet")) if sheet_list is not None else []):
             name = sheet.get("name", "")
             relation_id = sheet.get(qname(REL_NS, "id"), "")
             target = targets.get(relation_id)
