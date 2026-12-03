@@ -221,27 +221,9 @@ impl SimpleFsNode {
         VfsInodeInit::from_metadata(&self.metadata.lock())
     }
 
-    /// Returns this node's `inode::i_size`.
-    #[expect(
-        clippy::len_without_is_empty,
-        reason = "CG-024-lint-exceptions: clippy::len_without_is_empty: Length is the inode byte \
-                  size, not collection membership; directories have separate entry semantics"
-    )]
-    pub fn len(&self) -> VfsResult<u64> {
-        Ok(self.metadata.lock().size)
-    }
-
     /// Writes back this simple node's inode-owned state.
     pub fn sync(&self, _data_only: bool) -> VfsResult<()> {
         Ok(())
-    }
-
-    /// Sets this node's `inode::i_size`.
-    ///
-    /// Buffered-write completion paths that grow the file outside `setattr`
-    /// use this to keep the served metadata in step with the page cache.
-    pub fn set_size(&self, size: u64) {
-        self.metadata.lock().size = size;
     }
 }
 

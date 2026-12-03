@@ -16,15 +16,18 @@ use core::ops::ControlFlow;
 use iov_iter::{IovIterDest, IovIterSource};
 use kvfs::{
     AddressSpace, AddressSpaceOperations, FileOperations, InodeOperations, Kiocb, Metadata,
-    MetadataUpdate, MountIdmap, NodeFlags, NodeType, SimpleFs, SimpleFsNode, Umode, VfsError,
-    VfsFile, VfsInode, VfsResult, WriteBeginRequest, WriteEndRequest, WriteReservation,
-    WritebackControl, libfs::simple_write_end,
+    MetadataUpdate, MountIdmap, NodeFlags, NodeType, SimpleFs, SimpleFsNode, Umode, VfsFile,
+    VfsInode, VfsResult, WriteBeginRequest, WriteEndRequest, WriteReservation, WritebackControl,
+    libfs::{simple_getattr, simple_write_end},
 };
 use pagecache::FolioRead;
 
 static ZERO_PAGE: [u8; memaddr::PAGE_SIZE_4K] = [0; memaddr::PAGE_SIZE_4K];
 
 /// A plain memory-backed regular file created inside a devtmpfs directory.
+///
+/// Live attributes are the resident inode. `node` only allocates and releases
+/// the devtmpfs inode number and supplies the attributes copied in at creation.
 pub(crate) struct ContentFile {
     node: SimpleFsNode,
 }
@@ -62,16 +65,20 @@ impl InodeOperations for ContentFile {
         request_mask: kvfs::GetattrRequestMask,
         query_flags: kvfs::GetattrQueryFlags,
     ) -> VfsResult<Metadata> {
-        self.node.getattr(idmap, path, request_mask, query_flags)
+        simple_getattr(idmap, path, request_mask, query_flags)
     }
 
     fn setattr(
         &self,
-        idmap: &MountIdmap,
-        dentry: &kvfs::Dentry,
+        _idmap: &MountIdmap,
+        _dentry: &kvfs::Dentry,
         update: MetadataUpdate,
     ) -> VfsResult<MetadataUpdate> {
-        self.node.setattr(idmap, dentry, update)
+        // KVFS publishes the returned update onto the resident inode. That
+        // inode is the only live store: an `ALWAYS_CACHE` truncate changes
+        // size through `set_len` and never reaches this method, so writing
+        // `SimpleFsNode`'s metadata here would diverge with no reader.
+        Ok(update)
     }
 }
 
@@ -187,12 +194,6 @@ impl AddressSpaceOperations for DevfsContentSpaceOperations {
         request: WriteEndRequest,
         _reservation: &WriteReservation,
     ) -> VfsResult<usize> {
-        let copied = simple_write_end(mapping, request)?;
-        if copied != 0 {
-            let inode = mapping.inode().ok_or(VfsError::InvalidInput)?;
-            let file = inode.private::<ContentFile>()?;
-            file.node.set_size(inode.size());
-        }
-        Ok(copied)
+        simple_write_end(mapping, request)
     }
 }

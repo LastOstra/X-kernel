@@ -9,6 +9,10 @@ homepage.workspace = true
 repository.workspace = true
 documentation.workspace = true
 
+[package.metadata.cargo-shear]
+# The cfg(unittest) event fixtures in ut-tests/event.rs use ktime_types.
+ignored = ["ktime_types"]
+
 [features]
 dma-heap = ["dep:dmabuf", "dmabuf/heap"]
 rknpu = ["dep:rknpu-drm"]

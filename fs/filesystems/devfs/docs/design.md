@@ -300,9 +300,10 @@ spinning, and `O_NONBLOCK` reports `EAGAIN`. Zero-length and undersized
 buffers keep their immediate results and never wait.
 
 For readable waits, `EventClient::register` attaches the waiter to the
-client's `PollSet`. Enqueue and detach both wake that set. The caller rechecks
-the queue after registration, closing the event-arrival race. No physical IRQ
-identity is passed to devfs.
+client's `PollSet`. The input endpoint's worker delivers complete frames to
+subscribed clients. Frame delivery and detach both update client state before
+waking that set. The caller rechecks readiness after registration so it can
+observe a frame or detach that raced with registration.
 
 ## Execution context
 
@@ -347,7 +348,9 @@ waiters. Clients never read the VirtIO queue or register IRQ-line waiters.
   semaphore files directly in the devtmpfs `/dev/shm` directory. `content.rs`
   provides that page-cache-backed regular-file inode, and the writable
   directories (`/dev` root and `/dev/shm`) opt in through the kvfs
-  `SimpleDirOps::create_file` / `install_link` hooks. Pseudo filesystems
+  `SimpleDirOps::create_file` / `install_link` hooks. `getattr` reads the
+  resident VFS inode and its page-cache accounting. It reports the same file
+  size that truncate, buffered writes, and shared mappings use. Pseudo filesystems
   without a backing store keep the rejecting defaults.
 
 Loop advances the owning `Gendisk::diskseq` after successful SET_FD/CLR_FD
@@ -366,12 +369,3 @@ there is no separate late capture API. Additional mounts share the same root
 and immutable snapshot. Platforms without a firmware
 DTB omit the node. The node exports firmware data as supplied; it does not
 validate device functionality or prove clock accuracy.
-
-## Idle input retry filtering
-
-Each evdev client owns one bounded 10 ms retry timer. On expiry it checks its
-poll registration snapshot and the driver's optional IRQ-safe readiness hint.
-A definitely idle device rearms without waking a task; ready, detached or
-legacy devices wake the poll set for normal task-context polling. Unsupported
-drivers keep the previous wake fallback. The timer only runs while a waiter is
-registered.
