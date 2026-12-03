@@ -13,7 +13,6 @@ X-Kernel is a monolithic kernel written in Rust that targets the Linux ABI. It r
 
 Subsystems are separated into crates with explicit ownership boundaries; see [Source layout](#source-layout).
 
-
 ## Contents
 
 - [Why X-Kernel](#why-x-kernel)
