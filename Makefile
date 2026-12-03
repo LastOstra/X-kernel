@@ -185,13 +185,29 @@ XKMAKE_RUN_ARGS := \
 	$(if $(strip $(MEM)),--memory "$(MEM)") \
 	$(if $(strip $(SMP)),--smp "$(SMP)")
 
+# core.hooksPath is shared by every worktree of a clone. A relative path makes
+# each worktree run the hooks of its own checkout; an absolute one pins all of
+# them to whichever checkout set it. Older versions of this bootstrap wrote
+# <worktree>/.githooks; such a value (a worktree of this clone, or a directory
+# that no longer has a pre-commit) moves to the relative form. Any other hooks
+# directory with a pre-commit is the developer's and stays.
 _HOOKS_BOOTSTRAP := $(shell \
 	top=$$(git rev-parse --show-toplevel 2>/dev/null); \
 	if [ -n "$$top" ] && [ -x "$$top/.githooks/pre-commit" ]; then \
-		cur=$$(git config --get core.hooksPath 2>/dev/null); \
-		if [ -z "$$cur" ] || [ ! -x "$$cur/pre-commit" ]; then \
-			git config core.hooksPath "$$top/.githooks"; \
-		fi; \
+		cur=$$(git config --type=path --get core.hooksPath 2>/dev/null); \
+		case "$$cur" in \
+		(.githooks) ;; \
+		(*/.githooks) \
+			ours=$$(cd "$$(git rev-parse --git-common-dir)" 2>/dev/null && pwd -P); \
+			theirs=$$(cd "$${cur%/.githooks}" 2>/dev/null && \
+				g=$$(git rev-parse --git-common-dir 2>/dev/null) && cd "$$g" && pwd -P); \
+			if [ ! -x "$$cur/pre-commit" ] || [ "$$theirs" = "$$ours" ]; then \
+				git config core.hooksPath .githooks; \
+			fi ;; \
+		(*) if [ -z "$$cur" ] || [ ! -x "$$cur/pre-commit" ]; then \
+			git config core.hooksPath .githooks; \
+		fi ;; \
+		esac; \
 	fi)
 
 .PHONY: all build run justrun debug disasm clippy dylint dylint_test doc doc_check_missing
@@ -463,8 +479,8 @@ fmt:
 	@cargo +nightly-2026-03-08 fmt --all
 
 hooks:
-	@git config core.hooksPath "$$(git rev-parse --show-toplevel)/.githooks"
-	@echo "x-kernel: git hooks enabled -> $$(git config --get core.hooksPath)"
+	@git config core.hooksPath .githooks
+	@echo "x-kernel: git hooks enabled -> .githooks of each worktree"
 
 
 ci-test: build
