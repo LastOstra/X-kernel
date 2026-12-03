@@ -13,6 +13,24 @@ fn qemu_its_mapc_mapd_and_creadr_advance_on_real_hardware() {
     {
         runtime::qemu_mapc(0, 0).unwrap();
         assert_eq!(runtime::qemu_mapd(0, 2).unwrap(), itt_phys);
+        // B2d [1] flow gate: a binding is required before the LPI can select
+        // Fasteoi. This is a software binding; real MAPTI lands in [2].
+        assert!(runtime::test_bind_lpi(8192, 0, 0));
+        assert!(runtime::lpi_flow(8192).is_some());
+        let domain = super::registered_domain().expect("ITS domain").domain_id();
+        let desc = kirq::IrqDesc::new(8192, kirq::IrqTrigger::Unknown(0))
+            .with_controller(kirq::IrqController::Msi)
+            .with_domain(domain);
+        assert!(matches!(
+            super::select_lpi_flow(desc),
+            Some(kirq::IrqFlow::Fasteoi(_))
+        ));
+        assert_eq!(runtime::property_bytes(), 64 * 1024);
+        assert!(!runtime::test_lpi_enabled(8192));
+        runtime::test_lpi_unmask(8192);
+        assert!(runtime::test_lpi_enabled(8192));
+        runtime::test_lpi_mask(8192);
+        assert!(!runtime::test_lpi_enabled(8192));
         let creadr = runtime::qemu_creadr().unwrap();
         khal::kprintln!("ITS: test creadr={:#x}", creadr);
         assert_ne!(creadr, 0);
@@ -38,5 +56,6 @@ fn qemu_its_mapc_mapd_and_creadr_advance_on_real_hardware() {
                 "device table ITT pointer"
             );
         }
+        assert!(runtime::unbind_lpi(8192));
     }
 }

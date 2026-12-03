@@ -1186,6 +1186,40 @@ instead of being treated as a GIC SPI. The GIC root still owns `0..1020`; the
 ITS child owns `8192..lpi_end`; there is no global `hwirq < 1020` check for
 child domains.
 
+### B2d LPI EOI and deactivation contract
+
+B2d keeps the B2c early priority-drop timing and adds the LPI-specific
+completion branch. The path is:
+
+1. Device writes `GITS_TRANSLATER`; the ITS translates the event to an LPI
+   and sets the GICR pending state (ARM `GICR_PENDBASER`, p5539).
+2. `ICC_IAR1_EL1` returns the LPI (`>= 8192`). `ack_irq` writes
+   `ICC_EOIR1_EL1` immediately, as it already does for every claim. With
+   `ICC_CTLR_EL1.EOImode == 1`, this is priority drop only; it is not the
+   `ICC_DIR_EL1` deactivate operation
+   ([ARM IHI 0069](https://developer.arm.com/documentation/ihi0069/latest/),
+   `ICC_CTLR_EL1.EOImode`, `ICC_EOIR1_EL1`, `ICC_DIR_EL1`).
+3. `complete_irq` returns without writing `ICC_DIR_EL1` for `hwirq >= 8192`.
+   In EOImode 0, Linux `gic_eoi_irq` writes `ICC_EOIR1_EL1` and no separate
+   DIR (L672-L675); in the EOImode 1 path this kernel uses
+   (`set_eoi_mode(true)`), `gic_eoimode1_eoi_irq` returns for `hwirq >= 8192`
+   (L688-L695), whose LPI branch says "No need to deactivate an LPI". The
+   parent `its_irq_chip.irq_eoi` is `irq_chip_eoi_parent` at L2070-L2074, so
+   no LPI `DIR` is issued there either.
+4. The LPI deactivation obligation is therefore **not** an `ICC_DIR_EL1`
+   write in KIRQ. It is discharged by the GICR/LPI completion path: the
+   property/pending state and the same-eventid second delivery. The QEMU
+   acceptance test must inject the same eventid twice and require the second
+   handler entry to succeed; a register readback alone is not acceptance.
+
+Mask/unmask is separate from EOI: Linux `its_mask_irq`/`its_unmask_irq`
+(L1636-L1649) update the property byte through `lpi_write_config`
+(L1511-L1543) and enqueue `INV` via `lpi_update_config`/`its_send_inv`
+(L1589-L1600, L1298-L1305); `its_send_single_command` appends the `SYNC`
+(L1231-L1249). The property table is `LPI_PROP_ENABLED`/`LPI_PROP_GROUP1`
+(`arm-gic-v3.h` L260-L261). B2d submits the same `INV` + `SYNC` pair and
+waits on CREADR; DirectLPI (`GICR_INVLPIR`/`GICR_SYNCR`) remains out of scope.
+
 B2b deliberately does not choose a DISCARD/pending-table flow. The hardware has
 no per-line LPI mask register: masking an LPI needs the GICR LPI property table
 and `INVLPIR/INVALLR/SYNCR`, none of which this ticket builds. A no-op
@@ -1197,6 +1231,10 @@ closed flow:
 - no handler registration;
 - no property table, LPI bitmap, ITT or command queue;
 - no `MsiBackendIf` path.
+
+B2d supersedes the flow/property part of this B2b list: it adds the property
+table access, the LPI Fasteoi chip, and the ack/complete EOI branch; the
+devid/event allocator and `MsiBackendIf` remain [2]/[3].
 
 ### Devid state shell
 

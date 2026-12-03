@@ -5,10 +5,12 @@
 //! Boot-lifetime owner of the ITS table/queue capability layer.
 
 use arm_gic_driver::v3::{Its, ItsCommand, VirtAddr as ItsVirtAddr};
+use kirq::IrqFlow;
 use kspin::{NoOp, SpinLock};
 use lazyinit::LazyInit;
 
 use super::{
+    super::lpi::LpiPropertyTable,
     ItsBoot,
     queue::{COMMAND_QUEUE_BYTES, CommandQueue, QueueError},
     tables::{ItsTablePolicy, ItsTableSizing, ItsTables, TableError},
@@ -30,9 +32,61 @@ pub(super) enum RuntimeError {
     MissingRedistributorCount,
 }
 
+const MAX_LPI_BINDINGS: usize = 64;
+
+#[derive(Clone, Copy)]
+struct LpiBinding {
+    hwirq: usize,
+    devid: u32,
+    event: u32,
+}
+
+struct LpiBindings {
+    entries: [Option<LpiBinding>; MAX_LPI_BINDINGS],
+}
+
+impl LpiBindings {
+    const fn new() -> Self {
+        Self {
+            entries: [None; MAX_LPI_BINDINGS],
+        }
+    }
+
+    fn get(&self, hwirq: usize) -> Option<LpiBinding> {
+        self.entries
+            .iter()
+            .flatten()
+            .find(|binding| binding.hwirq == hwirq)
+            .copied()
+    }
+
+    #[cfg(unittest)]
+    fn insert(&mut self, binding: LpiBinding) -> bool {
+        if self.get(binding.hwirq).is_some() {
+            return false;
+        }
+        let Some(slot) = self.entries.iter_mut().find(|slot| slot.is_none()) else {
+            return false;
+        };
+        *slot = Some(binding);
+        true
+    }
+
+    #[cfg(unittest)]
+    fn remove(&mut self, hwirq: usize) -> Option<LpiBinding> {
+        let slot = self
+            .entries
+            .iter_mut()
+            .find(|slot| slot.is_some_and(|binding| binding.hwirq == hwirq))?;
+        slot.take()
+    }
+}
+
 struct ItsRuntime {
     tables: ItsTables,
     queue: SpinLock<NoOp, CommandQueue<'static, Its>>,
+    property: LpiPropertyTable,
+    lpi_bindings: SpinLock<NoOp, LpiBindings>,
     sync_target: u64,
 }
 
@@ -100,9 +154,13 @@ pub(super) fn init(boot: ItsBoot) -> Result<(), RuntimeError> {
         return Err(RuntimeError::Queue(error));
     }
     let status = queue.status();
+    let (property_phys, property_bytes) = tables.property_window();
+    let property = LpiPropertyTable::new(kaddr_layout::p2v(property_phys), property_bytes);
     let runtime = ItsRuntime {
         tables,
         queue: SpinLock::new(queue),
+        property,
+        lpi_bindings: SpinLock::new(LpiBindings::new()),
         sync_target,
     };
     // Read the guarded field in a separate statement so the lock guard is
@@ -195,4 +253,132 @@ pub(super) fn qemu_creadr() -> Option<u64> {
 #[cfg(unittest)]
 pub(super) fn qemu_itt_phys(devid: u32) -> Option<usize> {
     ITS_RUNTIME.get()?.tables.itt_device_phys(devid as usize)
+}
+
+/// Binds one already-completed MAPTI event to its architectural LPI number.
+///
+/// B2d [2] calls this only after MAPTI+SYNC completes; the flow gate uses the
+/// binding presence so an LPI cannot be mapped without its INV/SYNC identity.
+#[cfg(unittest)]
+pub(super) fn bind_lpi(hwirq: usize, devid: u32, event: u32) -> bool {
+    let Some(runtime) = ITS_RUNTIME.get() else {
+        return false;
+    };
+    if hwirq < 8192 || hwirq >= 8192 + runtime.tables.lpi_count() {
+        return false;
+    }
+    runtime.lpi_bindings.lock().insert(LpiBinding {
+        hwirq,
+        devid,
+        event,
+    })
+}
+
+/// Removes an LPI binding after DISCARD+SYNC has completed.
+#[cfg(unittest)]
+pub(super) fn unbind_lpi(hwirq: usize) -> bool {
+    ITS_RUNTIME
+        .get()
+        .and_then(|runtime| runtime.lpi_bindings.lock().remove(hwirq))
+        .is_some()
+}
+
+/// Flow returned only for an LPI with a completed MAPTI binding.
+pub(super) fn lpi_flow(hwirq: usize) -> Option<IrqFlow> {
+    let runtime = ITS_RUNTIME.get()?;
+    if hwirq < 8192 || hwirq >= 8192 + runtime.tables.lpi_count() {
+        return None;
+    }
+    runtime
+        .lpi_bindings
+        .lock()
+        .get(hwirq)
+        .map(|_| IrqFlow::Fasteoi(&LPI_CHIP))
+}
+
+static LPI_CHIP: kirq::FasteoiChip = kirq::FasteoiChip {
+    mask: lpi_mask,
+    unmask: lpi_unmask,
+    resend: kirq::FasteoiResend::HardwareOnly(lpi_no_retrigger),
+};
+
+fn lpi_mask(desc: kirq::IrqDesc) {
+    let Some(runtime) = ITS_RUNTIME.get() else {
+        return;
+    };
+    if !runtime.property.disable(desc.hwirq) {
+        khal::kprintln!("ITS: LPI mask rejected hwirq={:#x}", desc.hwirq);
+        return;
+    }
+    let binding = runtime.lpi_bindings.lock().get(desc.hwirq);
+    if let Some(binding) = binding {
+        send_inv(binding);
+    }
+}
+
+fn lpi_unmask(desc: kirq::IrqDesc) {
+    let Some(runtime) = ITS_RUNTIME.get() else {
+        return;
+    };
+    if !runtime.property.enable(desc.hwirq) {
+        khal::kprintln!("ITS: LPI unmask rejected hwirq={:#x}", desc.hwirq);
+        return;
+    }
+    let binding = runtime.lpi_bindings.lock().get(desc.hwirq);
+    if let Some(binding) = binding {
+        send_inv(binding);
+    }
+}
+
+fn send_inv(binding: LpiBinding) {
+    let Some(runtime) = ITS_RUNTIME.get() else {
+        return;
+    };
+    let result = runtime.queue.lock().submit(&[
+        ItsCommand::inv(binding.devid, binding.event),
+        ItsCommand::sync(runtime.sync_target),
+    ]);
+    if let Some(error) = result.err() {
+        khal::kprintln!(
+            "ITS: LPI INV failed devid={} event={}: {:?}",
+            binding.devid,
+            binding.event,
+            error
+        );
+    }
+}
+
+fn lpi_no_retrigger(_desc: kirq::IrqDesc) -> bool {
+    // LPI pending is owned by the GICR pending table. Software must not
+    // fabricate a second message; hardware re-presents it after unmask.
+    false
+}
+
+#[cfg(unittest)]
+pub(super) fn property_bytes() -> usize {
+    ITS_RUNTIME
+        .get()
+        .map_or(0, |runtime| runtime.property.bytes())
+}
+
+#[cfg(unittest)]
+pub(super) fn test_lpi_mask(hwirq: usize) {
+    lpi_mask(kirq::IrqDesc::new(hwirq, kirq::IrqTrigger::Unknown(0)));
+}
+
+#[cfg(unittest)]
+pub(super) fn test_lpi_unmask(hwirq: usize) {
+    lpi_unmask(kirq::IrqDesc::new(hwirq, kirq::IrqTrigger::Unknown(0)));
+}
+
+#[cfg(unittest)]
+pub(super) fn test_lpi_enabled(hwirq: usize) -> bool {
+    ITS_RUNTIME
+        .get()
+        .is_some_and(|runtime| runtime.property.is_enabled(hwirq))
+}
+
+#[cfg(unittest)]
+pub(super) fn test_bind_lpi(hwirq: usize, devid: u32, event: u32) -> bool {
+    bind_lpi(hwirq, devid, event)
 }

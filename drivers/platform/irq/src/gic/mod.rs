@@ -56,12 +56,12 @@ fn select_gic_flow(
         return Ok(IrqFlow::PerCpu);
     }
 
-    // B2b registers the ITS child domain and translates raw LPI numbers, but
-    // has no LPI property table, INV/SYNC path or per-line mask. Reject the
-    // descriptor before the GIC 1020 limit so an ITS LPI reaches this flow
-    // boundary as an explicit UnsupportedFlow, never as a GIC SPI.
+    // ITS LPIs have no GIC distributor line. B2d admits one only after its
+    // MAPTI binding exists; otherwise the child domain's number stays an
+    // explicit UnsupportedFlow rather than becoming a GIC SPI.
     if desc.controller == IrqController::Msi {
-        return Err(IrqDescError::UnsupportedFlow { hwirq: desc.hwirq });
+        return its::select_lpi_flow(desc)
+            .ok_or(IrqDescError::UnsupportedFlow { hwirq: desc.hwirq });
     }
 
     // External sources require an explicit GIC identity: either a controller
@@ -114,6 +114,11 @@ pub const GIC_ROOT_DOMAIN: kirq::IrqDomainId = kirq::GIC_ROOT_DOMAIN;
 /// `init_from_fwnode` records the identifier returned by registration. The
 /// well-known root keeps platform-static boot paths that initialize the GIC
 /// without firmware working under the same namespace.
+/// Domain for a claimed hardware number: ITS child for an LPI, GIC root else.
+fn claim_domain(hwirq: usize) -> kirq::IrqDomainId {
+    its::claim_domain(hwirq).unwrap_or_else(gic_domain)
+}
+
 fn gic_domain() -> kirq::IrqDomainId {
     GIC_DOMAIN.get().copied().unwrap_or(GIC_ROOT_DOMAIN)
 }
@@ -652,7 +657,10 @@ unsafe fn gic_dispatch_nmi_from_irqsoff(_unused: usize) {
         // SAFETY: the acknowledged claim is unique and consumed on this CPU
         // before returning to the caller's IRQ-masked NMI entry.
         let pending = unsafe {
-            kirq::PendingIrq::new(kirq::IrqRef::Domain(gic_domain(), hwirq), completion_cookie)
+            kirq::PendingIrq::new(
+                kirq::IrqRef::Domain(claim_domain(hwirq), hwirq),
+                completion_cookie,
+            )
         };
         kirq::generic_handle_nmi(pending);
     }

@@ -466,7 +466,6 @@ pub(super) struct ItsDomain {
 }
 
 impl ItsDomain {
-    #[cfg(unittest)]
     pub(super) fn domain_id(&self) -> kirq::IrqDomainId {
         self.domain
     }
@@ -639,6 +638,33 @@ pub fn registered() -> bool {
 #[cfg(unittest)]
 pub(super) fn registered_domain() -> Option<&'static ItsDomain> {
     ITS_DOMAIN.get()
+}
+
+/// Whether `hwirq` is inside the registered ITS child's LPI range.
+pub(super) fn is_lpi(hwirq: usize) -> bool {
+    ITS_DOMAIN
+        .get()
+        .is_some_and(|domain| (LPI_BASE..domain.lpi_end).contains(&hwirq))
+}
+
+/// Domain source for a claim: the ITS child for an LPI, otherwise the GIC root.
+pub(super) fn claim_domain(hwirq: usize) -> Option<kirq::IrqDomainId> {
+    ITS_DOMAIN
+        .get()
+        .filter(|domain| (LPI_BASE..domain.lpi_end).contains(&hwirq))
+        .map(ItsDomain::domain_id)
+}
+
+/// Returns the LPI Fasteoi flow only after MAPTI has published a binding.
+///
+/// This is the same-commit flow gate: an ITS LPI without a completed binding
+/// remains `UnsupportedFlow`, so a number can never map without a chip.
+pub(super) fn select_lpi_flow(desc: kirq::IrqDesc) -> Option<kirq::IrqFlow> {
+    let domain = ITS_DOMAIN.get()?;
+    if desc.domain != Some(domain.domain) || !(LPI_BASE..domain.lpi_end).contains(&desc.hwirq) {
+        return None;
+    }
+    runtime::lpi_flow(desc.hwirq)
 }
 
 unittest::path_mod_test!(tests, "../../ut-tests/gic_its.rs");
