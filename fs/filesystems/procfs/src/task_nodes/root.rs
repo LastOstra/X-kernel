@@ -122,6 +122,7 @@ impl SimpleDirOps for ProcessTaskDir {
             self.fs.clone(),
             &task,
             self.observer_ns.clone(),
+            false,
         ))
     }
 
@@ -1246,6 +1247,10 @@ struct ThreadDir {
     fs: Arc<SimpleFs>,
     task: WeakKtaskRef,
     observer_ns: Option<Arc<PidNamespace>>,
+    /// Whether this node is the process (`/proc/<pid>`) view rather than a
+    /// single thread (`/proc/<pid>/task/<tid>`); selects the group CPU-time
+    /// aggregate in `stat`.
+    whole: bool,
 }
 
 fn make_thread_dir(
@@ -1254,11 +1259,13 @@ fn make_thread_dir(
     fs: Arc<SimpleFs>,
     task: &KtaskRef,
     observer_ns: Option<Arc<PidNamespace>>,
+    whole: bool,
 ) -> Dentry {
     let thread_dir = ThreadDir {
         fs: fs.clone(),
         task: KtaskRef::downgrade(task),
         observer_ns,
+        whole,
     };
 
     #[cfg(feature = "tee")]
@@ -1591,6 +1598,7 @@ impl SimpleDirOps for ThreadDir {
         let fs = self.fs.clone();
         let task_weak = self.task.clone();
         let observer_ns = self.observer_ns.clone();
+        let whole = self.whole;
         match name {
             "stat" => lookup.file(
                 name,
@@ -1598,7 +1606,11 @@ impl SimpleDirOps for ThreadDir {
                     let task_weak = task_weak.clone();
                     move || {
                         let task = upgrade_task(&task_weak)?;
-                        let mut stat = TaskStat::from_thread(&task);
+                        let mut stat = if whole {
+                            TaskStat::from_process(&task)
+                        } else {
+                            TaskStat::from_thread(&task)
+                        };
                         if let Some(ns) = observer_ns.as_ref() {
                             stat.project_pid_namespace(task.as_thread().process(), ns);
                             if let Some(pid) = task.as_thread().task_number().nr_in(ns) {
@@ -1966,6 +1978,7 @@ impl SimpleDirOps for ProcFsHandler {
             self.fs.clone(),
             &task,
             self.observer_ns.clone(),
+            true,
         ))
     }
 
