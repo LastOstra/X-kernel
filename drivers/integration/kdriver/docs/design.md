@@ -453,8 +453,9 @@ spins in the handler forever, starving the very activation that would have
 installed the owner. `virtio::probe_pci_device` masks INTx for those kinds, and
 activation unmasks it only after registering the handler; a devres cleanup
 re-masks it before the action is released. Input and display use the shared
-`set_pci_intx_disabled` helper; vsock never re-enables INTx because it does not
-use it.
+`set_pci_intx_disabled` helper; vsock arms the line through `arm_pci_intx`
+only after its devm IRQ action is live, and an activation whose handler
+registration fails leaves INTx masked and publishes nothing.
 
 ### Platform bus enumeration
 
@@ -710,7 +711,7 @@ transports:
      IRQ registration, INTx masking and GPU close callbacks all belong to that
      binding, including probe-failure rollback.
    - `DeviceKind::Input` → local `virtio/input.rs` activation → devres IRQ registration → PCI INTx enable when applicable → `kclass::publish_input`
-   - `DeviceKind::Vsock` → `VirtIoSocket::try_new` → `kclass::publish_vsock`
+   - `DeviceKind::Vsock` → local `virtio/vsock.rs` activation → devres IRQ registration → PCI INTx enable when applicable → `kclass::publish_vsock`; an MMIO device whose capability carries no IRQ resource takes the polling fallback, which registers no handler and publishes a polled device
    - `DeviceKind::Fs9p` → `VirtIo9p::try_new` → `kclass::publish_virtio_9p`
    - `DeviceKind::Hwrng` (platform/MMIO only) → `VirtIoRng::try_new_with_dma`.
      The firmware device's resolved `DmaInfo` is wrapped in
@@ -948,6 +949,11 @@ hard-coded total IRQ limit.
   its INTx-mask cleanup after the action, so LIFO device removal masks the
   source first, then releases and synchronizes the action before the detached
   class object and its shared transport state are finally dropped.
+- A VirtIO vsock activation follows the same order: devm IRQ action, then PCI
+  INTx arm (which registers the re-mask cleanup), then class publication. LIFO
+  device removal therefore withdraws the class entry, re-masks INTx, and
+  releases the shared action in that order. The no-IRQ MMIO fallback registers
+  no IRQ action and no INTx cleanup at all.
 - Shared DMA buffers are reclaimed by `kdma::deallocate_dma_memory` after
   the last handle drops.
 

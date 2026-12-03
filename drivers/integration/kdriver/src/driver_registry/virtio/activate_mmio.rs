@@ -142,14 +142,7 @@ pub(super) fn dispatch_virtio_try_new<T: virtio::Transport + Send + 'static>(
         }
         #[cfg(feature = "virtio-socket")]
         DeviceKind::Vsock => {
-            use super::glue::VirtIoSocket;
-            // Unit-test scenarios always run the counting HAL wrapper so the
-            // claim/DMA scenarios can attribute buffer traffic; counting is a
-            // transparent superset of the production HAL.
-            #[cfg(unittest)]
-            kclass::publish_vsock(ctx, VirtIoSocket::try_new_counting(transport, irq)?)?;
-            #[cfg(not(unittest))]
-            kclass::publish_vsock(ctx, VirtIoSocket::try_new(transport, irq)?)?;
+            super::vsock::activate_mmio(ctx, transport, irq)?;
             Ok(VirtioBindingData::NoPrivateState)
         }
         #[cfg(feature = "virtio-9p")]

@@ -124,6 +124,12 @@ fn activate_virtio_pci(
             .map(|_| VirtioBindingData::NoPrivateState);
     }
 
+    #[cfg(feature = "virtio-socket")]
+    if device_kind == DeviceKind::Vsock {
+        return super::vsock::activate_pci(ctx, transport, irq, config, bdf)
+            .map(|_| VirtioBindingData::NoPrivateState);
+    }
+
     #[cfg(feature = "virtio-net")]
     if device_kind == DeviceKind::Net {
         let config_irq = transport.config_irq();
@@ -153,7 +159,11 @@ fn activate_virtio_pci(
 
 /// Arm this function after its handler is live. LIFO cleanup masks just the
 /// function before its shared IRQ action is removed.
-#[cfg(any(feature = "virtio-gpu", feature = "virtio-input"))]
+#[cfg(any(
+    feature = "virtio-gpu",
+    feature = "virtio-input",
+    feature = "virtio-socket"
+))]
 pub(super) fn arm_pci_intx(
     ctx: &kdevice::ProbeContext<'_>,
     config: &mut pci::PciConfigAccess,
@@ -229,19 +239,23 @@ fn no_interrupt_error(device: &DeviceObject, device_kind: DeviceKind) -> DriverE
 ///
 /// Only the device kinds that mask INTx at probe and unmask it after
 /// registering their handler call this. A configuration with `virtio` but
-/// neither kind (virtcca enables virtio without display or input) has no
+/// none of them (virtcca enables virtio without display or input) has no
 /// caller, so the definition is expected to be dead there. `unittest` alone is
 /// not a caller either: the input test module that names it is gated on
 /// `virtio-input` as well.
 #[cfg_attr(
-    not(any(feature = "virtio-gpu", feature = "virtio-input")),
+    not(any(
+        feature = "virtio-gpu",
+        feature = "virtio-input",
+        feature = "virtio-socket"
+    )),
     expect(
         dead_code,
         reason = "CG-024-lint-exceptions: dead_code: probe-time INTx masking is shared by every \
                   device kind that installs its interrupt owner late; a virtio configuration may \
-                  enable neither virtio-gpu nor virtio-input (virtcca does), leaving the helper \
-                  unused. It is used as soon as either kind is enabled, which is every \
-                  configuration that has a display or input device"
+                  enable none of virtio-gpu, virtio-input, and virtio-socket (virtcca does), \
+                  leaving the helper unused. It is used as soon as any of those kinds is enabled, \
+                  which is every configuration that has a display, input, or socket device"
     )
 )]
 pub(super) fn set_pci_intx_disabled(

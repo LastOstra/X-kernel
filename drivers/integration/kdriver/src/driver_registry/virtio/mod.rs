@@ -45,6 +45,9 @@ mod block;
 #[cfg(feature = "virtio-input")]
 mod input;
 
+#[cfg(feature = "virtio-socket")]
+mod vsock;
+
 #[cfg(unittest)]
 use self::capability::reset_capabilities_for_tests;
 use self::{

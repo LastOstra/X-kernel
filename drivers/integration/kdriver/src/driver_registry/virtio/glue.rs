@@ -110,51 +110,6 @@ cfg_if! {
 }
 
 cfg_if! {
-    if #[cfg(feature = "virtio-socket")] {
-        pub(super) struct VirtIoSocket;
-
-        impl VirtIoSocket {
-            #[cfg(not(unittest))]
-            pub(super) fn try_new<T: virtio::Transport + 'static>(
-                transport: T,
-                _irq: Option<driver_os_api::IrqResource>,
-            ) -> DriverResult<kclass::prelude::VsockDeviceImpl> {
-                Ok(Box::new(virtio::VirtIoVsockDev::<
-                    VirtIoHalImpl,
-                    T,
-                >::try_new(transport)?))
-            }
-
-            /// Constructs a socket through the test counting HAL.
-            ///
-            /// Everything else, including the production HAL, the RX buffer
-            /// size and the provider/bounce-pool paths, is identical to the
-            /// production constructor. Unit-test dispatch always routes VSOCK
-            /// here so the fixture scenarios can attribute these counts.
-            #[cfg(unittest)]
-            #[expect(
-                clippy::allow_attributes,
-                reason = "CG-024-lint-exceptions: Dylint lint is unknown to ordinary Clippy"
-            )]
-            #[allow(
-                unknown_lints,
-                std_box_in_kernel_tests,
-                reason = "CG-049-no-std-box-in-kernel-tests: the counting-HAL fixture returns the production boxed VsockDeviceImpl required by kclass publication"
-            )]
-            pub(super) fn try_new_counting<T: virtio::Transport + 'static>(
-                transport: T,
-                _irq: Option<driver_os_api::IrqResource>,
-            ) -> DriverResult<kclass::prelude::VsockDeviceImpl> {
-                Ok(Box::new(virtio::VirtIoVsockDev::<
-                    super::virtio_mmio_support::CountingVirtIoHal,
-                    T,
-                >::try_new(transport)?))
-            }
-        }
-    }
-}
-
-cfg_if! {
     if #[cfg(feature = "virtio-9p")] {
         pub(super) struct VirtIo9p;
 

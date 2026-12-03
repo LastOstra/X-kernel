@@ -467,8 +467,11 @@ Invariants:
   device, then detaches/unshares/frees RX buffers and releases queue rings
   before the transport, mapping and claim are dropped. The reset return value
   proves the device stopped accessing shared memory (status readback); it does
-  not by itself prove host-side IRQ callbacks have quiesced. VSOCK is polled
-  and registers no IRQ callback. The reset has no timeout and busy-polls, so
+  not by itself prove host-side IRQ callbacks have quiesced. An IRQ-backed
+  VSOCK registers its devres handler before PCI INTx is armed, so the LIFO
+  drain re-masks the line and synchronizes the action release before the
+  detached class object drops; the no-IRQ MMIO fallback registers no handler
+  at all. The reset has no timeout and busy-polls, so
   removal can wait with interrupts disabled. The MMIO integration tests assert
   that the production HAL and provider counters return to their pre-probe
   baseline after removal.
@@ -707,6 +710,7 @@ Callers:
 | T-17 | A stale or forged firmware-node handle lets probe read another device's properties | Medium | A handle is constructed for storage that has been freed, or one backend is confused with another | `FwNode` equality includes the backend pointer and local id; fallible backend queries return `FwError::InvalidNode` for unknown handles (infallible `name`/`parent` accessors return `None`); only boot-static backends are published; `kdriver` copies the handle resolved during discovery and never re-searches by name or compatible. |
 | T-18 | Two enumeration/driver-registration paths bind the same descriptor, producing duplicate devices or a deadlock | Medium | A backend rescans while a probe or another registration scan is in flight | `kdevice` serializes binders on the descriptor's stable binding lock; `kdriver` treats `Busy` (same-task recursion only) and core errors as "leave Pending, log, retry later", and `Skipped` as already bound. |
 | T-19 | A VirtIO GPU command waits indefinitely for completion | Medium | Missing route, registration after discovery, or IRQ disabled across the wait | `gpu::activate` registers the shared handler before `DRIVER_OK`. The driver rejects non-sleepable callers and drains commands before PCI INTx is masked. |
+| T-20 | VirtIO vsock unmasks PCI INTx before its handler is live, stalling the shared line | High | Activation arms the line while no action is installed | `virtio/vsock.rs` registers the devres action first and arms INTx only after registration succeeds; a failed registration leaves INTx masked, and the registered handler ignores a foreign line's event. |
 
 Impact levels:
 
@@ -723,7 +727,7 @@ Impact levels:
 | F-03 | One device fails probe | Every matching driver's `probe_device` returns an error | That descriptor stays `Pending`; no runtime object leaks | Other devices on the same bus activate normally; a later probe or driver registration may retry | 4 | `kdevice` rolls each candidate back and requeues; `kdriver` logs the `Unclaimed` outcome and places the descriptor in the unclaimed list, then continues with subsequent devices. |
 | F-04 | PCI BAR allocator uninitialized | `pci_bar_allocation_range()` returns `None` and a device has unassigned memory BARs | The PCI device is skipped | One PCI device unavailable | 3 | `configure_pci_device_if_needed` returns `NoMemory`, and the device is skipped. |
 | F-05 | VirtIO MMIO probe finds no matching device | Empty slot (id 0), a different or unknown device id, or a `MagicValue` mismatch | The candidate fails with `Unsupported`/`Io` and the descriptor stays `Pending` | Other platform devices and candidates are unaffected | 4 | The raw id is classified before any transport is constructed; identification is read-only, so a failed candidate cannot reset the device. Log the raw id and continue with the next candidate. |
-| F-06 | IRQ handler registration fails | `kirq` rejects a shared action or its action limit is reached | The device cannot receive interrupts | Block and input devices are not published; no polling fallback | 3 | `request_irq` returns `Busy`; partial activation is dropped before probe returns an error. |
+| F-06 | IRQ handler registration fails | `kirq` rejects a shared action or its action limit is reached | The device cannot receive interrupts | Block, input, and vsock devices are not published; vsock's polling fallback applies only when no IRQ resource exists, not to a failed registration | 3 | `request_irq` returns `Busy`; partial activation is dropped before probe returns an error. |
 | F-07 | PCI host bridge adoption fails | Platform bus unregistered or `adopt_active_device` fails | PCI devices have no host bridge parent | PCI endpoints are still enumerated, but the device tree is incomplete | 3 | Log a warning and continue enumeration with a parentless layout. |
 | F-08 | Static device MMIO mapping fails | Invalid `kbuild_config` address or absent hardware | The static device unavailable | Other devices on the same bus unaffected | 3 | `iomap_first_mmio` returns an error, and probe fails. |
 | F-09 | Bus-type matcher is not ready when a driver registers | `register_bus_type` runs after driver registration | No device matches the driver | Devices enter the unclaimed list | 2 | `default_bus_manager` registers bus-type matchers before bus backends; drivers are then registered in `DeviceManager::new`. |
@@ -828,6 +832,12 @@ When modifying this module, verify:
   masks it again before handler release, and leaves an empty input ISR
   unclaimed. Its input-layer notifier is called only for a queue interrupt;
   configuration interrupts do not wake input readers.
+- VirtIO vsock keeps the same discipline: the devres IRQ action is registered
+  before INTx is armed and before `publish_vsock`; a handler-registration
+  failure publishes nothing and leaves the line masked. The captured handler
+  holds device state, not the class device, and acknowledges only its own
+  line's events. The MMIO no-IRQ fallback polls without registering a
+  handler.
 - New IRQ release uses `driver-os-api-xkernel` to call the matching `kirq` release API
   by token; `kirq` performs masking, synchronization, and cleanup after the final action leaves.
 - When a new bus backend implements `BusBackend`, an individual device error in
