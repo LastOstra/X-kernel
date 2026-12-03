@@ -6,7 +6,7 @@ use crate::{
     queue::{Descriptor, fake_read_write_queue},
     transport::InterruptStatus,
 };
-use alloc::{sync::Arc, vec::Vec};
+use alloc::{collections::VecDeque, sync::Arc, vec::Vec};
 use core::{
     fmt::{self, Debug, Formatter},
     sync::atomic::{AtomicBool, Ordering},
@@ -26,6 +26,12 @@ pub struct FakeTransport<C> {
     pub device_features: u64,
     /// The mutable state of the transport.
     pub state: Arc<Mutex<State<C>>>,
+}
+
+impl<C: FromBytes + Immutable + IntoBytes> super::BoundedResetTransport for FakeTransport<C> {
+    fn reset_and_release(mut self, polls: usize) -> core::result::Result<(), Self> {
+        if self.reset_with_limit(polls) { Ok(()) } else { Err(self) }
+    }
 }
 
 impl<C: FromBytes + Immutable + IntoBytes> Transport for FakeTransport<C> {
@@ -108,12 +114,14 @@ impl<C: FromBytes + Immutable + IntoBytes> Transport for FakeTransport<C> {
 
     fn ack_interrupt(&mut self) -> InterruptStatus {
         let mut state = self.state.lock().unwrap();
-        let pending = state.interrupt_pending;
-        if pending {
-            state.interrupt_pending = false;
-            return InterruptStatus::QUEUE_INTERRUPT;
+        let mut status = InterruptStatus::empty();
+        if core::mem::take(&mut state.interrupt_pending) {
+            status |= InterruptStatus::QUEUE_INTERRUPT;
         }
-        InterruptStatus::empty()
+        if core::mem::take(&mut state.config_interrupt_pending) {
+            status |= InterruptStatus::DEVICE_CONFIGURATION_INTERRUPT;
+        }
+        status
     }
 
     fn read_config_generation(&self) -> u32 {
@@ -131,9 +139,13 @@ impl<C: FromBytes + Immutable + IntoBytes> Transport for FakeTransport<C> {
         if size_of::<C>() < offset + size_of::<T>() {
             Err(Error::ConfigSpaceTooSmall)
         } else {
-            let state = self.state.lock().unwrap();
+            let mut state = self.state.lock().unwrap();
             let bytes = &state.config_space.as_bytes()[offset..offset + size_of::<T>()];
-            Ok(T::read_from_bytes(bytes).unwrap())
+            let value = T::read_from_bytes(bytes).unwrap();
+            if state.config_changes.front().map(|entry| entry.0) == Some(offset) {
+                state.config_space = state.config_changes.pop_front().unwrap().1;
+            }
+            Ok(value)
         }
     }
 
@@ -172,12 +184,17 @@ pub struct State<C> {
     pub guest_page_size: u32,
     /// Whether the transport has an interrupt pending.
     pub interrupt_pending: bool,
+    /// Whether the device has signalled a configuration-space change.
+    pub config_interrupt_pending: bool,
     /// The state of the transport's queues.
     pub queues: Vec<QueueStatus>,
     /// The config generation which the transport should report.
     pub config_generation: u32,
     /// The state of the transport's VirtIO configuration space.
     pub config_space: C,
+    /// Scripted config snapshots applied after a read of the specified offset;
+    /// leaves the generation unchanged to exercise transports with a fixed value.
+    pub config_changes: VecDeque<(usize, C)>,
 }
 
 impl<C> Debug for State<C> {
@@ -203,9 +220,11 @@ impl<C> State<C> {
             driver_features: 0,
             guest_page_size: 0,
             interrupt_pending: false,
+            config_interrupt_pending: false,
             queues,
             config_generation: 0,
             config_space,
+            config_changes: VecDeque::new(),
         }
     }
 
@@ -219,6 +238,7 @@ impl<C> State<C> {
             queue.descriptors as *const [Descriptor; QUEUE_SIZE],
             queue.driver_area as *const u8,
             queue.device_area as *mut u8,
+            false,
             |input| {
                 assert_eq!(input, Vec::new());
                 data.to_owned()
@@ -242,6 +262,7 @@ impl<C> State<C> {
             queue.descriptors as *const [Descriptor; QUEUE_SIZE],
             queue.driver_area as *const u8,
             queue.device_area as *mut u8,
+            false,
             |input| {
                 ret = Some(input);
                 Vec::new()
@@ -268,8 +289,26 @@ impl<C> State<C> {
             queue.descriptors as *const [Descriptor; QUEUE_SIZE],
             queue.driver_area as *const u8,
             queue.device_area as *mut u8,
+            false,
             handler,
         )
+    }
+
+    /// Serves one bidirectional command carried by a writable descriptor.
+    pub fn complete_inout_command(
+        &mut self,
+        queue_index: u16,
+        handle: impl FnOnce(Vec<u8>) -> Vec<u8>,
+    ) {
+        let queue = &self.queues[usize::from(queue_index)];
+        assert_eq!(queue.size, 1);
+        assert!(fake_read_write_queue::<1>(
+            queue.descriptors as *const _,
+            queue.driver_area as *const u8,
+            queue.device_area as *mut u8,
+            true,
+            handle,
+        ));
     }
 
     /// Waits until the given queue is notified.

@@ -16,7 +16,8 @@ registers or perform sleepable I/O. The PM caller must restore device access
 and obey the provider's execution-context requirements; sampling runs outside
 timekeeper and observer locks. Other external inputs enter through
 the `SystemTime` sample passed to `initialize_realtime`/`set_realtime_checked`,
-and the `TimeSpan` passed to `inject_sleeptime`;
+the `TimeSpan` passed to `inject_sleeptime`, and the cumulative nanoseconds
+passed to `HostSleepCounter::update`.
 `SystemTime` construction itself normalizes and validates component ranges. `set_realtime_checked` performs a
 built-in range check on the sample: the wall clock must not be earlier than the current `CLOCK_MONOTONIC` value, nor
 exceed the upper bound `MAX_SETTABLE_UNIX_SECONDS` (Linux `KTIME_SEC_MAX`); on validation failure it
@@ -27,6 +28,15 @@ as are the REALTIME addition and the existing wall-clock upper bound. On failure
 `SleepTimeError::OutOfRange` with no partial modification. When the monotonic reading is earlier than the associated baseline, it returns
 `SleepTimeError::InvalidMonotonicBaseline`, so callers can distinguish range errors from underlying baseline anomalies. This interface is not exposed directly to user space,
 and is not responsible for authenticating RTC samples, detecting real suspend, or deduplication.
+
+`HostSleepCounter::update` rejects a decreasing host total with
+`HostSleepError::CounterRegressed` and keeps its baseline. If another source
+has already accounted for sleep, it adopts the current host total and
+timekeeper sleep value as the next baseline. A nonzero host delta in that
+case returns `HostSleepError::OverlappingSource` without updating the clocks.
+Otherwise a zero delta succeeds without an update. If the timekeeper rejects
+a delta, `HostSleepError::Timekeeper` preserves the underlying error and the
+previous baseline remains available for a retry.
 
 ## Memory Safety Invariants
 
@@ -50,7 +60,7 @@ or user-memory boundary, and does not write global time.
 | T-02 | Initialization input out of range | Medium | Out-of-bounds SystemTime sample | `SystemTime` construction normalizes components; read path falls back to checked/saturating arithmetic |
 | T-03 | IRQ-context deadlock | High | Writer holds the lock while an interrupt reads realtime | Both reads and writes use `SpinRwNoIrq` (interrupts disabled); the write critical section is very short |
 | T-04 | Wall-clock step back causes negative duration | Medium | realtime is set to the past | `duration_since` returns an error instead of underflowing; deadline conversion treats the deadline as already expired |
-| T-05 | Duplicate injection, or injection of time already counted in MONOTONIC | High | PM caller violates the settlement contract | The caller maintains the sleep transaction and source selection; this phase is not wired into the production path |
+| T-05 | Duplicate injection, or injection of time already counted in MONOTONIC | High | PM caller violates the settlement contract | Guest PM owns its sleep transaction. For host sleep, the pvclock driver tracks cumulative time already applied. The VMM is trusted to report intervals excluded from the Guest monotonic clock. |
 | T-06 | Compensation overflow causes a partial state update | High | Oversized delta or accumulated value | Both states are committed only after all computations succeed; on failure the original values are kept |
 | T-07 | Stale deadline still used after a time update | High | A future caller does not handle timer recovery | A generation is published when the state is committed and waiters are woken after unlock; consumers keep the original-domain deadline and re-evaluate |
 
@@ -68,7 +78,7 @@ or user-memory boundary, and does not write global time.
 - Under the TIMEKEEPER lock, only the generation is published and wake sources are cloned; wakers are invoked outside the lock.
 - Wait registrations are managed through PollRegistrations and cleaned up on cancellation; allocation failure returns an error.
 - Generation checks before and after registration prevent missing an already published change; the time predicate is still checked after wakeup.
-- The injection source and exactly-once settlement are still guaranteed by the future PM caller; notification cannot prove real suspend.
+- Guest PM owns the sleep transaction. For host-only sleep, the driver must select one trusted counter that measures time excluded from MONOTONIC.
 
 ## Persistent Observer Constraints
 

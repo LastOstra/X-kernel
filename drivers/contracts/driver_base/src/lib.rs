@@ -82,6 +82,8 @@ pub enum DeviceKind {
     Bus,
     /// Hardware or virtual random source device.
     Hwrng,
+    /// Paravirtual or hardware clock.
+    Clock,
 }
 
 impl DeviceKind {
@@ -116,6 +118,7 @@ impl DeviceKind {
             Fs9p => "fs9p",
             Bus => "bus",
             Hwrng => "hwrng",
+            Clock => "clock",
         }
     }
 }

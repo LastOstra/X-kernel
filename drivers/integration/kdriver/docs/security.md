@@ -955,3 +955,16 @@ IRQ-safe and non-sleeping; (2) coherent ring allocation happens in sleepable
 probe context; (3) coherent release is a task-context duty executed by
 `del_vqs` before the capability drops.
 
+
+### Host-reported sleep
+
+The pvclock provider is trusted to report time that the architectural counter
+excluded. The Guest cannot infer physical sleep from a gap in vCPU execution.
+It rejects regressing reports, and checks clock arithmetic before publishing.
+Only one source may bind. A separately committed sleep measurement starts a
+new baseline because the host protocol carries no per-interval identity.
+Registration requires the used length to cover the status byte at offset 24
+and fit within the 32-byte command. An OK status completes registration even
+when the used length excludes trailing padding.
+The command, ring and dedicated page remain owned until confirmed reset. If
+the device cannot acknowledge reset, its published DMA memory is quarantined.

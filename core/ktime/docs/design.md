@@ -88,7 +88,7 @@ This design reuses kpoll's registration and cleanup capabilities and adds no new
 
 The generic layer only accepts sleep time that has been confirmed and not yet counted in MONOTONIC; the caller is responsible for the formal
 suspend/resume transaction, freezing the underlying clock and restoring its baseline, source selection, and exactly-once settlement.
-This generic layer does not wire ARM64 fixups, a production PM caller or a host protocol; RTC-based estimation is provided separately by `rtc.rs`.
+The crosvm Guest driver passes the cumulative host sleep counter to `HostSleepCounter`. MONOTONIC must exclude the reported duration. The cursor and clocks commit under one writer lock. A failed clock update keeps the cursor for retry. If another source has already injected sleep since the last report, the overlapping report establishes a new baseline without adding an ambiguous interval.
 
 BOOTTIME / absolute REALTIME waits and timers retain the deadline in the original domain; converting it to the monotonic clock
 is only a snapshot for programming the current hardware timer, and it must be recomputed after a clock change.
@@ -150,9 +150,7 @@ The credential owns an internal reclaim guard bound to the Timekeeper that issue
 without compensating time, notifying, or restoring hardware; dropping an old credential that was already completed or cancelled does not clear a new transaction.
 An ordinary early return on an error path can also release settlement ownership. Drop briefly acquires the time write lock and must not run while holding
 that lock or in an NMI; the PM owner remains responsible for rolling back hardware and tasks, and must not mem::forget the credential.
-Deliberately bypassing the destructor does not guarantee that ownership is restored. When identifiers are exhausted it fails rather than wrapping around. There is no production PM caller,
-and unit tests are also not used to prove
-real hardware suspend, multi-core resume ordering, or cross-host clock trustworthiness.
+When the identifier space is exhausted, allocation fails. Guest-initiated sleep uses this transaction through the RTC adapter in `kpm`.
 
 ## Persistent-clock RTC fallback
 
@@ -178,8 +176,9 @@ MONOTONIC and the device/IRQ resources needed for RTC access -> resume_from_rtc
 -> finish per-CPU event restoration and re-arbitrate deadlines.
 `mark_suspended` is an explicit PM assertion, not hardware detection. Resume
 before this boundary is rejected without reading RTC. Earlier aborts cancel.
-No production PM/host protocol is connected; real use requires the monotonic
-freeze/rebase capability supplied separately by #1165.
+Guest-initiated sleep requires the platform's monotonic freeze and rebase support.
+When only the host sleeps, the Guest remains awake and the pvclock driver's
+cumulative report supplies the missing time.
 
 RTC I/O runs in the backend's permitted sleepable context with no spinlock held.
 Two short `clock_reading()` calls bracket it, retaining the after-read coherent

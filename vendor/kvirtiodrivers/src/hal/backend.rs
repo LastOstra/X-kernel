@@ -75,22 +75,50 @@ pub unsafe trait DmaBackend: Clone {
 
 /// Compatibility backend forwarding to the original static [`Hal`] API.
 #[derive(Debug)]
-pub struct StaticHal<H: Hal>(PhantomData<fn() -> H>);
+pub struct StaticHal<H: Hal> {
+    inout_commands: bool,
+    hal: PhantomData<fn() -> H>,
+}
+
+impl<H: Hal> StaticHal<H> {
+    /// crosvm pvclock reads the initial request and writes its status into the
+    /// same writable descriptor. A bounce mapping must copy in both directions.
+    pub(crate) fn inout_commands() -> Self {
+        Self {
+            inout_commands: true,
+            hal: PhantomData,
+        }
+    }
+
+    fn mapping_direction(&self, direction: BufferDirection) -> BufferDirection {
+        if self.inout_commands && direction == BufferDirection::DeviceToDriver {
+            BufferDirection::Both
+        } else {
+            direction
+        }
+    }
+}
 
 impl<H: Hal> Clone for StaticHal<H> {
     fn clone(&self) -> Self {
-        Self::default()
+        Self {
+            inout_commands: self.inout_commands,
+            hal: PhantomData,
+        }
     }
 }
 
 impl<H: Hal> Default for StaticHal<H> {
     fn default() -> Self {
-        Self(PhantomData)
+        Self {
+            inout_commands: false,
+            hal: PhantomData,
+        }
     }
 }
 
-// SAFETY: Every operation forwards unchanged to the same Hal implementation;
-// clones carry no per-instance state and therefore share that implementation.
+// SAFETY: The same HAL and mapping direction are used for share and unshare.
+// In/out command buffers are exclusively borrowed initialized writable buffers.
 unsafe impl<H: Hal> DmaBackend for StaticHal<H> {
     fn allocate(
         &self,
@@ -125,6 +153,7 @@ unsafe impl<H: Hal> DmaBackend for StaticHal<H> {
         direction: BufferDirection,
         access_platform: bool,
     ) -> Result<PhysAddr> {
+        let direction = self.mapping_direction(direction);
         // SAFETY: The caller upholds the same buffer contract as Hal::share.
         let paddr = unsafe { H::share(buffer, direction, access_platform) };
         // Hal::share uses zero as its failure sentinel. Do not publish a
@@ -143,6 +172,7 @@ unsafe impl<H: Hal> DmaBackend for StaticHal<H> {
         direction: BufferDirection,
         access_platform: bool,
     ) {
+        let direction = self.mapping_direction(direction);
         // SAFETY: The caller supplies the original live mapping after device access ends.
         unsafe { H::unshare(paddr, buffer, direction, access_platform) };
     }

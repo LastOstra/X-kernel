@@ -118,6 +118,11 @@ fn activate_virtio_pci(
         return super::gpu::activate(ctx, transport, Some(irq), Some((config, bdf)))
             .map(|_| VirtioBindingData::NoPrivateState);
     }
+    #[cfg(feature = "virtio-pvclock")]
+    if device_kind == DeviceKind::Clock {
+        return super::pvclock::activate(ctx, transport, irq, config, bdf)
+            .map(|()| VirtioBindingData::NoPrivateState);
+    }
     #[cfg(feature = "virtio-input")]
     if device_kind == DeviceKind::Input {
         return input::activate_pci(ctx, transport, irq, config, bdf)
@@ -162,6 +167,7 @@ fn activate_virtio_pci(
 #[cfg(any(
     feature = "virtio-gpu",
     feature = "virtio-input",
+    feature = "virtio-pvclock",
     feature = "virtio-socket"
 ))]
 pub(super) fn arm_pci_intx(
@@ -247,15 +253,16 @@ fn no_interrupt_error(device: &DeviceObject, device_kind: DeviceKind) -> DriverE
     not(any(
         feature = "virtio-gpu",
         feature = "virtio-input",
+        feature = "virtio-pvclock",
         feature = "virtio-socket"
     )),
     expect(
         dead_code,
         reason = "CG-024-lint-exceptions: dead_code: probe-time INTx masking is shared by every \
                   device kind that installs its interrupt owner late; a virtio configuration may \
-                  enable none of virtio-gpu, virtio-input, and virtio-socket (virtcca does), \
-                  leaving the helper unused. It is used as soon as any of those kinds is enabled, \
-                  which is every configuration that has a display, input, or socket device"
+                  disable all late INTx registrations (as virtcca does), leaving the helper \
+                  unused. It is used as soon as any of those kinds is enabled, including \
+                  configurations with a display, input, pvclock, or socket device"
     )
 )]
 pub(super) fn set_pci_intx_disabled(

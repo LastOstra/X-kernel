@@ -1080,3 +1080,16 @@ before it by the PM depth order, so a bound transport must not veto
 `PowerDevices::prepare`. Keeping the MMIO registers valid across S3 is the
 firmware/function-domain contract; the full register-retention audit across the
 VirtIO driver family is an M5 item, not claimed here.
+
+### ARM64 crosvm host sleep
+
+On a crosvm Guest whose architectural counter stops during physical host sleep,
+`KFEAT_DRIVER_VIRTIO_PVCLOCK` binds the experimental ChromeOS PCI device
+`1af4:107d` (VirtIO type 61). It requires the INJECT_SLEEP feature, shared INTx,
+and the platform's direct GPA DMA window. Registration publishes the pvclock
+page through queue zero. The driver retains the architectural counter as the
+MONOTONIC source. Configuration interrupts deliver the cumulative sleep count
+to `ktime::HostSleepCounter`, which advances BOOTTIME and REALTIME and wakes
+their timers. A transient configuration read or competing time update is
+retried by delayed work even if another interrupt never arrives. Unbind masks
+INTx, removes its handler and drains that work before releasing the device.

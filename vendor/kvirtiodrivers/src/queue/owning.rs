@@ -44,11 +44,19 @@ impl<H: Hal, const SIZE: usize, const BUFFER_SIZE: usize> OwningQueue<H, SIZE, B
     /// here: earlier published buffers remain in the queue for the device owner
     /// to release after the stop.
     pub unsafe fn fill(&mut self) -> Result<()> {
+        self.fill_initialized(|_| {})
+    }
+
+    // Publishing remains private to either the existing fill caller's lifetime
+    // contract or the transport-owning one-shot setup guard below.
+    fn fill_initialized(&mut self, initialize: impl Fn(&mut [u8; BUFFER_SIZE])) -> Result<()> {
         for index in 0..SIZE {
             if self.buffers[index].is_some() {
                 continue;
             }
-            let mut buffer: Box<[u8; BUFFER_SIZE]> = FromZeros::new_box_zeroed().unwrap();
+            let mut buffer: Box<[u8; BUFFER_SIZE]> =
+                FromZeros::new_box_zeroed().map_err(|_| Error::DmaError)?;
+            initialize(&mut buffer);
             // SAFETY: On success the buffer lives in `self.buffers` until this
             // queue is destroyed; the caller stops the device before that.
             let token = match unsafe { self.queue.add(&[], &mut [buffer.as_mut_slice()]) } {
@@ -243,5 +251,109 @@ impl<H: Hal, const SIZE: usize, const BUFFER_SIZE: usize> Drop
         // before dropping. A queue which was never filled has nothing to
         // unshare and this only frees (or does nothing).
         unsafe { self.detach_and_free_all() };
+    }
+}
+
+
+/// Owns a single setup queue, its device, and the resource whose address the
+/// command registers. Dropping the guard releases all DMA only after reset.
+pub(crate) struct SetupQueue<H: Hal, T: crate::transport::BoundedResetTransport, const N: usize> {
+    endpoint: Option<SetupEndpoint<H, T, N>>,
+}
+
+struct SetupEndpoint<H: Hal, T, const N: usize> {
+    transport: T,
+    command: Option<(OwningQueue<H, 1, N>, crate::hal::Dma<H>)>,
+}
+
+// Drop must work even after the caller's monotonic deadline has expired.
+const RESET_STATUS_READS: usize = 65_536;
+
+impl<H: Hal, T: crate::transport::BoundedResetTransport, const N: usize> SetupQueue<H, T, N> {
+    pub(crate) fn new(mut transport: T) -> Result<Self> {
+        // A failed previous bind may still own a queue on this same device.
+        // Acknowledge reset before allocating or publishing another queue.
+        if !transport.reset_with_limit(RESET_STATUS_READS) {
+            // Its ordinary destructor may reset and wait indefinitely.
+            core::mem::forget(transport);
+            return Err(Error::NotReady);
+        }
+        Ok(Self { endpoint: Some(SetupEndpoint { transport, command: None }) })
+    }
+
+    pub(crate) fn transport(&self) -> &T {
+        &self.endpoint.as_ref().expect("live setup endpoint").transport
+    }
+
+    pub(crate) fn negotiate<F>(&mut self, supported: F) -> Result<F>
+    where
+        F: bitflags::Flags<Bits = u64> + core::ops::BitAnd<Output = F> + core::fmt::Debug,
+    {
+        let endpoint = self.endpoint.as_mut().ok_or(Error::NotReady)?;
+        if endpoint.command.is_some() {
+            return Err(Error::AlreadyUsed);
+        }
+        Ok(endpoint.transport.begin_init_after_reset(supported))
+    }
+
+    pub(crate) fn ack_interrupt(&mut self) -> crate::transport::InterruptStatus {
+        self.endpoint.as_mut().expect("live setup endpoint").transport.ack_interrupt()
+    }
+
+    /// Pass only the bytes covered by the used-ring entry to the command validator.
+    pub(crate) fn submit(
+        &mut self,
+        queue_index: u16,
+        access_platform: bool,
+        resource: crate::hal::Dma<H>,
+        request: [u8; N],
+        expired: impl Fn() -> bool,
+        validate: impl FnOnce(&[u8]) -> Result<()>,
+    ) -> Result<()> {
+        let endpoint = self.endpoint.as_mut().ok_or(Error::NotReady)?;
+        if endpoint.command.is_some() {
+            return Err(Error::AlreadyUsed);
+        }
+        let transport = &mut endpoint.transport;
+        let ring = VirtQueue::new_with_dma(
+            transport,
+            queue_index,
+            false,
+            false,
+            access_platform,
+            crate::hal::StaticHal::inout_commands(),
+        )?;
+        let (queue, _) = endpoint.command.insert((OwningQueue::empty(ring), resource));
+        transport.finish_init();
+        queue.fill_initialized(|buffer| buffer.copy_from_slice(&request))?;
+        transport.notify(queue_index);
+        loop {
+            if let Some((response, _)) = queue.pop()? {
+                return validate(response);
+            }
+            if expired() {
+                return Err(Error::NotReady);
+            }
+            core::hint::spin_loop();
+        }
+    }
+}
+
+impl<H: Hal, T: crate::transport::BoundedResetTransport, const N: usize> Drop
+    for SetupQueue<H, T, N>
+{
+    fn drop(&mut self) {
+        let Some(endpoint) = self.endpoint.take() else {
+            return;
+        };
+        // Default to retaining DMA, even during an unexpected transport panic.
+        let command = core::mem::ManuallyDrop::new(endpoint.command);
+        match endpoint.transport.reset_and_release(RESET_STATUS_READS) {
+            Ok(()) => drop(core::mem::ManuallyDrop::into_inner(command)),
+            Err(transport) => {
+                log::error!("virtio: setup queue reset timed out; retaining device DMA memory");
+                core::mem::forget(transport);
+            }
+        }
     }
 }

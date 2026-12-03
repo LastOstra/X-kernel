@@ -67,6 +67,7 @@ virtio-gpu = ["dep:ktask", "display", "virtio", "virtio/gpu", "dep:kdevice_ueven
 virtio-input = ["input", "virtio", "virtio/input"]
 virtio-socket = ["vsock", "virtio", "virtio/socket"]
 virtio-9p = ["virtio", "virtio/virtio-9p", "kclass/virtio-9p"]
+virtio-pvclock = ["virtio", "virtio/pvclock", "dep:ktime"]
 virtio-rng = ["hwrng", "virtio", "virtio/rng"]
 
 console = ["char", "dep:console_driver"]
@@ -134,6 +135,7 @@ zerocopy.workspace = true
 khal = { workspace = true }
 rs_fdtree = { workspace = true, features = ["fwnode"] }
 rknpu-drm = { workspace = true, optional = true }
+ktime = { workspace = true, optional = true }
 ktime_types = { workspace = true }
 memspace = { workspace = true }
 kspin.workspace = true

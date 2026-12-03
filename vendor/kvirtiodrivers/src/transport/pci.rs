@@ -87,6 +87,7 @@ pub fn virtio_device_type(device_function_info: &DeviceFunctionInfo) -> Option<D
 /// Ref: 4.1 Virtio Over PCI Bus
 #[derive(Debug)]
 pub struct PciTransport {
+    reset_on_drop: bool,
     device_type: DeviceType,
     /// The bus, device and function identifier for the VirtIO device.
     device_function: DeviceFunction,
@@ -222,6 +223,7 @@ impl PciTransport {
         };
 
         Ok(Self {
+            reset_on_drop: true,
             device_type,
             device_function,
             common_cfg,
@@ -422,10 +424,22 @@ unsafe impl Send for PciTransport {}
 // fine to happen concurrently on different CPU cores.
 unsafe impl Sync for PciTransport {}
 
+impl super::BoundedResetTransport for PciTransport {
+    fn reset_and_release(mut self, polls: usize) -> core::result::Result<(), Self> {
+        if !self.reset_with_limit(polls) {
+            return Err(self);
+        }
+        self.reset_on_drop = false;
+        Ok(())
+    }
+}
+
 impl Drop for PciTransport {
     fn drop(&mut self) {
         // Reset the device when the transport is dropped.
-        self.reset()
+        if self.reset_on_drop {
+            self.reset();
+        }
     }
 }
 
@@ -567,6 +581,7 @@ mod tests {
         let mut notifications: [WriteOnly<u16>; 16] = core::array::from_fn(|_| WriteOnly(u16::MAX));
         let mut isr = ReadOnly(0u8);
         let mut transport = PciTransport {
+            reset_on_drop: true,
             device_type: DeviceType::Block,
             device_function: DeviceFunction {
                 bus: 0,

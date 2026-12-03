@@ -225,6 +225,15 @@ config KFEAT_DRIVER_VIRTIO_SOCKET
       Enable the virtio-vsock transport driver used by AF_VSOCK on virtio
       platforms.
 
+config KFEAT_DRIVER_VIRTIO_PVCLOCK
+    bool "crosvm ARM64 pvclock sleep accounting"
+    depends on ARCH_AARCH64 && KFEAT_VIRTIO_BUS_PCI
+    default n
+    help
+      Account for host-initiated sleep reported by the experimental crosvm
+      pvclock PCI device. The VMM must preserve the guest virtual counter
+      across host suspend and report cumulative sleep through device config.
+
 config KFEAT_DRIVER_VIRTIO_RNG
     bool "virtio-rng hardware driver"
     default n

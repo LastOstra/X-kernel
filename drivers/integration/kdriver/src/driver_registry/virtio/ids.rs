@@ -26,6 +26,7 @@ pub(crate) mod virtio_type {
     pub(crate) const GPU: u32 = 16;
     pub(crate) const INPUT: u32 = 18;
     pub(crate) const VSOCK: u32 = 19;
+    pub(crate) const PVCLOCK: u32 = 61;
 }
 
 /// Translate a Red Hat / VirtIO PCI device id (vendor `0x1af4`) into the
@@ -43,6 +44,7 @@ pub(crate) fn pci_device_id_to_virtio_type(device_id: u16) -> Option<u32> {
         0x1050 => Some(virtio_type::GPU),
         0x1052 => Some(virtio_type::INPUT),
         0x1053 => Some(virtio_type::VSOCK),
+        0x107d => Some(virtio_type::PVCLOCK),
         _ => None,
     }
 }

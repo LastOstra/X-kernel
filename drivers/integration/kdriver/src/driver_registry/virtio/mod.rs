@@ -31,6 +31,8 @@ mod capability;
 mod device_ops;
 
 mod drivers;
+#[cfg(feature = "virtio-pvclock")]
+mod pvclock;
 
 mod matcher;
 
@@ -69,6 +71,8 @@ use self::{
 
 const DRIVER_FACTORIES: &[crate::driver_registry::DriverFactory] = &[
     virtio_mmio_transport_descriptor,
+    #[cfg(feature = "virtio-pvclock")]
+    virtio_pvclock_pci_descriptor,
     #[cfg(feature = "virtio-net")]
     virtio_net_pci_descriptor,
     #[cfg(feature = "virtio-net")]

@@ -87,6 +87,20 @@ impl PciTransport {
         }
     }
 
+    /// Transfers this pvclock device's native PCI transport to the driver that
+    /// owns its bounded reset and DMA lifetime. The legacy path owns no MSI-X
+    /// allocations and uses the PCI function's shared INTx route.
+    #[cfg(feature = "pvclock")]
+    pub fn into_pvclock_transport(self) -> Result<RawPciTransport, Self> {
+        if self.inner.device_type() == DeviceType::PvClock
+            && matches!(self.irq_state, PciIrqState::Legacy)
+        {
+            Ok(self.inner)
+        } else {
+            Err(self)
+        }
+    }
+
     pub fn config_irq(&self) -> Option<IrqResource> {
         match &self.irq_state {
             #[cfg(target_arch = "x86_64")]
@@ -376,7 +390,11 @@ pub fn probe_pci_device<H: VirtIoHal, C: ConfigurationAccess>(
     // this function and enabling the device.
     if matches!(
         dev_kind,
-        DeviceKind::Vsock | DeviceKind::Input | DeviceKind::Display | DeviceKind::Fs9p
+        DeviceKind::Vsock
+            | DeviceKind::Input
+            | DeviceKind::Display
+            | DeviceKind::Fs9p
+            | DeviceKind::Clock
     ) {
         let (_, command) = root.get_status_command(bdf);
         root.set_command(bdf, command | Command::INTERRUPT_DISABLE);

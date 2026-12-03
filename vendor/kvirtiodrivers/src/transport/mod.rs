@@ -121,6 +121,15 @@ pub trait Transport {
         supported_features: F,
     ) -> F {
         self.set_status(DeviceStatus::empty());
+        self.begin_init_after_reset(supported_features)
+    }
+
+    /// Negotiates features once the caller has initiated device reset. A
+    /// recovery-sensitive caller can first wait for reset acknowledgment.
+    fn begin_init_after_reset<F: Flags<Bits = u64> + BitAnd<Output = F> + Debug>(
+        &mut self,
+        supported_features: F,
+    ) -> F {
         // Set ACKNOWLEDGE and DRIVER as separate steps, as the spec has them: some devices, like
         // Firecracker's, reject a write that sets both at once.
         self.set_status(DeviceStatus::ACKNOWLEDGE);
@@ -189,6 +198,38 @@ pub trait Transport {
         }
     }
 }
+
+// Returning success from bounded reset permits reclaiming device-visible DMA.
+// Only implementations audited here can make that guarantee.
+mod bounded_reset {
+    pub trait Sealed {}
+    impl Sealed for super::pci::PciTransport {}
+    #[cfg(test)]
+    impl<C> Sealed for super::fake::FakeTransport<C> {}
+}
+
+/// A transport that can verify reset and release its host-side handles within
+/// a finite number of status reads. Used by drivers that quarantine live DMA
+/// after a device becomes unresponsive.
+pub trait BoundedResetTransport: bounded_reset::Sealed + Transport + Sized {
+    /// Initiates reset and returns whether this device acknowledged it.
+    fn reset_with_limit(&mut self, polls: usize) -> bool {
+        self.set_status(DeviceStatus::empty());
+        for _ in 0..polls {
+            if self.get_status().is_empty() {
+                return true;
+            }
+            core::hint::spin_loop();
+        }
+        false
+    }
+
+    /// Consumes this exact transport only after its reset was acknowledged;
+    /// otherwise gives the caller back all host-side ownership for quarantine.
+    /// On success no subsequent destructor may start another unbounded reset.
+    fn reset_and_release(self, polls: usize) -> core::result::Result<(), Self>;
+}
+
 
 /// The device status field. Writing 0 into this field resets the device.
 #[derive(Copy, Clone, Default, Eq, FromBytes, Immutable, IntoBytes, PartialEq)]
@@ -275,6 +316,8 @@ pub enum DeviceType {
     IOMMU = 23,
     Memory = 24,
     Sound = 25,
+    /// Experimental crosvm pvclock device.
+    PvClock = 61,
 }
 
 /// Errors converting a number to a virtio device type.
@@ -313,6 +356,7 @@ impl TryFrom<u32> for DeviceType {
             23 => Ok(DeviceType::IOMMU),
             24 => Ok(DeviceType::Memory),
             25 => Ok(DeviceType::Sound),
+            61 => Ok(DeviceType::PvClock),
             _ => Err(DeviceTypeError::InvalidDeviceType(virtio_device_id)),
         }
     }

@@ -31,6 +31,7 @@ pub(super) struct VirtioDriver {
 
 pub(super) enum VirtioBindingData {
     #[cfg(any(
+        feature = "virtio-pvclock",
         feature = "virtio-net",
         feature = "virtio-socket",
         feature = "virtio-9p",
@@ -334,3 +335,13 @@ virtio_driver_pair!(
     "virtio-rng-pci",
     "virtio-rng-mmio"
 );
+
+#[cfg(feature = "virtio-pvclock")]
+pub(crate) fn virtio_pvclock_pci_descriptor() -> BoxedDriver {
+    make_virtio_driver(
+        "virtio-pvclock-pci",
+        DeviceKind::Clock,
+        virtio_type::PVCLOCK,
+        BusTypeId::PCI,
+    )
+}

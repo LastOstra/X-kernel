@@ -10,6 +10,10 @@ pub mod input;
 
 pub mod net;
 
+#[cfg(feature = "alloc")]
+pub mod pvclock;
+#[cfg(all(feature = "alloc", test))]
+mod pvclock_tests;
 pub mod rng;
 
 pub mod rtc;

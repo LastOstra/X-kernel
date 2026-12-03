@@ -94,6 +94,11 @@ mod device_dma;
 pub use self::device_dma::DeviceDmaBackend;
 #[cfg(feature = "rng")]
 mod rng;
+#[cfg(feature = "pvclock")]
+pub use virtio_drivers::{
+    device::pvclock::VirtIOPvClock, transport::pci::PciTransport as PvClockPciTransport,
+};
+
 #[cfg(feature = "rng")]
 pub use self::rng::VirtIoRngDev;
 
@@ -327,6 +332,7 @@ const fn as_device_kind(t: VirtIoDevType) -> Option<DeviceKind> {
         Block => Some(DeviceKind::Block),
         Network => Some(DeviceKind::Net),
         EntropySource => Some(DeviceKind::Hwrng),
+        PvClock => Some(DeviceKind::Clock),
         GPU => Some(DeviceKind::Display),
         Input => Some(DeviceKind::Input),
         Socket => Some(DeviceKind::Vsock),

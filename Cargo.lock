@@ -2497,6 +2497,7 @@ dependencies = [
  "kspin",
  "ksync",
  "ktask",
+ "ktime",
  "ktime_types",
  "kworkng",
  "lazyinit",

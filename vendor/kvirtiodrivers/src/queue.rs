@@ -26,6 +26,8 @@ use zerocopy::{FromBytes, FromZeros, Immutable, IntoBytes, KnownLayout};
 
 #[cfg(feature = "alloc")]
 pub use self::owning::OwningQueue;
+#[cfg(feature = "alloc")]
+pub(crate) use self::owning::SetupQueue;
 use crate::{
     Error, PAGE_SIZE, Result, align_up,
     hal::{BufferDirection, Dma, DmaBackend, Hal, PhysAddr, StaticHal},
@@ -1186,6 +1188,7 @@ pub(crate) fn fake_read_write_queue<const QUEUE_SIZE: usize>(
     descriptors: *const [Descriptor; QUEUE_SIZE],
     queue_driver_area: *const u8,
     queue_device_area: *mut u8,
+    single_inout: bool,
     handler: impl FnOnce(Vec<u8>) -> Vec<u8>,
 ) -> bool {
     use core::{ops::Deref, slice};
@@ -1262,7 +1265,11 @@ pub(crate) fn fake_read_write_queue<const QUEUE_SIZE: usize>(
         } else {
             // Loop through all input descriptors in the chain, reading data from them.
             let mut input = Vec::new();
-            while !descriptor.flags.contains(DescFlags::WRITE) {
+            if single_inout {
+                // crosvm reads its command from this single writable descriptor.
+                assert_eq!(descriptor.flags, DescFlags::WRITE);
+            }
+            while single_inout || !descriptor.flags.contains(DescFlags::WRITE) {
                 input.extend_from_slice(slice::from_raw_parts(
                     descriptor.addr as *const u8,
                     descriptor.len as usize,
@@ -1274,7 +1281,7 @@ pub(crate) fn fake_read_write_queue<const QUEUE_SIZE: usize>(
                     break;
                 }
             }
-            input_length = input.len();
+            input_length = if single_inout { 0 } else { input.len() };
 
             // Let the test handle the request.
             output = handler(input);

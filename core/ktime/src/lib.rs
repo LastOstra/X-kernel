@@ -38,6 +38,8 @@ use khal::time::monotonic_time;
 use kspin::{SpinRwNoIrq, SpinRwNoIrqWriteGuard};
 
 mod change;
+mod host_sleep;
+pub use host_sleep::{HostSleepCounter, HostSleepError};
 mod observer;
 mod rtc;
 mod suspend;
@@ -612,7 +614,7 @@ pub enum SleepTimeError {
 /// the underlying monotonic clock, and ensure each interval is injected once.
 /// This function neither detects sleep nor repairs hardware counters. The
 /// registered consumers recheck their original deadlines after notification.
-/// No production resume path is wired to this interface yet.
+/// Cumulative reports such as crosvm pvclock use [`HostSleepCounter`].
 ///
 /// # Errors
 ///
@@ -627,8 +629,17 @@ pub fn inject_sleeptime(delta: TimeSpan) -> Result<(), SleepTimeError> {
     if delta.is_zero() {
         return Ok(());
     }
+    commit_sleep_update(|keeper| {
+        keeper.inject_sleeptime(delta, monotonic_time())?;
+        Ok(true)
+    })
+}
+
+fn commit_sleep_update<E>(apply: impl FnOnce(&mut Timekeeper) -> Result<bool, E>) -> Result<(), E> {
     let mut timekeeper = TIMEKEEPER.write();
-    timekeeper.inject_sleeptime(delta, monotonic_time())?;
+    if !apply(&mut timekeeper)? {
+        return Ok(());
+    }
     commit_clock_update(timekeeper, true);
     Ok(())
 }

@@ -51,9 +51,17 @@ Feature flags select the device adapters compiled into the crate:
 | `gpu` | gpu | `alloc`, `display`, `lock_api` |
 | `input` | input | `alloc`, `input` crate |
 | `net` | net | `alloc`, `net` crate |
+| `pvclock` | crosvm host sleep counter | `alloc` |
 | `rng` | rng | `alloc`, `hwrng` crate |
 | `socket` | socket | `alloc`, `vsock` crate |
 | `virtio-9p` | virtio_9p | `alloc` |
+
+PCI probing identifies the pvclock device as `DeviceKind::Clock`. With the
+`pvclock` feature, this crate re-exports `VirtIOPvClock` and
+`PvClockPciTransport`. `PciTransport::into_pvclock_transport` transfers
+ownership of a pvclock function using legacy INTx to the driver. On ARM64,
+`kdriver` reads the cumulative host sleep counter and passes it to `ktime`
+to update BOOTTIME and REALTIME.
 
 ## Architecture
 
