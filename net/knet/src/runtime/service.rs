@@ -652,6 +652,9 @@ impl Service {
         self.router.lock().can_enqueue_tx_packet()
     }
 
+    /// Prepares and submits a packet using the resolved IPv4 source and destination.
+    ///
+    /// `prepare` runs while the router is locked, before the packet is consumed.
     pub(crate) fn prepare_and_send_ipv4_packet(
         &self,
         bound_src: Option<IpAddress>,
@@ -659,7 +662,7 @@ impl Service {
         oif: i32,
         allow_broadcast: bool,
         packet: &mut Option<Vec<u8>>,
-        prepare: impl FnOnce(&mut [u8], IpAddress, IpAddress, Option<usize>) -> KResult,
+        prepare: impl FnOnce(&mut [u8], Ipv4Address, Ipv4Address, Option<usize>) -> KResult,
     ) -> KResult {
         let mut router = self.router.lock();
         let IpAddress::Ipv4(destination) = *dst_addr else {
@@ -679,7 +682,7 @@ impl Service {
         if router.ipv4_dest_requires_broadcast(dst_addr) && !allow_broadcast {
             return Err(KError::from(LinuxError::EACCES));
         }
-        let source_addr = IpAddress::Ipv4(route.source.ok_or(LinuxError::ENETUNREACH)?);
+        let source_addr = route.source.ok_or(LinuxError::ENETUNREACH)?;
         let is_loopback = router.is_loopback_destination(dst_addr);
 
         if !is_loopback && !router.can_enqueue_tx_packet() {
@@ -690,7 +693,7 @@ impl Service {
         prepare(
             packet.as_deref_mut().ok_or(KError::InvalidInput)?,
             source_addr,
-            *dst_addr,
+            route.destination,
             route_mtu,
         )?;
         let packet = packet.take().ok_or(KError::InvalidInput)?;
@@ -1203,18 +1206,19 @@ impl Service {
     }
 
     #[cfg(unittest)]
-    pub(crate) fn replace_router_for_tests(&self, mut router: Router) {
+    pub(crate) fn replace_router_for_tests(&self, mut router: Router) -> Router {
         let config = smoltcp::iface::Config::new(HardwareAddress::Ip);
         let iface = Interface::new(
             config,
             &mut router.stack_device(),
             to_smoltcp_instant(monotonic_time()),
         );
-        *self.router.lock() = router;
+        let previous = core::mem::replace(&mut *self.router.lock(), router);
         *self.iface.lock() = iface;
         self.sync_local_ipv4_views();
         self.timeout_deadline_micros.store(0, Ordering::Release);
         self.timeout_poll.wake();
+        previous
     }
 
     #[cfg(unittest)]

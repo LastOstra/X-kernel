@@ -11,7 +11,7 @@ use kpoll::{IoEvents, PollContext, PollRegisterError, Pollable};
 
 use super::{
     IPV4_HEADER_LEN, UDP_HEADER_LEN, UDP_MAX_PAYLOAD_LEN,
-    output::{ipv4_pair, write_udp_header},
+    output::write_udp_header,
     pcb::{RecvMode, UdpDatagram, UdpPcb},
     registry,
     state::UdpSocketState,
@@ -180,13 +180,20 @@ impl UdpSocket {
         }
 
         let remote_endpoint = match to {
-            Some(addr) => IpEndpoint::from(addr.into_ip()?),
+            Some(addr) => {
+                let SocketAddr::V4(addr) = addr.into_ip()? else {
+                    return Err(KError::from(LinuxError::EAFNOSUPPORT));
+                };
+                if addr.port() == 0 {
+                    return Err(KError::InvalidInput);
+                }
+                IpEndpoint::from(addr)
+            }
             None => self
                 .remote_endpoint()
                 .map(|(endpoint, _)| endpoint)
                 .map_err(|_| KError::from(LinuxError::EDESTADDRREQ))?,
         };
-        validate_remote_endpoint(remote_endpoint)?;
         let allow_broadcast = self.state().broadcast();
         if matches!(&remote_endpoint.addr, IpAddress::Ipv4(addr) if addr.is_broadcast())
             && !allow_broadcast
@@ -228,11 +235,9 @@ impl UdpSocket {
                             should_set_dont_fragment(mtu_discovery, packet_len, route_mtu);
                         self.write_datagram(
                             packet,
-                            IpEndpoint {
-                                addr: destination,
-                                ..remote_endpoint
-                            },
                             source_addr,
+                            destination,
+                            remote_endpoint.port,
                             dont_fragment,
                         )
                     },
@@ -245,8 +250,9 @@ impl UdpSocket {
     fn write_datagram(
         &self,
         packet: &mut [u8],
-        remote_endpoint: IpEndpoint,
-        source_addr: IpAddress,
+        source_addr: Ipv4Address,
+        destination_addr: Ipv4Address,
+        destination_port: u16,
         dont_fragment: bool,
     ) -> KResult {
         let local = self
@@ -255,21 +261,20 @@ impl UdpSocket {
             .ok_or(KError::from(LinuxError::EDESTADDRREQ))?;
         let source_port = local.port;
         let ttl = *self.pcb.ttl.read();
-        let (src_addr, dst_addr) = ipv4_pair(source_addr, remote_endpoint.addr)?;
         write_udp_header(
             packet
                 .get_mut(IPV4_HEADER_LEN..)
                 .ok_or_else(|| KError::from(LinuxError::EMSGSIZE))?,
-            src_addr,
-            dst_addr,
+            source_addr,
+            destination_addr,
             source_port,
-            remote_endpoint.port,
+            destination_port,
         )
         .ok_or_else(|| KError::from(LinuxError::EMSGSIZE))?;
         ipv4::write_ipv4_packet_header(
             packet,
-            src_addr,
-            dst_addr,
+            source_addr,
+            destination_addr,
             ipv4::PROTOCOL_UDP,
             ttl,
             dont_fragment,
@@ -453,7 +458,6 @@ impl SocketOps for UdpSocket {
         }
 
         let mut remote_endpoint = IpEndpoint::from(remote_addr);
-        validate_remote_endpoint(remote_endpoint)?;
         let source = self
             .state()
             .local_endpoint()
@@ -550,16 +554,6 @@ impl SocketOps for UdpSocket {
         let inq = self.pcb.head_datagram_len().unwrap_or(0);
         Ok(Some(QueueLengths::from_bytes(0, inq)))
     }
-}
-
-fn validate_remote_endpoint(endpoint: IpEndpoint) -> KResult {
-    if !matches!(endpoint.addr, IpAddress::Ipv4(_)) {
-        return Err(KError::from(LinuxError::EAFNOSUPPORT));
-    }
-    if endpoint.port == 0 {
-        k_bail!(InvalidInput, "invalid address");
-    }
-    Ok(())
 }
 
 fn should_set_dont_fragment(mtu_discovery: u8, packet_len: usize, path_mtu: Option<usize>) -> bool {

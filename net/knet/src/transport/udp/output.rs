@@ -4,10 +4,9 @@
 
 use ::core::net::Ipv4Addr;
 use etherparse::UdpHeader;
-use kerrno::{KError, KResult, LinuxError};
 
 use super::UDP_HEADER_LEN;
-use crate::ip::{IpAddress, Ipv4Address};
+use crate::ip::Ipv4Address;
 
 pub(super) fn write_udp_header(
     udp_packet: &mut [u8],
@@ -31,13 +30,6 @@ pub(super) fn write_udp_header(
         .get_mut(..UDP_HEADER_LEN)?
         .copy_from_slice(&header.to_bytes());
     Some(())
-}
-
-pub(super) fn ipv4_pair(src: IpAddress, dst: IpAddress) -> KResult<(Ipv4Address, Ipv4Address)> {
-    match (src, dst) {
-        (IpAddress::Ipv4(src), IpAddress::Ipv4(dst)) => Ok((src, dst)),
-        _ => Err(KError::from(LinuxError::EAFNOSUPPORT)),
-    }
 }
 
 pub(super) fn ipv4_to_core(addr: Ipv4Address) -> Ipv4Addr {

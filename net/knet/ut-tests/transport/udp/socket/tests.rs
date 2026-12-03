@@ -15,8 +15,79 @@ use unittest::def_test;
 use super::{super::output::has_valid_udp_checksum, *};
 use crate::{
     buf::{PacketBuf, PacketOwner},
+    device::LoopbackDevice,
+    ip::Ipv4Cidr,
+    network::{interface_address::Ipv4AddrEntry, router::ROUTE_SCOPE_HOST},
+    router::Router,
     udp::{InputDisposition, PreparedUdpPacket, deliver_ipv4_packet},
 };
+
+struct RestoreRouter(Option<Router>);
+
+impl Drop for RestoreRouter {
+    fn drop(&mut self) {
+        if let Some(router) = self.0.take() {
+            SERVICE.replace_router_for_tests(router);
+        }
+    }
+}
+
+// Serial: replaces the global router; the guard restores it after socket cleanup.
+#[def_test(serial)]
+fn port_zero_peer_supports_source_probe_and_connected_send() {
+    use unittest::{assert_eq, assert_ne};
+
+    let mut router = Router::new();
+    let loopback = router
+        .add_device(kalloc_types::KBox::new(LoopbackDevice::new()).unwrap())
+        .unwrap();
+    router
+        .add_ipv4_addr(
+            loopback,
+            Ipv4AddrEntry {
+                addr: Ipv4Cidr::new(Ipv4Address::LOOPBACK, 8).unwrap(),
+                scope: ROUTE_SCOPE_HOST,
+                broadcast: None,
+                no_prefix_route: false,
+                label: None,
+            },
+        )
+        .unwrap();
+    let _restore_router = RestoreRouter(Some(SERVICE.replace_router_for_tests(router)));
+    let socket = UdpSocket::new();
+    let peer = SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0));
+
+    assert_eq!(
+        socket.connect(SocketAddrEx::Ip(peer), ConnectOptions::default()),
+        Ok(())
+    );
+    assert_eq!(socket.peer_addr().unwrap().into_ip(), Ok(peer));
+    let local = socket.local_addr().unwrap().into_ip().unwrap();
+    assert_eq!(local.ip(), Ipv4Addr::LOCALHOST);
+    assert_ne!(local.port(), 0);
+
+    assert_eq!(
+        socket.send(
+            &b"x"[..],
+            SendOptions {
+                to: Some(SocketAddrEx::Ip(peer)),
+                flags: SendFlags::DONT_WAIT,
+                ..SendOptions::default()
+            },
+        ),
+        Err(KError::InvalidInput)
+    );
+    assert_eq!(
+        socket.send(
+            &b"x"[..],
+            SendOptions {
+                flags: SendFlags::DONT_WAIT,
+                ..SendOptions::default()
+            },
+        ),
+        Ok(1)
+    );
+}
 
 #[derive(Default)]
 struct WakeCounter(AtomicUsize);
@@ -135,23 +206,22 @@ fn udp_datagram_is_written_into_preallocated_ipv4_packet() {
     let src_addr = Ipv4Address::new(192, 0, 2, 1);
     let dst_addr = Ipv4Address::new(192, 0, 2, 2);
     let local_endpoint: IpEndpoint = SocketAddrV4::new(Ipv4Addr::new(192, 0, 2, 1), 1234).into();
-    let remote_endpoint: IpEndpoint = SocketAddrV4::new(Ipv4Addr::new(192, 0, 2, 2), 4321).into();
     socket.state().set_local_endpoint(Some(local_endpoint));
     let mut packet = vec![0u8; IPV4_HEADER_LEN + UDP_HEADER_LEN + 4];
     packet[IPV4_HEADER_LEN + UDP_HEADER_LEN..].copy_from_slice(&[1, 2, 3, 4]);
 
     socket
-        .write_datagram(
-            &mut packet,
-            remote_endpoint,
-            IpAddress::Ipv4(src_addr),
-            false,
-        )
+        .write_datagram(&mut packet, src_addr, dst_addr, 4321, false)
         .unwrap();
 
     let header = ipv4::Ipv4Header::parse_input(&packet).unwrap();
     let udp_packet = &packet[header.header_len()..];
     assert_eq!(header.total_len(), packet.len());
+    assert_eq!(header.src_addr(), src_addr);
+    assert_eq!(header.dst_addr(), dst_addr);
+    let (udp_header, _) = etherparse::UdpHeader::from_slice(udp_packet).unwrap();
+    assert_eq!(udp_header.source_port, 1234);
+    assert_eq!(udp_header.destination_port, 4321);
     assert!(has_valid_udp_checksum(src_addr, dst_addr, udp_packet));
     assert_eq!(&udp_packet[UDP_HEADER_LEN..], &[1, 2, 3, 4]);
 }
