@@ -568,19 +568,28 @@ impl ThreadSignalManager {
                     TimerSignalSendOutcome::rejected(sig, TimerSignalRejection::TargetGone),
                 );
             }
-            let is_blocked = txn.view().blocked_has(slot, signo);
-            if ignored && !is_blocked {
+            // A thread reserves `signo` when it is blocked by the effective mask
+            // or held for a synchronous dequeue (real mask). The single
+            // `is_blocked` predicate gates both the ignore admission and the
+            // fatal-signal note: a default-ignored signal aimed at a waiter that
+            // temporarily unblocked it is queued, not dropped, and a fatal
+            // signal the waiter will synchronously consume must not raise the
+            // fatal epoch. Only the wake uses the effective mask, so the waiter
+            // is woken to dequeue what its reservation held.
+            let effective_blocked = txn.view().blocked_has(slot, signo);
+            let reserved = txn.view().is_blocked(slot, signo);
+            if ignored && !reserved {
                 return (false, false, txn.retain_ignored(Some(slot), sig));
             }
             let Ok(rejected) = txn.put_thread_with_allocator(slot, sig, allocate) else {
                 return (false, false, TimerSignalSendOutcome::QueueFull);
             };
-            if fatal && !is_blocked {
+            if fatal && !reserved {
                 process.note_fatal_signal(signo);
             }
-            let wake_tid = if is_blocked { None } else { tid };
+            let wake_tid = if effective_blocked { None } else { tid };
             (
-                !is_blocked,
+                !effective_blocked,
                 true,
                 TimerSignalSendOutcome::from_queue(rejected, wake_tid),
             )
@@ -715,6 +724,24 @@ impl ThreadSignalManager {
             .transact(|txn| txn.take_saved_sigmask(self.slot))
     }
 
+    /// Enters a synchronous wait for `waited`, temporarily unblocking them while
+    /// keeping them reserved for this thread's own dequeue. Both mask writes
+    /// happen in one `SigLock` transaction; the returned guard restores the
+    /// effective mask and drops the reservation in one transaction when it is
+    /// dropped, so the invariant holds for every exit path without the caller
+    /// coordinating separate enter and restore calls.
+    #[must_use = "the guard restores the waiter's masks when dropped"]
+    pub fn begin_synchronous_wait(self: &Arc<Self>, waited: SignalSet) -> SynchronousWaitGuard {
+        let old_blocked = self
+            .proc
+            .siglock()
+            .transact(|txn| txn.begin_wait(self.slot, waited));
+        SynchronousWaitGuard {
+            signal: self.clone(),
+            old_blocked,
+        }
+    }
+
     /// Returns the signal handler stack configuration.
     pub fn stack(&self) -> SignalStack {
         self.stack.lock().clone()
@@ -755,6 +782,50 @@ impl ThreadSignalManager {
         self.proc
             .siglock()
             .inspect(|view| view.pending(self.slot) | view.shared_pending())
+    }
+
+    /// Whether a signal outside `mask` is deliverable to this thread's return
+    /// path: pending, not effectively blocked, and not ignored.
+    ///
+    /// A synchronous wait uses this to decide whether an outside signal
+    /// interrupts it. The test mirrors the handler-path take mask, so an ignored
+    /// signal another thread reserves — queued, but never delivered here — does
+    /// not interrupt the wait and spin the caller on EINTR. Dispositions and the
+    /// queues are read under the same locks as the delivery path so the answer
+    /// reflects one instant.
+    pub fn has_deliverable_outside(&self, mask: &SignalSet) -> bool {
+        let owner = self.proc.handlers.lock();
+        let Some(handlers) = owner.as_ref() else {
+            return false;
+        };
+        let actions = handlers.actions.lock();
+        self.proc.siglock().inspect(|view| {
+            let pending = view.pending(self.slot) | view.shared_pending();
+            let ignored = actions.ignored_set(pending);
+            !(pending & !view.blocked(self.slot) & !ignored & !*mask).is_empty()
+        })
+    }
+}
+
+/// Scope object for a synchronous signal wait entered via
+/// [`ThreadSignalManager::begin_synchronous_wait`].
+///
+/// Dropping it restores the waiter's effective mask and clears the reservation
+/// as a single `SigLock` transaction, so no exit path can leave a half-restored
+/// mask behind.
+pub struct SynchronousWaitGuard {
+    signal: Arc<ThreadSignalManager>,
+    old_blocked: SignalSet,
+}
+
+impl Drop for SynchronousWaitGuard {
+    fn drop(&mut self) {
+        let slot = self.signal.slot;
+        let old = self.old_blocked;
+        self.signal
+            .proc
+            .siglock()
+            .transact(|txn| txn.end_wait(slot, old));
     }
 }
 

@@ -94,7 +94,8 @@ blocked signals and same-value updates: valid periodic records move to ignored;
 other owners move into an intrusive detached batch destroyed after unlocking.
 Restoring a nonignored disposition requeues valid retained records for live
 targets. CLONE_SIGHAND peers share serialization, not queue ownership. Normal
-handler dequeue hides currently ignored unblocked records before completion;
+handler dequeue hides currently ignored records that are neither blocked nor
+reserved before completion;
 explicit-mask consumption still acknowledges blocked ignored notifications.
 Mask replacement, sigreturn and handler-mask additions replay retained records
 that become blocked, allowing explicit-mask consumers to observe them.

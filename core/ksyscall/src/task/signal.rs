@@ -16,7 +16,6 @@ use linux_raw_sys::general::{
     MINSIGSTKSZ, O_NONBLOCK, O_RDWR, SI_TKILL, SI_USER, SIG_BLOCK, SIG_SETMASK, SIG_UNBLOCK,
     SS_DISABLE, SS_ONSTACK, timespec,
 };
-use posix_process::check_signals;
 use posix_types::{
     TimeSpanLike, UserConstPtr, UserPtr, k_sigaction, k_sigaltstack, k_siginfo, k_sigset,
 };
@@ -371,7 +370,7 @@ fn restore_x86_signal(uctx: &mut UserContext) -> KResult<()> {
 ///
 /// See <https://man7.org/linux/man-pages/man2/rt_sigtimedwait.2.html>.
 pub(crate) fn sys_rt_sigtimedwait(
-    uctx: &mut UserContext,
+    _uctx: &mut UserContext,
     set: UserConstPtr<k_sigset>,
     info: UserPtr<k_siginfo>,
     timeout: UserConstPtr<timespec>,
@@ -380,6 +379,10 @@ pub(crate) fn sys_rt_sigtimedwait(
     posix_types::check_sigset_size(sigsetsize)?;
 
     let set: SignalSet = set.read_vm()?.into();
+    // SIGKILL/SIGSTOP can never be synchronously consumed in place of their
+    // fatal or stop action. Strip them once so the reservation, the dequeue and
+    // the interrupt test all share the same wait mask.
+    let set = set.strip_unblockable();
     let timeout = if let Some(ts) = timeout.check_non_null() {
         let ts = ts.read_vm()?;
         Some(ts.try_into_time_span()?)
@@ -393,18 +396,27 @@ pub(crate) fn sys_rt_sigtimedwait(
     let current_thread = kprocess::current_user_thread();
     let signal = current_thread.signal_manager();
 
-    let old_blocked = signal.blocked();
-    signal.set_blocked(old_blocked & !set);
+    // Temporarily unblock the waited set while keeping them reserved for this
+    // thread's dequeue, so a signal aimed at a waiter is queued and wakes it
+    // rather than being dropped at generation. The guard restores the effective
+    // mask and drops the reservation on every exit path.
+    let _wait = signal.begin_synchronous_wait(set);
 
-    uctx.set_retval(-LinuxError::EINTR.into_raw() as usize);
     let mut registrations = PollRegistrations::new();
     let wait_signal = poll_fn(|cx| {
         loop {
+            // The wait only dequeues its own set. An outside signal interrupts
+            // the wait only when this thread's return path would actually deliver
+            // it (pending, unblocked, not ignored); its handler then runs on the
+            // return-to-userspace path. An ignored signal a peer reserves stays
+            // queued but is never delivered here, so it must not interrupt the
+            // wait. The waited set is excluded so a signal that raced the dequeue
+            // above is re-dequeued on the next pass (its send wakes this task)
+            // rather than stranding it pending when the guard restores the mask.
             if let Some(sig) = signal.dequeue_signal(&set) {
-                signal.set_blocked(old_blocked);
                 return Poll::Ready(Some(sig));
             }
-            if check_signals(&current_thread, uctx, Some(old_blocked)).is_some() {
+            if signal.has_deliverable_outside(&set) {
                 return Poll::Ready(None);
             }
 
@@ -416,9 +428,9 @@ pub(crate) fn sys_rt_sigtimedwait(
                 Ok(Poll::Pending) => return Poll::Pending,
                 Err(_) => {
                     // Keep the temporary mask and retry; do not surface ENOMEM.
-                    // `continue` re-enters dequeue/`check_signals`, so a signal
-                    // that arrived around registration failure is not skipped
-                    // the way the old restore-and-return-ENOMEM path could.
+                    // `continue` re-enters the dequeue/recheck, so a signal that
+                    // arrived around registration failure is not skipped the way
+                    // the old restore-and-return-ENOMEM path could.
                     drop(context);
                     ktask::yield_now();
                     continue;
@@ -428,11 +440,10 @@ pub(crate) fn sys_rt_sigtimedwait(
     });
 
     let sig = match ktask::future::block_on(ktask::future::timeout(timeout, wait_signal)) {
-        Err(_) => {
-            signal.set_blocked(old_blocked);
-            return Err(KError::WouldBlock);
-        }
-        Ok(None) => return Ok(0),
+        Err(_) => return Err(KError::WouldBlock),
+        // An outside signal interrupted the wait. The syscall itself yields
+        // EINTR; the interrupting signal's handler runs on the return path.
+        Ok(None) => return Err(KError::Interrupted),
         Ok(Some(sig)) => sig,
     };
     let signo = sig.signo();
@@ -481,7 +492,7 @@ pub(crate) fn sys_pause() -> KResult<isize> {
     wait_for_deliverable_signal()
 }
 
-/// Blocks the current user thread until an unblocked signal is pending.
+/// Blocks the current user thread until a deliverable signal is pending.
 ///
 /// Must run in sleepable user-thread context without spinlocks held. Leaves
 /// both the active and saved signal masks unchanged; the user-return path
@@ -493,7 +504,12 @@ fn wait_for_deliverable_signal() -> KResult<isize> {
     let mut registrations = PollRegistrations::new();
     ktask::future::block_on(poll_fn(|cx| {
         loop {
-            if !(signal.pending() & !signal.blocked()).is_empty() {
+            // End the wait only for a signal this thread's return path would
+            // actually deliver: pending, unblocked and not ignored. An ignored
+            // signal a peer reserves stays queued but is never delivered here,
+            // so it must not end the wait and restart the syscall forever. The
+            // empty exclusion mask asks for any deliverable signal.
+            if signal.has_deliverable_outside(&SignalSet::default()) {
                 return Poll::Ready(());
             }
             let mut context = registrations.context(cx);

@@ -251,6 +251,19 @@ impl SignalSet {
         true
     }
 
+    /// Returns the set with the signals that can never be blocked removed.
+    ///
+    /// `SIGKILL` and `SIGSTOP` are always deliverable: no blocked mask may hold
+    /// them, and a synchronous wait may not consume them in place of their fatal
+    /// or stop action. Every mask write and every synchronous-wait mask derives
+    /// from this one definition, so the invariant is stated once rather than
+    /// re-derived at each use.
+    pub fn strip_unblockable(mut self) -> SignalSet {
+        self.remove(Signo::SIGKILL);
+        self.remove(Signo::SIGSTOP);
+        self
+    }
+
     /// Checks if the set contains a signal.
     pub fn has(&self, signal: Signo) -> bool {
         (self.0 & Self::signo_bit(signal)) != 0

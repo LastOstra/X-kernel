@@ -789,7 +789,10 @@ fn invalidation_rejects_inflight_lease_and_does_not_release_detached_owner() {
     let detached = thread
         .proc
         .siglock()
-        .transact(|txn| txn.take(thread.slot))
+        .transact(|txn| {
+            let mask = !txn.view().blocked(thread.slot);
+            txn.take_masked(thread.slot, &mask)
+        })
         .unwrap();
     drop(record.invalidate(&target, 2));
     assert!(prepare_record(&origin, Signo::SIGRTMIN, 3).is_none());
@@ -1371,7 +1374,10 @@ fn detached_timer_discard_does_not_acknowledge_or_consume_successor() {
         let detached = thread
             .proc
             .siglock()
-            .transact(|txn| txn.take(thread.slot))
+            .transact(|txn| {
+            let mask = !txn.view().blocked(thread.slot);
+            txn.take_masked(thread.slot, &mask)
+        })
             .unwrap();
         assert!(!thread.pending().has(signo));
         assert!(thread.send_signal(notification(signo, false)).unwrap());

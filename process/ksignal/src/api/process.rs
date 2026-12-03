@@ -358,7 +358,7 @@ impl ProcessSignalManager {
                 );
                 if has_replayed
                     && signal_is_fatal(&actions, signo)
-                    && txn.view().has_deliverable_signo(signo)
+                    && txn.view().has_fatal_delivery(signo)
                 {
                     self.note_fatal_signal(signo);
                 }
@@ -484,29 +484,39 @@ impl ProcessSignalManager {
                     TimerSignalSendOutcome::rejected(sig, TimerSignalRejection::Invalidated),
                 );
             }
-            let (target_tid, has_blocked_thread) = txn.view().find_target(signo);
-            if require_live && target_tid.is_none() && !has_blocked_thread {
+            // One scan answers wake (first effectively-unblocked thread), reserved
+            // (any thread counts signo blocked, effective or synchronous-wait)
+            // and fatal (any thread will act on signo fatally, i.e. neither
+            // blocks nor reserves it). Admission and fatality read the unified
+            // reserved predicate; the wake reads the effective mask.
+            let (target_tid, reserved, fatal_target) = txn.view().find_target(signo);
+            if require_live && target_tid.is_none() && !reserved {
                 return (
                     false,
                     TimerSignalSendOutcome::rejected(sig, TimerSignalRejection::TargetGone),
                 );
             }
-            if ignored && !has_blocked_thread {
+            if ignored && !reserved {
                 return (false, txn.retain_ignored(None, sig));
             }
             let Ok(rejected) = txn.put_shared_with_allocator(sig, allocate) else {
                 return (false, TimerSignalSendOutcome::QueueFull);
             };
-            if fatal && target_tid.is_some() {
+            if fatal && fatal_target {
                 self.note_fatal_signal(signo);
             }
-            (
-                true,
-                TimerSignalSendOutcome::from_queue(
-                    rejected,
-                    if ignored { None } else { target_tid },
-                ),
-            )
+            // An ignored signal is queued only while some live thread reserves
+            // it (effective or real mask) and is consumed only by a synchronous
+            // waiter, so its wake targets that waiter explicitly — never a
+            // non-waiting peer, whose handler path keeps the reservation queued
+            // rather than discarding it. A caught or default signal wakes the
+            // first effectively-unblocked thread.
+            let wake = if ignored {
+                txn.view().sync_waiter(signo)
+            } else {
+                target_tid
+            };
+            (true, TimerSignalSendOutcome::from_queue(rejected, wake))
         });
 
         let source = handlers.pending_changed.clone();
@@ -581,9 +591,10 @@ impl ProcessSignalManager {
     /// send admission and returns the thread to interrupt, if any.
     ///
     /// A default-ignored disposition queues only while a live thread blocks the
-    /// signal and never interrupts; a caught disposition queues and selects an
-    /// unblocked target. A suppressed notification (explicit `SIG_IGN`) is not
-    /// sent. Drops the notification if configuration ownership is released.
+    /// signal (counting a synchronous waiter's real mask) and wakes an unblocked
+    /// target to dequeue it; a caught disposition queues and selects an unblocked
+    /// target. A suppressed notification (explicit `SIG_IGN`) is not sent. Drops
+    /// the notification if configuration ownership is released.
     pub fn commit_child_exit_signal(&self, prepared: PreparedChildExitSignal) -> Option<u32> {
         if !prepared.queue_signal {
             return None;

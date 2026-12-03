@@ -148,7 +148,8 @@ verify absent registration and successful retry, and check process-reference
 cleanup. They do not force global allocator exhaustion.
 
 All of `src/` is covered. Assets are signal state consistency (blocked sets,
-pending queues, actions), the integrity of the user handler frame, and the
+the synchronous-wait reservation mask, pending queues, actions), the integrity
+of the user handler frame, and the
 `siginfo` payloads consumed by user handlers. Trusted callers are `ksyscall`
 (ABI decoding, permission checks and syscall-specific zero-signal policy)
 and the posix process runtime. Untrusted inputs reaching this

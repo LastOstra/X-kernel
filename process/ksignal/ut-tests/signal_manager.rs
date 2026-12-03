@@ -418,7 +418,7 @@ fn exhausted_registration_preserves_signal_state_and_allows_retirement() {
     assert_eq!(Arc::strong_count(&hint), 1);
     assert_eq!(
         lock.inspect(|view| view.find_target(Signo::SIGUSR1)),
-        (None, false)
+        (None, false, false)
     );
     assert!(matches!(
         lock.register(43, kalloc_types::AllocFlags::NOWAIT),
@@ -426,7 +426,7 @@ fn exhausted_registration_preserves_signal_state_and_allows_retirement() {
     ));
     assert_eq!(
         lock.inspect(|view| view.find_target(Signo::SIGUSR1)),
-        (None, false)
+        (None, false, false)
     );
 }
 
@@ -457,7 +457,7 @@ fn test_slot_policy_failure_does_not_publish_registration() {
     ));
     assert_eq!(
         lock.inspect(|view| view.find_target(Signo::SIGUSR1)),
-        (None, false)
+        (None, false, false)
     );
     let (slot, hint) = lock.register(42, kalloc_types::AllocFlags::NOWAIT).unwrap();
     assert!(!hint.load(Ordering::Acquire));
@@ -468,7 +468,7 @@ fn test_slot_policy_failure_does_not_publish_registration() {
     lock.retire(slot);
     assert_eq!(
         lock.inspect(|view| view.find_target(Signo::SIGUSR1)),
-        (None, false)
+        (None, false, false)
     );
 }
 
@@ -497,14 +497,14 @@ fn test_detached_slot_keeps_ownership_without_retaining_registration() {
     });
     assert!(retired.is_some());
     assert_eq!(retained_references, 2);
-    assert_eq!(target, (None, false));
+    assert_eq!(target, (None, false, false));
     assert!(pending.is_empty());
     let (successor, successor_hint) = lock.register(62, kalloc_types::AllocFlags::NOWAIT).unwrap();
     assert!(successor_hint.load(Ordering::Acquire));
     lock.retire(slot);
     assert_eq!(
         lock.inspect(|view| view.find_target(Signo::SIGUSR1)),
-        (Some(62), false)
+        (Some(62), false, true)
     );
     assert!(lock.inspect(|view| view.pending(successor)).is_empty());
     assert!(
@@ -1606,7 +1606,10 @@ fn test_availability_projection_tracks_both_queues() {
     unblock(&lock, slot);
     assert!(hint.load(Ordering::Acquire));
     let taken = lock
-        .transact(|txn| txn.take(slot))
+        .transact(|txn| {
+            let mask = !txn.view().blocked(slot);
+            txn.take_masked(slot, &mask)
+        })
         .and_then(|detached| detached.complete())
         .map(|dequeued| dequeued.sig.signo());
     assert_eq!(taken, Some(Signo::SIGTERM));
@@ -1624,7 +1627,10 @@ fn test_availability_projection_tracks_both_queues() {
     unblock(&lock, slot);
     assert!(hint.load(Ordering::Acquire));
     let taken = lock
-        .transact(|txn| txn.take(slot))
+        .transact(|txn| {
+            let mask = !txn.view().blocked(slot);
+            txn.take_masked(slot, &mask)
+        })
         .and_then(|detached| detached.complete())
         .map(|dequeued| dequeued.sig.signo());
     assert_eq!(taken, Some(Signo::SIGUSR1));
@@ -1639,30 +1645,36 @@ fn test_leave_group_removes_delivery_target() {
     let (first, _) = lock.register(21, kalloc_types::AllocFlags::KERNEL).unwrap();
     let (second, _) = lock.register(22, kalloc_types::AllocFlags::KERNEL).unwrap();
 
-    let (target, blocked) = lock.inspect(|view| view.find_target(Signo::SIGUSR1));
+    let (target, reserved, fatal) = lock.inspect(|view| view.find_target(Signo::SIGUSR1));
     assert_eq!(target, Some(21));
-    assert!(!blocked);
+    assert!(!reserved);
+    assert!(fatal);
 
-    // A target that blocks the signal is skipped but still reported, so the
-    // "ignored signals stay pending while someone blocks them" policy holds.
+    // A target that blocks the signal is skipped but still reported as reserved,
+    // so the "ignored signals stay pending while someone blocks them" policy
+    // holds. A second thread that neither blocks nor reserves keeps it fatal.
     let mut set = SignalSet::default();
     set.add(Signo::SIGUSR1);
     lock.transact(|txn| txn.set_blocked(first, set));
-    let (target, blocked) = lock.inspect(|view| view.find_target(Signo::SIGUSR1));
+    let (target, reserved, fatal) = lock.inspect(|view| view.find_target(Signo::SIGUSR1));
     assert_eq!(target, Some(22));
-    assert!(blocked);
+    assert!(reserved);
+    assert!(fatal);
 
     // Leaving the group removes the thread from selection entirely, including
-    // from the blocked report.
+    // from the reserved report; only the blocking thread is left, so it is no
+    // longer fatal.
     lock.transact(|txn| txn.leave_group(second));
-    let (target, blocked) = lock.inspect(|view| view.find_target(Signo::SIGUSR1));
+    let (target, reserved, fatal) = lock.inspect(|view| view.find_target(Signo::SIGUSR1));
     assert_eq!(target, None);
-    assert!(blocked);
+    assert!(reserved);
+    assert!(!fatal);
 
     lock.transact(|txn| txn.leave_group(first));
-    let (target, blocked) = lock.inspect(|view| view.find_target(Signo::SIGUSR1));
+    let (target, reserved, fatal) = lock.inspect(|view| view.find_target(Signo::SIGUSR1));
     assert_eq!(target, None);
-    assert!(!blocked);
+    assert!(!reserved);
+    assert!(!fatal);
 }
 
 /// A retired slot handle must never reach the successor that reuses its index.
@@ -1688,7 +1700,7 @@ fn test_retired_slot_handle_cannot_address_reused_slot() {
             .is_some()
     );
     assert!(lock.inspect(|view| view.pending(successor)).is_empty());
-    assert!(lock.transact(|txn| txn.take(stale)).is_none());
+    assert!(lock.transact(|txn| txn.take_masked(stale, &SignalSet::default())).is_none());
     assert!(!hint.load(Ordering::Acquire));
 
     // The successor's own handle still works.
@@ -1869,6 +1881,299 @@ fn test_send_signal_default_continue_is_implicitly_ignored() {
             .unwrap()
     );
     assert!(thread.pending().has(Signo::SIGCONT));
+}
+
+#[def_test]
+fn test_default_ignored_signal_reserved_by_sync_waiter_queues_and_wakes() {
+    let thread = new_thread_manager();
+    let proc = thread.process();
+
+    // A default-disposition SIGCHLD is implicitly ignored: with no thread
+    // blocking it, it is dropped and wakes nobody.
+    assert_eq!(
+        proc.send_signal(SignalInfo::new_kernel(Signo::SIGCHLD))
+            .unwrap(),
+        None
+    );
+    assert!(!proc.pending().has(Signo::SIGCHLD));
+
+    // A synchronous waiter blocks its waited set in the real mask while leaving
+    // it unblocked in the effective mask. The signal still counts as reserved for
+    // the ignore admission: it is queued and wakes the waiter (now an unblocked
+    // target) instead of being dropped at generation, which would leave the
+    // waiter asleep forever.
+    let mut waited = SignalSet::default();
+    waited.add(Signo::SIGCHLD);
+    thread.set_blocked(waited);
+    let _wait = thread.begin_synchronous_wait(waited);
+    assert!(!thread.blocked().has(Signo::SIGCHLD));
+
+    assert_eq!(
+        proc.send_signal(SignalInfo::new_kernel(Signo::SIGCHLD))
+            .unwrap(),
+        Some(1)
+    );
+    assert!(proc.pending().has(Signo::SIGCHLD));
+}
+
+/// The wake for a reserved ignored signal must reach the synchronous waiter,
+/// not an earlier-registered peer that merely leaves the signal unblocked.
+/// With the peer registered first, a first-unblocked wake would pick the peer
+/// and leave the waiter asleep past the queued notification.
+#[def_test]
+fn test_reserved_ignored_signal_wakes_waiter_not_earlier_unblocked_peer() {
+    let proc = alloc::sync::Arc::new(ProcessSignalManager::new(SignalActions::default(), 0));
+    let peer = ThreadSignalManager::new(1, proc.clone()).unwrap();
+    let waiter = ThreadSignalManager::new(2, proc.clone()).unwrap();
+
+    // The peer never blocks SIGCHLD, so it is the first effectively-unblocked
+    // target; the waiter blocks it and reserves it in the real mask.
+    assert!(!peer.blocked().has(Signo::SIGCHLD));
+    let mut waited = SignalSet::default();
+    waited.add(Signo::SIGCHLD);
+    waiter.set_blocked(waited);
+    let _wait = waiter.begin_synchronous_wait(waited);
+    assert!(!waiter.blocked().has(Signo::SIGCHLD));
+
+    // The ignored signal is queued (the waiter reserves it) and wakes the waiter
+    // (tid 2), not the earlier unblocked peer (tid 1).
+    assert_eq!(
+        proc.send_signal(SignalInfo::new_kernel(Signo::SIGCHLD))
+            .unwrap(),
+        Some(2)
+    );
+    assert!(proc.pending().has(Signo::SIGCHLD));
+}
+
+/// sigsuspend/pause readiness uses the deliverability predicate, not raw pending:
+/// an ignored signal a peer blocks (admitted to the shared queue) is pending and
+/// unblocked for a thread with no handler, yet must not end that thread's wait —
+/// otherwise the reserved record makes the syscall restart forever. A caught
+/// signal outside the exclusion mask is deliverable and does end the wait.
+#[def_test]
+fn test_peer_reserved_ignored_signal_is_not_deliverable_to_unblocked_peer() {
+    extern "C" fn handler(_: i32) {}
+    extern "C" fn restorer() {}
+
+    let proc = alloc::sync::Arc::new(ProcessSignalManager::new(SignalActions::default(), 0));
+    let blocker = ThreadSignalManager::new(1, proc.clone()).unwrap();
+    let suspender = ThreadSignalManager::new(2, proc.clone()).unwrap();
+
+    // The blocker reserves default-ignored SIGCHLD so the send is admitted to the
+    // shared queue; the suspender leaves it unblocked and installs no handler.
+    let mut blocked = SignalSet::default();
+    blocked.add(Signo::SIGCHLD);
+    blocker.set_blocked(blocked);
+    assert!(!suspender.blocked().has(Signo::SIGCHLD));
+
+    proc.send_signal(SignalInfo::new_kernel(Signo::SIGCHLD))
+        .unwrap();
+    assert!(suspender.pending().has(Signo::SIGCHLD));
+    // Pending and unblocked, but ignored: not deliverable, so the wait sleeps.
+    assert!(!suspender.has_deliverable_outside(&SignalSet::default()));
+
+    // A caught signal is deliverable and ends the wait.
+    proc.set_signal_action(
+        Signo::SIGUSR1,
+        SignalAction {
+            disposition: SignalDisposition::Handler(handler),
+            flags: SignalActionFlags::RESTART | SignalActionFlags::RESTORER,
+            mask: SignalSet::default(),
+            restorer: Some(restorer),
+        },
+    )
+    .unwrap();
+    proc.send_signal(SignalInfo::new_kernel(Signo::SIGUSR1))
+        .unwrap();
+    assert!(suspender.has_deliverable_outside(&SignalSet::default()));
+}
+
+/// Layer 4: a synchronous waiter reserves a default-ignored signal in its real
+/// mask while leaving the effective mask unblocked. A peer's own handler pass
+/// must neither dequeue the ignored signal nor erase the queued copy the waiter
+/// reserved — the reservation is visible across the whole thread group.
+#[def_test]
+fn test_peer_handler_path_does_not_erase_reserved_ignored_signal() {
+    let lock = crate::SigLock::new();
+    let (waiter, _h) = lock.register(1, kalloc_types::AllocFlags::KERNEL).unwrap();
+    let (peer, _h) = lock.register(2, kalloc_types::AllocFlags::KERNEL).unwrap();
+
+    let mut waited = SignalSet::default();
+    waited.add(Signo::SIGCHLD);
+    // The waiter blocks SIGCHLD, then enters a synchronous wait that reserves it.
+    lock.transact(|txn| txn.set_blocked(waiter, waited));
+    lock.transact(|txn| txn.begin_wait(waiter, waited));
+
+    lock.transact(|txn| {
+        txn.put_shared(SignalInfo::new_kernel(Signo::SIGCHLD))
+            .unwrap()
+    });
+    assert!(lock.inspect(|view| view.shared_pending()).has(Signo::SIGCHLD));
+
+    // The peer does not block SIGCHLD and its disposition ignores it. Its handler
+    // pass must not dequeue it (ignored) and must not clear the shared copy (the
+    // waiter still reserves it).
+    let mut ignored = SignalSet::default();
+    ignored.add(Signo::SIGCHLD);
+    let mut discarded = crate::pending::DiscardedNotifications::default();
+    let taken = lock.transact(|txn| txn.take_for_handler(peer, ignored, &mut discarded));
+    assert!(taken.is_none());
+    assert!(lock.inspect(|view| view.shared_pending()).has(Signo::SIGCHLD));
+
+    // The waiter's own synchronous dequeue still returns it.
+    let taken = lock.transact(|txn| txn.take_masked(waiter, &waited));
+    assert!(taken.is_some());
+}
+
+/// A peer that merely blocks an ignored signal (no synchronous wait) does not
+/// retain it against another thread's delivery pass. The unblocked thread
+/// discards the shared record, so the pending bit and the availability hint
+/// clear instead of staying set for as long as the peer blocks it; only a
+/// synchronous waiter's real-mask reservation survives a peer's pass.
+#[def_test]
+fn test_peer_plain_block_does_not_retain_ignored_signal_against_handler_pass() {
+    let lock = crate::SigLock::new();
+    let (blocker, _h) = lock.register(1, kalloc_types::AllocFlags::KERNEL).unwrap();
+    let (peer, _h) = lock.register(2, kalloc_types::AllocFlags::KERNEL).unwrap();
+
+    // The blocker holds SIGCHLD in its effective mask only — it is not a waiter.
+    let mut blocked = SignalSet::default();
+    blocked.add(Signo::SIGCHLD);
+    lock.transact(|txn| txn.set_blocked(blocker, blocked));
+
+    lock.transact(|txn| {
+        txn.put_shared(SignalInfo::new_kernel(Signo::SIGCHLD))
+            .unwrap()
+    });
+    assert!(lock.inspect(|view| view.shared_pending()).has(Signo::SIGCHLD));
+
+    // The peer leaves SIGCHLD unblocked and ignores it: its handler pass discards
+    // the shared record, since a plain block is not a synchronous reservation.
+    let mut ignored = SignalSet::default();
+    ignored.add(Signo::SIGCHLD);
+    let mut discarded = crate::pending::DiscardedNotifications::default();
+    let taken = lock.transact(|txn| txn.take_for_handler(peer, ignored, &mut discarded));
+    assert!(taken.is_none());
+    assert!(!lock.inspect(|view| view.shared_pending()).has(Signo::SIGCHLD));
+}
+
+/// A waiter's reservation covers only the signals its wait temporarily unblocked
+/// (`real_blocked & !blocked`), not the rest of its pre-wait mask. An unrelated
+/// ignored signal the waiter still effectively blocks is a plain block: an
+/// unblocked peer's delivery pass discards it, so the peer's availability hint
+/// clears instead of staying set for the whole wait. The waited signal itself
+/// stays reserved across the peer's pass.
+#[def_test]
+fn test_waiter_non_waited_block_does_not_retain_ignored_signal() {
+    let lock = crate::SigLock::new();
+    let (waiter, _h) = lock.register(1, kalloc_types::AllocFlags::KERNEL).unwrap();
+    let (peer, _h) = lock.register(2, kalloc_types::AllocFlags::KERNEL).unwrap();
+
+    // The waiter blocks SIGCHLD and SIGWINCH, then waits only for SIGCHLD:
+    // SIGWINCH stays effectively blocked (a plain block), SIGCHLD is reserved.
+    let mut pre_wait = SignalSet::default();
+    pre_wait.add(Signo::SIGCHLD);
+    pre_wait.add(Signo::SIGWINCH);
+    lock.transact(|txn| txn.set_blocked(waiter, pre_wait));
+    let mut waited = SignalSet::default();
+    waited.add(Signo::SIGCHLD);
+    lock.transact(|txn| txn.begin_wait(waiter, waited));
+
+    let mut discarded = crate::pending::DiscardedNotifications::default();
+    let mut ignored = SignalSet::default();
+    ignored.add(Signo::SIGWINCH);
+    ignored.add(Signo::SIGCHLD);
+
+    // SIGWINCH is queued (the waiter blocks it) but never dequeued by the wait
+    // (its take mask is SIGCHLD): the peer's pass discards the shared record.
+    lock.transact(|txn| {
+        txn.put_shared(SignalInfo::new_kernel(Signo::SIGWINCH))
+            .unwrap()
+    });
+    let taken = lock.transact(|txn| txn.take_for_handler(peer, ignored, &mut discarded));
+    assert!(taken.is_none());
+    assert!(!lock.inspect(|view| view.shared_pending()).has(Signo::SIGWINCH));
+
+    // SIGCHLD is the waited reservation: the peer's pass must not erase it.
+    lock.transact(|txn| {
+        txn.put_shared(SignalInfo::new_kernel(Signo::SIGCHLD))
+            .unwrap()
+    });
+    let taken = lock.transact(|txn| txn.take_for_handler(peer, ignored, &mut discarded));
+    assert!(taken.is_none());
+    assert!(lock.inspect(|view| view.shared_pending()).has(Signo::SIGCHLD));
+}
+
+/// A fatal signal a synchronous waiter reserves is not a fatal delivery. The
+/// disposition-change path asks this before raising the fatal-signal epoch, so
+/// the waiter's real-mask reservation must exclude it exactly as the send path
+/// does; a peer that neither blocks nor reserves it is a fatal target.
+#[def_test]
+fn test_reserved_fatal_signal_is_not_a_fatal_delivery_target() {
+    let lock = crate::SigLock::new();
+    let (waiter, _h) = lock.register(1, kalloc_types::AllocFlags::KERNEL).unwrap();
+
+    let mut waited = SignalSet::default();
+    waited.add(Signo::SIGTERM);
+    lock.transact(|txn| txn.set_blocked(waiter, waited));
+    lock.transact(|txn| txn.begin_wait(waiter, waited));
+    lock.transact(|txn| {
+        txn.put_shared(SignalInfo::new_kernel(Signo::SIGTERM))
+            .unwrap()
+    });
+
+    // The waiter is effectively unblocked but reserves SIGTERM: no fatal target.
+    assert!(!lock.inspect(|view| view.has_fatal_delivery(Signo::SIGTERM)));
+
+    // A peer that neither blocks nor reserves it is a fatal delivery target.
+    let (_peer, _h) = lock.register(2, kalloc_types::AllocFlags::KERNEL).unwrap();
+    assert!(lock.inspect(|view| view.has_fatal_delivery(Signo::SIGTERM)));
+}
+
+#[def_test]
+fn test_thread_directed_ignored_signal_to_sync_waiter_queues_and_wakes() {
+    let thread = new_thread_manager();
+
+    let mut waited = SignalSet::default();
+    waited.add(Signo::SIGCHLD);
+    thread.set_blocked(waited);
+    let _wait = thread.begin_synchronous_wait(waited);
+    assert!(!thread.blocked().has(Signo::SIGCHLD));
+
+    // A thread-directed default-ignored SIGCHLD reaches the waiter through the
+    // same reserved-mask admission: it is queued and the waiter is woken.
+    assert!(
+        thread
+            .send_signal(SignalInfo::new_kernel(Signo::SIGCHLD))
+            .unwrap()
+    );
+    assert!(thread.pending().has(Signo::SIGCHLD));
+}
+
+/// Layer 3: a fatal signal the waiter reserves for its own synchronous dequeue
+/// is not a fatal delivery. The fatality decision reads the unified reservation
+/// predicate, so the fatal-signal epoch must stay put — otherwise a concurrent
+/// exec's sweep would mistake the waiter's pending dequeue for a fatal exit.
+#[def_test]
+fn test_fatal_signal_reserved_by_sync_waiter_does_not_raise_fatal_epoch() {
+    let thread = new_thread_manager();
+    let proc = thread.process();
+
+    let mut waited = SignalSet::default();
+    waited.add(Signo::SIGTERM);
+    thread.set_blocked(waited);
+    let _wait = thread.begin_synchronous_wait(waited);
+
+    let before = proc.fatal_signal_snapshot();
+    // Process-directed SIGTERM (default fatal) arrives while the sole thread
+    // reserves it: queued and waking the waiter, but not counted fatal.
+    assert_eq!(
+        proc.send_signal(SignalInfo::new_kernel(Signo::SIGTERM))
+            .unwrap(),
+        Some(1)
+    );
+    assert!(proc.pending().has(Signo::SIGTERM));
+    assert_eq!(proc.fatal_signal_snapshot(), before);
 }
 
 #[def_test]

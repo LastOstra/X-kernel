@@ -75,6 +75,12 @@ pub(crate) struct ThreadSlot {
     is_target: bool,
     pending: PendingSignals,
     blocked: SignalSet,
+    /// The mask a synchronous waiter (`rt_sigtimedwait`) actually blocks while
+    /// it has temporarily unblocked its waited set in `blocked`. The ignore
+    /// admission counts a signal as blocked when either mask holds it, so a
+    /// default-ignored signal the waiter is waiting for is queued and wakes it
+    /// instead of being dropped at generation. Empty outside such a wait.
+    real_blocked: SignalSet,
     saved_sigmask: Option<SignalSet>,
     /// Projection of `pending ∩ ¬blocked`. Only `SigLock::republish` writes it.
     hint: Arc<AtomicBool>,
@@ -95,6 +101,7 @@ impl ThreadSlot {
                 is_target: true,
                 pending: PendingSignals::default(),
                 blocked: SignalSet::default(),
+                real_blocked: SignalSet::default(),
                 saved_sigmask: None,
                 hint,
             },
@@ -232,35 +239,70 @@ impl SigInner {
         self.slots[index].as_deref_mut()
     }
 
-    /// Selects a delivery target for a process-directed signal.
-    ///
-    /// Returns the first live thread that does not block `signo`, and whether
-    /// any live thread blocks it.
-    fn find_target(&self, signo: Signo) -> (Option<u32>, bool) {
-        let mut target = None;
-        let mut has_blocked = false;
+    /// Answers, in one scan, how a process-directed `signo` relates to the live
+    /// threads, so the wake, ignore-admission and fatality decisions share a
+    /// single pass and a single meaning of "blocked":
+    /// - `wake`: first thread whose effective mask leaves `signo` unblocked. A
+    ///   synchronous waiter qualifies because its wait left the signal unblocked
+    ///   even though it reserves it; it must be woken to dequeue it.
+    /// - `reserved`: whether any thread counts `signo` as blocked in either its
+    ///   effective mask or its real (synchronous-wait) mask. The ignore
+    ///   admission keeps a default-ignored signal only while some thread
+    ///   reserves it.
+    /// - `fatal`: whether any thread will act on `signo` fatally, i.e. leaves it
+    ///   both unblocked and unreserved. A signal reserved by a waiter is
+    ///   synchronously consumed, not a fatal delivery, so this keeps the
+    ///   fatal-signal epoch from a signal the waiter will take for itself.
+    fn find_target(&self, signo: Signo) -> (Option<u32>, bool, bool) {
+        let mut wake = None;
+        let mut reserved = false;
+        let mut fatal = false;
         for slot in self.slots.iter().flatten().filter(|slot| slot.is_target) {
-            if slot.blocked.has(signo) {
-                has_blocked = true;
-            } else if target.is_none() {
-                target = Some(slot.tid);
+            let blocked = slot.blocked.has(signo);
+            if blocked || slot.real_blocked.has(signo) {
+                reserved = true;
+            } else {
+                fatal = true;
+            }
+            if !blocked && wake.is_none() {
+                wake = Some(slot.tid);
             }
         }
-        (target, has_blocked)
+        (wake, reserved, fatal)
     }
-}
 
-/// Drops the signals the kernel never blocks.
-///
-/// Linux strips `SIGKILL`/`SIGSTOP` in `set_current_blocked()` and
-/// `do_sigaction()` because "it is wrong to change `->blocked` directly, this
-/// helper should be used". Here the helper is the only write entry, so every
-/// mask writer — including the `rt_sigreturn` path, whose mask comes from the
-/// user-writable frame — inherits the invariant instead of re-deriving it.
-fn strip_unblockable(mut set: SignalSet) -> SignalSet {
-    set.remove(Signo::SIGKILL);
-    set.remove(Signo::SIGSTOP);
-    set
+    /// The thread that will synchronously dequeue `signo`: one holding it in
+    /// its real (synchronous-wait) mask while its wait left it effectively
+    /// unblocked. An ignored signal is consumed only by such a waiter, so its
+    /// wake must reach that waiter rather than a peer that merely leaves the
+    /// signal unblocked and whose handler path keeps it queued. Returns the
+    /// first such thread in registration order, or `None` when no waiter holds
+    /// it (the signal then stays pending until a thread unblocks it).
+    fn sync_waiter(&self, signo: Signo) -> Option<u32> {
+        self.slots
+            .iter()
+            .flatten()
+            .filter(|slot| slot.is_target)
+            .find(|slot| slot.real_blocked.has(signo) && !slot.blocked.has(signo))
+            .map(|slot| slot.tid)
+    }
+
+    /// The union of every live thread's synchronous-wait reservation: the signals
+    /// a waiter temporarily unblocked for its own `take_masked` dequeue, i.e.
+    /// `real_blocked & !blocked` (the same condition [`Self::sync_waiter`] tests
+    /// per signal). The shared ignore clear preserves these so a peer's delivery
+    /// pass does not erase a notification the waiter reserved. Signals the waiter
+    /// still effectively blocks are plain blocks, not a synchronous reservation,
+    /// and do not retain an ignored signal here.
+    fn sync_reserved_mask(&self) -> SignalSet {
+        self.slots
+            .iter()
+            .flatten()
+            .filter(|slot| slot.is_target)
+            .fold(SignalSet::default(), |acc, slot| {
+                acc | (slot.real_blocked & !slot.blocked)
+            })
+    }
 }
 
 /// One dequeued signal together with the blocked mask it was dequeued under.
@@ -406,10 +448,17 @@ pub(crate) struct SigView<'a> {
 }
 
 impl SigView<'_> {
-    pub(crate) fn has_deliverable_signo(&self, signo: Signo) -> bool {
-        (self.inner.shared.set.has(signo) && self.inner.find_target(signo).0.is_some())
+    /// Whether some live thread will take the default fatal action for `signo`:
+    /// a thread that leaves it neither effectively blocked nor reserved by a
+    /// synchronous wait. A waiter consumes the signal itself, so it is not a
+    /// fatal delivery target and must not raise the fatal-signal epoch.
+    pub(crate) fn has_fatal_delivery(&self, signo: Signo) -> bool {
+        (self.inner.shared.set.has(signo) && self.inner.find_target(signo).2)
             || self.inner.slots.iter().flatten().any(|slot| {
-                slot.is_target && !slot.blocked.has(signo) && slot.pending.set.has(signo)
+                slot.is_target
+                    && !slot.blocked.has(signo)
+                    && !slot.real_blocked.has(signo)
+                    && slot.pending.set.has(signo)
             })
     }
 
@@ -420,12 +469,16 @@ impl SigView<'_> {
             .map(|slot| slot.tid)
     }
 
-    /// Selects a delivery target for a process-directed signal.
-    ///
-    /// Returns the first live thread that does not block `signo`, and whether
-    /// any live thread blocks it.
-    pub(crate) fn find_target(&self, signo: Signo) -> (Option<u32>, bool) {
+    /// The wake / ignore-admission / fatality answers for a process-directed
+    /// `signo`, computed in one scan. See [`SigInner::find_target`].
+    pub(crate) fn find_target(&self, signo: Signo) -> (Option<u32>, bool, bool) {
         self.inner.find_target(signo)
+    }
+
+    /// The synchronous waiter that will dequeue `signo`, if any. See
+    /// [`SigInner::sync_waiter`].
+    pub(crate) fn sync_waiter(&self, signo: Signo) -> Option<u32> {
+        self.inner.sync_waiter(signo)
     }
 
     /// Returns the thread's blocked set.
@@ -438,6 +491,20 @@ impl SigView<'_> {
     /// Returns whether the thread currently blocks `signo`.
     pub(crate) fn blocked_has(&self, id: SlotId, signo: Signo) -> bool {
         self.blocked(id).has(signo)
+    }
+
+    /// Returns whether the thread reserves `signo` for a synchronous wait.
+    pub(crate) fn real_blocked_has(&self, id: SlotId, signo: Signo) -> bool {
+        self.inner
+            .live(id)
+            .is_some_and(|slot| slot.real_blocked.has(signo))
+    }
+
+    /// Returns whether the thread counts `signo` as blocked in either its
+    /// effective mask or its real (synchronous-wait) mask — the single
+    /// "reserved" predicate the ignore admission and the fatality decision use.
+    pub(crate) fn is_blocked(&self, id: SlotId, signo: Signo) -> bool {
+        self.blocked_has(id, signo) || self.real_blocked_has(id, signo)
     }
 
     /// Returns the thread's private pending set.
@@ -649,7 +716,7 @@ impl<'a> SigTxn<'a> {
             };
             slot.pending.retain_ignored(notification);
         } else {
-            let (target, has_blocked) = self.inner.find_target(notification.signo());
+            let (target, has_blocked, _) = self.inner.find_target(notification.signo());
             if target.is_none() && !has_blocked {
                 return crate::TimerSignalSendOutcome::rejected(
                     notification,
@@ -670,7 +737,7 @@ impl<'a> SigTxn<'a> {
         let mut has_replayed = false;
         let mut mask = SignalSet::default();
         mask.add(signo);
-        let (target, has_blocked) = self.inner.find_target(signo);
+        let (target, has_blocked, _) = self.inner.find_target(signo);
         if is_ignored {
             self.inner.shared.ignore(signo, discarded);
         } else {
@@ -716,38 +783,46 @@ impl<'a> SigTxn<'a> {
         ignored: SignalSet,
         discarded: &mut crate::pending::DiscardedNotifications,
     ) -> Option<DetachedSignal> {
+        // An ignored signal is cleared from the shared queue only where this
+        // thread can dequeue it (its own effective mask leaves it unblocked) and
+        // no synchronous waiter reserves it in the real mask. A peer's plain
+        // block does not retain the signal: this thread's delivery pass discards
+        // it, so the shared pending bit and the availability hint clear instead
+        // of staying set for as long as the peer blocks it. The private queue is
+        // this thread's own, so only its masks guard the clear.
+        let sync_reserved = self.inner.sync_reserved_mask();
         let slot = self.inner.live_mut(id)?;
-        let ignored = ignored & !slot.blocked;
-        let private_changed = !(slot.pending.set & ignored).is_empty();
-        slot.pending.hide_ignored(ignored, discarded);
-        let shared_changed = !(self.inner.shared.set & ignored).is_empty();
-        self.inner.shared.hide_ignored(ignored, discarded);
+        let shared_clear = ignored & !slot.blocked & !sync_reserved;
+        let private_clear = ignored & !(slot.blocked | slot.real_blocked);
+        let private_changed = !(slot.pending.set & private_clear).is_empty();
+        slot.pending.hide_ignored(private_clear, discarded);
+        let shared_changed = !(self.inner.shared.set & shared_clear).is_empty();
+        self.inner.shared.hide_ignored(shared_clear, discarded);
         if shared_changed {
             self.dirty.mark_all();
         } else if private_changed {
             self.dirty.mark_slot(id.index);
         }
-        self.take(id)
+        // The handler path never delivers an ignored signal, so the take mask
+        // excludes both the thread's effective block set and the ignored set —
+        // a reserved-but-ignored signal stays queued for the waiter instead.
+        let take_mask = !self.inner.live_mut(id)?.blocked & !ignored;
+        self.take_inner(id, take_mask)
     }
 
-    /// Dequeues the next signal deliverable to `id` under its blocked mask,
-    /// preferring the thread-private queue over the process-directed one.
-    pub(crate) fn take(&mut self, id: SlotId) -> Option<DetachedSignal> {
-        self.take_inner(id, None)
-    }
-
-    /// Dequeues the next signal matching an explicit mask.
+    /// Dequeues the next signal matching an explicit mask, preferring the
+    /// thread-private queue over the process-directed one.
     ///
-    /// Used by `signalfd` and `sigtimedwait`, whose mask is supplied by the
-    /// caller rather than derived from this thread's blocked set.
+    /// The mask is supplied by the caller — a synchronous wait's set, a
+    /// `signalfd` set, or the handler path's `!blocked & !ignored` — not derived
+    /// from this thread's blocked set inside this helper.
     pub(crate) fn take_masked(&mut self, id: SlotId, mask: &SignalSet) -> Option<DetachedSignal> {
-        self.take_inner(id, Some(*mask))
+        self.take_inner(id, *mask)
     }
 
-    fn take_inner(&mut self, id: SlotId, explicit: Option<SignalSet>) -> Option<DetachedSignal> {
+    fn take_inner(&mut self, id: SlotId, mask: SignalSet) -> Option<DetachedSignal> {
         let index = self.inner.live_index(id)?;
         let current_blocked = self.inner.slots[index].as_deref()?.blocked;
-        let mask = explicit.unwrap_or(!current_blocked);
         if let Some(sig) = self.inner.slots[index]
             .as_deref_mut()?
             .pending
@@ -772,7 +847,7 @@ impl<'a> SigTxn<'a> {
     ///
     /// `SIGKILL` and `SIGSTOP` are always dropped from `set`.
     pub(crate) fn set_blocked(&mut self, id: SlotId, set: SignalSet) -> SignalSet {
-        let set = strip_unblockable(set);
+        let set = set.strip_unblockable();
         let Some(index) = self.inner.live_index(id) else {
             return SignalSet::default();
         };
@@ -788,7 +863,7 @@ impl<'a> SigTxn<'a> {
     /// `SIGKILL` and `SIGSTOP` are always dropped from `extra`, so a handler
     /// mask cannot make an unblockable signal blockable either.
     pub(crate) fn add_blocked(&mut self, id: SlotId, extra: SignalSet) {
-        let extra = strip_unblockable(extra);
+        let extra = extra.strip_unblockable();
         let Some(index) = self.inner.live_index(id) else {
             return;
         };
@@ -813,5 +888,40 @@ impl<'a> SigTxn<'a> {
         self.inner
             .live_mut(id)
             .and_then(|slot| slot.saved_sigmask.take())
+    }
+
+    /// Enters a synchronous wait, which temporarily unblocks `waited` while
+    /// keeping them reserved. One critical section writes both masks so the
+    /// invariant `real_blocked is non-empty ⟺ the effective mask is temporarily
+    /// narrowed` never has a torn window: the effective `blocked` drops `waited`
+    /// (so the waiter is woken to dequeue them) while `real_blocked` records the
+    /// pre-wait mask (so send admission and fatality still count them blocked).
+    /// Returns the pre-wait effective mask for the matching exit.
+    pub(crate) fn begin_wait(&mut self, id: SlotId, waited: SignalSet) -> SignalSet {
+        let Some(index) = self.inner.live_index(id) else {
+            return SignalSet::default();
+        };
+        let Some(slot) = self.inner.slots[index].as_deref_mut() else {
+            return SignalSet::default();
+        };
+        let old = slot.blocked;
+        slot.real_blocked = old;
+        slot.blocked = old & !waited.strip_unblockable();
+        self.dirty.mark_slot(index);
+        old
+    }
+
+    /// Exits a synchronous wait, restoring the effective mask and clearing the
+    /// reservation in one critical section. The unblocked set may have been
+    /// consumed by the waiter or left pending, so both queues are republished.
+    pub(crate) fn end_wait(&mut self, id: SlotId, old: SignalSet) {
+        let Some(index) = self.inner.live_index(id) else {
+            return;
+        };
+        if let Some(slot) = self.inner.slots[index].as_deref_mut() {
+            slot.blocked = old;
+            slot.real_blocked = SignalSet::default();
+        }
+        self.dirty.mark_slot(index);
     }
 }
