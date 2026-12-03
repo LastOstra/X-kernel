@@ -263,3 +263,9 @@ the request's terminal callback return its original memory. A false progress
 report can stall requests or repeatedly wake an executor; drivers are trusted
 to report it accurately. Host stop still follows admitted-request drain and IRQ
 synchronization, rather than treating `CaughtUp` as device quiescence.
+
+## Flush ordering and completion ownership
+
+A captured write generation carries its disk/media sequence. A caller cannot use another disk's token or a replaced medium's evidence to acknowledge writes on the current disk. A successful physical flush covers at most the generation captured before dispatch. Writes completing while the flush is outstanding, including partially failed writes, require fresh coverage. Saturation disables coverage reuse. Unqualified callers can join an appropriate outstanding barrier and otherwise issue physical I/O.
+
+The physical BIO retains its batch. The disk's lookup slot holds a weak reference, and each joined BIO retains its own memory and terminal callback. Completion closes enrollment and takes the follower list before notifying callers. Driver dispatch, callbacks and task wakeups occur outside queue locks. A failed physical request delivers the same error to its joined callers and publishes no durability evidence.

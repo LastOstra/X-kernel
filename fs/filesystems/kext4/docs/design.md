@@ -552,8 +552,7 @@ This is the reclaim batch target after space runs out, not a journal-space reser
 a reservation for the next one; a commit may still trigger a synchronous checkpoint after metadata has already been modified. Bringing a space guarantee into
 transaction admission would need to cover handle extension, running/committing quotas, and the release lifecycle at the same time, independently of this policy.
 
-Pressure selection reads only the selected prefix, the first entry of the suffix, and the tail credential, without first copying the entire queue. The selected transactions write back
-the frozen metadata in order (the newer version of the same block is written last), perform a single home-block flush, and then update
+Pressure selection reads only the selected prefix, the first entry of the suffix, and the tail credential, without first copying the entire queue. For repeated dirty snapshots of a home block, the first write uses the newest full image within the selected prefix. A revoke or an image already in writeback ends the run. The block keeps its FIFO owner during I/O. All selected home writes share one flush before the worker updates
 and flush the journal tail once. Only after these two persistence barriers and the applicable recovery-state handling succeed are
 the transactions and their journal space released one by one; if a write-back, flush, or tail update fails, all pending work, both selected and unselected, is retained and the
 journal is aborted. When a suffix is retained, clean metadata cache entries with no pin and no new owner are first reclaimed in a targeted way by the block keys involved in the retired transactions. Checkpoint is only responsible for releasing the retired transactions' footprint and for the targeted reclaim, and does not use a batch count
@@ -624,9 +623,17 @@ invalidates target evidence. Non-regular inodes continue to select the latest tr
 
 File sync waits for its finite PageCache data range before sampling the target.
 A newly appended commit covers data completed before the sample through its device flush.
-An already committed target needs a device flush when the inode has a newer completed
-data generation. A successful barrier acknowledges only its sampled generation. At
-counter saturation each subsequent sync keeps its barrier.
+For a regular file with durable metadata, the mount numbers completed data writes and the inode
+records its latest number under the inode state lock. Each device flush samples the mount counter
+before submitting the barrier. A successful completion publishes the maximum number covered by any
+successful flush. A file whose sampled data is already covered can finish its data sync immediately.
+If the newest outstanding flush covers the sample, a data-only barrier request waits for
+that particular physical result. The issuer publishes the physical result under a short request lock and wakes all current
+waiters. The device slot and request result locks are released before the I/O or wait.
+Newer data and mandatory metadata barriers can issue independently. A later issuer may
+replace the slot while existing waiters retain the older request.
+A later write, a failed flush, or a saturated counter cannot create new evidence of durability.
+Journal commit, ordered-data and checkpoint paths still issue their required barriers.
 
 Legacy orphan chain pointer updates fall into two classes: the resident inode of the current operation, after its inode-table update succeeds,
 registers the handle's transaction, without overwriting resident timestamps and without confirming dirty timestamps not yet staged. When removing a non-head
@@ -670,7 +677,7 @@ writeback actually registered as in-memory prealloc spaces; the dirty window its
 the bitmap as usual, and registration does not change this allocation's size. Only the last transaction
 publishes the complete size. Write and shared-mapping fault entry points update timestamps;
 completion preserves the inode's current timestamps, including concurrent setattr changes.
-Allocation/unwritten completion shares the ordered engine; background writeback scheduling belongs to a later stage.
+Allocation and unwritten completion share the ordered engine with periodic mount writeback.
 
 The operation savepoint, operation token, and operation-local metadata byte copy have been removed. An ext4
 mutation completes its checks of format, target state, space, credits, and extent path
@@ -1296,7 +1303,7 @@ Append and checkpoint, from selection through retirement, are protected by the s
 the FIFO prefix, the original next-transaction space budget and the ring spare rule. Home writeback and flush come first, then the tail is persisted,
 and finally retirement and space release; the unselected suffix and recovery evidence are retained. The append and synchronous drain of `PreserveDuringRecovery`
 do not release the execution right. Explicit replay/reset remains exclusive recovery before the mount identity is published,
-and does not run concurrently with normal access; this step creates no background checkpoint worker.
+and completes before the mount worker starts.
 
 Production still retains mount mutation exclusion as well as `&mut Ext4SbInfo`. The capacity precheck/admission between `prepare_reservation` and `begin`
 still happens within the same mutation exclusion, and is not a credit ticket that can be detached from that exclusion;
@@ -1430,7 +1437,7 @@ persist additional metadata. Raw writepages remains a submission contract even
 when the existing All implementation completes data inline; neither raw writeback
 nor a generic data wait alone supplies durability.
 
-Background triggering, asynchronous readahead, global writeback throttling, and
+Asynchronous readahead, global writeback throttling, and
 precise sync targets for non-regular inodes
 remain outside this stage.
 
@@ -1543,6 +1550,10 @@ batch: transaction state owns commit progress, and MountedJournal serializes
 persistence. A target already committed by another caller requires no repeated
 journal commit. A later data generation still requires a device flush.
 An inode without a tracked target retains the conservative mount-wide fallback.
+After file data I/O completes, the inode stores a disk write-generation token.
+kext4 passes it to `BlockDevice::flush_through` for data-only barriers and uses
+the ordinary device flush for journal, checkpoint and recovery ordering. The block
+layer owns durable coverage and shares eligible requests across callers on the disk.
 
 KVFS checks each open file's independent error cursor after its filesystem callback.
 Concurrent full/data-only requests keep their own metadata intent and data wait;
@@ -1865,3 +1876,11 @@ introducing write protection, it revokes mapping PTEs, flushes dirty data and
 retains invalidate exclusion through flag publication while preserving clean
 cached folios. NodeFlags are derived
 from the sole ext4 flag value, so old file descriptions see the new policy.
+
+## Background writeback on a published mount
+
+After root initialization, each ext4 superblock starts one sleepable task holding a weak mount reference. KVFS grants nonblocking shared lifecycle admission on a live writable mount. Final shutdown takes exclusive admission, drains inode writeback, and wakes and joins the task in `put_super` before releasing quotas and the device.
+
+The task visits up to 32 queued dirty regular inodes per pass and selects up to 128 tagged pages per file. It rotates larger queues and advances the per-file page cursor across contiguous dirty runs. With no dirty files it still checks journal deadlines on its one-second cadence. Outstanding data or journal work can request a 100 ms revisit. These are scheduling intervals. Durability still requires the ordinary ordered-data, log and home-block barriers.
+
+The transaction records its monotonic creation time. Under complete-mutation admission the worker may commit a handle-free transaction aged at least five seconds. Commit releases the persistence coordinator before a later pass writes home blocks. Each committed transaction records its monotonic enqueue time upon entering the checkpoint FIFO. Below the ring watermark the worker checkpoints when the newest entry has waited five seconds, or when a full backlog has an oldest entry that has waited that long. Time spent holding an open transaction does not count toward either deadline. At half occupancy it can reclaim immediately. A pass takes at most 16 independent runs and 128 transactions. Consecutive transactions that touch only the same physical metadata block share one run. The separate limits bound unrelated home writes and transaction bookkeeping while allowing repeated inode updates to share the home and tail barriers. A commit crossing that watermark wakes the task. On a pressure wake the task rechecks occupancy and attempts one checkpoint prefix before scanning dirty pages. It defers aged commits to an ordinary pass. If lifecycle admission or the persistence coordinator is busy, the task retains the pressure request for a timed retry. Each admitted pass still gives data one scan slice after successful maintenance. The persistence guard protects the selected prefix through retirement, including the journal evidence for its successor. Foreground space pressure, fsync, recovery and shutdown retain their own advancement and error paths.

@@ -46,11 +46,7 @@ fn finish_writeback(state: &Mutex<MappingPagesState>, folio: &Arc<Folio>, is_com
     }
     if is_current {
         state.writeback_marks.remove(&index);
-        if folio.is_dirty() {
-            state.dirty_marks.insert(index);
-        } else {
-            state.dirty_marks.remove(&index);
-        }
+        state.set_dirty_mark(index, folio.is_dirty());
     }
     // A tag scan must not observe the mark gone while the folio still carries
     // the completed writeback bit. Publish both before releasing the index.
@@ -414,7 +410,7 @@ impl MappingPages {
                 return Ok(None);
             }
             if !folio.is_dirty() {
-                state.dirty_marks.remove(&index);
+                state.set_dirty_mark(index, false);
                 return Ok(None);
             }
             if folio.is_under_writeback() {
@@ -432,7 +428,7 @@ impl MappingPages {
             }
             folio.clear_dirty();
             folio.start_writeback();
-            state.dirty_marks.remove(&index);
+            state.set_dirty_mark(index, false);
             state.towrite_marks.remove(&index);
             state.writeback_marks.insert(index);
             return Ok(Some((folio, valid_len)));

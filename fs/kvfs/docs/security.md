@@ -277,6 +277,7 @@ side; two sparse sides are rejected as `InvalidData` by `validate_open`/
 
 | Location | Call path | Purpose | Invariant / safety argument |
 |---|---|---|---|
+| [`src/super_block/dirty_inodes.rs`](../src/super_block/dirty_inodes.rs), `DirtyInode::set_dirty(false)` | PageCache clears the last mark in `MappingPagesState::set_dirty_mark`, replaces a dirty observer in `MappingPages::set_dirty_observer`, or drops a dirty `MappingPagesState`. | `cursor_mut_from_ptr` locates the node for constant-time unlink. | The receiver's `Arc` keeps the pointer valid. Each observer belongs to one FIFO. Serialized membership transitions ensure the node is linked in that FIFO when the clean notification runs. The queue mutex excludes rotation during lookup and removal. |
 
 The `unsafe` encapsulation of the file-lock shared node lives in the private `locks/node.rs`: range access relies on unique ownership,
 and the wait relationships and cancellation unlinking are protected by a global wait lock. The lease payload `LeaseState` is stored in
@@ -1178,3 +1179,9 @@ Append-only writes validate and choose EOF from one open-status snapshot, so a
 concurrent F_SETFL cannot split those decisions. The atomic status update rejects
 both directions of an O_APPEND change for every descriptor mode. Private COW does
 not mutate the file.
+
+## Background writeback
+
+Each tracked mapping owns an intrusive node with weak references to its inode and mount queue. The page-index lock serializes dirty notifications and observer replacement. Final teardown has exclusive access to the page index when it unlinks a dirty mapping. The worker releases the FIFO lock before upgrading weak inode references or entering the page cache, so eviction and I/O preserve this lock order.
+
+Background submission requires live writable lifecycle admission. Under invalidate exclusion, the worker revokes shared PTEs only across contiguous runs of selected dirty pages before snapshotting, so a later store faults and redirties the folio. A busy or unsupported notifier defers its run. Clean gaps retain their aliases. Revocation is restricted to shared aliases to preserve private COW data.

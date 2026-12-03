@@ -273,7 +273,7 @@ impl Ext4SbInfo<'_> {
         intent: Ext4SyncIntent,
         is_open_for_write: impl Fn() -> bool,
     ) -> Ext4WritebackResult {
-        inode.note_data_completion();
+        inode.note_data_completion(&self.device);
         let bytes = match data {
             Ok(bytes) => bytes,
             Err(failure) if intent.requires_full_metadata() => {

@@ -3,6 +3,8 @@
 // See LICENSES for license details.
 
 //! Superblock state and filesystem statistics.
+mod dirty_inodes;
+
 use alloc::{
     sync::{Arc, Weak},
     vec::Vec,
@@ -12,6 +14,7 @@ use core::{
     sync::atomic::{AtomicU32, Ordering},
 };
 
+use dirty_inodes::DirtyInodes;
 use hashbrown::HashMap;
 use kalloc_types::KBox;
 use klazy::{Lazy, Once};
@@ -284,6 +287,11 @@ impl SuperBlockRegistry {
 /// all inodes in that instance. This boundary must not contain per-open-file
 /// state.
 pub trait SuperBlockOperations: Send + Sync + 'static {
+    /// Whether the filesystem drives periodic writeback of dirty regular files.
+    fn supports_background_writeback(&self) -> bool {
+        false
+    }
+
     /// Returns quota control methods when the filesystem implements quotas.
     fn quota_operations(&self) -> Option<&dyn crate::QuotaOperations> {
         None
@@ -633,6 +641,7 @@ pub struct SuperBlock {
     timestamp_limits: Once<TimestampLimits>,
     rename_mutex: Mutex<()>,
     inodes: Mutex<Vec<Weak<VfsInode>>>,
+    dirty_inodes: Once<Arc<DirtyInodes>>,
     quota_info: Mutex<kquota::QuotaInfo<Arc<VfsInode>>>,
     writeback_errors: crate::WritebackErrors,
 }
@@ -1010,6 +1019,9 @@ impl SuperBlock {
             "a superblock block size must be a non-zero power of two"
         );
         self.ops.call_once(|| ops);
+        if ops.supports_background_writeback() {
+            self.dirty_inodes.call_once(|| Arc::new(DirtyInodes::new()));
+        }
         if let Some(default_dentry_operations) = default_dentry_operations {
             self.default_dentry_operations
                 .call_once(|| default_dentry_operations);
@@ -1052,6 +1064,7 @@ impl SuperBlock {
             timestamp_limits: Once::new(),
             rename_mutex: Mutex::default(),
             inodes: Mutex::default(),
+            dirty_inodes: Once::new(),
             quota_info: Mutex::default(),
             writeback_errors: crate::WritebackErrors::new(),
         })
@@ -1489,6 +1502,11 @@ impl SuperBlock {
 
     /// Tracks an inode attached to this superblock.
     pub(crate) fn register_inode(&self, inode: &Arc<VfsInode>) {
+        if inode.node_type() == NodeType::RegularFile
+            && let Some(queue) = self.dirty_inodes.get()
+        {
+            queue.track(inode);
+        }
         let mut inodes = self.inodes.lock();
         inodes.retain(|existing| match existing.upgrade() {
             Some(existing) => !Arc::ptr_eq(&existing, inode),
@@ -1558,6 +1576,63 @@ impl SuperBlock {
             }
         }
         first_error.map_or(Ok(()), Err)
+    }
+
+    /// Performs one background pass in sleepable context under shared lifecycle admission.
+    /// A busy lifecycle writer, read-only or unpublished mount skips the pass.
+    /// When `prioritize_maintenance` is set, run the callback before submitting
+    /// dirty pages. A successful callback still gives queued dirty inodes one bounded pass.
+    /// Returns whether either operation has more work. Records submission errors
+    /// for mapping and superblock observers and propagates callback errors.
+    pub fn background_writeback_with_priority(
+        &self,
+        prioritize_maintenance: bool,
+        maintain: impl FnOnce() -> VfsResult<bool>,
+    ) -> VfsResult<bool> {
+        let Ok(_guard) = self.try_start_write() else {
+            return Ok(false);
+        };
+        if !self.is_available() {
+            return Ok(false);
+        }
+        if prioritize_maintenance {
+            let pending = maintain()?;
+            return Ok(self.submit_background_pages() || pending);
+        }
+        let more = self.submit_background_pages();
+        if self.is_readonly() {
+            return Ok(false);
+        }
+        maintain().map(|pending| more || pending)
+    }
+
+    /// Caller holds shared lifecycle admission while submitting the selected inodes.
+    fn submit_background_pages(&self) -> bool {
+        const INODES_PER_PASS: usize = 32;
+        const PAGES_PER_INODE: usize = 128;
+        let Some(queue) = self.dirty_inodes.get() else {
+            return false;
+        };
+        let (inodes, mut more) = queue.batch(INODES_PER_PASS);
+        for weak in inodes {
+            if self.is_readonly() {
+                return false;
+            }
+            let Some(inode) = weak.upgrade() else {
+                continue;
+            };
+            let mapping = inode.address_space();
+            let generation = mapping.writeback_errors().current_generation();
+            match mapping.background_writeback(PAGES_PER_INODE) {
+                Ok(pending) => more |= pending,
+                Err(error) if mapping.writeback_errors().current_generation() == generation => {
+                    mapping.writeback_errors().record(error);
+                    self.writeback_errors().record(error);
+                }
+                Err(_) => {}
+            }
+        }
+        more
     }
 
     /// Synchronizes inode page-cache state and then filesystem-owned state.

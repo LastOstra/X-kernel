@@ -406,7 +406,7 @@ fn runtime_transaction_is_one_object_across_all_phases() {
     {
         let inner = lock(&journal.inner);
         assert!(Arc::ptr_eq(
-            inner.checkpoint_transactions.front().unwrap(),
+            &inner.checkpoint_transactions.front().unwrap().transaction,
             &commit
         ));
     }

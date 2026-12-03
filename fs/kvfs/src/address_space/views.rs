@@ -10,8 +10,8 @@ use alloc::{
 };
 
 use vmobj::{
-    MappingView, MappingViewId, MappingViewNotifier, MappingViewRange, MappingViewSpec,
-    ObjectInvalidateWork, next_mapping_view_id,
+    MappingView, MappingViewId, MappingViewKind, MappingViewNotifier, MappingViewRange,
+    MappingViewSpec, ObjectInvalidateWork, next_mapping_view_id,
 };
 
 use super::AddressSpace;
@@ -136,6 +136,7 @@ impl AddressSpace {
         &self,
         start: u64,
         end: Option<u64>,
+        kind: Option<MappingViewKind>,
     ) -> Option<(ObjectInvalidateWork, ViewNotifiers)> {
         let page = memaddr::PAGE_SIZE_4K as u64;
         let aligned_start = start - start % page;
@@ -148,7 +149,8 @@ impl AddressSpace {
         let mut notifiers = Vec::new();
         let mut effective_end = aligned_start;
         for registered in self.views.lock().values() {
-            if registered.view.object_end() <= aligned_start
+            if kind.is_some_and(|kind| registered.view.kind() != kind)
+                || registered.view.object_end() <= aligned_start
                 || aligned_end.is_some_and(|end| registered.view.object_start() >= end)
             {
                 continue;
@@ -175,7 +177,7 @@ impl AddressSpace {
     }
 
     pub(super) fn invalidate_mappings_from(&self, object_start: u64) {
-        if let Some((work, notifiers)) = self.invalidation_work_range(object_start, None) {
+        if let Some((work, notifiers)) = self.invalidation_work_range(object_start, None, None) {
             for (hit, notifier) in work.hits().iter().zip(notifiers) {
                 if let Some(notifier) = notifier {
                     notifier.invalidate(&work, hit);
@@ -207,8 +209,9 @@ impl AddressSpace {
         &self,
         start: u64,
         end: Option<u64>,
+        kind: Option<MappingViewKind>,
     ) -> crate::VfsResult<bool> {
-        if let Some((work, notifiers)) = self.invalidation_work_range(start, end) {
+        if let Some((work, notifiers)) = self.invalidation_work_range(start, end, kind) {
             for (hit, notifier) in work.hits().iter().zip(notifiers) {
                 let notifier = notifier.ok_or(crate::VfsError::OperationNotSupported)?;
                 if !notifier.try_invalidate(&work, hit)? {

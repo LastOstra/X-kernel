@@ -84,7 +84,7 @@ fn revoke_journal_test_filesystem(sequence: u32) -> (Ext4SbInfo<'static>, Arc<Te
     revoke_journal_test_filesystem_with_log_blocks(sequence, 1023)
 }
 
-fn revoke_journal_test_filesystem_with_log_blocks(
+pub(crate) fn revoke_journal_test_filesystem_with_log_blocks(
     sequence: u32,
     log_blocks: u32,
 ) -> (Ext4SbInfo<'static>, Arc<TestDevice>) {
@@ -112,21 +112,25 @@ fn filled_revoke_journal_test_filesystem(
     // Each allocation logs three metadata blocks plus descriptor and commit.
     let (mut filesystem, device) =
         revoke_journal_test_filesystem_with_log_blocks(sequence, log_blocks);
-    let journal = filesystem.metadata_journal().unwrap();
     for _ in 0..transactions {
-        let mut handle = journal.begin(JournalCredits::new(4)).unwrap();
-        let transaction = handle.id();
-        filesystem
-            .allocate_block(
-                &allocation_test_inode(12),
-                Some(FilesystemBlock::new(6)),
-                &mut handle,
-            )
-            .unwrap();
-        drop(handle);
-        filesystem.commit_metadata_transaction(transaction).unwrap();
+        commit_test_allocation(&mut filesystem);
     }
     (filesystem, device)
+}
+
+pub(crate) fn commit_test_allocation(filesystem: &mut Ext4SbInfo<'_>) {
+    let journal = filesystem.metadata_journal().unwrap();
+    let mut handle = journal.begin(JournalCredits::new(4)).unwrap();
+    let transaction = handle.id();
+    filesystem
+        .allocate_block(
+            &allocation_test_inode(12),
+            Some(FilesystemBlock::new(6)),
+            &mut handle,
+        )
+        .unwrap();
+    handle.stop().unwrap();
+    filesystem.commit_metadata_transaction(transaction).unwrap();
 }
 
 #[def_test]
@@ -272,15 +276,14 @@ fn failed_pressure_prefix_preserves_selected_work_suffix_and_committing_append()
             .unwrap();
         assert_eq!(selected.transactions.len(), 4);
         assert_eq!(selected.next_oldest, Some(pending[4].1));
-        let home_blocks: usize = selected
-            .transactions
-            .iter()
-            .map(|(commit, _)| commit.metadata_blocks().unwrap().len())
-            .sum();
+        let mut home_blocks = alloc::collections::BTreeSet::new();
+        for (commit, _) in &selected.transactions {
+            home_blocks.extend(commit.metadata_blocks().unwrap().iter().copied());
+        }
         match failure {
-            0 => device.fail_write_at(device.write_count() + 4),
+            0 => device.fail_write_at(device.write_count() + 2),
             1 => device.fail_flush_at(device.flush_count() + 1),
-            2 => device.fail_write_at(device.write_count() + home_blocks + 1),
+            2 => device.fail_write_at(device.write_count() + home_blocks.len() + 1),
             _ => device.fail_flush_at(device.flush_count() + 2),
         }
         assert_eq!(
@@ -735,8 +738,7 @@ fn failed_checkpoint_batch_keeps_all_pending_work() {
         let batch = journal.transactions.checkpoint_batch().unwrap();
         let flushes_before = device.flush_count();
         if failure == 0 {
-            let first_blocks = batch[0].0.metadata_blocks().unwrap().len();
-            device.fail_write_at(device.write_count() + first_blocks + 1);
+            device.fail_write_at(device.write_count() + 2);
         } else {
             device.fail_flush_at(flushes_before + failure);
         }
@@ -907,6 +909,47 @@ fn inode_sync_leaves_newer_unrelated_transaction_running() {
     assert_eq!(device.write_count(), writes_after_allocation);
 }
 
+// Publish a real completed write without changing the fixture's disk format.
+fn complete_test_write(device: &crate::io::FilesystemDevice, inode: &crate::Ext4Inode) {
+    let mut bytes = vec![0; device.block_size()];
+    let block = FilesystemBlock::new(0);
+    device.read_blocks(block, 1, &mut bytes).unwrap();
+    device.write_contiguous_blocks(block, 1, &bytes).unwrap();
+    inode.note_data_completion(device);
+}
+
+#[def_test]
+fn peer_sync_covers_earlier_data_and_preserves_later_barrier() {
+    let (mut filesystem, device) = revoke_journal_test_filesystem(1208);
+    let first = allocate_regular_inode(&mut filesystem);
+    let second = allocate_regular_inode(&mut filesystem);
+    filesystem.sync_filesystem().unwrap();
+    complete_test_write(&filesystem.device, &first);
+    complete_test_write(&filesystem.device, &second);
+
+    let flushes = device.flush_count();
+    filesystem.sync_inode(&first, Ext4SyncIntent::DataOnly).unwrap();
+    filesystem.sync_inode(&second, Ext4SyncIntent::DataOnly).unwrap();
+    assert_eq!(device.flush_count(), flushes + 1);
+
+    complete_test_write(&filesystem.device, &second);
+    filesystem.sync_inode(&second, Ext4SyncIntent::DataOnly).unwrap();
+    assert_eq!(device.flush_count(), flushes + 2);
+}
+
+#[def_test]
+fn failed_barrier_does_not_cover_completed_peer_data() {
+    let (mut filesystem, device) = revoke_journal_test_filesystem(1209);
+    let inode = allocate_regular_inode(&mut filesystem);
+    filesystem.sync_filesystem().unwrap();
+    complete_test_write(&filesystem.device, &inode);
+    let flushes = device.flush_count();
+    device.fail_flush_at(flushes + 1);
+    assert_eq!(filesystem.device.flush(), Err(Ext4Error::Device(DriverError::Io)));
+    filesystem.sync_inode(&inode, Ext4SyncIntent::DataOnly).unwrap();
+    assert_eq!(device.flush_count(), flushes + 2);
+}
+
 #[def_test]
 fn inode_sync_completed_target_preserves_flush_errors_and_abort() {
     let (mut filesystem, device) = revoke_journal_test_filesystem(1210);
@@ -916,7 +959,7 @@ fn inode_sync_completed_target_preserves_flush_errors_and_abort() {
         .sync_inode(&inode, Ext4SyncIntent::FullMetadata)
         .unwrap();
     let _other = allocate_regular_inode(&mut filesystem);
-    inode.note_data_completion();
+    complete_test_write(&filesystem.device, &inode);
     device.fail_flush_at(device.flush_count() + 1);
     assert_eq!(
         filesystem.sync_inode(&inode, Ext4SyncIntent::DataOnly),
@@ -1451,4 +1494,192 @@ fn frozen_commit_failure_aborts_before_following_admission() {
         Err(Ext4Error::JournalAborted)
     ));
     assert_eq!(filesystem.sync_filesystem(), Err(Ext4Error::JournalAborted));
+}
+
+#[def_test]
+fn background_watermark_reclaims_before_space_exhaustion_and_preserves_log_on_error() {
+    for fail in [false, true] {
+        let (mut fs, device) = filled_revoke_journal_test_filesystem(160, 37, 4);
+        let journal = fs.metadata_journal().unwrap();
+        assert!(journal.checkpoint_wake.is_pending());
+        let original = journal.superblock();
+        if fail {
+            device.fail_flush_at(device.flush_count() + 1);
+        }
+        let result = fs.background_journal_pass(None);
+        if fail {
+            assert_eq!(result, Err(Ext4Error::Device(DriverError::Io)));
+            assert!(journal.is_aborted());
+            assert_eq!(journal.superblock(), original);
+            assert_eq!(pending_checkpoint_count(&fs), 4);
+        } else {
+            assert_eq!(result, Ok(false));
+            assert!(!journal.has_pending_checkpoints());
+            assert!(!fs.needs_recovery());
+        }
+    }
+}
+
+#[def_test]
+fn background_commit_observes_age_and_complete_mutation_admission() {
+    let (mut fs, device) = revoke_journal_test_filesystem(190);
+    let journal = fs.metadata_journal().unwrap();
+    let mut handle = journal.begin(JournalCredits::new(4)).unwrap();
+    fs.allocate_block(&allocation_test_inode(12), None, &mut handle)
+        .unwrap();
+    let target = handle.id();
+    let cutoff = ktask::monotonic_time();
+    let writes = device.write_count();
+    assert_eq!(fs.background_journal_pass(Some(cutoff)), Ok(false));
+    assert!(!journal.is_committed(target));
+    handle.stop().unwrap();
+    assert_eq!(
+        fs.background_journal_pass(Some(ktime_types::MonotonicInstant::ORIGIN)),
+        Ok(false)
+    );
+    assert_eq!(device.write_count(), writes);
+    assert_eq!(fs.background_journal_pass(Some(cutoff)), Ok(true));
+    assert!(journal.is_committed(target));
+    assert_eq!(pending_checkpoint_count(&fs), 1);
+    // The handle predates this cutoff; its entry in the checkpoint FIFO does not.
+    assert_eq!(fs.background_journal_pass(Some(cutoff)), Ok(false));
+    assert_eq!(pending_checkpoint_count(&fs), 1);
+    assert_eq!(
+        fs.background_journal_pass(Some(ktask::monotonic_time())),
+        Ok(false)
+    );
+    assert_eq!(pending_checkpoint_count(&fs), 0);
+}
+
+#[def_test]
+fn active_journal_defers_age_checkpoint_until_space_pressure() {
+    let (mut fs, device) = filled_revoke_journal_test_filesystem(215, 37, 1);
+    let cutoff = ktask::monotonic_time();
+    ktask::sleep(ktime_types::TimeSpan::from_millis(1));
+    commit_test_allocation(&mut fs);
+    let writes = device.write_count();
+    assert_eq!(fs.background_journal_pass(Some(cutoff)), Ok(false));
+    assert_eq!(pending_checkpoint_count(&fs), 2);
+    assert_eq!(device.write_count(), writes);
+
+    for _ in 0..2 {
+        commit_test_allocation(&mut fs);
+    }
+    assert_eq!(fs.background_journal_pass(Some(cutoff)), Ok(false));
+    assert_eq!(pending_checkpoint_count(&fs), 0);
+}
+
+#[def_test]
+fn aged_backlog_coalesces_single_block_commits_below_the_watermark() {
+    let (mut fs, device) = revoke_journal_test_filesystem(218);
+    let journal = fs.metadata_journal().unwrap();
+    let block = FilesystemBlock::new(6);
+    let mut cutoff = ktask::monotonic_time();
+    for index in 0..129 {
+        let mut handle = journal.begin(JournalCredits::new(1)).unwrap();
+        let transaction = handle.id();
+        fs.metadata_io.write_access(block, &mut handle).unwrap().mark_dirty().unwrap();
+        handle.stop().unwrap();
+        fs.commit_metadata_transaction(transaction).unwrap();
+        if index == 0 {
+            cutoff = ktask::monotonic_time();
+            ktask::sleep(ktime_types::TimeSpan::from_millis(1));
+        }
+    }
+    let writes = device.write_count();
+    assert_eq!(fs.background_journal_pass(None), Ok(false));
+    assert_eq!(fs.background_journal_pass(Some(cutoff)), Ok(true));
+    assert_eq!(device.write_count() - writes, 2);
+    assert_eq!(pending_checkpoint_count(&fs), 1);
+    assert_eq!(fs.background_journal_pass(Some(cutoff)), Ok(false));
+    assert_eq!(pending_checkpoint_count(&fs), 1);
+}
+
+#[def_test]
+fn background_checkpoint_keeps_the_unselected_fifo_suffix_replayable() {
+    let (mut fs, device) = filled_revoke_journal_test_filesystem(u32::MAX - 8, 256, 18);
+    let writes = device.write_count();
+    let flushes = device.flush_count();
+    let journal = fs.metadata_journal().unwrap();
+    let original = journal.transactions.checkpoint_batch().unwrap();
+    assert_eq!(
+        fs.background_journal_pass(Some(ktask::monotonic_time())),
+        Ok(true)
+    );
+    // Sixteen allocations share three home blocks. The fourth write publishes the tail.
+    assert_eq!(device.write_count() - writes, 4);
+    assert_eq!(device.flush_count() - flushes, 2);
+    let bytes = device.bytes();
+    let home = Ext4DiskSuperblock::decode(&bytes[1024..1024 + superblock::SUPERBLOCK_SIZE]).unwrap();
+    assert_eq!(home.on_disk_free_blocks_count(), fs.free_blocks_count() + 2);
+    assert_eq!(pending_checkpoint_count(&fs), 2);
+    let remaining = crate::jbd2::scan_journal(&journal.superblock(), &fs).unwrap();
+    assert_eq!(remaining.transactions().len(), 2);
+    assert_eq!(remaining.transactions()[0].sequence(), original[16].0.id());
+    assert!(fs.needs_recovery());
+    assert_eq!(
+        fs.background_journal_pass(Some(ktask::monotonic_time())),
+        Ok(false)
+    );
+    assert_eq!(pending_checkpoint_count(&fs), 0);
+}
+
+#[def_test]
+fn crossing_the_log_watermark_wakes_the_registered_waiter() {
+    use core::sync::atomic::{AtomicBool, Ordering};
+
+    let (mut fs, _) = filled_revoke_journal_test_filesystem(212, 37, 3);
+    let journal = fs.metadata_journal().unwrap();
+    let wake = journal.checkpoint_wake.clone();
+    unittest::assert!(!wake.is_pending());
+    let stop = Arc::new(AtomicBool::new(false));
+    let observed_pressure = Arc::new(AtomicBool::new(false));
+    let waiter = {
+        let observed = observed_pressure.clone();
+        let wake = wake.clone();
+        let stop = stop.clone();
+        ktask::spawn(move || {
+            let pressure = wake.wait_for_pressure(ktime_types::TimeSpan::from_secs(3600), &stop);
+            observed.store(pressure, Ordering::Release);
+        })
+    };
+    while !waiter.state().is_blocked() && waiter.state() != ktask::TaskState::Exited {
+        ktask::yield_now();
+    }
+    commit_test_allocation(&mut fs);
+
+    // A second notification can claim the listener only if the crossing missed
+    // it. Release it in that case too, so a regression fails without a timer.
+    stop.store(true, Ordering::Release);
+    let needed_rescue = wake.waiters.notify_one(false);
+    assert_eq!(waiter.join(), 0);
+    unittest::assert!(!needed_rescue);
+    unittest::assert!(observed_pressure.load(Ordering::Acquire));
+    unittest::assert!(!wake.is_pending());
+}
+
+#[def_test]
+fn pressure_checkpoint_leaves_the_running_transaction_for_periodic_maintenance() {
+    let (mut fs, _) = filled_revoke_journal_test_filesystem(213, 37, 4);
+    let journal = fs.metadata_journal().unwrap();
+    let mut handle = journal.begin(JournalCredits::new(4)).unwrap();
+    let target = handle.id();
+    fs.allocate_block(&allocation_test_inode(12), None, &mut handle)
+        .unwrap();
+    handle.stop().unwrap();
+    let cutoff = ktask::monotonic_time();
+    assert_eq!(
+        journal.transactions.expired_transaction(cutoff),
+        Ok(Some(target))
+    );
+
+    assert_eq!(fs.background_journal_pass(None), Ok(false));
+    unittest::assert!(!journal.has_pending_checkpoints());
+    unittest::assert!(!journal.is_committed(target));
+    assert_eq!(fs.background_journal_pass(Some(cutoff)), Ok(true));
+    unittest::assert!(journal.is_committed(target));
+
+    // A stale (or coalesced) wake must recheck the live ring before home I/O.
+    assert_eq!(fs.background_journal_pass(None), Ok(false));
+    unittest::assert!(journal.has_pending_checkpoints());
 }

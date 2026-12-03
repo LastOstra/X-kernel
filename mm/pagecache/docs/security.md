@@ -261,3 +261,5 @@ caller still validates file extent and excludes invalidation before publishing.
 COW copying, initialization, writes and device completion retain their separate
 content-access rules. Cache removal never proves or requires final physical
 release; quota follows index membership while mapping holds retire in MM.
+
+The background page cursor is a scheduling hint. It never changes the dirty or writeback marks. Range construction checks byte offsets, and the submission path validates folio identity and state before consuming any dirty data. Failed or skipped submissions remain eligible after the cursor wraps.

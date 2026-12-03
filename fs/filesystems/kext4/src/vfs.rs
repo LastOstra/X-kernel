@@ -320,6 +320,7 @@ fn applied_metadata_update(requested: MetadataUpdate, applied: Ext4InodeStat) ->
     }
 }
 
+mod background;
 mod mount;
 mod quota;
 pub(crate) use quota::can_bypass_quota_limits;
@@ -413,9 +414,11 @@ impl Ext4SuperOperations {
                         .persist_directory_hash_policy()
                         .map_err(into_vfs_err)?;
                 }
-                Ok(root)
+                Ok::<_, VfsError>(root)
             },
-        )
+        )?;
+        ext4_private(super_block)?.background.start(super_block);
+        Ok(())
     }
 
     pub(crate) fn deactivate_internal_quotas(super_block: &SuperBlock) -> VfsResult<()> {
@@ -599,6 +602,10 @@ impl Ext4SuperOperations {
 }
 
 impl SuperBlockOperations for Ext4SuperOperations {
+    fn supports_background_writeback(&self) -> bool {
+        true
+    }
+
     fn show_options(&self, super_block: &SuperBlock) -> String {
         let mut options = String::new();
         if let Ok(mount) = ext4_private(super_block) {
@@ -621,6 +628,7 @@ impl SuperBlockOperations for Ext4SuperOperations {
     }
 
     fn put_super(&self, super_block: &SuperBlock) -> VfsResult<()> {
+        ext4_private(super_block)?.background.stop();
         let quota_result = Self::deactivate_internal_quotas(super_block);
         let filesystem_result = ext4_private(super_block)?.sync_filesystem(super_block, false);
         quota_result.and(filesystem_result)

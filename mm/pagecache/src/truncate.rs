@@ -155,7 +155,7 @@ impl MappingPages {
         let index = folio.index();
         folio.invalidate();
         state.remove_folio(index, retained);
-        state.dirty_marks.remove(&index);
+        state.set_dirty_mark(index, false);
         state.writeback_marks.remove(&index);
     }
 
@@ -212,6 +212,11 @@ impl MappingPages {
 
 impl Drop for MappingPagesState {
     fn drop(&mut self) {
+        if !self.dirty_marks.is_empty()
+            && let Some(observer) = self.dirty_observer.take()
+        {
+            observer.set_dirty(false);
+        }
         // Active operations and writeback completions borrow this index.
         // Read tokens retain their page and backing resources independently.
         // Final storage destruction detaches all cache identities and releases

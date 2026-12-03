@@ -253,7 +253,7 @@ fn incremental_reclaim_preserves_frozen_images_until_checkpoint_and_unpin() {
 
     assert_eq!(cache.reclaim_unused_incremental(4), 1);
     assert_eq!(cache.cached_block_count(), 1);
-    cache.checkpoint_block(block, transaction).unwrap();
+    cache.checkpoint_block(block, transaction, transaction).unwrap();
     assert_eq!(cache.reclaim_unused_incremental(4), 0);
     drop(frozen);
     assert_eq!(cache.reclaim_unused_incremental(4), 1);
@@ -317,7 +317,7 @@ fn cache_pressure_reclaims_unrelated_clean_blocks_without_checkpoints() {
     assert_eq!(device.flush_count.load(Ordering::Relaxed), 0);
     let reads = device.read_count.load(Ordering::Relaxed);
     cache
-        .checkpoint_block(FilesystemBlock::new(3), transaction)
+        .checkpoint_block(FilesystemBlock::new(3), transaction, transaction)
         .unwrap();
     assert_eq!(device.write_count.load(Ordering::Relaxed), 1);
     assert_eq!(device.read_count.load(Ordering::Relaxed), reads);

@@ -74,6 +74,10 @@ impl AddressSpace {
         })
     }
 
+    pub(crate) fn track_dirty_pages(&self, observer: Arc<dyn pagecache::DirtyMappingObserver>) {
+        self.i_pages.set_dirty_observer(observer);
+    }
+
     /// Returns the inode owning this address space.
     pub fn inode(&self) -> Option<alloc::sync::Arc<crate::VfsInode>> {
         self.inode.upgrade()

@@ -101,6 +101,13 @@ pub trait BlockWaitProvider: Sync {
 
 static WAIT_PROVIDER: klazy::Once<&'static dyn BlockWaitProvider> = klazy::Once::new();
 
+pub(super) fn validate_wait_context() -> DriverResult {
+    WAIT_PROVIDER
+        .get()
+        .ok_or(crate::DriverError::BadState)?
+        .validate_context()
+}
+
 /// Installs the host waiting provider before block I/O consumers are started.
 pub fn init_wait_provider(provider: &'static dyn BlockWaitProvider) {
     WAIT_PROVIDER.call_once(|| provider);
@@ -150,11 +157,7 @@ impl BioWait {
         operation: crate::BioOperation,
         vectors: alloc::vec::Vec<crate::BioVec>,
     ) -> Result<(crate::Bio, Self), (crate::DriverError, alloc::vec::Vec<crate::BioVec>)> {
-        if let Err(error) = WAIT_PROVIDER
-            .get()
-            .ok_or(crate::DriverError::BadState)
-            .and_then(|provider| provider.validate_context())
-        {
+        if let Err(error) = validate_wait_context() {
             return Err((error, vectors));
         }
         let state = Arc::new(SpinNoIrq::new(BioWaitState {

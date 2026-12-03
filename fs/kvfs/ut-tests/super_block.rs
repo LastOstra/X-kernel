@@ -1410,3 +1410,54 @@ fn reconfigure_requires_privilege_in_the_superblock_owner_namespace() {
     // an earlier revision that reused `sb_flags` as the mask also rewrote them.
     assert_eq!(sb.flags(), SuperBlockFlags::NOATIME | SuperBlockFlags::RDONLY);
 }
+
+#[def_test]
+fn dirty_inode_queue_tracks_existing_dirt_and_rotates_only_dirty_files() {
+    let queue = Arc::new(super::dirty_inodes::DirtyInodes::new());
+    let dirty = |inode: &Arc<VfsInode>| {
+        inode
+            .address_space()
+            .with_folio_or_create(0, |folio| {
+                folio.mark_dirty();
+                Ok(())
+            })
+            .unwrap();
+    };
+    let files: alloc::vec::Vec<_> = (0..48)
+        .map(|id| {
+            let inode = VfsInode::new_file_with_address_space(
+                Arc::new(FailingSyncOperations),
+                &FAILING_SYNC_OPERATIONS,
+                VfsInodeInit::new(
+                    id,
+                    4096,
+                    Umode::new(NodeType::RegularFile, NodePermission::default()),
+                ),
+            );
+            if id == 47 {
+                dirty(&inode);
+            }
+            queue.track(&inode);
+            inode
+        })
+        .collect();
+    let identities = || {
+        let (batch, more) = queue.batch(1);
+        (
+            batch
+                .first()
+                .and_then(|weak| weak.upgrade())
+                .map(|inode| inode.inode()),
+            more,
+        )
+    };
+    assert_eq!(identities(), (Some(47), false));
+    dirty(&files[0]);
+    dirty(&files[47]);
+    assert_eq!(identities(), (Some(47), true));
+    assert_eq!(identities(), (Some(0), true));
+    files[47].address_space().truncate_final().unwrap();
+    assert_eq!(identities(), (Some(0), false));
+    files[0].address_space().truncate_final().unwrap();
+    assert_eq!(identities(), (None, false));
+}

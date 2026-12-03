@@ -11,6 +11,20 @@ use super::*;
 
 const BLOCK_SIZE: usize = 512;
 
+#[expect(
+    clippy::allow_attributes,
+    reason = "CG-024-lint-exceptions: Dylint lint is unknown to ordinary Clippy"
+)]
+#[allow(
+    unknown_lints,
+    std_box_in_kernel_tests,
+    reason = "CG-049-no-std-box-in-kernel-tests: BioVec::new takes ownership of a Box<[u8]> \
+              through asynchronous BIO completion"
+)]
+pub(super) fn zeroed_bio_vec(len: usize) -> BioVec {
+    BioVec::new(vec![0; len].into_boxed_slice())
+}
+
 struct MemoryDisk {
     block_size: usize,
     storage: Mutex<Vec<u8>>,
@@ -936,6 +950,16 @@ fn dropping_a_request_retires_only_its_own_in_flight_count() {
             .unwrap_or_else(|(error, _)| panic!("prepare: {error:?}"));
     device.submit_bio(bio);
     let live = backend.request.lock().take().unwrap();
+    // The next flush must be a separate physical request so it can be dropped.
+    device.submit_bio(Bio::new(
+        device.clone(),
+        0,
+        BioOperation::Write,
+        vec![zeroed_bio_vec(device.block_size())],
+        |status, _| assert_eq!(status, Ok(())),
+    ));
+    let write = backend.request.lock().take().unwrap();
+    write.complete(Ok(()));
     let abandoned = Bio::new(
         device.clone(),
         0,

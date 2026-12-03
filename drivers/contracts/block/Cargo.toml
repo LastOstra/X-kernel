@@ -20,6 +20,7 @@ ramdisk-static = []
 # ahci = ["dep:simple-ahci"]
 
 [dependencies]
+intrusive-collections.workspace = true
 driver_os_api = { workspace = true }
 memaddr.workspace = true
 bitflags = { workspace = true }

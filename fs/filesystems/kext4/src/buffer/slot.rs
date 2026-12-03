@@ -8,7 +8,10 @@ use super::{
     access::{MetadataBuffer, MetadataWriteAccess, MetadataWriteback},
     sync::{Mutex, WaitQueue, lock},
 };
-use crate::{Ext4Error, Ext4Result, UnsupportedKind, jbd2::TransactionId};
+use crate::{
+    Ext4Error, Ext4Result, UnsupportedKind,
+    jbd2::{TransactionId, transaction_is_same_or_older},
+};
 
 unittest::path_mod_test!(tests, "../../ut-tests/buffer/slot/tests.rs");
 
@@ -453,6 +456,7 @@ impl MetadataBufferSlot {
     pub(super) fn begin_checkpoint(
         self: &Arc<Self>,
         transaction: TransactionId,
+        batch_end: TransactionId,
     ) -> Ext4Result<Option<MetadataWriteback>> {
         let mut contents = lock(&self.contents);
         match &mut *contents {
@@ -461,7 +465,8 @@ impl MetadataBufferSlot {
                 state,
                 checkpoints,
             } => {
-                if let Some(snapshot) = checkpoints.front_mut() {
+                let mut versions = checkpoints.iter_mut();
+                if let Some(snapshot) = versions.next() {
                     if snapshot.transaction == transaction {
                         if !snapshot.needs_home_write {
                             checkpoints.pop_front();
@@ -472,10 +477,23 @@ impl MetadataBufferSlot {
                             return Err(buffer_state_error());
                         }
                         snapshot.is_writeback = true;
+                        let mut image = &snapshot.bytes;
+                        // The whole selected prefix is already replayable. Keep its first
+                        // slot pinned across I/O and write the newest full image of this
+                        // block inside that prefix. Revoke and single-owner writeback
+                        // remain boundaries.
+                        for next in versions.take_while(|next| {
+                            next.needs_home_write
+                                && !next.is_writeback
+                                && transaction_is_same_or_older(next.transaction, batch_end)
+                        }) {
+                            image = &next.bytes;
+                            next.needs_home_write = false;
+                        }
                         return Ok(Some(MetadataWriteback {
                             slot: self.clone(),
                             transaction,
-                            bytes: snapshot.bytes.clone(),
+                            bytes: image.clone(),
                         }));
                     }
                     if checkpoints

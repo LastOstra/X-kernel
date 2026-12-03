@@ -23,7 +23,7 @@ mod writeback_control;
 
 pub use folio::{Folio, FolioGuard, FolioRead, FolioReadPart, MappedFolio, PinnedFolio};
 pub use folio_batch::FolioBatch;
-pub use mapping_pages::{CacheResidency, MappingPages};
+pub use mapping_pages::{CacheResidency, DirtyMappingObserver, MappingPages};
 pub use writeback::{
     OwnedWritebackCompletion, WritebackBatch, WritebackCompletion, WritebackRangeResult,
 };

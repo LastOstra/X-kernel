@@ -271,6 +271,7 @@ pub struct Bio {
     operation: BioOperation,
     vectors: Vec<BioVec>,
     end_io: BioEndIo,
+    pub(super) flush_batch: Option<Arc<crate::flush::FlushBatch>>,
 }
 
 /// Keeps the disk available to retire the bio's in-flight count on drop.
@@ -282,8 +283,8 @@ struct BioTarget {
 impl Drop for BioTarget {
     fn drop(&mut self) {
         if self.accounting.is_some() {
-            let mut accounting = self.device.disk.io_accounting.lock();
-            accounting.retire_in_flight(crate::stats::now_ns());
+            let mut io = self.device.disk.io.lock();
+            io.stats.retire_in_flight(crate::stats::now_ns());
         }
     }
 }
@@ -332,6 +333,7 @@ impl Bio {
             operation,
             vectors,
             end_io,
+            flush_batch: None,
         }
     }
 
@@ -422,20 +424,35 @@ impl Bio {
     /// The backend must retire all device access before calling this method.
     /// Disk statistics retire before callbacks or waiter notification, so a
     /// caller observing completion also observes the completed operation.
-    pub fn end_io(mut self, status: DriverResult) {
+    pub fn end_io(mut self, mut status: DriverResult) {
         if let Some(start) = self.target.accounting.take() {
-            let mut accounting = self.target.device.disk.io_accounting.lock();
-            accounting.complete(
+            let mut io = self.target.device.disk.io.lock();
+            // Even a failed multi-sector request can have written a prefix.
+            if self.operation == BioOperation::Write {
+                io.advance_write_generation();
+            }
+            io.stats.complete(
                 self.operation,
                 if status.is_ok() { start.sectors } else { 0 },
                 start.started_ns,
                 crate::stats::now_ns(),
             );
         }
+        let followers = self.flush_batch.take().and_then(|batch| {
+            if status.is_ok() && !batch.belongs_to(&self.target.device) {
+                status = Err(DriverError::InvalidInput);
+            }
+            batch.finish(&self.target.device.disk.flush, status)
+        });
         match self.end_io {
             BioEndIo::Callback(callback) => callback(status, self.vectors),
             BioEndIo::Wait(state) => {
                 crate::completion::BioWaitState::complete(&state, (status, self.vectors))
+            }
+        }
+        if let Some(mut followers) = followers {
+            while let Some(follower) = followers.pop_front() {
+                follower.bio.end_io(status);
             }
         }
     }
@@ -471,9 +488,9 @@ impl Bio {
     }
 
     pub(crate) fn start_accounting(&mut self, sectors: u64) {
-        let mut accounting = self.target.device.disk.io_accounting.lock();
+        let mut io = self.target.device.disk.io.lock();
         let started_ns = crate::stats::now_ns();
-        accounting.start(started_ns);
+        io.stats.start(started_ns);
         self.target.accounting = Some(IoStart {
             started_ns,
             sectors,

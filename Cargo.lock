@@ -366,6 +366,7 @@ dependencies = [
  "bitflags 2.13.2",
  "driver-os-api",
  "driver_base",
+ "intrusive-collections",
  "kdevice",
  "kerrno",
  "klazy",

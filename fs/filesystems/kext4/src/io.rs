@@ -236,7 +236,17 @@ impl FilesystemDevice {
         self.device.submit_bio(bio);
     }
 
-    /// Flushes pending device writes.
+    /// Captures the disk's completion prefix after this inode's data I/O.
+    pub(crate) fn completed_writes(&self) -> block::WriteGeneration {
+        self.device.completed_writes()
+    }
+
+    pub(crate) fn flush_data(&self, generation: block::WriteGeneration) -> Ext4Result<()> {
+        self.device
+            .flush_through(generation)
+            .map_err(Ext4Error::Device)
+    }
+
     pub(crate) fn flush(&self) -> Ext4Result<()> {
         self.device.flush().map_err(Ext4Error::Device)
     }

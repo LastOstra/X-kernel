@@ -237,8 +237,12 @@ impl MetadataBlockCache {
         &self,
         block: FilesystemBlock,
         transaction: TransactionId,
+        batch_end: TransactionId,
     ) -> Ext4Result<()> {
-        let Some(writeback) = self.load_slot(block)?.begin_checkpoint(transaction)? else {
+        let Some(writeback) = self
+            .load_slot(block)?
+            .begin_checkpoint(transaction, batch_end)?
+        else {
             return Ok(());
         };
         let snapshot = writeback.snapshot();
@@ -259,7 +263,8 @@ impl MetadataBlockCache {
         block: FilesystemBlock,
         transaction: TransactionId,
     ) -> Ext4Result<Option<MetadataWriteback>> {
-        self.load_slot(block)?.begin_checkpoint(transaction)
+        self.load_slot(block)?
+            .begin_checkpoint(transaction, transaction)
     }
 
     pub(super) fn journal_commit_block(

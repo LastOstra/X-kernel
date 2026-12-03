@@ -26,6 +26,7 @@ const METADATA_CACHE_SCAN_LIMIT: usize = 64;
 /// eviction between an allocator's prefetch and authoritative in-lock re-read.
 /// Without cache demand, maintenance only reads a hint and skips the cache lock.
 pub(crate) struct Ext4Mount {
+    pub(super) background: super::background::BackgroundWriteback,
     state: RwLock<Ext4SbInfo<'static>>,
     // Geometry and journal identity are frozen before mount publication.
     // Buffered writes must not wait for persistence to read these capabilities.
@@ -43,6 +44,7 @@ impl Ext4Mount {
     /// Installs one core state with its mount access and maintenance boundary.
     pub(crate) fn new(state: Ext4SbInfo<'static>) -> Self {
         Self {
+            background: super::background::BackgroundWriteback::new(state.journal.as_ref()),
             writable_features: state.ensure_quota_feature_supported(),
             bitmap_max_file_size: state.bitmap_max_file_size(),
             timestamp_limits: state.timestamp_limits(),
@@ -77,6 +79,11 @@ impl Ext4Mount {
 
     pub(crate) const fn has_huge_file(&self) -> bool {
         self.has_huge_file
+    }
+
+    /// Records a mapped BIO completion without taking mount mutation admission.
+    pub(super) fn note_data_completion(&self, inode: &crate::Ext4Inode) {
+        inode.note_data_completion(&self.storage.device);
     }
 
     /// Completes file durability after PageCache settled the caller's range.

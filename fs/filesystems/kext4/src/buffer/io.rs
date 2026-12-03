@@ -113,18 +113,23 @@ impl Ext4MetadataIo {
     /// boundary that later `fsync` and `syncfs` code can build on.
     #[allow(dead_code)]
     pub(crate) fn checkpoint_committed(&self, commit: &RuntimeTransaction) -> Ext4Result<()> {
-        self.write_checkpoint_committed(commit)?;
+        self.write_checkpoint_committed(commit, commit.id())?;
         self.cache.flush_device()
     }
 
-    /// Writes frozen metadata in transaction order without a durability barrier.
+    /// Writes frozen metadata through the selected checkpoint prefix without a barrier.
     ///
     /// The mount checkpoint coordinator must flush all home-block writes before
     /// advancing the journal tail. A failure must abort that journal.
-    pub(crate) fn write_checkpoint_committed(&self, commit: &RuntimeTransaction) -> Ext4Result<()> {
+    pub(crate) fn write_checkpoint_committed(
+        &self,
+        commit: &RuntimeTransaction,
+        batch_end: TransactionId,
+    ) -> Ext4Result<()> {
         let metadata_blocks = commit.metadata_blocks()?;
         for block in metadata_blocks.iter() {
-            self.cache.checkpoint_block(*block, commit.id())?;
+            self.cache
+                .checkpoint_block(*block, commit.id(), batch_end)?;
         }
         Ok(())
     }

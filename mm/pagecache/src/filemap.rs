@@ -381,7 +381,7 @@ impl MappingPages {
         }
         locked.mark_uptodate();
         if locked.is_dirty() {
-            state.dirty_marks.insert(index);
+            state.set_dirty_mark(index, true);
         }
         drop(locked);
         state.entries.insert(index, Arc::new(folio));

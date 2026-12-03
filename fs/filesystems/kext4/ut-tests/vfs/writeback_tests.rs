@@ -184,6 +184,11 @@ fn overwrite_fixture_with_block_size(
         )
         .unwrap();
     filesystem.sync_filesystem().unwrap();
+    // Settle the initial inode's token on its originating disk before the
+    // fixture installs a different gendisk to observe subsequent writes.
+    filesystem
+        .sync_inode(&private, Ext4SyncIntent::DataOnly)
+        .unwrap();
     let mut data_blocks: Vec<u64> = (0..blocks)
         .map(|logical| {
             match filesystem
@@ -1735,4 +1740,137 @@ fn space_pressure_commit_keeps_freed_block_excluded_during_unrelated_writeback()
         panic!("peer writeback must finish inside the freeing commit");
     };
     assert_ne!(physical, freed);
+}
+
+#[def_test]
+fn background_task_persists_dirty_growth_without_a_foreground_sync() {
+    let (sb, file, _) = overwrite_fixture_with_len(0);
+    let ext4 = ext4_private(&sb).unwrap();
+    let private = file.inode().private::<Ext4Inode>().unwrap();
+    let input = vec![0x67; 3 * PAGE_SIZE_4K];
+    assert_eq!(file.write_from(&input, &mut 0), Ok(input.len()));
+    assert_eq!(private.disk_size(), 0);
+    ext4.background.start(&sb);
+    let deadline = ktask::monotonic_time() + ktime_types::TimeSpan::from_secs(18);
+    loop {
+        let is_durable = private.disk_size() == input.len() as u64
+            && private
+                .sync_transaction()
+                .is_some_and(|tx| tx.is_committed())
+            && !ext4.read().needs_recovery();
+        if is_durable || ktask::monotonic_time() >= deadline {
+            ext4.background.stop();
+            assert!(is_durable);
+            break;
+        }
+        ktask::sleep(ktime_types::TimeSpan::from_millis(50));
+    }
+    let state = ext4.read();
+    let mut output = vec![0; input.len()];
+    assert_eq!(state.read_at(private, 0, &mut output), Ok(input.len()));
+    assert_eq!(output, input);
+    assert_eq!(state.pending_checkpoint_count(), 0);
+}
+
+#[def_test]
+fn background_data_error_reaches_open_file_and_superblock_cursors() {
+    let (sb, file, device) = overwrite_fixture_with_pages(1);
+    let cursor = sb.writeback_errors().sample();
+    file.write_from(&vec![0x81; PAGE_SIZE_4K], &mut 0).unwrap();
+    *device.fail_writes.lock() = true;
+    sb.background_writeback_with_priority(false, || Ok(false))
+        .unwrap();
+    file.inode()
+        .private::<Ext4Inode>()
+        .unwrap()
+        .writeback_io()
+        .drain();
+    assert_eq!(sb.writeback_errors().check(cursor), Err(VfsError::Io));
+    *device.fail_writes.lock() = false;
+    let attempts = *device.writes.lock();
+    sb.background_writeback_with_priority(false, || Ok(false))
+        .unwrap();
+    let private = file.inode().private::<Ext4Inode>().unwrap();
+    private.writeback_io().drain();
+    assert_eq!(*device.writes.lock(), attempts + 1);
+    let mut output = vec![0; PAGE_SIZE_4K];
+    assert_eq!(
+        ext4_private(&sb)
+            .unwrap()
+            .read()
+            .read_at(private, 0, &mut output),
+        Ok(PAGE_SIZE_4K)
+    );
+    assert!(output.iter().all(|byte| *byte == 0x81));
+    assert_eq!(file.fsync(true), Err(VfsError::Io));
+    assert_eq!(file.fsync(true), Ok(()));
+    assert!(!sb.is_readonly());
+}
+
+#[def_test]
+fn journal_pressure_runs_maintenance_before_dirty_data_submission() {
+    for prioritize_maintenance in [false, true] {
+        let (sb, file, device) = overwrite_fixture_with_pages(1);
+        file.write_from(b"x", &mut 0).unwrap();
+        let mut writes_at_maintenance = None;
+        let progress =
+            sb.background_writeback_with_priority(prioritize_maintenance, || {
+                writes_at_maintenance = Some(*device.writes.lock());
+                Ok(true)
+            });
+        assert_eq!(progress, Ok(true));
+        assert_eq!(
+            writes_at_maintenance,
+            Some(usize::from(!prioritize_maintenance))
+        );
+        assert_eq!(*device.writes.lock(), 1);
+    }
+}
+
+#[def_test]
+fn worker_reclaims_a_pressured_log_before_dirty_growth() {
+    use crate::journal::tests::{
+        commit_test_allocation, revoke_journal_test_filesystem_with_log_blocks,
+    };
+
+    let (mut fs, device) = revoke_journal_test_filesystem_with_log_blocks(214, 37);
+    let inode = allocate_checkpointed_regular_inode(&mut fs);
+    let (sb, file) =
+        read_tests::cached_file(fs, inode, SuperBlockFlags::empty(), OpenFlags::READ_WRITE);
+    let ext4 = ext4_private(&sb).unwrap();
+    let private = file.inode().private::<Ext4Inode>().unwrap();
+    file.write_from(b"x", &mut 0).unwrap();
+    let errors = file.mapping().writeback_errors().sample();
+    {
+        let mut state = ext4.write(&sb);
+        for _ in 0..4 {
+            commit_test_allocation(&mut state);
+        }
+        unittest::assert!(
+            state
+                .metadata_journal()
+                .unwrap()
+                .checkpoint_wake
+                .is_pending()
+        );
+    }
+    // Hold the first I/O until the test has observed the worker in this pass.
+    // A failed checkpoint must leave the dirty file for a later data pass.
+    device.fail_flush_at(device.flush_count() + 1);
+    device.set_holds_io(true);
+    ext4.background.start(&sb);
+    let timed_out = device.wait_for_park(ktime_types::TimeSpan::from_secs(30));
+    device.set_holds_io(false);
+    ext4.background.stop();
+
+    unittest::assert!(!timed_out);
+    unittest::assert!(sb.is_readonly());
+    unittest::assert_eq!(ext4.read().pending_checkpoint_count(), 4);
+    unittest::assert_eq!(private.disk_size(), 0);
+    unittest::assert_eq!(file.mapping().writeback_errors().check(errors), Ok(()));
+    unittest::assert!(
+        file.mapping()
+            .with_folio(0, |folio| folio.unwrap().is_dirty())
+            .unwrap()
+    );
 }

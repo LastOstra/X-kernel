@@ -7,6 +7,7 @@
 use alloc::{
     collections::{BTreeMap, BTreeSet},
     sync::Arc,
+    vec::Vec,
 };
 
 use kerrno::KResult;
@@ -31,6 +32,16 @@ pub trait CacheResidency: Send + Sync {
     fn remove_folio(&self);
 }
 
+/// Observes the first and last dirty mark in a mapping for a writeback owner.
+/// In task context, the page-index lock serializes notifications while the
+/// mapping is live. Final teardown retires a dirty observer with exclusive
+/// access to the index. Implementations must not reenter the mapping or wait
+/// for filesystem I/O.
+pub trait DirtyMappingObserver: Send + Sync {
+    /// Publishes membership while the transition is still serialized.
+    fn set_dirty(self: Arc<Self>, dirty: bool);
+}
+
 pub(super) struct MappingPagesState {
     pub(super) entries: BTreeMap<PageIndex, Arc<Folio>>,
     pub(super) residency: Option<Arc<dyn CacheResidency>>,
@@ -38,6 +49,8 @@ pub(super) struct MappingPagesState {
     // the enumeration role of Linux `PAGECACHE_TAG_DIRTY`. `Folio::dirty`
     // remains the authoritative dirty state.
     pub(super) dirty_marks: BTreeSet<PageIndex>,
+    background_cursor: PageIndex,
+    pub(super) dirty_observer: Option<Arc<dyn DirtyMappingObserver>>,
     // Derived PAGECACHE_TAG_WRITEBACK index for waits.
     pub(super) writeback_marks: BTreeSet<PageIndex>,
     // Derived PAGECACHE_TAG_TOWRITE selection, never an inode or folio state copy.
@@ -45,6 +58,20 @@ pub(super) struct MappingPagesState {
 }
 
 impl MappingPagesState {
+    pub(super) fn set_dirty_mark(&mut self, index: PageIndex, dirty: bool) {
+        let was_empty = self.dirty_marks.is_empty();
+        if dirty {
+            self.dirty_marks.insert(index);
+        } else {
+            self.dirty_marks.remove(&index);
+        }
+        if was_empty != self.dirty_marks.is_empty()
+            && let Some(observer) = &self.dirty_observer
+        {
+            observer.clone().set_dirty(dirty);
+        }
+    }
+
     pub(super) fn admit_folio(&self) -> KResult<()> {
         self.residency
             .as_ref()
@@ -108,6 +135,8 @@ impl MappingPages {
                     entries: BTreeMap::new(),
                     residency,
                     dirty_marks: BTreeSet::new(),
+                    background_cursor: 0,
+                    dirty_observer: None,
                     writeback_marks: BTreeSet::new(),
                     towrite_marks: BTreeSet::new(),
                 },
@@ -117,6 +146,66 @@ impl MappingPages {
                 },
             ),
         }
+    }
+
+    /// Attaches an owner to the dirty index, including any pages dirtied before
+    /// binding. Replacing an owner first retires its membership.
+    pub fn set_dirty_observer(&self, observer: Arc<dyn DirtyMappingObserver>) {
+        let mut state = self.state.lock();
+        if !state.dirty_marks.is_empty() {
+            if let Some(previous) = state.dirty_observer.take() {
+                previous.set_dirty(false);
+            }
+            observer.clone().set_dirty(true);
+        }
+        state.dirty_observer = Some(observer);
+    }
+
+    /// Selects up to `page_budget` dirty pages cyclically, in contiguous runs.
+    /// Advances the cursor across the selected marks even if the owner defers
+    /// I/O. Each range excludes clean gaps and budgets exactly its selected pages.
+    /// Returns an error if a range cannot be represented in file offsets or bytes.
+    pub fn background_writeback_ranges(
+        &self,
+        page_budget: usize,
+    ) -> KResult<Vec<crate::WritebackControl>> {
+        let mut state = self.state.lock();
+        let mut runs = Vec::new();
+        let first = state
+            .dirty_marks
+            .range(state.background_cursor..)
+            .next()
+            .or_else(|| state.dirty_marks.first());
+        let Some(&first) = first else { return Ok(runs) };
+        let mut selected = state
+            .dirty_marks
+            .range(first..)
+            .copied()
+            .take(page_budget)
+            .peekable();
+        let mut cursor = state.background_cursor;
+        let page = memaddr::PAGE_SIZE_4K as u64;
+        while let Some(first) = selected.next() {
+            let mut last = first;
+            let mut pages = 1;
+            while let Some(index) = selected.next_if(|next| last.checked_add(1) == Some(*next)) {
+                last = index;
+                pages += 1;
+            }
+            let start = first
+                .checked_mul(page)
+                .ok_or(kerrno::KError::InvalidInput)?;
+            let end = last.saturating_add(1).saturating_mul(page);
+            let len = usize::try_from(end - start).map_err(|_| kerrno::KError::InvalidInput)?;
+            runs.push(
+                crate::WritebackControl::range(start, len)?
+                    .with_sync_mode(crate::WritebackSyncMode::None)
+                    .with_nr_to_write(pages),
+            );
+            cursor = last.saturating_add(1);
+        }
+        state.background_cursor = cursor;
+        Ok(runs)
     }
 
     /// Returns `address_space::nrpages`.
@@ -138,11 +227,7 @@ impl MappingPages {
         if !state.is_current(index, candidate) {
             return;
         }
-        if folio.is_dirty() {
-            state.dirty_marks.insert(index);
-        } else {
-            state.dirty_marks.remove(&index);
-        }
+        state.set_dirty_mark(index, folio.is_dirty());
     }
 }
 

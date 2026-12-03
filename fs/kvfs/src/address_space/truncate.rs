@@ -107,7 +107,7 @@ impl AddressSpace {
             return Err(VfsError::InvalidInput);
         }
         let _invalidate_guard = self.invalidate_lock.write();
-        if !self.try_invalidate_mappings_range(start, Some(end))? {
+        if !self.try_invalidate_mappings_range(start, Some(end), None)? {
             return Ok(false);
         }
         self.i_pages.invalidate_pages_range(start, end)?;
@@ -144,7 +144,7 @@ impl AddressSpace {
         }
         loop {
             let guard = self.invalidate_lock.write();
-            if !self.try_invalidate_mappings_range(0, None)? {
+            if !self.try_invalidate_mappings_range(0, None, None)? {
                 drop(guard);
                 ktask::yield_now();
                 continue;

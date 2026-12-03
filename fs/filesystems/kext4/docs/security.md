@@ -458,8 +458,7 @@ only after the explicit flush of a capacity restart succeeds can all current dat
 A data-only overwrite of already-mapped blocks does not depend on new metadata; its persistence is provided by the same-device journal flush or direct
 flush of inode sync, or by the final flush of filesystem sync, and it is not promised to be persisted before the commit record of an unrelated transaction.
 
-Checkpoint batching must preserve the FIFO write-back order of frozen images: only after all home-block
-writes of the selected contiguous prefix have succeeded and been flushed may a single persistent update of the journal tail be allowed; before the tail flush and recovery-state handling succeed, no
+Checkpoint batching uses only durable log records in the selected contiguous FIFO prefix. A later full image of the same physical block can cover earlier dirty images inside that prefix. The first snapshot owns the I/O until completion and excludes concurrent revoke. The suffix stays replayable across transaction ID wrap. The journal tail can advance only after the home writes succeed and are flushed. Before the tail flush and recovery-state handling succeed, no
 transaction in the batch is removed and no journal space is reclaimed. A failure midway through write-back or in either flush keeps the whole batch of pending work
 and aborts; retrying an already consumed cache snapshot in the current mount is forbidden, and a remount relies on the retained journal for recovery.
 When space is insufficient, the prefix is selected according to the worst-case encoding overhead of the actual journal block count of the transactions awaiting commit plus the upper bound of the next transaction credit,
@@ -542,8 +541,7 @@ or application data. The core does not log xattr values or file contents.
   block-unit accounting, encryption/casefold, direct I/O and mmap coherence remain future work.
 - An HTree SIPHASH root can complete format classification, but encryption/casefold name-key semantics are not yet implemented; operations that need a name
   hash, such as create/unlink/rename, return `EOPNOTSUPP`.
-- KVFS unmount already synchronizes VFS and journal state before and after topology detach, but blocking new references/writes,
-  lazy unmount, freeze and background worker drain still need a final lifecycle gate.
+- Final unmount excludes the background worker during the VFS and journal drains, then joins its task before device release. Filesystem freeze requires a separate lifecycle hook.
 - Regular inodes track full-sync and data-required transactions independently.
   Non-regular inodes and publications without a known owner conservatively include
   the newest running or committing transaction.
@@ -551,8 +549,7 @@ or application data. The core does not log xattr values or file contents.
   done, path-local explicit unwind must be implemented, and an operation savepoint must not be restored. A missed path conservatively
   aborts the entire running transaction, preserving correctness but reducing the availability of that mount.
 - Owned data BIOs and task-context completion cover allocation, unwritten extents,
-  and append. Partial initialized-block reads and metadata I/O remain synchronous;
-  background triggering and further separation of allocation/credit-restart I/O remain future work.
+  and append. Partial initialized-block reads and metadata I/O can block their submitting task.
 - Birth and consume of speculative prealloc spaces are wired into the writeback path: the Hole branch consumes
   a registered space first and, only on a miss, allocates and registers the surplus inside the same allocator
   lock section; the reclaim side (close, eviction, shrink, writeback settlement), group-scan exclusion and the
@@ -723,7 +720,7 @@ device and does not advance an open file's error cursor.
 Full fsync, syncfs/unmount inode metadata writeback and linked-inode eviction stage
 pending timestamps. Data-only mapped overwrite may omit a timestamp-only transaction;
 a later full fsync must still persist timestamps with no dirty folios remaining.
-This does not weaken the data or journal flush barriers or add a background worker.
+Background writeback uses the same data and journal flush barriers.
 
 Buffered write admission checks live immutable policy even for empty requests,
 before generic size limits, and publishes automatic timestamps only after the
@@ -774,15 +771,19 @@ error recording and journal abort behavior; clean metadata never implies durable
 Every file synchronization waits for its data and applies its own metadata intent
 before synchronizing the tracked transaction. Transaction progress can avoid a
 duplicate journal commit; it cannot cover data written after that commit. The
-inode's data generation advances at writeback completion. A successful barrier or
-fresh commit acknowledges the captured generation only if no later completion has
-advanced it. Failed barriers acknowledge nothing. Full fsync stages dirty timestamps
+inode samples the disk's completed-write generation after writeback and acknowledges
+it only while that snapshot is current. The block layer owns the durability proof
+for both ordinary data and journal barriers. It propagates a shared failure to
+each enrolled caller and only publishes the successful barrier's starting bound.
+Untracked data requests an ordinary flush. A saturated generation continues to
+require a physical barrier. Full fsync stages dirty timestamps
 even after fdatasync cleaned the
 PageCache. Journal abort is checked before accepting a committed target.
 
 KVFS retains per-open error cursors independently of transaction completion, so
-a successful retry does not erase another file's unobserved failure. There is no
-inode request batch, saved batch result or coordinator lock. Existing submission
+a successful retry preserves another file's unobserved failure. File-range writeback,
+timestamp staging and transaction selection remain per caller. Only the result of the
+physical device flush can be shared across requests. Existing submission
 guards and drain-before-truncate/release rules still protect concurrent mapping
 changes; missing device completion can stall data waits and is never treated as
 successful persistence. Tests exercise overlapping full/data-only requests,
@@ -977,3 +978,7 @@ unwritten reverse mappings and non-inline forward mappings leave inode metadata
 unchanged. Subsequent direct writeback initializes new blocks before exposing
 them through the journal, and direct truncate/orphan cleanup removes pointers
 and releases bitmap/quota/i_blocks ownership within the same transaction.
+
+## Background I/O lifetime and failure
+
+The worker cannot enter a read-only, dying or reconfiguring mount. Sleeping holds a weak superblock reference. Final unmount drains previously submitted data and joins the worker under exclusive lifecycle admission. Its writeback uses the existing inode queue and partial-error accounting. Checkpoint I/O failures retain the FIFO and recovery evidence, abort the journal, publish read-only state and record a superblock writeback error. Only a stopped handle with a completed mutation can be frozen under metadata admission.

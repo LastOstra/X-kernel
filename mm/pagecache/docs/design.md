@@ -456,3 +456,5 @@ Read-only PTE publication from a PinnedFolio clones the immutable backing's
 PageRef without taking its content lock. It reads no page bytes. The retained
 content identity and its lock remain necessary for later private-file COW;
 copying, buffered writes and shared write admission keep their access protocol.
+
+Background writeback takes a bounded slice of the dirty index starting at the mapping's page cursor. The cursor advances even when a busy alias prevents submission and wraps at the last dirty mark. Each contiguous run gets its own opportunistic `WritebackControl` with a finite byte range and an attempted-page budget equal to its page count. Clean gaps are excluded. An optional `DirtyMappingObserver` receives first-dirty and last-clean transitions under the index lock, including changes from failed completions and truncation. Replacing an observer on a dirty index retires the old observer before notifying the new one. Final teardown retires the remaining dirty observer with exclusive access to the index. This lets the writeback owner track only mappings with dirty marks. The ordinary writeback scan revalidates membership and folio state.

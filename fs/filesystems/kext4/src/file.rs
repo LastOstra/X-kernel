@@ -559,7 +559,7 @@ impl Ext4SbInfo<'_> {
             max_extra_prealloc_blocks,
             is_open_for_write,
         );
-        inode.note_data_completion();
+        inode.note_data_completion(&self.device);
         result
     }
 

@@ -251,7 +251,30 @@ pub(crate) struct JournalPersistedCommit {
     log: JournalLogCommit,
 }
 
+pub(crate) struct JournalSpacePressure {
+    pub(crate) is_high: bool,
+    pub(crate) crossed_watermark: bool,
+}
+
 impl JournalPersistedCommit {
+    /// Occupancy after append and whether this append crossed the wake threshold.
+    pub(crate) fn checkpoint_pressure(
+        &self,
+        superblock: &JournalSuperblock,
+    ) -> Ext4Result<JournalSpacePressure> {
+        let JournalStart::Block(tail) = superblock.start() else {
+            return Err(Ext4Error::InvalidJournalTransaction);
+        };
+        let threshold = usable_log_capacity(superblock)?.div_ceil(2);
+        let occupied = log_distance(superblock, tail, self.log.head())?;
+        let crossed = occupied >= threshold
+            && occupied.saturating_sub(self.log.journal_block_count as usize) < threshold;
+        Ok(JournalSpacePressure {
+            is_high: occupied >= threshold,
+            crossed_watermark: crossed,
+        })
+    }
+
     /// Returns the logged transaction summary.
     #[cfg(unittest)]
     pub(crate) const fn log(&self) -> JournalLogCommit {

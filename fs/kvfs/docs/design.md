@@ -2140,3 +2140,9 @@ Full live invalidation remains separate: invalidate_cached_pages composes the
 same revocation/writeback boundary with cache discard for callers such as quota
 backing-store transitions. Busy-MM retries precede writeback; mapped stores may
 still dirty data until all writable PTEs have been revoked.
+
+## Background writeback admission
+
+Filesystems opt in through `SuperBlockOperations::supports_background_writeback`. KVFS attaches a dirty-index observer to each bound regular inode. Its first dirty mark links the inode into a mount-local FIFO. Clearing the last mark removes it, including on submission and truncation. Concurrent writes and failed completions that restore a mark also restore membership. The queue holds weak inode identities. A worker rotates a bounded batch and releases the queue lock before upgrading identities or submitting I/O. An empty queue requires no inode scan.
+
+`SuperBlock::background_writeback_with_priority` holds shared lifecycle admission for one pass. The filesystem can request journal maintenance before data submission when reclaim is urgent. Under invalidate exclusion, KVFS requests shared PTE revocation for each contiguous run of selected dirty pages before submitting that run. A busy MM defers the affected run. Clean gaps and private COW aliases keep their mappings.

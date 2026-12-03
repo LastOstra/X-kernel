@@ -828,7 +828,7 @@ pub(crate) enum InodeSyncTarget {
 /// One fsync observation, captured under the inode state lock.
 pub(crate) struct InodeSyncSnapshot {
     pub(crate) metadata: InodeSyncTarget,
-    pub(crate) generation: u64,
+    pub(crate) generation: Option<block::WriteGeneration>,
     pub(crate) needs_data_barrier: bool,
     pub(crate) needs_timestamp_staging: bool,
 }
@@ -854,7 +854,7 @@ struct Ext4InodeState {
     metadata: Ext4InodeMetadata,
     sync_target: InodeSyncTarget,
     datasync_target: InodeSyncTarget,
-    data_generation: u64,
+    data_generation: Option<block::WriteGeneration>,
     is_data_durable: bool,
     is_disk_size_deferred: bool,
     has_dirty_atime: bool,
@@ -1049,7 +1049,7 @@ impl Ext4Inode {
                 metadata,
                 sync_target: InodeSyncTarget::Untracked,
                 datasync_target: InodeSyncTarget::Untracked,
-                data_generation: 0,
+                data_generation: None,
                 is_data_durable: false,
                 is_disk_size_deferred: false,
                 has_dirty_atime: false,
@@ -1246,18 +1246,20 @@ impl Ext4Inode {
     }
 
     /// A completed BIO can still reside in a volatile device cache.
-    pub(crate) fn note_data_completion(&self) {
+    pub(crate) fn note_data_completion(&self, device: &crate::io::FilesystemDevice) {
         self.update_state(|state| {
-            state.data_generation = state.data_generation.saturating_add(1);
+            state.data_generation = Some(device.completed_writes());
             state.is_data_durable = false;
         });
     }
 
-    pub(crate) fn acknowledge_data(&self, generation: u64) {
+    pub(crate) fn acknowledge_data(&self, generation: Option<block::WriteGeneration>) {
         self.update_state(|state| {
             // Never acknowledge completions racing a barrier. At saturation
             // retain the conservative barrier for every subsequent sync.
-            if state.data_generation == generation && generation != u64::MAX {
+            if state.data_generation == generation
+                && !generation.is_some_and(block::WriteGeneration::is_saturated)
+            {
                 state.is_data_durable = true;
             }
         });

@@ -582,7 +582,79 @@ fn try_invalidate_mappings_range_treats_inverted_range_as_empty() {
 
     assert!(
         mapping
-            .try_invalidate_mappings_range(PAGE_SIZE_4K as u64, Some(0))
+            .try_invalidate_mappings_range(PAGE_SIZE_4K as u64, Some(0), None)
             .unwrap()
     );
+}
+
+#[def_test]
+fn background_writeback_revokes_only_shared_views_of_the_selected_dirty_range() {
+    let (_inode, mapping) = range_inode(24);
+    mapping
+        .write_cached_bytes(PAGE_SIZE_4K as u64, b"dirty")
+        .unwrap();
+    let (shared, shared_view) = register_range_view(&mapping, 2 * PAGE_SIZE_4K, false);
+    let private = Arc::new(RangeNotifier {
+        result: false,
+        observed: Mutex::new(Vec::new()),
+    });
+    let _private_view = mapping.register_view(MappingViewSpec {
+        mm_id: 2,
+        vma_start: 0x8000,
+        vma_len: PAGE_SIZE_4K * 2,
+        object_start: 0,
+        object_len: PAGE_SIZE_4K * 2,
+        kind: MappingViewKind::Private,
+        notifier: Some(private.clone()),
+    });
+    assert_eq!(mapping.background_writeback(1), Ok(false));
+    assert_eq!(
+        &*shared.observed.lock(),
+        &[(PAGE_SIZE_4K as u64, PAGE_SIZE_4K)]
+    );
+    drop(shared_view);
+    // With only the private alias left, the default backend is reached and
+    // returns its device error. It must never revoke private COW contents.
+    assert_eq!(mapping.background_writeback(1), Err(VfsError::NoSuchDevice));
+    assert!(private.observed.lock().is_empty());
+}
+
+struct SparseWritebackOps;
+
+impl AddressSpaceOperations for SparseWritebackOps {
+    fn read_folio(&self, _mapping: &AddressSpace, mut folio: FolioRead) -> VfsResult<()> {
+        folio.data().fill(0);
+        folio.complete(Ok(()))
+    }
+
+    fn writepages(&self, mapping: &AddressSpace, control: &mut WritebackControl) -> VfsResult<()> {
+        mapping.writeback_cached_ranges(control, PAGE_SIZE_4K, |_, data| Ok(data.len()))
+    }
+}
+
+#[def_test]
+fn sparse_background_writeback_preserves_clean_shared_aliases() {
+    let len = 3 * PAGE_SIZE_4K;
+    let inode = VfsInode::new_file_with_address_space(
+        Arc::new(TruncateOps),
+        &SparseWritebackOps,
+        VfsInodeInit::new(
+            27,
+            len as u64,
+            Umode::new(NodeType::RegularFile, NodePermission::default()),
+        ),
+    );
+    let mapping = inode.address_space();
+    let last = (2 * PAGE_SIZE_4K) as u64;
+    mapping.write_cached_bytes(0, b"first").unwrap();
+    mapping.write_cached_bytes(last, b"last").unwrap();
+    let (shared, _view) = register_range_view(&mapping, len, true);
+    assert_eq!(mapping.background_writeback(2), Ok(true));
+    assert_eq!(
+        &*shared.observed.lock(),
+        &[(0, PAGE_SIZE_4K), (last, PAGE_SIZE_4K)]
+    );
+    shared.observed.lock().clear();
+    assert_eq!(mapping.background_writeback(2), Ok(false));
+    assert!(shared.observed.lock().is_empty());
 }

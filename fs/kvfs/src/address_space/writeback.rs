@@ -28,6 +28,33 @@ impl AddressSpace {
         completion.into_owned(owner, |mapping| &mapping.i_pages)
     }
 
+    /// Opportunistic submission for a mount worker. Revoke mapped aliases before
+    /// cleaning their folios so later shared stores fault and dirty them again.
+    /// A busy mapping or MM keeps its dirty marks for a later pass.
+    pub(crate) fn background_writeback(&self, page_budget: usize) -> VfsResult<bool> {
+        let Some(_invalidate) = self.invalidate_lock.try_write() else {
+            return Ok(false);
+        };
+        let mut submitted = 0;
+        for mut control in self.i_pages.background_writeback_ranges(page_budget)? {
+            match self.try_invalidate_mappings_range(
+                control.range_start(),
+                Some(control.range_end()),
+                Some(vmobj::MappingViewKind::Shared),
+            ) {
+                Ok(true) => {}
+                Ok(false) | Err(VfsError::OperationNotSupported) => continue,
+                Err(error) => return Err(error),
+            }
+            let selected = control.nr_to_write();
+            self.ops.writepages(self, &mut control)?;
+            if control.nr_to_write() == 0 && control.pages_skipped() == 0 {
+                submitted += selected;
+            }
+        }
+        Ok(page_budget != 0 && submitted == page_budget)
+    }
+
     /// Submits dirty pages belonging to this address space.
     /// Return alone does not imply data completion or filesystem persistence.
     pub fn writepages(&self) -> VfsResult<()> {

@@ -506,6 +506,14 @@ address/cache requirements remain with the backend and provider. There is no
 parallel public driver read/write/flush interface. Filesystem completion policy,
 merging, FUA and flush sequencing flags remain outside this change.
 
+### Disk flush coverage
+
+All device views share their gendisk's flush queue. The block core advances a saturating generation under the existing disk accounting lock for each terminal write BIO, before calling the submitter. An error may follow a partial write and also advances the generation. Reads leave it unchanged. Media replacement advances the generation and changes the disk sequence.
+
+A filesystem samples `BlockDevice::completed_writes` after its data completes. `flush_through` accepts that disk- and media-specific target. It can reuse a completed successful barrier or join a physical flush whose starting snapshot covers the target. Unqualified `flush` and validated synchronous or asynchronous flush BIOs capture current completions and may join a covering physical flush. In the absence of a covering in-flight request, an unqualified barrier reaches the driver. The caller waits for its dependent writes to complete before requesting persistence.
+
+Each physical flush owns the logical requests that joined it. The short admission mutex is released before driver dispatch. A newer completion can require another physical request while the earlier one is still outstanding. Dispatch stays in the submitting task because driver submission can sleep. Terminal completion detaches the follower list under its IRQ-safe lock and delivers each callback outside the lock, including on error. Physical I/O statistics count driver requests. Only success advances the highest durable generation, so completion order cannot undo newer evidence.
+
 Constructing an unpublished disk lets tests avoid registering a global device;
 it does not make an entire filesystem crate independently runnable in a host
 process. Dependencies such as `block -> ksync -> ktask` and

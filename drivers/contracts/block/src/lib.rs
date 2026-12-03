@@ -17,6 +17,7 @@ extern crate alloc;
 mod backing_dev;
 mod bio;
 pub mod completion;
+mod flush;
 mod ioctl;
 pub mod word_io;
 
@@ -35,6 +36,7 @@ use core::{
 
 pub use backing_dev::BackingDevInfo;
 pub use bio::{Bio, BioMemory, BioOperation, BioOperations, BioVec, BioVecRef};
+pub use flush::WriteGeneration;
 use kdevice::DeviceNumber;
 use kerrno::{KError, KResult};
 use klazy::Lazy;
@@ -194,6 +196,20 @@ impl<T: BlockDeviceOperations + ?Sized> BlockDeviceOperations for Arc<T> {
     }
 }
 
+/// Terminal write evidence and I/O statistics share one IRQ-safe publication
+/// point. Statistics may wrap; saturation disables reuse of write generations.
+#[derive(Default)]
+struct DiskIoState {
+    stats: stats::IoAccounting,
+    write_generation: u64,
+}
+
+impl DiskIoState {
+    fn advance_write_generation(&mut self) {
+        self.write_generation = self.write_generation.saturating_add(1);
+    }
+}
+
 /// A generic disk and its whole-device view.
 ///
 /// This is the counterpart of Linux `struct gendisk`: disk identity, queue,
@@ -214,7 +230,8 @@ pub struct Gendisk {
     part0: Weak<BlockDevice>,
     // Completion may run in IRQ/softirq context; never hold this across I/O,
     // notification, registry access, or allocation.
-    io_accounting: kspin::SpinNoIrq<stats::IoAccounting>,
+    io: kspin::SpinNoIrq<DiskIoState>,
+    flush: flush::FlushQueue,
 }
 
 /// An owning disk reference, counted through its canonical whole device.
@@ -336,7 +353,8 @@ impl Gendisk {
                 operations,
                 queue,
                 part0: part0.clone(),
-                io_accounting: kspin::SpinNoIrq::new(stats::IoAccounting::default()),
+                io: kspin::SpinNoIrq::new(DiskIoState::default()),
+                flush: flush::FlushQueue::new(),
             });
             BlockDevice::whole(disk, capacity_sectors)
         });
@@ -382,6 +400,8 @@ impl Gendisk {
     /// generation; it does not synchronize I/O or invalidate cached data.
     pub fn inc_diskseq(&self) {
         let sequence = DISK_SEQUENCE.fetch_add(1, Ordering::Relaxed) + 1;
+        let mut io = self.io.lock();
+        io.advance_write_generation();
         self.diskseq.store(sequence, Ordering::Relaxed);
     }
 
@@ -516,8 +536,7 @@ impl BlockDevice {
     /// May run in task or IRQ/softirq context. The short IRQ-safe critical
     /// section includes the non-sleeping clock sample, never driver callbacks.
     pub fn io_stats(&self) -> BlockIoStats {
-        let mut accounting = self.disk.io_accounting.lock();
-        accounting.snapshot(stats::now_ns())
+        self.disk.io.lock().stats.snapshot(stats::now_ns())
     }
 
     fn whole(disk: Arc<Gendisk>, capacity_sectors: u64) -> Self {
@@ -861,6 +880,7 @@ impl BlockDevice {
             Ok((sector, sectors))
         };
         match validate() {
+            Ok(_) if bio.operation() == BioOperation::Flush => self.submit_flush(bio, None),
             Ok((sector, sectors)) => {
                 bio.start_accounting(sectors);
                 bio.remap(sector);

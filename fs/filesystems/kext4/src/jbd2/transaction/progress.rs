@@ -45,7 +45,7 @@ impl JournalTransactions {
                 if !is_current {
                     if is_checkpointed(&inner, transaction)
                         || inner.checkpoint_transactions.back().is_some_and(|last| {
-                            transaction_is_same_or_older(transaction, last.id())
+                            transaction_is_same_or_older(transaction, last.transaction.id())
                         })
                     {
                         return Ok(None);

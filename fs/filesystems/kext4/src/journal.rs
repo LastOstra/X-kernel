@@ -49,9 +49,43 @@ pub(crate) enum RecoveryFlagPolicy {
 /// implementation state borrowed by handles; commit and checkpoint entry
 /// points always resolve it through this mount-owned object.
 pub(crate) struct MountedJournal {
+    pub(crate) checkpoint_wake: Arc<CheckpointWake>,
     transactions: JournalTransactions,
     state: Mutex<MountedJournalState>,
     persistence: Mutex<()>,
+}
+
+/// Coalesces ring-watermark crossings until the mount worker samples the journal.
+#[derive(Default)]
+pub(crate) struct CheckpointWake {
+    pending: core::sync::atomic::AtomicBool,
+    pub(crate) waiters: ktask::WaitQueue,
+}
+
+impl CheckpointWake {
+    pub(crate) fn is_pending(&self) -> bool {
+        self.pending.load(core::sync::atomic::Ordering::Acquire)
+    }
+
+    /// Consume the watermark edge even if it raced the timer. Later crossings
+    /// stay pending for the next pass.
+    pub(crate) fn wait_for_pressure(
+        &self,
+        delay: ktime_types::TimeSpan,
+        stop: &core::sync::atomic::AtomicBool,
+    ) -> bool {
+        use core::sync::atomic::Ordering;
+
+        self.waiters
+            .wait_timeout_until(delay, || self.is_pending() || stop.load(Ordering::Acquire));
+        self.pending.swap(false, Ordering::AcqRel)
+    }
+
+    fn signal(&self) {
+        self.pending
+            .store(true, core::sync::atomic::Ordering::Release);
+        self.waiters.notify_one(false);
+    }
 }
 
 /// Serializes append, checkpoint and recovery-bit I/O for one journal.
@@ -77,6 +111,7 @@ impl MountedJournal {
             transaction_credit_limit(&storage.superblock)?,
         );
         Ok(Arc::new(Self {
+            checkpoint_wake: Arc::default(),
             transactions,
             persistence: Mutex::new(()),
             state: Mutex::new(MountedJournalState {
@@ -215,15 +250,21 @@ impl Ext4Storage {
     pub(crate) fn sync_data(
         &self,
         inode: &crate::Ext4Inode,
-        generation: u64,
+        generation: Option<block::WriteGeneration>,
         needs_barrier: bool,
     ) -> Ext4Result<()> {
         if let Some(journal) = &self.journal {
             journal.transactions.ensure_writable()?;
         }
         if needs_barrier {
-            self.flush_device()
-                .map_err(|error| self.fail_journal_operation(error))?;
+            let barrier = if let Some(target) =
+                generation.filter(|_| inode.kind() == crate::InodeKind::RegularFile)
+            {
+                self.device.flush_data(target)
+            } else {
+                self.flush_device()
+            };
+            barrier.map_err(|error| self.fail_journal_operation(error))?;
             inode.acknowledge_data(generation);
         }
         Ok(())
@@ -328,6 +369,62 @@ impl Ext4SbInfo<'_> {
         )
     }
 
+    /// A periodic pass may commit an expired transaction or checkpoint. A
+    /// pressure pass (no age cutoff) only reclaims a still-pressured FIFO. The
+    /// caller holds complete-mutation admission at selection, so stopping a
+    /// handle cannot race the operation's success/abort decision.
+    pub(crate) fn background_journal_pass(
+        &mut self,
+        cutoff: Option<ktime_types::MonotonicInstant>,
+    ) -> Ext4Result<bool> {
+        let Some(journal) = self.journal.clone() else {
+            return Ok(false);
+        };
+        // Never wait behind a foreground fsync while holding admission.
+        let Some(guard) = journal.persistence.try_lock() else {
+            return Ok(true);
+        };
+        let persistence = JournalPersistence {
+            journal: &journal,
+            _guard: guard,
+        };
+        self.with_journal_io(|storage, release| {
+            let result = (|| {
+                if let Some(cutoff) = cutoff
+                    && let Some(target) = journal.transactions.expired_transaction(cutoff)?
+                {
+                    storage.commit_metadata_transaction_inner(
+                        &persistence,
+                        target,
+                        RecoveryFlagPolicy::ClearAfterCheckpoint,
+                        release,
+                    )?;
+                    // Let a waiting fsync take the coordinator before home-block I/O.
+                    return Ok(journal.has_pending_checkpoints());
+                }
+                // The coordinator owns the FIFO and the home/tail barriers;
+                // selected snapshots are immutable even as the next writer enters.
+                release();
+                if let Some(batch) = journal
+                    .transactions
+                    .background_checkpoint_batch(&journal.superblock(), cutoff)?
+                {
+                    let more = batch.next_oldest.is_some();
+                    storage.write_checkpoint_batch(
+                        &persistence,
+                        batch.transactions,
+                        batch.next_oldest,
+                    )?;
+                    return Ok(more);
+                }
+                Ok(false)
+            })()
+            .map_err(|error| storage.fail_journal_operation(error));
+            drop(persistence);
+            result
+        })
+    }
+
     /// Rejects further writes using the journal's authoritative abort state.
     pub(crate) fn ensure_writable(&self) -> Ext4Result<()> {
         self.ensure_quota_feature_supported()?;
@@ -347,8 +444,8 @@ impl Ext4SbInfo<'_> {
     /// Synchronizes filesystem-owned state with stable storage.
     ///
     /// Metadata mutations enqueue committed journal records for checkpointing.
-    /// Until a kernel background worker is wired in, `syncfs`, KVFS unmount
-    /// writeback, and journal-space pressure drive the queue. Freeze should
+    /// Explicit sync and unmount fully drain work left by the bounded mount
+    /// worker and foreground space-pressure reclamation. Freeze should
     /// call the same drain path once that lifecycle hook exists in KVFS.
     pub(crate) fn sync_filesystem(&mut self) -> Ext4Result<()> {
         // Unsupported writable features leave recovery evidence untouched.
@@ -825,6 +922,16 @@ impl Ext4Storage {
             }
             None => (journal.transactions.checkpoint_batch()?, None),
         };
+        self.write_checkpoint_batch(persistence, batch, next_oldest)
+    }
+
+    fn write_checkpoint_batch(
+        &self,
+        persistence: &JournalPersistence<'_>,
+        batch: alloc::vec::Vec<(Arc<RuntimeTransaction>, JournalPersistedCommit)>,
+        next_oldest: Option<JournalPersistedCommit>,
+    ) -> Ext4Result<()> {
+        let journal = persistence.journal;
         let Some((last, _)) = batch.last() else {
             return Ok(());
         };
@@ -839,11 +946,12 @@ impl Ext4Storage {
             journal.checkpoint_policy(commit.id())?;
         }
         // The persistence coordinator excludes append and other checkpoint workers.
-        // Preserve frozen-version order when transactions share blocks. Metadata
+        // Shared blocks may use the last frozen image in this prefix. Metadata
         // mutation still follows the outer mount/allocator protection rules.
         let writeback_result = (|| {
             for (commit, _) in &batch {
-                self.metadata_io.write_checkpoint_committed(commit)?;
+                self.metadata_io
+                    .write_checkpoint_committed(commit, last.id())?;
             }
             self.flush_device()
         })();
@@ -933,7 +1041,11 @@ impl Ext4Storage {
                 return Err(error);
             }
         };
+        let pressure = persisted.checkpoint_pressure(&active_superblock)?;
         journal.replace_superblock(active_superblock);
+        if pressure.crossed_watermark {
+            journal.checkpoint_wake.signal();
+        }
         Ok(persisted)
     }
 

@@ -173,3 +173,99 @@ fn filesystem_bounds_and_live_media_bounds_have_distinct_owners() {
         Err(Ext4Error::Device(DriverError::InvalidInput))
     );
 }
+
+#[def_test]
+fn in_flight_data_waiters_share_the_barrier_result() {
+    use crate::superblock::test_fixtures::TestDevice;
+
+    for fail_flush in [false, true] {
+        let backend = Arc::new(TestDevice::new(vec![0; 4096]));
+        let filesystem = Arc::new(
+            FilesystemDevice::open(test_block_device(backend.clone()), 4096, 1).unwrap(),
+        );
+        filesystem.write_contiguous_blocks(FilesystemBlock::new(0), 1, &[0; 4096]).unwrap();
+        let generation = filesystem.completed_writes();
+        backend.set_holds_io(true);
+        if fail_flush {
+            backend.fail_flush_at(1);
+        }
+        let leader_result = Arc::new(Mutex::new(None));
+        let leader = {
+            let filesystem = filesystem.clone();
+            let result = leader_result.clone();
+            ktask::spawn(move || *result.lock() = Some(filesystem.flush()))
+        };
+        let timeout = ktime_types::TimeSpan::from_secs(30);
+        let did_park = !backend.wait_for_park(timeout);
+        let finished = Arc::new(ktask::WaitQueue::new());
+        let mut peers = Vec::new();
+        for _ in 0..2 {
+            let result = Arc::new(Mutex::new(None));
+            let task = {
+                let filesystem = filesystem.clone();
+                let finished = finished.clone();
+                let result = result.clone();
+                ktask::spawn(move || {
+                    let outcome = filesystem.flush_data(generation);
+                    *result.lock() = Some(outcome);
+                    finished.notify_all(false);
+                })
+            };
+            peers.push((task, result));
+        }
+        // Both peers must sleep on the original physical request. A duplicate
+        // device submission or an early return cannot satisfy this condition.
+        let deadline = ktask::monotonic_time() + timeout;
+        let joined = loop {
+            if peers.iter().all(|(task, _)| task.state().is_blocked())
+            {
+                break true;
+            }
+            if ktask::monotonic_time() >= deadline || backend.held_io_ops() > 1 {
+                break false;
+            }
+            ktask::yield_now();
+        };
+        backend.set_holds_io(false);
+        leader.join();
+        let timed_out = finished.wait_timeout_until(timeout, || {
+            peers.iter().all(|(_, result)| result.lock().is_some())
+        });
+        assert!(!timed_out, "every joined waiter must observe the barrier result");
+        let expected = if fail_flush {
+            Err(Ext4Error::Device(DriverError::Io))
+        } else {
+            Ok(())
+        };
+        assert_eq!(*leader_result.lock(), Some(expected));
+        for (peer, result) in peers {
+            peer.join();
+            assert_eq!(*result.lock(), Some(expected));
+        }
+        assert!(did_park && joined && !timed_out);
+        assert_eq!(backend.flush_count(), 1);
+        filesystem.flush_data(generation).unwrap();
+        assert_eq!(backend.flush_count(), if fail_flush { 2 } else { 1 });
+    }
+}
+
+#[def_test]
+fn replay_barrier_covers_a_separate_filesystem_view_on_the_disk() {
+    use crate::superblock::test_fixtures::TestDevice;
+    let backend = Arc::new(TestDevice::new(vec![0; 4096]));
+    let block = test_block_device(backend.clone());
+    let first = FilesystemDevice::open(block.clone(), 4096, 1).unwrap();
+    let second = FilesystemDevice::open(block, 4096, 1).unwrap();
+    first
+        .write_contiguous_blocks(FilesystemBlock::new(0), 1, &[7; 4096])
+        .unwrap();
+    let target = first.completed_writes();
+    second.flush_replay().unwrap();
+    first.flush_data(target).unwrap();
+    assert_eq!(backend.flush_count(), 1);
+    first
+        .write_contiguous_blocks(FilesystemBlock::new(0), 1, &[8; 4096])
+        .unwrap();
+    first.flush_data(first.completed_writes()).unwrap();
+    assert_eq!(backend.flush_count(), 2);
+}

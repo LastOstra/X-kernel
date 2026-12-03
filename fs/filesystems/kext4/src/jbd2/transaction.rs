@@ -146,12 +146,18 @@ impl RunningTransactionState {
 }
 
 #[derive(Debug)]
+struct PendingCheckpoint {
+    transaction: Arc<RuntimeTransaction>,
+    queued_at: ktime_types::MonotonicInstant,
+}
+
+#[derive(Debug)]
 struct JournalInner {
     aborted: Option<Ext4Error>,
     next_transaction: TransactionId,
     running: Option<Arc<RuntimeTransaction>>,
     committing: Option<Arc<RuntimeTransaction>>,
-    checkpoint_transactions: VecDeque<Arc<RuntimeTransaction>>,
+    checkpoint_transactions: VecDeque<PendingCheckpoint>,
     checkpointed_through: TransactionId,
     closing: Option<TransactionId>,
 }
@@ -184,6 +190,7 @@ enum TransactionPhase {
 /// parallel commit object or transaction payload is created.
 pub(crate) struct RuntimeTransaction {
     id: TransactionId,
+    opened_at: ktime_types::MonotonicInstant,
     phase: Mutex<TransactionPhase>,
 }
 
@@ -200,6 +207,7 @@ impl RuntimeTransaction {
     fn new(id: TransactionId) -> Self {
         Self {
             id,
+            opened_at: ktask::monotonic_time(),
             phase: Mutex::new(TransactionPhase::Running(RunningTransactionState::new())),
         }
     }
@@ -498,10 +506,9 @@ impl JournalTransactions {
     pub(crate) fn is_committed(&self, transaction: TransactionId) -> bool {
         let inner = lock(&self.inner);
         is_checkpointed(&inner, transaction)
-            || inner
-                .checkpoint_transactions
-                .back()
-                .is_some_and(|last| transaction_is_same_or_older(transaction, last.id()))
+            || inner.checkpoint_transactions.back().is_some_and(|last| {
+                transaction_is_same_or_older(transaction, last.transaction.id())
+            })
     }
 
     /// Starts or joins the running transaction, waiting if it has been sealed.
@@ -612,6 +619,22 @@ impl JournalTransactions {
             .cloned()
     }
 
+    /// Selects an aged, handle-free transaction under metadata admission.
+    pub(crate) fn expired_transaction(
+        &self,
+        cutoff: ktime_types::MonotonicInstant,
+    ) -> Ext4Result<Option<TransactionId>> {
+        let inner = lock(&self.inner);
+        check_not_aborted(&inner)?;
+        let Some(running) = inner.running.as_ref() else {
+            return Ok(None);
+        };
+        Ok(
+            (running.opened_at <= cutoff && running.running_state()?.0 == 0)
+                .then_some(running.id()),
+        )
+    }
+
     /// Returns the current running transaction, if one exists.
     pub(crate) fn running_transaction(&self) -> Ext4Result<Option<TransactionId>> {
         let inner = lock(&self.inner);
@@ -714,9 +737,9 @@ impl JournalTransactions {
         if let Some(checkpoint) = inner
             .checkpoint_transactions
             .iter()
-            .find(|checkpoint| checkpoint.id() == transaction)
+            .find(|checkpoint| checkpoint.transaction.id() == transaction)
         {
-            return Ok(checkpoint.clone());
+            return Ok(checkpoint.transaction.clone());
         }
         if inner.committing.is_some() {
             return Err(Ext4Error::JournalBusy);
@@ -740,11 +763,78 @@ impl JournalTransactions {
             .iter()
             .map(|checkpoint| {
                 let persisted = checkpoint
+                    .transaction
                     .persisted_commit()?
                     .ok_or(Ext4Error::InvalidJournalTransaction)?;
-                Ok((checkpoint.clone(), persisted))
+                Ok((checkpoint.transaction.clone(), persisted))
             })
             .collect()
+    }
+
+    /// Selects at most one background quantum. Age also drains a quiet journal;
+    /// ring occupancy starts reclaim sooner when less than half remains free.
+    pub(crate) fn background_checkpoint_batch(
+        &self,
+        superblock: &JournalSuperblock,
+        cutoff: Option<ktime_types::MonotonicInstant>,
+    ) -> Ext4Result<Option<JournalCheckpointBatch>> {
+        const INDEPENDENT_RUNS_PER_PASS: usize = 16;
+        const MAX_TRANSACTIONS_PER_PASS: usize = 128;
+        let inner = lock(&self.inner);
+        check_not_aborted(&inner)?;
+        let pending = &inner.checkpoint_transactions;
+        let Some(newest) = pending.back() else {
+            return Ok(None);
+        };
+        let evidence = |t: &Arc<RuntimeTransaction>| {
+            t.persisted_commit()?
+                .ok_or(Ext4Error::InvalidJournalTransaction)
+        };
+        let is_due = cutoff.is_some_and(|cutoff| {
+            newest.queued_at <= cutoff
+                || (pending.len() >= MAX_TRANSACTIONS_PER_PASS
+                    && pending
+                        .front()
+                        .is_some_and(|oldest| oldest.queued_at <= cutoff))
+        });
+        if !is_due
+            && !evidence(&newest.transaction)?
+                .checkpoint_pressure(superblock)?
+                .is_high
+        {
+            return Ok(None);
+        }
+        let mut transactions = Vec::new();
+        let mut independent_runs = 0;
+        let mut previous_block = None;
+        let mut next_oldest = None;
+        for checkpoint in pending {
+            let persisted = evidence(&checkpoint.transaction)?;
+            if transactions.len() == MAX_TRANSACTIONS_PER_PASS {
+                next_oldest = Some(persisted);
+                break;
+            }
+            // Consecutive updates to one inode-table block can share the same
+            // home write and barriers. Other transactions each consume a run.
+            let blocks = checkpoint.transaction.metadata_blocks()?;
+            let single_block = match blocks.as_ref() {
+                [block] => Some(*block),
+                _ => None,
+            };
+            if single_block.is_none() || single_block != previous_block {
+                if independent_runs == INDEPENDENT_RUNS_PER_PASS {
+                    next_oldest = Some(persisted);
+                    break;
+                }
+                independent_runs += 1;
+            }
+            previous_block = single_block;
+            transactions.push((checkpoint.transaction.clone(), persisted));
+        }
+        Ok(Some(JournalCheckpointBatch {
+            transactions,
+            next_oldest,
+        }))
     }
 
     /// Selects enough FIFO work to admit this append and retain a transaction budget.
@@ -772,20 +862,23 @@ impl JournalTransactions {
             .checkpoint_transactions
             .back()
             .ok_or(Ext4Error::InvalidJournalTransaction)?
+            .transaction
             .persisted_commit()?
             .ok_or(Ext4Error::InvalidJournalTransaction)?;
         let mut pending = inner.checkpoint_transactions.iter();
         let mut transactions = Vec::new();
         while let Some(checkpoint) = pending.next() {
             let persisted = checkpoint
+                .transaction
                 .persisted_commit()?
                 .ok_or(Ext4Error::InvalidJournalTransaction)?;
-            transactions.push((checkpoint.clone(), persisted));
+            transactions.push((checkpoint.transaction.clone(), persisted));
             if journal_checkpoint_target_reached(superblock, &persisted, &newest, target)? {
                 let next_oldest = pending
                     .next()
                     .map(|next| {
-                        next.persisted_commit()?
+                        next.transaction
+                            .persisted_commit()?
                             .ok_or(Ext4Error::InvalidJournalTransaction)
                     })
                     .transpose()?;
@@ -833,7 +926,7 @@ impl JournalTransactions {
             return if inner
                 .checkpoint_transactions
                 .iter()
-                .any(|checkpoint| Arc::ptr_eq(checkpoint, commit))
+                .any(|checkpoint| Arc::ptr_eq(&checkpoint.transaction, commit))
             {
                 Ok(())
             } else {
@@ -848,7 +941,10 @@ impl JournalTransactions {
             inner.committing = Some(committing);
             return Err(error);
         }
-        inner.checkpoint_transactions.push_back(committing);
+        inner.checkpoint_transactions.push_back(PendingCheckpoint {
+            transaction: committing,
+            queued_at: ktask::monotonic_time(),
+        });
         drop(inner);
         self.notify_state_waiters();
         Ok(())
@@ -864,7 +960,7 @@ impl JournalTransactions {
         lock(&self.inner)
             .checkpoint_transactions
             .back()
-            .map(|checkpoint| checkpoint.persisted_commit())
+            .map(|checkpoint| checkpoint.transaction.persisted_commit())
             .transpose()
             .map(Option::flatten)
     }
@@ -885,7 +981,7 @@ impl JournalTransactions {
             .checkpoint_transactions
             .front()
             .ok_or(Ext4Error::InvalidJournalTransaction)?;
-        if !Arc::ptr_eq(checkpoint, commit) {
+        if !Arc::ptr_eq(&checkpoint.transaction, commit) {
             return Err(Ext4Error::InvalidJournalTransaction);
         }
         if commit.id() != next_transaction(inner.checkpointed_through) {
@@ -919,7 +1015,10 @@ impl JournalTransactions {
             inner.committing = Some(committing);
             return Err(error);
         }
-        inner.checkpoint_transactions.push_back(committing);
+        inner.checkpoint_transactions.push_back(PendingCheckpoint {
+            transaction: committing,
+            queued_at: ktask::monotonic_time(),
+        });
         drop(inner);
         self.notify_state_waiters();
         Ok(())
@@ -1041,7 +1140,7 @@ fn is_checkpoint_pending(inner: &JournalInner, transaction: TransactionId) -> bo
         || inner
             .checkpoint_transactions
             .iter()
-            .any(|checkpoint| checkpoint.id() == transaction)
+            .any(|checkpoint| checkpoint.transaction.id() == transaction)
 }
 
 /// A live reference to the running transaction plus its remaining credits.

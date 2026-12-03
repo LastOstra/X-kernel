@@ -74,7 +74,7 @@ impl CompletionContext {
             && !self.private.has_delalloc_reservations()
             && (self.inode.write_count() != 0 || self.private.prealloc_map().is_empty())
         {
-            self.private.note_data_completion();
+            ext4.note_data_completion(&self.private);
             return data;
         }
         let _metadata = self.private.writeback_io().lock_metadata();
@@ -88,7 +88,7 @@ impl CompletionContext {
                 || self.inode.write_count() != 0,
             ),
             CompletionKind::Direct(pins) => {
-                self.private.note_data_completion();
+                ext4.note_data_completion(&self.private);
                 state.finish_direct_writeback(&self.private, self.offset, data, &pins, None)
             }
             CompletionKind::Ordered => state.finish_prepared_writeback(

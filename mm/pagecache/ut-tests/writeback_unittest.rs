@@ -695,9 +695,19 @@ fn readahead_marker_survives_writeback() {
     assert!(!folio.take_readahead());
 }
 
+struct DirtyTransitions(ksync::Mutex<Vec<bool>>);
+
+impl crate::DirtyMappingObserver for DirtyTransitions {
+    fn set_dirty(self: Arc<Self>, dirty: bool) {
+        self.0.lock().push(dirty);
+    }
+}
+
 #[def_test]
 fn submitted_snapshot_outlives_scan_and_preserves_redirty_and_failed_tail() {
     let cache = new_cache();
+    let observer = Arc::new(DirtyTransitions(ksync::Mutex::new(Vec::new())));
+    cache.set_dirty_observer(observer.clone());
     write_cached(&cache, 0, &vec![0x31; PAGE_SIZE_4K * 2]).unwrap();
     let mut pending = Vec::new();
     let mut control = crate::WritebackControl::all()
@@ -730,6 +740,9 @@ fn submitted_snapshot_outlives_scan_and_preserves_redirty_and_failed_tail() {
             .with_folio(page, |folio| assert!(!folio.unwrap().is_under_writeback()))
             .unwrap();
     }
+    assert_eq!(&*observer.0.lock(), &[true, false, true]);
+    cache.truncate_final().unwrap();
+    assert_eq!(&*observer.0.lock(), &[true, false, true, false]);
 }
 
 #[def_test]
@@ -969,5 +982,24 @@ fn integrity_scan_submits_pending_batches_before_folio_or_writeback_waits() {
         }
         assert_eq!(worker.join(), 0);
         assert!(dirty_indices(&cache).is_empty());
+    }
+}
+
+#[def_test]
+fn background_cursor_cycles_past_a_still_dirty_prefix() {
+    let cache = new_cache();
+    for index in [0, 1, 4, 7] {
+        write_cached(&cache, index * PAGE_SIZE_4K as u64, b"dirty").unwrap();
+    }
+    assert!(cache.background_writeback_ranges(0).unwrap().is_empty());
+    for expected in [&[(0, 2), (4, 5)][..], &[(7, 8)], &[(0, 2), (4, 5)]] {
+        let runs = cache.background_writeback_ranges(3).unwrap();
+        assert_eq!(runs.len(), expected.len());
+        for (control, &(start, end)) in runs.iter().zip(expected) {
+            assert_eq!(control.range_start(), start * PAGE_SIZE_4K as u64);
+            assert_eq!(control.range_end(), end * PAGE_SIZE_4K as u64);
+            assert_eq!(control.nr_to_write(), (end - start) as usize);
+            assert_eq!(control.sync_mode(), crate::WritebackSyncMode::None);
+        }
     }
 }
