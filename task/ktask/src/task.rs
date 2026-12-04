@@ -434,10 +434,13 @@ pub struct TaskInner {
 
     entry: Cell<Option<TaskEntry>>,
     state: AtomicU8,
+    pub(crate) uninterruptible_load: crate::run_queue::loadavg::BlockedLoad,
     // Shared by task-context request publication and the IRQ-off switch tail.
     pub(crate) freeze_request: kspin::SpinNoIrq<Option<Arc<crate::freezer::Request>>>,
     // Only explicit freezer-aware parking opts into request-driven task wakeup.
     pub(crate) is_freezer_wait: AtomicBool,
+    /// True only while this task is parked awaiting new service work.
+    pub(crate) idle_wait: AtomicBool,
     /// Published on the incoming stack after terminal switch cleanup.
     pub(crate) is_exit_complete: AtomicBool,
     pub(crate) is_pm_infrastructure: bool,
@@ -1074,6 +1077,10 @@ impl TaskInner {
         self.interrupted.store(false, Ordering::Release);
     }
 
+    pub(crate) fn waits_for_interrupt(&self, waker: &core::task::Waker) -> bool {
+        self.interrupt_waker.has_waker(waker)
+    }
+
     /// Returns whether [`Self::interrupt`] has been called since the last clear.
     #[inline]
     pub fn is_interrupted(&self) -> bool {
@@ -1206,8 +1213,10 @@ impl TaskInner {
             start_time_ns: khal::time::monotonic_time_nanos(),
             entry: Cell::new(None),
             state: AtomicU8::new(TaskState::Ready as u8),
+            uninterruptible_load: crate::run_queue::loadavg::BlockedLoad::new(),
             freeze_request: kspin::SpinNoIrq::new(None),
             is_freezer_wait: AtomicBool::new(false),
+            idle_wait: AtomicBool::new(false),
             is_exit_complete: AtomicBool::new(false),
             is_pm_infrastructure: false,
             suspend_registration: klazy::Once::new(),
@@ -1331,6 +1340,10 @@ impl TaskInner {
     #[inline]
     pub fn start_time_ns(&self) -> u64 {
         self.start_time_ns
+    }
+
+    pub(crate) fn is_idle_wait(&self) -> bool {
+        self.idle_wait.load(Ordering::Acquire)
     }
 
     #[inline]

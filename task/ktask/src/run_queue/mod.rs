@@ -24,6 +24,7 @@ pub(crate) mod bandwidth;
 pub(crate) mod fair_balance;
 #[cfg(feature = "smp")]
 mod idle_pull;
+pub(crate) mod loadavg;
 #[cfg(feature = "smp")]
 mod migrate;
 #[cfg(feature = "smp")]
@@ -36,8 +37,11 @@ mod stats;
 unittest::path_mod_test!(tests, "../../ut-tests/run_queue/tests.rs");
 
 #[cfg(feature = "smp")]
-use core::sync::atomic::{AtomicU8, AtomicUsize};
-use core::{ptr::NonNull, sync::atomic::AtomicU64};
+use core::sync::atomic::AtomicU8;
+use core::{
+    ptr::NonNull,
+    sync::atomic::{AtomicU64, AtomicUsize},
+};
 
 use kcpu_id_map::{KCpuMaskExt, LogicalCpuId};
 use khal::percpu::this_cpu_id;
@@ -107,7 +111,6 @@ impl RunQueueRegistry {
     }
 
     /// Returns the run queue for `index` if that CPU has finished scheduler bring-up.
-    #[cfg(feature = "smp")]
     fn try_get(&self, index: usize) -> Option<&'static RunQueue> {
         let run_queue = *self.0.get(index)?.get()?;
         // SAFETY:
@@ -206,7 +209,6 @@ pub(crate) struct RunQueue {
     /// under [`Self::scheduler`] after every policy mutation. Incremental
     /// charge/discharge drifted when idle was `curr` and Fair still had
     /// waiters, so SIS never saw a free CPU.
-    #[cfg(feature = "smp")]
     nr_running: AtomicUsize,
     /// Sticky-home occupancy: running, ready, **and** blocked tasks whose
     /// `cpu_id` still names this RQ. Second spawn key after idle-first, so

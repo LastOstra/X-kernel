@@ -128,7 +128,9 @@ pub(crate) fn sys_sysinfo(info: UserPtr<k_sysinfo>) -> KResult<isize> {
         .time_ns()
         .boottime_offset();
     kinfo.uptime = sysinfo_uptime_seconds(ktime::boottime().span_since_origin(), offset) as _;
-    kinfo.procs = kprocess::system_view::process_count() as _;
+    kinfo.loads = ktask::load_averages().map(|load| load as _);
+    // Linux assigns nr_threads to the ABI's unsigned short, including its truncation.
+    kinfo.procs = ktask::freezer::active_task_count() as u16;
     kinfo.mem_unit = 1;
 
     let alloc = kalloc::global_allocator();

@@ -471,7 +471,7 @@ impl DrmDevice {
         }
         let weak = self.weak_self();
         ktask::spawn_with_name(
-            move || ktask::future::block_on(vblank_timer_task(weak)),
+            move || ktask::future::block_on_idle(vblank_timer_task(weak)),
             alloc::string::String::from("drm-vblank"),
         );
     }

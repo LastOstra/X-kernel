@@ -13,6 +13,22 @@ use unittest::{assert, assert_eq, def_test};
 use super::{PollEvent, PollRegistrations, PollSet, WeakPollSet};
 
 #[def_test]
+fn registration_snapshot_matches_only_the_parked_waker() {
+    let source = PollSet::new();
+    let current = make_waker(&new_counter());
+    let unrelated = make_waker(&new_counter());
+    let first = source.register(&current).unwrap();
+    let second = source.register(&unrelated).unwrap();
+    assert!(source.has_waker(&current));
+    drop(first);
+    assert!(!source.has_waker(&current));
+    assert!(source.has_waker(&unrelated));
+    source.wake();
+    assert!(!source.has_waker(&unrelated));
+    drop(second);
+}
+
+#[def_test]
 fn test_weak_source_cancel_wake_and_expiry() {
     let source = PollSet::new();
     let weak = source.downgrade();

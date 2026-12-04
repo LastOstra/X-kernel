@@ -424,6 +424,7 @@ mod tests_wake_affinity {
     #[def_test]
     fn wake_of_switching_task_defers_enqueue_without_spinning() {
         let task = test_task_on(0);
+        task.uninterruptible_load.enter(TaskState::Blocked, false);
         task.set_state(TaskState::Blocked);
         task.set_on_cpu(true);
 
@@ -436,6 +437,7 @@ mod tests_wake_affinity {
         );
         assert_eq!(task.state(), TaskState::Blocked);
         assert_eq!(task.take_wake_enqueue(), None);
+        assert!(task.uninterruptible_load.is_charged());
 
         let (result, decision) = select_wake_run_queue::<NoPreemptIrqSave>(&task)
             .rq
@@ -445,6 +447,13 @@ mod tests_wake_affinity {
         assert!(result == WakeEnqueue::Deferred);
         assert!(decision.is_none());
         assert_eq!(task.take_wake_enqueue(), Some((false, true)));
+        assert!(!task.uninterruptible_load.is_charged());
+        let (repeated, _) = select_wake_run_queue::<NoPreemptIrqSave>(&task)
+            .rq
+            .inner
+            .put_task_with_state(task.clone(), TaskState::Blocked, false, true);
+        assert!(repeated == WakeEnqueue::Rejected);
+        assert!(!task.uninterruptible_load.is_charged());
         task.set_on_cpu(false);
     }
 

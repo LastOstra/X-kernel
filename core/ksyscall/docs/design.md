@@ -692,6 +692,13 @@ Unlike `clock_gettime(CLOCK_BOOTTIME)`, `sysinfo` has no nanosecond field:
 for the same instant, its rounded value can be one greater than `timespec.tv_sec`.
 Sleep accounted by the timekeeper is included in the elapsed boot time.
 
+The load fields export the scheduler's one-, five- and fifteen-minute system
+averages in Linux SI_LOAD_SHIFT units. The process-count field contains the
+number of live non-idle threads, including kernel workers. As in Linux
+`do_sysinfo()`, assigning that count to the ABI's unsigned 16-bit field
+retains its low 16 bits. The denominator of `/proc/loadavg` uses the same
+live task count at full width.
+
 The uptime regression brackets `sysinfo` with actual `clock_gettime(CLOCK_BOOTTIME)`
 reads and compares the rounded ABI values, without using the implementation
 helper as the expected-value source.

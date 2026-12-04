@@ -1874,3 +1874,24 @@ The scheduler rechecks that predicate after publishing the blocked state, so a
 signal that observed the task running cannot strand it. Completion/cancellation
 returns remove the stack registration. All allocation-bearing handle preparation
 precedes child publication in the vfork caller; the wait itself allocates nothing.
+
+### System load averages
+
+The scheduler samples queued, running and uninterruptibly sleeping tasks on the
+Guest monotonic clock. Uninterruptible and killable waits contribute from the
+publication of the wait until the first successful wake. An idle worker waiting
+for its next assignment, an interruptible sleeper, a frozen task and each CPU's
+idle thread contribute zero. A composite future using an ordinary park also
+qualifies as interruptible while its own waker is registered on the task's signal
+source. This check takes place after polling, before the scheduler lock. A waker can release a charge on a different CPU.
+The task's state publication orders the charge before any successful wake.
+
+The five-second samples feed 1-, 5- and 15-minute exponential averages. A timer
+IRQ on any CPU can take a sample. Changes to runnable and blocked counts also
+attempt to settle pending sample periods before publishing the new count. This lets an
+idle system turn off its periodic tick without backdating the next arriving
+task across the idle interval when the history lock is available. Sampling
+attempts never wait for the history lock. On contention the deadline stays
+pending unless another sampler advances it. The history lock only reads
+published atomic run-queue counts and never enters another scheduler lock.
+Readers consume the same history even if nobody read the preceding samples.

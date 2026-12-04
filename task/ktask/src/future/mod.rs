@@ -182,12 +182,43 @@ impl Drop for FreezerWait<'_> {
     }
 }
 
+/// Park an idle kernel service until it has work. This keeps its ordinary
+/// event-source wake and freezer rules, while excluding the idle wait from load.
+/// The closure must only park or check its wake predicate; execute work outside it.
+///
+/// # Panics
+/// Panics if called outside task context.
+pub fn idle_service_wait<R>(park: impl FnOnce() -> R) -> R {
+    let task = current().clone();
+    park_without_load(&task, park)
+}
+
+fn park_without_load<R>(task: &crate::TaskInner, park: impl FnOnce() -> R) -> R {
+    use core::sync::atomic::{AtomicBool, Ordering};
+
+    struct Restore<'a>(&'a AtomicBool, bool);
+    impl Drop for Restore<'_> {
+        fn drop(&mut self) {
+            self.0.store(self.1, Ordering::Release);
+        }
+    }
+    let previous = task.idle_wait.swap(true, Ordering::AcqRel);
+    let _restore = Restore(&task.idle_wait, previous);
+    park()
+}
+
 /// Blocks the current task until the given future is resolved.
 ///
 /// Note that this doesn't handle interruption and is not recommended for direct
 /// use in most cases.
 pub fn block_on<F: IntoFuture>(f: F) -> F::Output {
-    block_on_with_state(f, TaskState::Blocked)
+    block_on_with_state(f, TaskState::Blocked, false)
+}
+
+/// Runs an idle service future. Pending polls park until the next event without
+/// contributing to load. Polls that execute the service's work count normally.
+pub fn block_on_idle<F: IntoFuture>(f: F) -> F::Output {
+    block_on_with_state(f, TaskState::Blocked, true)
 }
 
 /// Runs an audited kernel-service future with freezer-aware pending waits.
@@ -201,6 +232,24 @@ pub fn block_on<F: IntoFuture>(f: F) -> F::Output {
 /// Returns InvalidContext before polling if no sleepable task exists, or the
 /// freezer's context rejection if a pending safe point cannot be entered.
 pub fn block_on_freezable<F: IntoFuture>(f: F) -> Result<F::Output, crate::freezer::FreezeError> {
+    block_on_freezable_with(f, PreparedTaskWait::park_freezable)
+}
+
+/// Run a freezer-aware service loop whose pending futures wait for new work.
+/// Only parking after a pending poll is excluded from load accounting.
+///
+/// # Errors
+/// Returns the same context and freezer errors as [`block_on_freezable`].
+pub fn block_on_idle_freezable<F: IntoFuture>(
+    f: F,
+) -> Result<F::Output, crate::freezer::FreezeError> {
+    block_on_freezable_with(f, |wait| idle_service_wait(|| wait.park_freezable()))
+}
+
+fn block_on_freezable_with<F: IntoFuture>(
+    f: F,
+    park: impl Fn(&mut PreparedTaskWait) -> Result<(), crate::freezer::FreezeError>,
+) -> Result<F::Output, crate::freezer::FreezeError> {
     let mut wait =
         PreparedTaskWait::prepare().map_err(|_| crate::freezer::FreezeError::InvalidContext)?;
     let waker = wait.waker();
@@ -210,7 +259,7 @@ pub fn block_on_freezable<F: IntoFuture>(f: F) -> Result<F::Output, crate::freez
         crate::freezer::checkpoint()?;
         match future.as_mut().poll(&mut cx) {
             Poll::Ready(output) => return Ok(output),
-            Poll::Pending => wait.park_freezable()?,
+            Poll::Pending => park(&mut wait)?,
         }
     }
 }
@@ -228,10 +277,10 @@ pub fn block_on_freezable<F: IntoFuture>(f: F) -> Result<F::Output, crate::freez
 /// Returns [`Interrupted`] when an interrupt is consumed while the operation
 /// cannot progress, or when registering its interrupt notification fails.
 pub fn block_on_interruptible<F: IntoFuture>(f: F) -> Result<F::Output, Interrupted> {
-    block_on_with_state(interruptible(f), TaskState::BlockedInterruptible)
+    block_on_with_state(interruptible(f), TaskState::BlockedInterruptible, false)
 }
 
-fn block_on_with_state<F: IntoFuture>(f: F, state: TaskState) -> F::Output {
+fn block_on_with_state<F: IntoFuture>(f: F, state: TaskState, idle_wait: bool) -> F::Output {
     let mut fut = pin!(f.into_future());
 
     let curr = current();
@@ -246,12 +295,22 @@ fn block_on_with_state<F: IntoFuture>(f: F, state: TaskState) -> F::Output {
     loop {
         match fut.as_mut().poll(&mut cx) {
             Poll::Pending => {
-                crate::park::park_task_unless(
-                    &kwaker.woke,
-                    state,
-                    || state == TaskState::BlockedInterruptible && task.is_interrupted(),
-                    || {},
-                );
+                let park = || {
+                    crate::park::park_task_unless(
+                        &kwaker.woke,
+                        state,
+                        || state == TaskState::BlockedInterruptible && task.is_interrupted(),
+                        || {},
+                    );
+                };
+                // Composite poll/futex waits may register for a signal inside a normal
+                // block_on. Inspect this park's waker after polling and before acquiring
+                // the run queue; an unrelated registration must not exempt a real D wait.
+                if idle_wait || (state == TaskState::Blocked && task.waits_for_interrupt(&waker)) {
+                    park_without_load(&task, park);
+                } else {
+                    park();
+                }
             }
             Poll::Ready(output) => break output,
         }

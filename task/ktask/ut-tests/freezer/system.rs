@@ -317,6 +317,7 @@ fn registry_links_once_and_retires_only_its_members() {
     assert!(registry.admit(&active, &task));
     assert!(!registry.admit(&active, &task));
     assert_eq!(registry.active.iter().count(), 1);
+    assert_eq!(registry.active_count, 1);
 
     assert!(registry.retire(&active).is_some());
     assert!(!active.links.is_linked());
@@ -332,6 +333,7 @@ fn registry_links_once_and_retires_only_its_members() {
     assert!(deferred.links.is_linked());
     assert!(registry.deferred.pop_front().is_some());
     assert!(registry.deferred.is_empty());
+    assert_eq!(registry.active_count, 0);
 
     crate::activate_task(&task);
     assert_eq!(task.try_join().unwrap(), 0);

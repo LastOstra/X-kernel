@@ -5,4 +5,5 @@
 //! Basic procfs root nodes.
 
 mod cpuinfo;
+mod loadavg;
 pub(crate) mod root;

@@ -11,6 +11,30 @@ use unittest::{assert, assert_eq, def_test};
 use super::*;
 
 #[def_test(serial)]
+fn idle_service_wait_keeps_event_wake_and_clears_idle_reason() {
+    let wake = Arc::new(SpinNoIrq::new(None::<Waker>));
+    let published = wake.clone();
+    let resumed_normally = Arc::new(AtomicBool::new(false));
+    let resumed = resumed_normally.clone();
+    let task = crate::spawn(move || {
+        let mut wait = PreparedTaskWait::prepare().unwrap();
+        *published.lock() = Some(wait.waker());
+        super::idle_service_wait(|| wait.park());
+        resumed.store(!crate::current().is_idle_wait(), Ordering::Release);
+    });
+    while task.state() != crate::TaskState::Blocked {
+        crate::yield_now();
+    }
+    let was_idle = task.is_idle_wait();
+    let waker = wake.lock().as_ref().unwrap().clone();
+    waker.wake();
+    while task.state() != crate::TaskState::Exited {
+        crate::yield_now();
+    }
+    assert!(was_idle && resumed_normally.load(Ordering::Acquire));
+}
+
+#[def_test(serial)]
 fn prepared_wait_consumes_early_wake_and_reuses_waker() {
     let mut wait = PreparedTaskWait::prepare().unwrap();
     let first = wait.waker();

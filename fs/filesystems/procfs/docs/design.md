@@ -1,5 +1,9 @@
 # procfs - Design
 
+Small single-record proc entries can use `single_record::new` to sample the
+reading task on first read and again after rewind. Short reads share a record.
+These read-only files report size zero and reject `SEEK_END`.
+
 ## Private commitment reporting
 
 `/proc/meminfo` reports `Committed_AS` from `memspace::committed_pages()` in
@@ -8,6 +12,15 @@ including inherited accounted mappings. It is independent of page residency,
 `MemFree` and `RLIMIT_AS`; the default overcommit policy does not enforce it as
 a global hard limit. Shared object quota/residency is not included in this
 private commitment counter.
+
+## Load average
+
+Reading `/proc/loadavg` takes one snapshot that remains stable across short
+reads. Rewinding the open file samples the current reader again. The 1, 5 and 15 minute values come
+from the same scheduler samples returned by `sysinfo(2)`. The next field counts
+runnable and admitted non-idle threads system-wide. Its two values are sampled
+independently while other CPUs may create, switch or exit tasks. The last field
+is the PID allocator cursor in the reader's active PID namespace.
 
 ## CPU information
 

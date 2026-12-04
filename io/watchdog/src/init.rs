@@ -257,7 +257,7 @@ fn softlockup_watchdog_task() {
             khal::time::monotonic_time(),
             crate::lockup_detection::DEFAULT_SOFTLOCKUP_THRESHOLD,
         );
-        ktask::sleep(SOFTLOCKUP_TOUCH_INTERVAL);
+        ktask::future::idle_service_wait(|| ktask::sleep(SOFTLOCKUP_TOUCH_INTERVAL));
     }
 }
 

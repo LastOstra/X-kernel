@@ -85,7 +85,7 @@ impl kirq::softirq::SoftirqDaemonIf {
 fn softirqd_main(cpu_id: LogicalCpuId, wake_source: PollSet) {
     debug!("started {}", daemon_name(cpu_id));
     loop {
-        wait_for_pending_softirqs(&wake_source);
+        crate::future::idle_service_wait(|| wait_for_pending_softirqs(&wake_source));
         drain_pending_softirqs_for_current_cpu();
     }
 }

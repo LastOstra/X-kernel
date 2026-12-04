@@ -226,7 +226,7 @@ impl VsockBridge {
 
     fn pop_rx_event(&self) -> Result<VsockBridgeEvent, PollRegisterError> {
         let mut registrations = PollRegistrations::new();
-        block_on(poll_fn(|cx| {
+        ktask::future::block_on_idle(poll_fn(|cx| {
             if let Some(event) = self.rx_queue.lock().pop_front() {
                 return Poll::Ready(Ok(event));
             }
@@ -252,7 +252,7 @@ impl VsockBridge {
             match self.handle_set.poll_one() {
                 Ok(Some(event)) => return event,
                 Ok(None) | Err(KError::NotFound) => {
-                    let wait_result = block_on(poll_fn(|cx| {
+                    let wait_result = ktask::future::block_on_idle(poll_fn(|cx| {
                         let mut context = registrations.context(cx);
                         if let Err(err) = self
                             .handle_set

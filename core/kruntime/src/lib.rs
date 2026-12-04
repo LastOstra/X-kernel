@@ -672,7 +672,7 @@ pub fn rust_main(arg: usize) -> ! {
     loop {
         // Admission may race a freezer transition. Yield and retry once the
         // scheduler has given the coordinator a chance to advance.
-        let _ = ktask::future::block_on_freezable(core::future::pending::<()>());
+        let _ = ktask::future::block_on_idle_freezable(core::future::pending::<()>());
         ktask::yield_now();
     }
 }

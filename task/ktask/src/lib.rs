@@ -77,6 +77,7 @@ pub use self::{
     completion::wait_for_completion,
     lock_owner::{LockOwner, LockOwnerState, can_optimistic_spin},
     pi::TaskPiHost,
+    run_queue::loadavg::{load_averages, runnable_task_count},
     softirqd::init_current_cpu as init_softirqd_current_cpu,
     stop_machine::{CpuStopWork, stop_one_cpu, stop_one_cpu_nowait},
     timers::{CancelResult, Expiration, Timer, TimerControl, TimerHandler},

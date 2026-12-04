@@ -100,6 +100,10 @@ impl kiface_task_wait_api::PreparedParking for crate::future::PreparedTaskWait {
     fn park(&mut self) {
         self.park();
     }
+
+    fn park_idle(&mut self) {
+        crate::future::idle_service_wait(|| self.park());
+    }
 }
 #[kiface::provide]
 impl kiface_task_wait_api::TaskParkingIf {

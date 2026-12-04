@@ -16,6 +16,7 @@ mod name;
 #[cfg(feature = "net")]
 mod net_nodes;
 mod root;
+mod single_record;
 #[cfg(feature = "sysrq")]
 mod sysrq_nodes;
 mod task_nodes;

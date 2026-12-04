@@ -44,6 +44,7 @@ intrusive_adapter!(RegistrationAdapter = Arc<Registration>: Registration {
 
 struct Registry {
     active: LinkedList<RegistrationAdapter>,
+    active_count: usize,
     deferred: LinkedList<RegistrationAdapter>,
     is_closed: bool,
 }
@@ -52,6 +53,7 @@ impl Registry {
     const fn new() -> Self {
         Self {
             active: LinkedList::new(RegistrationAdapter::NEW),
+            active_count: 0,
             deferred: LinkedList::new(RegistrationAdapter::NEW),
             is_closed: false,
         }
@@ -70,6 +72,7 @@ impl Registry {
         } else {
             *publication = Publication::Active;
             self.active.push_back(registration.clone());
+            self.active_count += 1;
             true
         }
     }
@@ -85,6 +88,9 @@ impl Registry {
         } else {
             None
         };
+        if removed.is_some() {
+            self.active_count -= 1;
+        }
         // A task cannot exit before its deferred activation is released.
         if !matches!(*publication, Publication::Deferred(_)) {
             *publication = Publication::Retired;
@@ -95,6 +101,13 @@ impl Registry {
 
 static_lock! {
     static REGISTRY: SpinNoIrq<Registry> = SpinNoIrq::new(Registry::new());
+}
+
+/// Number of admitted non-idle scheduler tasks, including blocked kernel and
+/// user threads. Completed exit retires a task even if another owner keeps its
+/// allocation alive. Preparations and deferred first activations are excluded.
+pub fn active_task_count() -> usize {
+    REGISTRY.lock().active_count
 }
 
 /// Called only for first activation, not for wakeup/migration of admitted tasks.
@@ -129,7 +142,7 @@ impl PublicationGate {
     pub(super) fn snapshot(&self) -> Vec<KtaskRef> {
         // Closing admission prevents growth; retirements may only shrink it.
         // Allocate outside the IRQ-safe list lock, then fill without growing.
-        let capacity = REGISTRY.lock().active.iter().count();
+        let capacity = active_task_count();
         let mut tasks = Vec::with_capacity(capacity);
         {
             let registry = REGISTRY.lock();

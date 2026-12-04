@@ -233,7 +233,9 @@ fn run(port: Arc<IpcPort>, launch: LaunchTa) {
                 channel.close();
             }
             Err(KError::WouldBlock) => {
-                if let Err(err) = wait_event(port.as_ref(), HandleEventMask::READY, None) {
+                if let Err(err) = ktask::future::idle_service_wait(|| {
+                    wait_event(port.as_ref(), HandleEventMask::READY, None)
+                }) {
                     warn!("apploader secure port wait failed: {err:?}");
                     ktask::sleep(TimeSpan::from_millis(10));
                 }

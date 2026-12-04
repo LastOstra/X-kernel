@@ -68,6 +68,10 @@ A different root namespace deliberately falls back to the root projection.
 `fixed_root(nr)` creates a root-only projection without reserving or checking the
 counter, so trusted callers must prevent conflicting numeric registrations.
 
+`last_allocated_nr()` returns the namespace allocator cursor minus one.
+It covers allocations projected from descendants and remains valid after the
+last owning handle is dropped. A fresh namespace reports zero.
+
 ### Observer projection
 
 `number_in(observer)` returns the number held in exactly that namespace.

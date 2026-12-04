@@ -152,6 +152,12 @@ impl PidNamespace {
         self.parent.is_none()
     }
 
+    /// Last PID reserved in this namespace, or zero before the first allocation.
+    /// Reclaiming a task leaves this allocator cursor intact.
+    pub fn last_allocated_nr(&self) -> u32 {
+        self.next_nr.load(Ordering::Relaxed) - 1
+    }
+
     fn allocate_nr(&self) -> KResult<u32> {
         self.next_nr
             .fetch_update(Ordering::AcqRel, Ordering::Acquire, |next| {

@@ -242,7 +242,7 @@ pub fn spawn_alarm_task() {
                 // alarm_task releases ALARM_LIST before Pending. Its
                 // retained listeners/timer wait own no device or recovery lock;
                 // thaw rescans persistent original clock-domain deadlines.
-                if let Err(error) = ktask::future::block_on_freezable(alarm_task()) {
+                if let Err(error) = ktask::future::block_on_idle_freezable(alarm_task()) {
                     log::error!("alarm task freezer wait rejected: {error:?}");
                 }
             },

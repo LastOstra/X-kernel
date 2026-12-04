@@ -392,7 +392,7 @@ impl GracePeriodTask {
                     deadline_ns = Some(next);
                 }
             }
-            wait.park();
+            wait.park_idle();
         }
     }
 }

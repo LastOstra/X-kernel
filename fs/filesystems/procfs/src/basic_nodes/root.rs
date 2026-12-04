@@ -160,6 +160,10 @@ impl SimpleFileOps for UtsNameFile {
 
 pub(crate) fn add_root_entries(root: &mut DirMapping, fs: Arc<SimpleFs>) {
     root.add(
+        "loadavg",
+        crate::single_record::new(fs.clone(), || Ok(super::loadavg::read())),
+    );
+    root.add(
         "cmdline",
         SimpleFile::new_regular(fs.clone(), || {
             Ok(match khal::cmdline() {

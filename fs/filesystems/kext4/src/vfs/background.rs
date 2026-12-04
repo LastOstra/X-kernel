@@ -46,7 +46,9 @@ impl BackgroundWriteback {
                 let mut delay = SCAN_INTERVAL;
                 let mut retry_pressure = false;
                 loop {
-                    let crossed_watermark = pressure.wait_for_pressure(delay, &stop);
+                    let crossed_watermark = ktask::future::idle_service_wait(|| {
+                        pressure.wait_for_pressure(delay, &stop)
+                    });
                     if stop.load(Ordering::Acquire) {
                         break;
                     }

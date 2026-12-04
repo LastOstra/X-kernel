@@ -18,6 +18,17 @@ fn root_pid_handle_starts_at_one() {
 }
 
 #[def_test]
+fn last_pid_tracks_allocations_in_each_namespace_after_release() {
+    let root = Arc::new(PidNamespace::new_root());
+    let child = PidNamespace::new_child(&root);
+    assert_eq!(child.last_allocated_nr(), 0);
+    drop(PidHandle::allocate_in(&root).unwrap());
+    drop(PidHandle::allocate_in(&child).unwrap());
+    assert_eq!(child.last_allocated_nr(), 1);
+    assert_eq!(root.last_allocated_nr(), 2);
+}
+
+#[def_test]
 fn child_pid_namespace_gets_pid_one() {
     let root = root_pid_namespace().clone();
     let _root_task = PidHandle::allocate_in(&root).unwrap();

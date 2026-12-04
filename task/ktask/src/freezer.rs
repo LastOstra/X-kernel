@@ -22,7 +22,7 @@ use ktime_types::TimeSpan;
 use crate::{KtaskRef, TaskState, completion::CompletionWait};
 
 pub(crate) mod system;
-pub use system::{SystemFrozenTasks, freeze_system_tasks, infrastructure_tasks};
+pub use system::{SystemFrozenTasks, active_task_count, freeze_system_tasks, infrastructure_tasks};
 
 static ACTIVE: AtomicBool = AtomicBool::new(false);
 

@@ -227,6 +227,15 @@ impl PollSet {
         self.inner.state.lock().active != 0
     }
 
+    /// Whether this particular wake target still has a live registration.
+    /// This is an advisory snapshot. It neither consumes nor adds a registration.
+    pub fn has_waker(&self, waker: &Waker) -> bool {
+        let state = self.inner.state.lock();
+        state.active != 0 && state.slots.iter().any(|slot| {
+            matches!(slot, WaiterSlot::Occupied { waker: registered, .. } if registered.will_wake(waker))
+        })
+    }
+
     /// Wakes every currently registered waiter.
     ///
     /// A registration concurrently cancelled after this method detaches its

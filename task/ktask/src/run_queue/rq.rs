@@ -14,8 +14,8 @@ unittest::path_mod_test!(
 );
 
 #[cfg(feature = "smp")]
-use core::sync::atomic::{AtomicU8, AtomicUsize};
-use core::sync::atomic::{AtomicU64, Ordering};
+use core::sync::atomic::AtomicU8;
+use core::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
 use kcpu_id_map::LogicalCpuId;
 use khal::percpu::this_cpu_id;
@@ -553,6 +553,7 @@ impl<G: BaseGuard> CurrentRunQueueRef<'_, G> {
         // wake latch is consumed again below, so a wake that raced with this
         // publication self-unblocks instead of being lost.
         debug_assert!(state.is_blocked());
+        curr.uninterruptible_load.enter(state, curr.is_idle_wait());
         curr.set_state(state);
         // Pending-signal inspection serializes with the signal-state writer,
         // which releases that lock before signal_task(). Once sleep is visible,
@@ -600,7 +601,6 @@ impl RunQueue {
             cpu_id,
             scheduler: SpinRaw::new(scheduler),
             last_accounted_ns: AtomicU64::new(now_ns),
-            #[cfg(feature = "smp")]
             nr_running: AtomicUsize::new(0),
             #[cfg(feature = "smp")]
             nr_home: AtomicUsize::new(0),
@@ -649,9 +649,9 @@ impl RunQueue {
         );
         let mut sched = self.scheduler.lock();
         let r = f(&mut sched);
+        self.store_load(Self::load_count(&sched));
         #[cfg(feature = "smp")]
         {
-            self.store_load(Self::load_count(&sched));
             if publish_rank {
                 self.rt_preempt_rank
                     .store(sched.rt_preempt_rank(), Ordering::Relaxed);
@@ -664,14 +664,16 @@ impl RunQueue {
     }
 
     /// `nr_queued` plus the non-idle runner, matching `refactor_ksched`.
-    #[cfg(feature = "smp")]
     fn load_count(sched: &Scheduler) -> usize {
         sched.nr_queued() + usize::from(sched.current().is_some_and(|t| !t.is_idle_class()))
     }
 
-    #[cfg(feature = "smp")]
     fn store_load(&self, n: usize) {
-        self.nr_running.store(n, Ordering::Relaxed);
+        if self.nr_running.load(Ordering::Relaxed) != n {
+            // Fold elapsed NOHZ samples using the old count, before publishing a wake.
+            super::loadavg::sample(khal::time::monotonic_time_nanos());
+            self.nr_running.store(n, Ordering::Relaxed);
+        }
     }
 
     /// Leave the runner and report whether the ready tree is empty in the same hold.
@@ -882,6 +884,7 @@ impl RunQueue {
         // If the task's state matches `current_state`, set its state to `Ready` and
         // put it back to the run queue (except idle task).
         if task.transition_state(current_state, TaskState::Ready) && !task.is_idle() {
+            task.uninterruptible_load.leave();
             #[cfg(feature = "smp")]
             {
                 // Dekker handoff with `clear_prev_task_on_cpu`: store pending

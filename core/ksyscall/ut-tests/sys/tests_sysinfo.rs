@@ -106,3 +106,26 @@ fn test_sysinfo_zeroes_abi_padding() {
     assert!(bytes[gap].iter().all(|&byte| byte == 0));
     assert!(bytes[tail].iter().all(|&byte| byte == 0));
 }
+
+
+#[def_test(user)]
+fn test_sysinfo_reports_live_threads() {
+    let size = size_of::<k_sysinfo>();
+    let buf = TestUserBuffer::new(size).unwrap();
+    let mut matched = false;
+    // Task creation/retirement can race these independent samples. Retry instead
+    // of requiring two different interfaces to observe an atomic system snapshot.
+    for _ in 0..32 {
+        let before = ktask::freezer::active_task_count() as u16;
+        sys_sysinfo(UserPtr::from(buf.as_user_ptr::<k_sysinfo>())).unwrap();
+        let after = ktask::freezer::active_task_count() as u16;
+        let bytes = buf.read_bytes(size).unwrap();
+        let pos = offset_of!(k_sysinfo, procs);
+        let observed = u16::from_ne_bytes([bytes[pos], bytes[pos + 1]]);
+        if before == observed || after == observed {
+            matched = true;
+            break;
+        }
+    }
+    assert!(matched);
+}
