@@ -1,13 +1,13 @@
 ---
 name: pr-ci-review
-description: Use when starting a task that will become an X-Kernel PR (optional intent kit registration with xreview), when creating or updating a Gitee Pull Request for X-Kernel, checking the latest CI status of a PR (Jenkins x-kernel-ci-test), checking a PR's xreview AI review, or when asked to request an AI review or respond to an AI finding. AI review state comes from xreview's status API; human opinions and CI reports from the Gitee PR comment area.
+description: Use when starting a task that will become an X-Kernel PR (register the intent kit with xreview), when creating or updating a Gitee Pull Request for X-Kernel, checking the latest CI status of a PR (Jenkins x-kernel-ci-test), checking a PR's xreview AI review, or when asked to request an AI review or respond to an AI finding. AI review state comes from xreview's status API; human opinions and CI reports from the Gitee PR comment area.
 ---
 
 # PR CI and Review Tracking
 
 Use this skill when an AI agent needs to:
 
-- register an optional intent kit at the start of a task that will become
+- register the intent kit at the start of a task that will become
   a PR;
 - create or update a Pull Request against `openkylin/x-kernel`;
 - find the latest Jenkins CI build for a given PR number;
@@ -80,11 +80,14 @@ numbers. The list is ordered newest first, so take the first match for "latest".
 ### Intent kit
 
 An intent kit (意图锦囊) records the user's task request with xreview before
-any code exists, so review can compare the PR with what was asked. It is
-optional. A PR without one gets the same review under the same rules, and
-contributors who commit by hand never need one. If a call fails (network,
-xreview down, `429`), skip the kit and carry on. Do not retry until
-blocked, and do not ask the user to confirm or edit the text.
+any code exists, so review can compare the PR with what was asked. Agents
+register one for every task that will become a PR. A PR without one still
+gets the same review under the same rules, and contributors who commit by
+hand never need one. If a call fails (network, xreview down, `429`), skip
+the kit and carry on. Do not retry until blocked, and do not ask the user
+to confirm or edit the text. The hooks print a reminder on a new branch and
+on its first commit without a kit; a reminder you see means this step was
+skipped.
 
 1. After creating the task branch and before writing code, register the
    user's request in their own words, not your summary or the diff.
