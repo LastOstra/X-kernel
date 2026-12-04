@@ -3680,6 +3680,31 @@ fn usr1() -> Option<ksignal::SignalInfo> {
     Some(ksignal::SignalInfo::new_kernel(Signo::SIGUSR1))
 }
 
+/// Waits for the deferred finalization of a dropped task handle to release
+/// the process runtime.
+///
+/// `KtaskRef` is a `DeferredArc`: dropping the last handle submits payload
+/// destruction to the normal workerqueue instead of destroying it inline, so
+/// the release visible through `signal_manager()` completes asynchronously.
+/// Tests that need the "runtime is gone" precondition must synchronize with
+/// that worker; asserting immediately after the drop races it.
+fn wait_for_runtime_release(process: &Arc<Process>) -> bool {
+    // One scheduler round is normally enough for the workerqueue to drain the
+    // finalization; the periodic sleep keeps a busy worker from starving the
+    // wait when yields alone do not hand the CPU to the worker.
+    for attempt in 0..1000 {
+        if process.signal_manager().is_err() {
+            return true;
+        }
+        if attempt % 100 == 99 {
+            ktask::sleep(TimeSpan::from_millis(1));
+        } else {
+            ktask::yield_now();
+        }
+    }
+    process.signal_manager().is_err()
+}
+
 #[def_test(user, serial)]
 fn test_checked_group_signal_discards_authorized_zombie() {
     let (zombie, zombie_task, group) = publish_group_leader(1_240);
@@ -3690,7 +3715,7 @@ fn test_checked_group_signal_discards_authorized_zombie() {
     drop(zombie_task);
     assert!(zombie.is_waitable_zombie());
     assert!(
-        zombie.signal_manager().is_err(),
+        wait_for_runtime_release(&zombie),
         "the last thread's exit must release the process runtime"
     );
 
@@ -3866,7 +3891,10 @@ fn test_checked_group_signal_keeps_partial_success() {
 
     assert!(stalled.exit_thread(&stalled_task, 0, true));
     drop(stalled_task);
-    assert!(stalled.signal_manager().is_err());
+    assert!(
+        wait_for_runtime_release(&stalled),
+        "the stalled member's runtime must be released after its task drops"
+    );
     assert!(!stalled.is_waitable_zombie());
 
     assert!(zombie.exit_thread(&zombie_task, 0, true));
@@ -3929,7 +3957,10 @@ fn test_checked_group_signal_distinguishes_missing_and_denied() {
     assert!(vanished.move_to_group(&target_group));
     assert!(vanished.exit_thread(&vanished_task, 0, true));
     drop(vanished_task);
-    assert!(vanished.signal_manager().is_err());
+    assert!(
+        wait_for_runtime_release(&vanished),
+        "the vanished member's runtime must be released after its task drops"
+    );
 
     let original = crate::current_cred();
     crate::current_user_thread().commit_creds(Cred::new(4245, 4245));
