@@ -45,15 +45,13 @@ git_case() {
     [[ "$status" = 0 ]] || fail "$name exited $status"
     case $expect in
     hint)
-        grep -q 'hint: optional: an agent can register' "$FIXTURE_ROOT/output" \
+        grep -q "hint: agents record the task's intent before writing code: make intent" "$FIXTURE_ROOT/output" \
             || fail "$name printed no hint"
-        grep -q 'git config xreview.kitHint false' "$FIXTURE_ROOT/output" \
-            || fail "$name hint does not say how to hide it"
-        [[ "$(grep -c '^hint:' "$FIXTURE_ROOT/output")" = 2 ]] \
-            || fail "$name hint is not two lines"
+        [[ "$(grep -c '^hint:' "$FIXTURE_ROOT/output")" = 1 ]] \
+            || fail "$name hint is not one line"
         ;;
     silent)
-        grep -q 'kitHint' "$FIXTURE_ROOT/output" && fail "$name should not hint"
+        grep -q 'make intent' "$FIXTURE_ROOT/output" && fail "$name should not hint"
         ;;
     esac
     printf 'PASS: %s\n' "$name"

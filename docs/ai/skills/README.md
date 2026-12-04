@@ -52,5 +52,5 @@ Current skills:
   and implementation task splitting without code generation.
 - `pr-ci-review/`:
   Gitee PR lifecycle, Jenkins CI status, and AI review via xreview (status,
-  requesting a review, responding to findings), including the optional
+  requesting a review, responding to findings), including the
   intent kit registered at task start.

@@ -5,11 +5,43 @@
 #
 # Skip for one push: SKIP_REBASE=1 git push ...   (or SKIP_ALL=1, kept in
 # sync with pre-commit). Output goes to stderr, matching pre-commit.
-
-[ "${SKIP_REBASE:-0}" = "1" ] || [ "${SKIP_ALL:-0}" = "1" ] && exit 0
+#
+# Before that check it prints one line per pushed branch that has an xreview
+# intent kit, saying when `make intent` last recorded the task, so an agent
+# whose user changed the task records a revision. It reads local git config
+# only and never changes the exit status. Hide it with SKIP_KIT=1 (or
+# SKIP_ALL=1) for one push, or for good: git config xreview.kitHint false
 
 git rev-parse --git-dir >/dev/null 2>&1 || exit 0
 mapfile -t LINES
+
+# The stored UTC time in local time; as stored where date(1) has no -d.
+when_recorded() {
+	date -d "$1" '+%Y-%m-%d %H:%M' 2>/dev/null || printf '%s\n' "$1"
+}
+
+if [ "${SKIP_KIT:-0}" != 1 ] && [ "${SKIP_ALL:-0}" != 1 ] &&
+	[ "$(git config --bool --get xreview.kitHint 2>/dev/null)" != false ]; then
+	for line in "${LINES[@]}"; do
+		read -r ref _ <<<"$line"
+		case "$ref" in refs/heads/*) ;; *) continue ;; esac
+		branch=${ref#refs/heads/}
+		kit="$(git config --get "branch.$branch.xreviewKit" 2>/dev/null)" && [ -n "$kit" ] || continue
+		at="$(git config --get "branch.$branch.xreviewKitAt" 2>/dev/null)" || at=
+		revs="$(git config --get "branch.$branch.xreviewKitRevs" 2>/dev/null)" || revs=
+		when="at an unknown time"
+		[ -n "$at" ] && when="$(when_recorded "$at")"
+		count=
+		case "$revs" in
+		1) count=" (1 revision)" ;;
+		'' | *[!0-9]*) ;;
+		*) count=" ($revs revisions)" ;;
+		esac
+		echo "intent: $kit last recorded $when$count; if the user changed the task since, run: make intent REASON=\"...\" <<'EOF' ... EOF" >&2
+	done
+fi
+
+[ "${SKIP_REBASE:-0}" = "1" ] || [ "${SKIP_ALL:-0}" = "1" ] && exit 0
 [ "${#LINES[@]}" -eq 1 ] || exit 0                        # plain single-branch pushes only
 read -r LOCAL_REF _ _ <<<"${LINES[0]}"
 case "$LOCAL_REF" in refs/heads/*) ;; *) exit 0 ;; esac   # tags and "(delete)" are none of its business

@@ -64,7 +64,12 @@ expect_intents() {
 
 # --- Branch without a kit: nothing is added, only malformed trailers block.
 git checkout -q -b plain
-commit_case unbound_plain_message_passes 0 '' -m 'docs: plain'
+# The first commit on a branch without a kit hints once; it never blocks. This
+# covers a worktree whose post-checkout ran from an older checkout.
+commit_case unbound_first_commit_hints 0 "hint: agents record the task's intent before writing code: make intent" -m 'docs: plain'
+expect_intents unbound_first_commit_hints ''
+[[ "$(git config --get branch.plain.xreviewKitHinted)" = true ]] || fail 'unbound_first_commit_hints left no marker'
+commit_case unbound_plain_message_passes 0 '' -m 'docs: plain again'
 expect_intents unbound_plain_message_passes ''
 commit_case unbound_valid_trailer_passes 0 '' -m "docs: x" -m "Intent: $OTHER"
 expect_intents unbound_valid_trailer_passes "$OTHER"
@@ -121,6 +126,16 @@ GIT_EDITOR=true commit_case bound_editor_comment_only_aborts 1 'empty commit mes
 commit_case bound_comment_only_message_warns 0 'was not added' -m '#IJS123: fix x'
 expect_intents bound_comment_only_message_warns ''
 [[ "$(git log -1 --format=%s)" = '#IJS123: fix x' ]] || fail 'bound_comment_only_message_warns lost the subject'
+
+# No hint on main, with xreview.kitHint=false, or for a commit that opts out.
+git checkout -q main
+commit_case main_is_not_hinted 0 '' -m 'docs: on main'
+git checkout -q -b quiet
+git config xreview.kitHint false
+commit_case kit_hint_false_is_silent 0 '' -m 'docs: quiet'
+git config --unset xreview.kitHint
+git checkout -q -b optout
+commit_case intent_none_is_silent 0 '' -m 'docs: x' -m 'Intent: none'
 
 # A broken config value is the agent's own state: warn, never block.
 git checkout -q -b broken

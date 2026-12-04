@@ -1,13 +1,13 @@
 ---
 name: pr-ci-review
-description: Use when starting a task that will become an X-Kernel PR (optional intent kit registration with xreview), when creating or updating a Gitee Pull Request for X-Kernel, checking the latest CI status of a PR (Jenkins x-kernel-ci-test), checking a PR's xreview AI review, or when asked to request an AI review or respond to an AI finding. AI review state comes from xreview's status API; human opinions and CI reports from the Gitee PR comment area.
+description: Use when starting a task that will become an X-Kernel PR (register the intent kit with xreview), when creating or updating a Gitee Pull Request for X-Kernel, checking the latest CI status of a PR (Jenkins x-kernel-ci-test), checking a PR's xreview AI review, or when asked to request an AI review or respond to an AI finding. AI review state comes from xreview's status API; human opinions and CI reports from the Gitee PR comment area.
 ---
 
 # PR CI and Review Tracking
 
 Use this skill when an AI agent needs to:
 
-- register an optional intent kit at the start of a task that will become
+- register the intent kit at the start of a task that will become
   a PR;
 - create or update a Pull Request against `openkylin/x-kernel`;
 - find the latest Jenkins CI build for a given PR number;
@@ -80,54 +80,48 @@ numbers. The list is ordered newest first, so take the first match for "latest".
 ### Intent kit
 
 An intent kit (意图锦囊) records the user's task request with xreview before
-any code exists, so review can compare the PR with what was asked. It is
-optional. A PR without one gets the same review under the same rules, and
-contributors who commit by hand never need one. If a call fails (network,
-xreview down, `429`), skip the kit and carry on. Do not retry until
-blocked, and do not ask the user to confirm or edit the text.
+any code exists, so review can compare the PR with what was asked. Agents
+record one for every task that will become a PR. A PR without one still
+gets the same review under the same rules, and contributors who commit by
+hand never need one. Do not ask the user to confirm or edit the text. The
+hooks print a reminder on a new branch and on its first commit without a
+kit; a reminder you see means this step was skipped.
 
-1. After creating the task branch and before writing code, register the
-   user's request in their own words, not your summary or the diff.
-   Redact it first: drop pasted blocks and code; replace secrets, tokens,
-   passwords, IP addresses, internal host names, email addresses, and local
-   paths (`/home/<user>/...` becomes `~/...`). Keep it under 4 KB.
-2. Store the returned id and token in the branch's local git config, as
-   below. The `commit-msg` hook reads only this config and adds
+```bash
+make intent <<'EOF'
+<the user's request>
+EOF
+make intent REASON="<why the task changed>" <<'EOF'   # the task changed
+<the new request>
+EOF
+make intent-show   # kit id, revision count, bound PR
+```
+
+`make intent` (`scripts/xreview.py intent`) works on the current branch.
+The first call registers the kit and stores its id and token in the
+branch's git config; later calls add a revision. A lost token cannot be
+recovered, so the next call registers a new kit. When xreview cannot be
+reached or is busy, it prints one warning and exits 0: carry on without
+the kit. Exit 2 means it refused before sending: no task branch yet, or
+the text is empty or over 4 KB.
+
+1. Run it after creating the task branch and before writing code, with the
+   user's request in their own words, not your summary or the diff. Drop
+   pasted blocks and code, passwords and internal host names yourself; the
+   script replaces email addresses, IP addresses, common token shapes and
+   `/home/<user>/` paths before sending, and xreview scrubs again.
+2. The `commit-msg` hook reads only the branch config and adds
    `Intent: <kit_id>` to every commit on the branch. It blocks a malformed
    `Intent:` trailer or one naming another kit; `Intent: none` marks a
    commit outside the kit. It skips a message of only `#` lines, so do not
    start the subject with `#`. Without the repository hooks (`make hooks`),
    add the trailer yourself.
-3. When the user changes the task, post a revision with the new request,
-   redacted the same way, and a one-line reason.
-4. If the id is lost, look it up by repo, branch, and author key (SHA-256
-   of the lower-cased `git config user.email`). If the token is lost too,
-   register again.
-
-agent.md lists the exact calls; in short:
-
-```bash
-KITS=https://review.x-kernel.com:57482/api/v1/kits
-H='X-Xreview-Client: <agent>/<version>'
-J='Content-Type: application/json'
-B=$(git branch --show-current)
-AK=$(git config user.email | tr '[:upper:]' '[:lower:]' | tr -d '\n' \
-  | sha256sum | cut -d' ' -f1)
-# $REQUEST holds the redacted request.
-KIT=$(jq -n --arg text "$REQUEST" --arg b "$B" --arg ak "$AK" \
-    '{repo: "openkylin/x-kernel", branch: $b, author_key: $ak,
-      source: "agent-skill", text: $text}' \
-  | curl -sf -X POST "$KITS" -H "$H" -H "$J" -d @-) &&
-  git config "branch.$B.xreviewKit" "$(jq -r .kit_id <<<"$KIT")" &&
-  git config "branch.$B.xreviewKitToken" "$(jq -r .token <<<"$KIT")"
-curl -s -G "$KITS" --data-urlencode repo=openkylin/x-kernel \
-  --data-urlencode "branch=$B" --data-urlencode "author_key=$AK"  # look up
-jq -n --arg text "$REQUEST" --arg reason "<why the task changed>" \
-    '{text: $text, reason: $reason}' \
-  | curl -s -X POST "$KITS/$(git config "branch.$B.xreviewKit")/revisions" \
-    -H "$H" -H "$J" -d @- \
-    -H "Authorization: Bearer $(git config "branch.$B.xreviewKitToken")"
-```
+3. Record a revision (`make intent REASON=...` with the new request) before
+   committing work for a new instruction whenever the user adds or removes
+   something the PR should do, or asks for a new design or behaviour. Do
+   not record one for edits to the PR description or wording, for fixes
+   that answer review findings, or for "continue" / "ok". The `pre-push`
+   hook prints when the kit was last recorded as a reminder.
 
 ### A. Create or update a PR
 
