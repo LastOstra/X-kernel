@@ -8,6 +8,7 @@
 from __future__ import annotations
 
 import argparse
+import csv
 import json
 import subprocess
 import sys
@@ -205,7 +206,8 @@ def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--root", type=Path, default=Path(__file__).resolve().parents[1])
     parser.add_argument("--tokei", default="tokei", help="tokei executable with JSON support")
-    parser.add_argument("--format", choices=("text", "json"), default="text")
+    parser.add_argument("--format", choices=("text", "json", "csv"), default="text",
+                        help="report format (csv exports category totals)")
     args = parser.parse_args()
     try:
         root = args.root.resolve()
@@ -215,6 +217,15 @@ def main() -> int:
         version = run_command([args.tokei, "--version"], root).decode().strip()
         files, skipped = tracked_files(root)
         records, unrecognized = scan(root, files, args.tokei)
+        summary = summarize(records)
+        if args.format == "csv":
+            writer = csv.writer(sys.stdout, lineterminator="\n")
+            writer.writerow(("category", *METRICS))
+            for category in CATEGORIES:
+                counts = summary["categories"][category]
+                writer.writerow((category, *(counts[metric] for metric in METRICS)))
+            return 0
+
         report = {
             "schema_version": 2,
             "commit": run_command(["git", "rev-parse", "HEAD"], root).decode().strip(),
@@ -223,7 +234,7 @@ def main() -> int:
                 ["git", "status", "--porcelain=v1", "--untracked-files=no", "-z"], root
             )),
             "rules": classification_rules(),
-            **summarize(records), "files": records,
+            **summary, "files": records,
             "skipped": sorted(skipped + unrecognized, key=lambda item: item["path"]),
         }
         print(json.dumps(report, ensure_ascii=False, indent=2, sort_keys=True)

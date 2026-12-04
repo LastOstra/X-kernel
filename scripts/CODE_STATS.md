@@ -6,6 +6,7 @@ with tokei 14.0.0). No kernel configuration, Cargo build or network is needed.
 ```bash
 python3 scripts/code_stats.py
 python3 scripts/code_stats.py --format json > /tmp/xkernel-code-stats.json
+python3 scripts/code_stats.py --format csv > /tmp/xkernel-code-stats.csv
 python3 scripts/code_stats.py --root /path/to/another/x-kernel
 ```
 
@@ -15,6 +16,10 @@ also includes every counted file, its category/language, uncounted paths and
 reasons, the Git revision, tracked-worktree dirty state, and tokei version.
 Output is sorted for comparison; compare clean checkouts using the same tokei
 version and classification rules.
+
+CSV emits one row per category in the same order as the text report, including
+categories with zero files. Its columns are `category,files,code,comments,blanks,lines`.
+Use JSON for per-file counts and skipped paths.
 
 JSON schema version 2 records the source-language gate, ordered `path_rules`
 (first match wins), and fallback category in `rules`. Classification and this
