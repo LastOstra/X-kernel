@@ -23,7 +23,7 @@ use memspace::{
             PrivateForkMaterialize, clone_private_object_pages_for_fork, cow_private_object_page,
             discard_private_object_range, map_existing_private_object_page,
             private_anon_invalidate_notifier, protect_private_object_range,
-            unmap_private_object_range,
+            release_private_object_range_after_unmap, unmap_private_object_range,
         },
     },
 };
@@ -681,6 +681,13 @@ impl VmRuntimeOps for FilePrivateRuntime {
 
     fn unmap(&self, range: VirtAddrRange, pgtbl: &mut PageTableMut) -> KResult {
         self.unmap_impl(range, pgtbl)
+    }
+
+    fn release_for_exit(&self, range: VirtAddrRange) {
+        // MM validates the anonymous coordinate before publishing each VMA.
+        let object_start = self.anon_start + (range.start - self.start) as u64;
+        release_private_object_range_after_unmap(&self.anon, object_start, range.size());
+        self.release_file_pages(range);
     }
 
     fn protect(

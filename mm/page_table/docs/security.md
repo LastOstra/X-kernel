@@ -625,3 +625,17 @@ through PTE publication and must not re-enter the table or invalidate its leaf.
 The table retains exclusive access while the callback runs. Partial-leaf ranges
 are rejected before invoking it; an earlier updated prefix still requires the
 normal synchronous retirement boundary on failure.
+
+## Owned-subtree exit unmapping
+
+`unmap_all_owned` consumes the table's valid descriptor hierarchy rather than an
+externally supplied range. Borrowed root entries are skipped before reading any
+shared subtree; only owned present leaves are cleared. Full-MM invalidation and
+bounded managed-hold retirement preserve the same synchronous reclamation boundary
+as other mutations. Failed retirement reservation forces a completed batch and
+continued traversal, not lost ownership or a teardown error.
+
+Raw leaves transfer no owner, so the caller retains raw backing until `finish`
+returns. This operation neither frees table frames nor permits destroying an active
+root. Corrupted descriptor addresses remain outside its contract; the same mapping
+APIs and exclusive access that protect normal mutation establish this invariant.

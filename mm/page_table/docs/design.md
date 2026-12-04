@@ -710,3 +710,19 @@ leaf during the mutation walk. It supplies a `PteSnapshot` and virtual address;
 no second lookup of that leaf is needed to apply the chosen permissions. Holes
 are skipped. Empty flags retire managed backing through the normal flush batch.
 A range cutting through a leaf is rejected before its policy or update runs.
+
+## Owned-subtree exit teardown
+
+`PageTableMut::unmap_all_owned` traverses each owned descriptor subtree once,
+accepting base and huge leaves at their existing levels. It skips borrowed root
+entries before inspecting their children, so shared kernel mappings remain intact.
+Unlike `unmap_sparse_region`, it takes no range and has no alignment, geometry or
+partial-huge failure. It relies on the valid descriptor tree maintained by mapping
+operations and performs no traversal allocation. Page-table frames remain owned
+until normal root destruction.
+
+Every removed leaf requests full-MM invalidation. Managed holds use the existing
+bounded gather, which completes a batch early when it fills or reservation fails.
+`finish` completes remaining invalidation before raw backing may be released.
+Tests cover mixed leaves, three-level high addresses, empty tables, borrowed roots,
+nonpresent ARM huge leaves and reclamation despite batch reservation failure.

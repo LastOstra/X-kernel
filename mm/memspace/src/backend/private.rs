@@ -301,6 +301,12 @@ impl VmRuntimeOps for PrivateBackend {
         BackendOps::unmap(self, range, pgtbl)
     }
 
+    fn release_for_exit(&self, range: VirtAddrRange) {
+        // Mapping admission validates these coordinates; splits preserve them.
+        let object_start = self.object_start + (range.start - self.start) as u64;
+        release_private_object_range_after_unmap(&self.object, object_start, range.size());
+    }
+
     fn protect(
         &self,
         range: VirtAddrRange,
@@ -602,8 +608,22 @@ pub fn unmap_private_object_range(
         .unmap_sparse_region(range.start, range.size(), size)
         .map_err(super::map_paging_err)?;
     pgtbl.finish();
-    object.remove_range(object_start, range.size());
+    release_private_object_range_after_unmap(object, object_start, range.size());
     Ok(())
+}
+
+/// Releases a private object's resident slots after their translations retire.
+///
+/// The caller must have removed all corresponding PTEs and confirmed TLB
+/// invalidation, and must serialize faults and fork for this mapping. Shared
+/// slots retain the fork child's logical shares and physical backing. Removal
+/// allocates no temporary page list and drops each slot outside the object lock.
+pub fn release_private_object_range_after_unmap(
+    object: &AnonPrivateObject,
+    object_start: u64,
+    object_len: usize,
+) {
+    object.remove_range(object_start, object_len);
 }
 
 /// Discards one private-anon object range for `MADV_DONTNEED`.

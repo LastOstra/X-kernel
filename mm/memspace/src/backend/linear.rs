@@ -142,6 +142,10 @@ impl VmRuntimeOps for LinearBackend {
         BackendOps::unmap(self, range, pgtbl)
     }
 
+    fn release_for_exit(&self, _range: VirtAddrRange) {
+        // Linear mappings borrow their frames.
+    }
+
     fn protect(
         &self,
         range: VirtAddrRange,

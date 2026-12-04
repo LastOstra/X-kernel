@@ -99,6 +99,33 @@ impl FileSharedRuntimeInner {
         Ok(())
     }
 
+    fn remove_exit_prefixes(ranges: &mut Vec<VirtAddrRange>, range: VirtAddrRange) -> usize {
+        let mut removed_pages = 0;
+        ranges.retain_mut(|registered| {
+            if registered.end <= range.start || range.end <= registered.start {
+                return true;
+            }
+            // Final teardown visits VMAs in address order. Earlier callbacks
+            // have already removed every live prefix of this MM's runtime.
+            assert!(
+                range.start <= registered.start,
+                "exit callbacks must retire prefixes in order"
+            );
+            let end = registered.end.min(range.end);
+            removed_pages += Self::writable_pages(VirtAddrRange::new(registered.start, end));
+            registered.start = end;
+            registered.start < registered.end
+        });
+        removed_pages
+    }
+
+    fn release_for_exit(&self, range: VirtAddrRange) {
+        let shared = Self::remove_exit_prefixes(&mut self.shared_ranges.lock(), range);
+        shmem::unregister_shared_pages(self.source.file().path(), shared);
+        let writable = Self::remove_exit_prefixes(&mut self.writable_shared_ranges.lock(), range);
+        shmem::unregister_writable_shared_pages(self.source.file().path(), writable);
+    }
+
     fn unregister_shared_range(&self, range: VirtAddrRange) {
         let mut ranges = self.shared_ranges.lock();
         let mut remaining = Vec::new();
@@ -387,6 +414,10 @@ impl VmRuntimeOps for FileSharedRuntime {
 
     fn unmap(&self, range: VirtAddrRange, pgtbl: &mut PageTableMut) -> KResult {
         self.unmap_impl(range, pgtbl)
+    }
+
+    fn release_for_exit(&self, range: VirtAddrRange) {
+        self.0.release_for_exit(range);
     }
 
     fn on_mapping_retired(&self, range: VirtAddrRange) {

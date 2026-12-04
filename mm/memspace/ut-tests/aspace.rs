@@ -1061,10 +1061,13 @@ fn mm_pin_does_not_keep_user_mappings_alive_after_last_user_release() {
     let pin = user.pin();
 
     assert!(pin.is_user_alive());
+    let invalidate = aspace.lock().invalidate_handle(&aspace);
+    assert!(invalidate.enqueue(sample_request()));
     assert!(
         user.release_and_clear_if_last(),
         "last active user should tear down mappings"
     );
+    assert!(aspace.lock().invalidate_sink.pop_front().is_none());
     assert!(
         pin.try_upgrade_user().is_none(),
         "object pin must not resurrect a torn-down user address space"
@@ -1119,6 +1122,7 @@ fn synchronous_invalidation_is_complete_after_mm_destruction() {
 
 // No PTEs are needed: these fixtures exercise VMA ownership and sync dispatch.
 struct MsyncTestRuntime {
+    start: VirtAddr,
     backing: crate::VmBackingInfo,
     sync: KBox<dyn Fn(core::ops::Range<u64>) -> KResult + Send + Sync>,
 }
@@ -1126,6 +1130,10 @@ struct MsyncTestRuntime {
 impl crate::VmRuntimeOps for MsyncTestRuntime {
     fn backing_info(&self) -> crate::VmBackingInfo {
         self.backing
+    }
+
+    fn private_anon_offset_for(&self, addr: VirtAddr) -> Option<u64> {
+        addr.as_usize().checked_sub(self.start.as_usize()).map(|offset| offset as u64)
     }
 
     fn map(
@@ -1140,6 +1148,8 @@ impl crate::VmRuntimeOps for MsyncTestRuntime {
     fn unmap(&self, _: memaddr::VirtAddrRange, _: &mut khal::paging::PageTableMut) -> KResult {
         Ok(())
     }
+
+    fn release_for_exit(&self, _: memaddr::VirtAddrRange) {}
 
     fn protect(
         &self,
@@ -1209,6 +1219,7 @@ fn map_msync_file(
         PageSize::Size4K,
     );
     let runtime = Arc::new(MsyncTestRuntime {
+        start: VirtAddr::from_usize(start),
         backing,
         sync: KBox::new_nowait(sync).unwrap(),
     });
@@ -1514,6 +1525,19 @@ fn private_commitments_follow_protection_splits_fork_and_partial_unmap() {
     drop(child);
     space.clear();
     assert_eq!(crate::committed_pages(), baseline);
+
+    let runtime = VmRuntimeRef::new_anon_private(start, PageSize::Size4K);
+    space.map(start, 3 * PAGE_SIZE_4K, writable, false, runtime).unwrap();
+    space.protect(start + PAGE_SIZE_4K, PAGE_SIZE_4K, writable - MappingFlags::WRITE).unwrap();
+    let mm = Arc::new(Mutex::new(space));
+    let user = MmSpace::acquire_user(mm.clone()).unwrap();
+    let sibling = user.clone_user_unless_zero().unwrap();
+    assert_eq!(crate::committed_pages(), baseline + 3);
+    assert!(!user.release_and_clear_if_last());
+    assert_eq!(crate::committed_pages(), baseline + 3);
+    assert!(sibling.release_and_clear_if_last());
+    assert_eq!(crate::committed_pages(), baseline);
+    assert_eq!(mm.lock().vmas().count(), 0);
 }
 
 #[def_test(serial)]
@@ -1644,4 +1668,132 @@ fn mprotect_restores_only_exclusive_private_pages_without_populating_holes() {
         assert!(child.page_table().query(addr).unwrap().1.contains(MappingFlags::WRITE));
     }
     child.unmap(start, len).unwrap();
+}
+
+#[def_test]
+fn last_user_exit_preserves_fork_child_after_sparse_and_split_private_mappings() {
+    let start = VirtAddr::from_usize(0x40_0000);
+    let len = 1usize << 30;
+    let flags = MappingFlags::USER | MappingFlags::READ | MappingFlags::WRITE;
+    let mut mm = MmSpace::new_empty_user(start, len + PAGE_SIZE_4K).unwrap();
+    let runtime = VmRuntimeRef::new_anon_private(start, PageSize::Size4K);
+    let vma =
+        VmArea::new(start, len, flags, flags, runtime.backing_info(), 0, None).with_noreserve(true);
+    mm.map_runtime_vma(vma, false, runtime).unwrap();
+    let offsets = [0, PAGE_SIZE_4K * 17, len - PAGE_SIZE_4K];
+    for (index, offset) in offsets.into_iter().enumerate() {
+        assert!(
+            mm.handle_page_fault(start + offset, PageFaultFlags::WRITE)
+                .is_resolved()
+        );
+        mm.write(start + offset, &[index as u8 + 1]).unwrap();
+    }
+    mm.protect(
+        start + PAGE_SIZE_4K,
+        PAGE_SIZE_4K * 3,
+        MappingFlags::USER | MappingFlags::READ,
+    )
+    .unwrap();
+    let child = mm.try_clone().unwrap();
+    let parent = Arc::new(Mutex::new(mm));
+    let user = MmSpace::acquire_user(parent.clone()).unwrap();
+    let shared_user = user.clone_user_unless_zero().unwrap();
+    let pin = user.pin();
+    assert!(!user.release_and_clear_if_last());
+    assert!(parent.lock().page_table().query(start).is_ok());
+    assert!(shared_user.release_and_clear_if_last());
+    assert!(pin.try_upgrade_user().is_none());
+    assert_eq!(parent.lock().vmas().count(), 0);
+    for (index, offset) in offsets.into_iter().enumerate() {
+        assert!(parent.lock().page_table().query(start + offset).is_err());
+        let mut byte = [0];
+        child.lock().read(start + offset, &mut byte).unwrap();
+        assert_eq!(byte, [index as u8 + 1]);
+        assert!(
+            child
+                .lock()
+                .handle_page_fault(start + offset, PageFaultFlags::WRITE)
+                .is_resolved()
+        );
+        child
+            .lock()
+            .write(start + offset, &[0x80 + index as u8])
+            .unwrap();
+    }
+    let child_user = MmSpace::acquire_user(child.clone()).unwrap();
+    drop(child_user);
+    assert_eq!(child.lock().vmas().count(), 0);
+}
+
+#[def_test]
+fn last_user_exit_removes_shared_ptes_without_destroying_another_mappings_data() {
+    let start = VirtAddr::from_usize(0x4000);
+    let flags = MappingFlags::USER | MappingFlags::READ | MappingFlags::WRITE;
+    let mut mm = MmSpace::new_empty_user(start, PAGE_SIZE_4K * 4).unwrap();
+    map_shared(&mut mm, start.as_usize(), PAGE_SIZE_4K * 2, flags);
+    mm.write(start, b"shared").unwrap();
+    let child = mm.try_clone().unwrap();
+    let parent = Arc::new(Mutex::new(mm));
+    drop(MmSpace::acquire_user(parent.clone()).unwrap());
+    assert!(parent.lock().page_table().query(start).is_err());
+    assert!(child.lock().handle_page_fault(start, PageFaultFlags::READ).is_resolved());
+    let mut data = [0; 6];
+    child.lock().read(start, &mut data).unwrap();
+    assert_eq!(&data, b"shared");
+    child.lock().write(start, b"retained").unwrap();
+    drop(MmSpace::acquire_user(child.clone()).unwrap());
+    assert_eq!(child.lock().vmas().count(), 0);
+}
+
+#[def_test]
+fn final_user_exit_releases_mappings_and_keeps_only_explicit_observer_pins() {
+    let start = VirtAddr::from_usize(0xc00_000);
+    let mm = Arc::new(Mutex::new(
+        MmSpace::new_empty_user(start, PAGE_SIZE_4K * 3).unwrap(),
+    ));
+    let flags = MappingFlags::USER | MappingFlags::READ | MappingFlags::WRITE;
+    mm.lock()
+        .map(start, PAGE_SIZE_4K * 3, flags, true,
+             VmRuntimeRef::new_anon_private(start, PageSize::Size4K))
+        .unwrap();
+    mm.lock().protect(start + PAGE_SIZE_4K, PAGE_SIZE_4K, flags - MappingFlags::WRITE).unwrap();
+    let weak = Arc::downgrade(&mm);
+    let user = MmSpace::acquire_user(mm.clone()).unwrap();
+    let pin = user.pin();
+    drop(user);
+    assert!(pin.try_upgrade_user().is_none());
+    assert!(MmSpace::acquire_user(mm.clone()).is_none());
+    assert_eq!(mm.lock().vmas().count(), 0);
+    for offset in [0, PAGE_SIZE_4K, PAGE_SIZE_4K * 2] {
+        assert_eq!(mm.lock().page_table().query(start + offset), Err(PagingError::NotMapped));
+    }
+    assert_eq!(Arc::strong_count(&mm), 2, "only the observer and pin remain");
+    drop(mm);
+    assert!(weak.upgrade().is_some());
+    drop(pin);
+    assert!(weak.upgrade().is_none(), "final pin releases the empty MM");
+}
+
+#[def_test]
+fn private_mapping_rejects_overflowing_object_offsets_before_publication() {
+    let start = VirtAddr::from_usize(0xd00_000);
+    let mut mm = MmSpace::new_empty_user(start, PAGE_SIZE_4K * 2).unwrap();
+    let runtime = VmRuntimeRef::new_anon_private(start, PageSize::Size4K);
+    let flags = MappingFlags::USER | MappingFlags::READ;
+    let vma = VmArea::new(start, PAGE_SIZE_4K, flags, flags,
+                         runtime.backing_info(), u64::MAX / PAGE_SIZE_4K as u64, None);
+    assert_eq!(mm.map_runtime_vma(vma, false, runtime), Err(KError::InvalidInput));
+    assert_eq!(mm.vmas().count(), 0);
+    assert_eq!(mm.page_table().query(start), Err(PagingError::NotMapped));
+
+    let runtime = VmRuntimeRef::new_anon_private(start, PageSize::Size4K);
+    let vma = VmArea::new(start, PAGE_SIZE_4K, flags, flags, runtime.backing_info(),
+                         u64::MAX / PAGE_SIZE_4K as u64 - 1, None);
+    mm.map_runtime_vma(vma, false, runtime).unwrap();
+    assert_eq!(mm.extend_area(start, PAGE_SIZE_4K), Err(KError::InvalidInput));
+    assert_eq!(mm.find_vma(start).unwrap().size(), PAGE_SIZE_4K);
+    assert_eq!(mm.vmas().count(), 1);
+    let mm = Arc::new(Mutex::new(mm));
+    drop(MmSpace::acquire_user(mm.clone()).unwrap());
+    assert_eq!(mm.lock().vmas().count(), 0);
 }

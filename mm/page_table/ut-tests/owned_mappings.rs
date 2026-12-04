@@ -1257,3 +1257,85 @@ fn map_existing_huge_leaf_requires_exact_bases_and_preserves_geometry() {
     edit.finish();
     fixture.0.assert_drops(0, 2);
 }
+
+#[def_test(serial)]
+fn mixed_teardown_releases_owned_frames_after_full_synchronous_invalidation() {
+    let fixture = Fixture::new([(0, PAGE_SIZE_4K), (0x20_0000, PageSize::Size2M as usize)]);
+    let mut table = Table::try_new_kernel().unwrap();
+    let mut edit = table.modify();
+    edit.map(VirtAddr::from(0), fixture.reference(0), PagingFlags::READ)
+        .unwrap();
+    edit.map_sized(
+        VirtAddr::from(0x20_0000),
+        fixture.reference(1),
+        PageSize::Size2M,
+        PagingFlags::READ,
+    )
+    .unwrap();
+    edit.finish();
+    fixture.0.withdraw(0);
+    fixture.0.withdraw(1);
+    edit.unmap_all_owned();
+    fixture.0.assert_drops(0, 0);
+    fixture.0.assert_drops(1, 0);
+    assert!(edit.finish().had_pending());
+    fixture.0.assert_drops(0, 1);
+    fixture.0.assert_drops(1, 1);
+    fixture.0.assert_counts(0, 1);
+    assert!(!edit.finish().had_pending());
+}
+
+#[def_test(serial)]
+fn owned_teardown_finishes_when_retirement_batch_reservation_fails() {
+    for count in [17, 257, 1024] {
+        let fixture = Fixture::new((0..count).map(|index| (index * PAGE_SIZE_4K, PAGE_SIZE_4K)));
+        let mut table = Table::try_new_kernel().unwrap();
+        let mut edit = table.modify();
+        for index in 0..count {
+            edit.map(VirtAddr::from(index * PAGE_SIZE_4K), fixture.reference(index), PagingFlags::READ).unwrap();
+        }
+        edit.finish();
+        for index in 0..count {
+            fixture.0.withdraw(index);
+        }
+        edit.retired_mapping_refs.should_fail_reservation = true;
+        edit.unmap_all_owned();
+        edit.finish();
+        fixture.0.assert_counts(0, count.div_ceil(17));
+        for index in 0..count {
+            assert_eq!(edit.query(VirtAddr::from(index * PAGE_SIZE_4K)), Err(PtError::NotMapped));
+            fixture.0.assert_drops(index, 1);
+        }
+        assert!(!edit.finish().had_pending());
+    }
+}
+
+#[cfg(feature = "copy-from")]
+#[def_test(serial)]
+fn owned_teardown_skips_borrowed_roots_and_releases_only_owned_mappings() {
+    let owned = 1usize << 39;
+    let fixture = Fixture::new([(0, PAGE_SIZE_4K), (owned, PAGE_SIZE_4K)]);
+    let mut source = Table::try_new_kernel().unwrap();
+    let mut target = Table::try_new().unwrap();
+    source.modify().map(VirtAddr::from(0), fixture.reference(0), PagingFlags::READ).unwrap();
+    let source_child = source.table_of(source.root_paddr)[0].paddr();
+    fixture.0.forbidden_table.store(source_child.as_usize(), Ordering::Relaxed);
+    {
+        let mut edit = target.modify();
+        edit.copy_from(&source, VirtAddr::from(0), PAGE_SIZE_4K);
+        edit.map(VirtAddr::from(owned), fixture.reference(1), PagingFlags::READ).unwrap();
+        edit.finish();
+        fixture.0.withdraw(1);
+        edit.unmap_all_owned();
+        edit.finish();
+        fixture.0.assert_drops(0, 0);
+        fixture.0.assert_drops(1, 1);
+        assert_eq!(edit.query(VirtAddr::from(owned)), Err(PtError::NotMapped));
+    }
+    drop(target);
+    fixture.0.assert_drops(0, 0);
+    fixture.0.forbidden_table.store(0, Ordering::Relaxed);
+    assert!(source.query(VirtAddr::from(0)).is_ok());
+    drop(source);
+    fixture.0.assert_drops(0, 1);
+}

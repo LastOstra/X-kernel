@@ -8,7 +8,7 @@ use alloc::{collections::BTreeMap, string::String, sync::Arc, vec::Vec};
 use core::{fmt, ops::Range};
 
 use anon::{AnonLineageId, AnonSharedObject};
-use kerrno::KResult;
+use kerrno::{KError, KResult};
 use khal::{
     paging::{MappingFlags, PageSize, PageTableMut},
     trap::PageFaultFlags,
@@ -40,6 +40,8 @@ pub trait VmRuntimeOps: Send + Sync {
     ///
     /// Split VMAs share the runtime origin; relocation supplies a new runtime
     /// with its retained anonymous origin instead of duplicating it in the VMA.
+    /// File-private runtimes must resolve every admitted range. MM validates
+    /// the coordinate and its end before VMA publication or extension.
     fn private_anon_offset_for(&self, _addr: VirtAddr) -> Option<u64> {
         None
     }
@@ -56,6 +58,19 @@ pub trait VmRuntimeOps: Send + Sync {
         Ok(())
     }
     fn unmap(&self, range: VirtAddrRange, pgtbl: &mut PageTableMut) -> KResult;
+    /// Releases this range's backing and registrations during final MM teardown.
+    ///
+    /// Called in sleepable task context with MM serialization held, after the
+    /// whole MM's PTEs have been removed and TLB invalidation has succeeded.
+    /// No active MM users remain. MM invokes callbacks in increasing VMA
+    /// address order. Split VMAs may share an owning-MM runtime, so release only
+    /// this range; fork children and other mappings retain their owners.
+    /// Implementations must perform the non-PTE cleanup of `unmap`, including
+    /// completion callbacks, without re-entering MM or issuing invalidations.
+    /// Cleanup must complete without allocating required bookkeeping or
+    /// returning a recoverable error. Mapping admission validates private
+    /// object coordinates before VMA publication; splits preserve them.
+    fn release_for_exit(&self, range: VirtAddrRange);
     /// Updates present PTE permissions while the owning-MM lock excludes fork
     /// and backing changes. Each backend decides whether a leaf can be writable.
     ///
@@ -303,6 +318,19 @@ impl VmRuntimeRef {
         }
     }
 
+    /// Validates private coordinates for a proposed VMA size before publication.
+    pub(crate) fn validate_mapping(&self, vma: &VmArea, size_bytes: usize) -> KResult {
+        let object_start = match self {
+            Self::AnonPrivate(_) => vma.page_offset().checked_mul(PAGE_SIZE_4K as u64),
+            Self::FilePrivate(inner) => inner.private_anon_offset_for(vma.start()),
+            _ => return Ok(()),
+        };
+        object_start
+            .and_then(|start| start.checked_add(size_bytes as u64))
+            .ok_or(KError::InvalidInput)?;
+        Ok(())
+    }
+
     pub(crate) fn register_object_views(
         &self,
         mm_id: u64,
@@ -349,6 +377,15 @@ impl VmRuntimeRef {
             Self::AnonPrivate(inner) => VmRuntimeOps::unmap(inner, range, pgtbl),
             Self::FileShared(inner) => inner.unmap(range, pgtbl),
             Self::FilePrivate(inner) => inner.unmap(range, pgtbl),
+        }
+    }
+
+    pub(crate) fn release_for_exit(&self, range: VirtAddrRange) {
+        match self {
+            Self::Linear(inner) => VmRuntimeOps::release_for_exit(inner, range),
+            Self::AnonShared(inner) => VmRuntimeOps::release_for_exit(inner, range),
+            Self::AnonPrivate(inner) => VmRuntimeOps::release_for_exit(inner, range),
+            Self::FileShared(inner) | Self::FilePrivate(inner) => inner.release_for_exit(range),
         }
     }
 

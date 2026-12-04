@@ -1343,3 +1343,113 @@ fn mprotect_distinguishes_exclusive_shared_and_file_cache_pages() {
     parent.unmap(first, runtime.len).unwrap();
     child.lock().unmap(first, runtime.len).unwrap();
 }
+
+#[def_test]
+fn final_user_exit_releases_private_cow_slots_and_file_tokens_after_vma_split() {
+    use alloc::{collections::BTreeMap, sync::Arc};
+
+    use ksync::Mutex;
+    use memspace::{MmSpace, VmRuntimeRef};
+
+    let start = VirtAddr::from_usize(0xa00_000);
+    let len = PAGE_SIZE_4K * 3;
+    let file = page_cache_file("private-exit-split");
+    file.write_from(&vec![0x51; len], &mut 0).unwrap();
+    let runtime = Arc::new(FilePrivateRuntime {
+        mapping_view: None,
+        anon_view: None,
+        start,
+        len,
+        size: PageSize::Size4K,
+        anon: AnonPrivateObject::new_root(),
+        anon_start: 0,
+        file_pages: Arc::new(Mutex::new(BTreeMap::new())),
+        file: file.clone(),
+        file_start: 0,
+        file_end: Some(len as u64),
+    });
+    let mm = Arc::new(Mutex::new(MmSpace::new_empty_user(start, len).unwrap()));
+    let flags = MappingFlags::USER | MappingFlags::READ | MappingFlags::WRITE;
+    {
+        let mut guard = mm.lock();
+        let vma = VmArea::new(
+            start,
+            len,
+            flags,
+            flags,
+            runtime.backing_info(),
+            0,
+            Some(memspace::FileMappingInfo {
+                offset: 0,
+                inode: file.inode().inode(),
+                path: None,
+            }),
+        );
+        guard
+            .map_runtime_vma(vma, false, VmRuntimeRef::new_file_private(runtime.clone()))
+            .unwrap();
+        for offset in [0, PAGE_SIZE_4K * 2] {
+            assert!(
+                guard
+                    .handle_page_fault(start + offset, PageFaultFlags::READ)
+                    .is_resolved()
+            );
+        }
+        assert!(
+            guard
+                .handle_page_fault(start + PAGE_SIZE_4K, PageFaultFlags::WRITE)
+                .is_resolved()
+        );
+        guard.write(start + PAGE_SIZE_4K, b"private").unwrap();
+        guard
+            .protect(
+                start + PAGE_SIZE_4K,
+                PAGE_SIZE_4K,
+                MappingFlags::USER | MappingFlags::READ,
+            )
+            .unwrap();
+    }
+    assert!(runtime.anon.page_at(PAGE_SIZE_4K as u64).is_some());
+    assert!(!runtime.file_pages.lock().is_empty());
+    drop(MmSpace::acquire_user(mm.clone()).unwrap());
+    assert!(runtime.anon.page_at(PAGE_SIZE_4K as u64).is_none());
+    assert!(runtime.file_pages.lock().is_empty());
+    assert_eq!(mm.lock().vmas().count(), 0);
+    let mut original = [0; 7];
+    file.read_from(&mut original, &mut (PAGE_SIZE_4K as u64))
+        .unwrap();
+    assert_eq!(original, [0x51; 7]);
+}
+
+#[def_test]
+fn file_private_mapping_rejects_invalid_anon_coordinates_before_publication() {
+    use alloc::{collections::BTreeMap, sync::Arc};
+
+    use ksync::Mutex;
+    use memspace::{MmSpace, VmRuntimeRef};
+
+    let start = VirtAddr::from_usize(0xe00_000);
+    let file = page_cache_file("private-invalid-exit-coordinates");
+    for (runtime_start, anon_start) in [(start + PAGE_SIZE_4K, 0), (start, u64::MAX - PAGE_SIZE_4K as u64 + 1)] {
+        let runtime = Arc::new(FilePrivateRuntime {
+            mapping_view: None,
+            anon_view: None,
+            start: runtime_start,
+            len: PAGE_SIZE_4K,
+            size: PageSize::Size4K,
+            anon: AnonPrivateObject::new_root(),
+            anon_start,
+            file_pages: Arc::new(Mutex::new(BTreeMap::new())),
+            file: file.clone(),
+            file_start: 0,
+            file_end: None,
+        });
+        let mut mm = MmSpace::new_empty_user(start, PAGE_SIZE_4K).unwrap();
+        let flags = MappingFlags::USER | MappingFlags::READ;
+        let vma = VmArea::new(start, PAGE_SIZE_4K, flags, flags, runtime.backing_info(), 0, None);
+        assert_eq!(mm.map_runtime_vma(vma, false, VmRuntimeRef::new_file_private(runtime.clone())), Err(kerrno::KError::InvalidInput));
+        assert_eq!(mm.vmas().count(), 0);
+        assert!(runtime.file_pages.lock().is_empty());
+        assert_eq!(mm.page_table().query(start), Err(khal::paging::PagingError::NotMapped));
+    }
+}

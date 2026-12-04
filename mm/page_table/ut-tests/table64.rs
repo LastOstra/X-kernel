@@ -599,6 +599,8 @@ fn sparse_unmap_and_drop_skip_nonpresent_arm_huge_leaves() {
                 .unmap_sparse_region(vaddr(0), size as usize, size)
                 .unwrap();
             assert!(!modify.finish().had_pending());
+            modify.unmap_all_owned();
+            assert!(!modify.finish().had_pending());
             assert_eq!(
                 modify
                     .get_entry_mut_or_create(vaddr(0), size)
@@ -922,6 +924,11 @@ fn sparse_unmap_supports_three_levels_and_high_addresses() {
         .unmap_sparse_region(vaddr(start), PAGE_SIZE_4K, PageSize::Size4K)
         .unwrap();
     assert_eq!(modify.sparse_entries_visited, 3);
+    assert!(modify.finish().had_pending());
+    assert_eq!(modify.query(vaddr(start)), Err(crate::PtError::NotMapped));
+    modify.map_raw(vaddr(start), paddr(0x400_0000), PageSize::Size4K, PagingFlags::READ).unwrap();
+    modify.finish();
+    modify.unmap_all_owned();
     assert!(modify.finish().had_pending());
     assert_eq!(modify.query(vaddr(start)), Err(crate::PtError::NotMapped));
 }
@@ -1362,4 +1369,38 @@ fn protect_policy_visits_present_leaves_once_and_preserves_holes_and_huge_bounds
     edit.protect_region_with(vaddr(0x4000), PAGE_SIZE_4K, |_, _| PagingFlags::empty()).unwrap();
     assert!(edit.finish().had_pending());
     assert_eq!(edit.query(vaddr(0x4000)), Err(crate::PtError::NotMapped));
+}
+
+#[def_test]
+fn owned_teardown_clears_base_and_huge_leaves_in_one_walk() {
+    let mut table = TestPageTable::try_new().unwrap();
+    let addresses = [
+        (0x1000, PageSize::Size4K),
+        (0x20_0000, PageSize::Size2M),
+        (0x4000_0000, PageSize::Size1G),
+    ];
+    let mut edit = table.modify();
+    for (address, size) in addresses {
+        edit.map_raw(vaddr(address), paddr(address), size, PagingFlags::READ)
+            .unwrap();
+    }
+    edit.finish();
+    edit.unmap_all_owned();
+    assert!(edit.sparse_entries_visited <= 2048);
+    assert!(matches!(edit.flush, super::ToFlush::Full));
+    assert!(edit.finish().had_pending());
+    for (address, _) in addresses {
+        assert_eq!(edit.query(vaddr(address)), Err(crate::PtError::NotMapped));
+    }
+    edit.unmap_all_owned();
+    assert!(!edit.finish().had_pending());
+}
+
+#[def_test]
+fn owned_teardown_of_an_empty_address_space_does_not_flush() {
+    let mut table = TestPageTable::try_new().unwrap();
+    let mut edit = table.modify();
+    edit.unmap_all_owned();
+    assert_eq!(edit.sparse_entries_visited, 512);
+    assert!(!edit.finish().had_pending());
 }

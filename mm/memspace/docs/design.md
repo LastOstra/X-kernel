@@ -447,10 +447,37 @@ delete the VMA or take ownership of file pins or anonymous frames.
 finishes TLB invalidation, `MmSpace` invokes the same completion hook so backing
 runtimes can release references that only kept those translations valid.
 
-Last-user address-space teardown walks the stable VMA set to unmap each range,
-finishes TLB invalidation, then walks it again to complete runtime invalidation
-before clearing the VMA metadata. It does not copy the VMA set into temporary
-arrays, so this outer walk does not require memory proportional to VMA count.
+Last-user address-space teardown closes the `MmUserLifetime` acquisition gate
+before `MmUserHandle::clear_after_last_user` takes the MM mutex. It invokes
+`MmSpace::clear_for_exit`, which walks all owned page-table subtrees once through
+`unmap_all_owned`, across base and huge leaves. Borrowed kernel root entries are
+skipped. The traversal takes no caller-supplied range, cannot reject a clipped
+huge leaf, and uses no temporary traversal allocation. Removed leaves request
+full-MM invalidation; managed holds still use bounded retirement batches, with
+an early synchronous drain when reservation fails or a batch fills.
+
+Synchronous `PageTableMut::finish` completes before the next phase. The stable
+VMA set is visited once in increasing address order to call the infallible `VmRuntimeOps::release_for_exit`
+and return commitment accounting. The hook releases private anonymous slots,
+file-private COW slots and content tokens, and shared-file/seal registrations.
+Mapping, extension and inherited/relocated VMA admission validate private object coordinate
+arithmetic before publication. Splits preserve those coordinates; runtime origins
+remain valid for merged contiguous ranges. Installed VMAs always carry their
+admitted runtime. Cleanup therefore consumes valid owned state rather than
+re-running fallible caller-input validation.
+
+Split VMAs release only their range, and fork children retain their independent
+ownership. VMA/view owners remain live through invalidation and release callbacks,
+then `vmas.clear()` drops them. Pending object invalidations are subsumed by full
+teardown: the queue is detached under its IRQ-safe lock and its owners dropped
+outside the lock. Its monotonic request ID is preserved for in-flight submitters.
+
+The final-user path neither returns a recoverable teardown error nor creates an
+untracked MM reference. Explicit observer pins may keep the empty MM object and
+root alive until their own release; root/ASID destruction retains its existing
+CPU-lifetime contract. A stalled synchronous invalidation still waits for
+completion; this is not permission to free backing early. Ordinary `clear`,
+`munmap`, invalidation and `mremap` keep their existing operational paths.
 
 Private anonymous offsets have one source: anonymous VMAs derive bytes from
 `page_offset`, while file-private runtimes derive them from their retained

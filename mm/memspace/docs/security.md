@@ -400,3 +400,23 @@ directly. The caller finalizes pending TLB invalidation even when the backend
 fails, before returning or publishing VMA changes. Cleared PTEs retain managed
 physical holds through retirement; file content-token cleanup checks which PTEs
 were actually cleared, preserving references for an unchanged suffix.
+
+## Final-user teardown boundary
+
+The final user closes the acquisition gate before taking the MM mutex. The
+owned-subtree exit walk skips borrowed kernel roots and revokes every owned
+present leaf. Managed holds remain in bounded retirement batches until required
+synchronous invalidation completes; raw backing remains with the VMA runtime
+through `finish`. Batch reservation failure drains completed work and continues.
+
+Mapping and extension admission reject private object offset overflow and invalid file-private
+runtime origins before a VMA becomes visible. Installed runtimes and split ranges
+therefore supply valid cleanup coordinates. `release_for_exit` is an infallible,
+non-PTE cleanup hook; it must not allocate required bookkeeping, re-enter MM or
+initiate invalidation. The MM drops every VMA and returns each commitment once.
+
+No hidden reference permanently retains the MM. Ordinary observer pins retain
+only its object lifetime after mapping teardown and release it normally. Page-table
+corruption is outside the valid-descriptor contract; loss of TLB acknowledgement
+can still block completion indefinitely. Neither condition authorizes reporting
+normal exit completion while abandoning a new MM reference.

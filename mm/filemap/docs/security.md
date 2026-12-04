@@ -188,8 +188,8 @@ mutex. Present leaves keep their COW source identities; removed leaves keep thei
 physical protection in page-table retirement. File invalidation and permission
 revocation still obey their existing consistency/completion contracts.
 
-Private-file anonymous cleanup follows memspace's conservative range-retirement
-policy: a successful PTE walk removes anonymous object association even if TLB
+Ordinary private-file anonymous cleanup follows memspace's conservative
+range-retirement policy: a successful PTE walk removes anonymous object association even if TLB
 completion is unconfirmed, retaining the removed logical shares instead of
 returning a new teardown error. Missing-PTE content tokens remain independently
 removable. This does not prove remote revocation on a completion error.
@@ -207,3 +207,23 @@ slot and cannot receive WRITE through this policy, even if the cached frame has
 few physical references. Fork-shared anonymous slots also remain write-protected.
 Mixed-page regression coverage checks unchanged frames at mprotect return and
 isolation of child snapshots and file contents after subsequent writes.
+
+## Final-user release hook
+
+The MM owner calls `release_for_exit` only with its exclusive mutex held, no
+remaining active users and successful synchronous retirement of all MM PTEs.
+The private hook may then release logical COW slots, their physical holds and
+content tokens; the shared hook drops only the specified range's shared/seal
+registrations. A runtime shared by split VMAs must not release outside that range. Other processes'
+shared content and fork-owned COW references remain valid. The hooks neither
+re-enter MM nor initiate invalidation. Their cleanup is infallible under the
+mapping-admission invariants: private runtime origins and object end offsets are
+validated before VMA publication, and splits preserve their coordinate relation.
+No callback error can abandon an MM reference. Ordinary unmap/invalidation
+contracts are unchanged.
+
+Final release callbacks run in increasing VMA address order. Shared-file
+registrations belong to that MM's runtime, so each overlap removes a registered
+prefix. The exit hook trims or removes entries with `retain_mut`, reusing the
+existing vector storage instead of rebuilding a vector under memory pressure.
+Ordinary partial unmap keeps its existing general interval-subtraction path.

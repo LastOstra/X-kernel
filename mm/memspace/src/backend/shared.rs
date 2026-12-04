@@ -293,6 +293,10 @@ impl VmRuntimeOps for SharedBackend {
         BackendOps::unmap(self, range, pgtbl)
     }
 
+    fn release_for_exit(&self, _range: VirtAddrRange) {
+        // The shared object retains frames after this mapping retires.
+    }
+
     fn protect(
         &self,
         range: VirtAddrRange,

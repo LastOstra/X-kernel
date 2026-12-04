@@ -346,3 +346,24 @@ slot before allowing exclusive backing to regain WRITE. Fork-shared anonymous
 copies and file-cache leaves stay read-only. The existing PTE walk handles mixed
 ranges without materializing holes or copying contents; permission downgrades
 skip the object lookup. Object offsets retain the runtime's anonymous origin.
+
+## Final-user address-space release
+
+Final MM teardown removes file PTEs in the common sparse page-table walk and
+confirms TLB invalidation before invoking `VmRuntimeOps::release_for_exit`.
+`FilePrivateRuntime` releases the range's anonymous COW slots through
+`release_private_object_range_after_unmap` and removes its file content tokens.
+`FileSharedRuntime` unregisters the range's shared and writable-shared accounting,
+including shmem seal admission state. Neither hook repeats PTE walks or TLB
+flushes. Split VMA ranges are handled independently; fork children retain their
+objects and registrations. Shared dirty content remains owned by the inode/page
+cache and follows existing writeback semantics rather than being discarded.
+The release hooks return no error. MM admission checks private anonymous coordinates
+before publishing new, extended, inherited or relocated VMAs, so exit cleanup uses those
+validated coordinates without fallible range reconstruction.
+
+Final release callbacks run in increasing VMA address order. Shared-file
+registrations belong to that MM's runtime, so each overlap removes a registered
+prefix. The exit hook trims or removes entries with `retain_mut`, reusing the
+existing vector storage instead of rebuilding a vector under memory pressure.
+Ordinary partial unmap keeps its existing general interval-subtraction path.

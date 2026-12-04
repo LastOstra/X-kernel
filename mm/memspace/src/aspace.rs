@@ -153,6 +153,20 @@ impl InvalidateSink {
     fn remove(&self, id: PendingInvalidateId) -> bool {
         self.queue.lock().remove(id)
     }
+
+    fn discard_pending(&self) {
+        // Detach a finite snapshot without allocating or running request
+        // destructors under the IRQ-disabled queue lock. Preserve next_id so
+        // an in-flight submit cannot remove a newer request after teardown.
+        let pending = {
+            let mut queue = self.queue.lock();
+            (
+                core::mem::take(&mut queue.order),
+                core::mem::take(&mut queue.entries),
+            )
+        };
+        drop(pending);
+    }
 }
 
 #[derive(Clone)]
@@ -514,6 +528,7 @@ impl MmSpace {
         if self.vmas.overlaps(vma.range()) {
             return Err(KError::AlreadyExists);
         }
+        runtime.validate_mapping(&vma, vma.size())?;
         if is_new {
             runtime.map(vma.range(), vma.flags(), &mut self.pgtbl.modify())?;
         } else {
@@ -572,6 +587,7 @@ impl MmSpace {
         if self.vmas.overlaps(VirtAddrRange::new(current_end, new_end)) {
             return Err(KError::AlreadyExists);
         }
+        runtime.validate_mapping(vma, new_end - vma.start())?;
         let charge = if vma.is_accounted() {
             CommitCharge::new(additional)?
         } else {
@@ -653,6 +669,32 @@ impl MmSpace {
             }
         }
         self.vmas.clear();
+    }
+
+    /// Tears down the final user's mappings and releases their backing.
+    ///
+    /// No active users may remain or be acquired. The last-user lifetime gate
+    /// and the caller's MM mutex serialize this path against faults and fork.
+    /// All owned leaves retire before backend cleanup; borrowed kernel subtrees
+    /// remain untouched. Installed VMA runtimes and private object coordinates
+    /// were validated during mapping admission, so cleanup cannot fail normally.
+    pub(crate) fn clear_for_exit(&mut self) {
+        // Keep queued owners and VMA runtimes until all owned mappings retire.
+        {
+            let mut modify = self.pgtbl.modify();
+            modify.unmap_all_owned();
+            modify.finish();
+        }
+        for vma in self.vmas.iter() {
+            vma.runtime()
+                .expect("installed VMA must have its admitted runtime")
+                .release_for_exit(vma.range());
+            if vma.is_accounted() {
+                commit::uncharge(vma.size());
+            }
+        }
+        self.vmas.clear();
+        self.invalidate_sink.discard_pending();
     }
 
     /// Returns the address space base.
@@ -1340,6 +1382,7 @@ impl MmSpace {
         if !replace_target && self.vmas.overlaps(vma.range()) {
             return Err(KError::AlreadyExists);
         }
+        runtime.validate_mapping(&vma, vma.size())?;
         match &runtime {
             VmRuntimeRef::FileShared(_) | VmRuntimeRef::FilePrivate(_) => {
                 runtime.open(vma.range(), vma.flags())?;

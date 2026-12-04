@@ -574,13 +574,12 @@ impl<'a, M: PagingMetaData, PTE: PageTableEntry, H: PagingHandler> PageTableMut<
         }
     }
 
-    fn retire_mapping_reference(&mut self, old_entry: PTE, size: PageSize) {
+    fn retire_mapping_reference(&mut self, old_entry: PTE, size_bytes: usize) {
         if old_entry.is_managed() {
             // SAFETY: The removed owned leaf uniquely held this exact transfer.
             // Its PTE change is already queued for invalidation; the recovered
             // hold is moved into retirement before it can be released.
-            let reference =
-                unsafe { H::mapping_reference_from_raw(old_entry.paddr(), size as usize) };
+            let reference = unsafe { H::mapping_reference_from_raw(old_entry.paddr(), size_bytes) };
             self.queue_retired_reference(reference);
         }
     }
@@ -930,7 +929,7 @@ impl<'a, M: PagingMetaData, PTE: PageTableEntry, H: PagingHandler> PageTableMut<
             *entry = replacement;
         }
         self.flush_leaf(vaddr, size);
-        self.retire_mapping_reference(old_entry, size);
+        self.retire_mapping_reference(old_entry, size as usize);
         Ok(current)
     }
 
@@ -983,7 +982,7 @@ impl<'a, M: PagingMetaData, PTE: PageTableEntry, H: PagingHandler> PageTableMut<
         }
         self.flush_leaf(vaddr, size);
         if flags.is_empty() {
-            self.retire_mapping_reference(old_entry, size);
+            self.retire_mapping_reference(old_entry, size as usize);
         }
         Ok(size)
     }
@@ -1058,7 +1057,7 @@ impl<'a, M: PagingMetaData, PTE: PageTableEntry, H: PagingHandler> PageTableMut<
         }
         self.flush_leaf(vaddr, size);
         if flags.is_empty() {
-            self.retire_mapping_reference(old_entry, size);
+            self.retire_mapping_reference(old_entry, size as usize);
         }
         Ok(current)
     }
@@ -1104,7 +1103,7 @@ impl<'a, M: PagingMetaData, PTE: PageTableEntry, H: PagingHandler> PageTableMut<
         }
         self.flush_leaf(vaddr, size);
         if flags.is_empty() {
-            self.retire_mapping_reference(old_entry, size);
+            self.retire_mapping_reference(old_entry, size as usize);
         }
         Ok(size)
     }
@@ -1135,7 +1134,7 @@ impl<'a, M: PagingMetaData, PTE: PageTableEntry, H: PagingHandler> PageTableMut<
         let old_entry = *entry;
         entry.clear();
         self.flush_leaf(vaddr, size);
-        self.retire_mapping_reference(old_entry, size);
+        self.retire_mapping_reference(old_entry, size as usize);
         Ok((paddr, flags, size))
     }
 
@@ -1234,6 +1233,53 @@ impl<'a, M: PagingMetaData, PTE: PageTableEntry, H: PagingHandler> PageTableMut<
         Ok(())
     }
 
+    /// Removes every present leaf in this page table's owned subtrees.
+    ///
+    /// Intended for final address-space teardown, with future mapping users
+    /// excluded. Walks base and huge leaves once without range validation or
+    /// temporary traversal storage. Borrowed root entries are skipped, and
+    /// page-table frames remain owned by the table until its destruction.
+    ///
+    /// Removed managed holds use the bounded retirement batches. A full batch
+    /// or failed batch reservation completes invalidation before continuing.
+    /// The caller must retain raw backing until [`finish`](Self::finish) returns.
+    /// This operation relies on the valid descriptor tree maintained by the
+    /// mapping APIs; it does not recover from corrupted page-table frames.
+    pub fn unmap_all_owned(&mut self) {
+        let table = self.table_of_mut(self.inner.root_paddr);
+        self.unmap_owned_table(table, 0);
+    }
+
+    fn unmap_owned_table(&mut self, table: &mut [PTE], level: usize) {
+        for (index, entry) in table.iter_mut().enumerate() {
+            #[cfg(feature = "copy-from")]
+            if level == 0 && self.inner.borrowed_entries.get(index) {
+                continue;
+            }
+            #[cfg(not(feature = "copy-from"))]
+            let _ = index;
+            #[cfg(unittest)]
+            {
+                self.sparse_entries_visited += 1;
+            }
+            if entry.is_unused() {
+                continue;
+            }
+            if level == M::LEVELS - 1 || entry.is_huge() {
+                if entry.is_present() {
+                    let old_entry = *entry;
+                    entry.clear();
+                    self.flush = ToFlush::Full;
+                    let size_bytes = 1usize << (12 + 9 * (M::LEVELS - 1 - level));
+                    self.retire_mapping_reference(old_entry, size_bytes);
+                }
+            } else if entry.is_table() {
+                let child = self.table_of_mut(entry.paddr());
+                self.unmap_owned_table(child, level + 1);
+            }
+        }
+    }
+
     /// Unmaps present leaves of `page_size` in a possibly sparse region.
     ///
     /// Missing subtrees are skipped at their coverage boundary. Allocated leaf
@@ -1315,7 +1361,7 @@ impl<'a, M: PagingMetaData, PTE: PageTableEntry, H: PagingHandler> PageTableMut<
                     let old_entry = *entry;
                     entry.clear();
                     self.flush_leaf(start.into(), page_size);
-                    self.retire_mapping_reference(old_entry, page_size);
+                    self.retire_mapping_reference(old_entry, page_size as usize);
                 } else if entry.is_table() {
                     match self.next_table_mut(entry) {
                         Ok(child) => {
