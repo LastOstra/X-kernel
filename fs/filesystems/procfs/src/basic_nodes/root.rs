@@ -188,30 +188,43 @@ pub(crate) fn add_root_entries(root: &mut DirMapping, fs: Arc<SimpleFs>) {
     root.add(
         "stat",
         SimpleFile::new_regular(fs.clone(), || {
-            // Aggregate busy time is the sum of every thread's `stat` CPU-time
-            // columns (USER_HZ ticks); idle is wall-clock uptime times the CPU
-            // count minus that busy time. `intr`, `ctxt`, `processes` and
-            // `softirq` are not tracked and stay zero; `procs_running` is
-            // sampled from task state. Per-CPU lines are not synthesized here.
+            // Aggregate busy time is the sum of every thread group's `stat`
+            // CPU-time columns, converted to USER_HZ ticks once the nanoseconds
+            // are totalled; idle is wall-clock uptime times the CPU count minus
+            // that busy time. The group ledger is the source, not a walk of the
+            // live threads: a member that exits has already folded its time into
+            // that ledger, and a child that was waited for into its parent's
+            // reaped-children total, so neither one stops the busy columns.
+            // `intr`, `ctxt`, `processes` and `softirq` are not tracked and stay
+            // zero; `procs_running` is sampled from task state. Per-CPU lines are
+            // not synthesized here.
             const USER_HZ: u64 = 100;
-            let mut user = 0u64;
-            let mut system = 0u64;
+            const TICK_NS: u64 = 1_000_000_000 / USER_HZ;
+            let mut user_ns = 0u64;
+            let mut system_ns = 0u64;
             let mut running = 0u64;
             for process in procfs::visible_processes() {
+                let (group_user, group_system) = process.process_cpu_times();
+                let (child_user, child_system) = process.child_time();
+                user_ns = user_ns
+                    .saturating_add(group_user.as_nanos_u64_saturating())
+                    .saturating_add(child_user.as_nanos_u64_saturating());
+                system_ns = system_ns
+                    .saturating_add(group_system.as_nanos_u64_saturating())
+                    .saturating_add(child_system.as_nanos_u64_saturating());
                 for tid in procfs::thread_ids(&process) {
                     let Ok(task) = procfs::thread_task(tid) else {
                         continue;
                     };
-                    let stat = TaskStat::from_thread(&task);
-                    user = user.saturating_add(stat.utime);
-                    system = system.saturating_add(stat.stime);
-                    if stat.state == 'R' {
+                    if TaskStat::state_of(&task) == 'R' {
                         running = running.saturating_add(1);
                     }
                 }
             }
+            let user = user_ns / TICK_NS;
+            let system = system_ns / TICK_NS;
             let uptime_ns = ktime::boottime().as_nanos_u64_saturating();
-            let uptime_ticks = uptime_ns / (1_000_000_000 / USER_HZ);
+            let uptime_ticks = uptime_ns / TICK_NS;
             let idle = uptime_ticks
                 .saturating_mul(nr_cpus() as u64)
                 .saturating_sub(user.saturating_add(system));

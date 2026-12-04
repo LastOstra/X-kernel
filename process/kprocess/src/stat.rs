@@ -220,6 +220,19 @@ impl TaskStat {
         (Self::from_task_with_signal_masks(task, masks, false), masks)
     }
 
+    /// Reports the state letter the `/proc` views print for `task`: a task on a
+    /// CPU or waiting for one is `R`, one whose exit has not been reaped is `Z`.
+    pub fn state_of(task: &KtaskRef) -> char {
+        match task.state() {
+            TaskState::Running | TaskState::Ready => 'R',
+            TaskState::Blocked
+            | TaskState::BlockedInterruptible
+            | TaskState::BlockedKillable
+            | TaskState::Frozen => 'S',
+            TaskState::Exited => 'Z',
+        }
+    }
+
     /// Fills one stat view. `whole` selects the process-wide CPU-time aggregate
     /// over the per-thread split; every other field describes `task` itself.
     fn from_task_with_signal_masks(task: &KtaskRef, masks: SignalMasks, whole: bool) -> Self {
@@ -235,14 +248,7 @@ impl TaskStat {
         // the fallback empty rather than turning a name bug into a panic while
         // rendering procfs.
         let comm = String::from(core::str::from_utf8(&name[..name_len]).unwrap_or_default());
-        let state = match task.state() {
-            TaskState::Running | TaskState::Ready => 'R',
-            TaskState::Blocked
-            | TaskState::BlockedInterruptible
-            | TaskState::BlockedKillable
-            | TaskState::Frozen => 'S',
-            TaskState::Exited => 'Z',
-        };
+        let state = Self::state_of(task);
         let ppid = proc.parent().map_or(0, |p| p.pid());
         let pgrp = proc.group().pgid();
         let session = proc.group().session().sid();
@@ -266,6 +272,11 @@ impl TaskStat {
         let (utime, stime) = if whole {
             proc.process_cpu_times()
         } else {
+            // `sum_exec_runtime_ns` reports the last committed value, which for
+            // the task running here is stale by the slice it has not yet been
+            // charged. The group refresh covers that task and leaves a sampled
+            // sibling on its committed value, as the remote walk does.
+            proc.refresh_current_sched_runtime();
             thread.cpu_time_adjusted(task.sum_exec_runtime_ns())
         };
         let (cutime, cstime) = proc.child_time();

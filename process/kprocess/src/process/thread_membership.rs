@@ -368,7 +368,12 @@ impl Process {
         membership.sched_snapshot_seq = membership.sched_snapshot_seq.wrapping_add(1);
     }
 
-    fn refresh_current_sched_runtime(&self) {
+    /// Makes this group's running member report its whole elapsed runtime.
+    ///
+    /// A no-op unless the current task belongs to this group: a member running
+    /// on another CPU, or one that has already yielded, carries a committed
+    /// value that no local refresh can improve.
+    pub(crate) fn refresh_current_sched_runtime(&self) {
         if ktask::current_may_uninit().is_some_and(|current| {
             current
                 .try_as_thread()
@@ -378,12 +383,13 @@ impl Process {
         }
     }
 
-    /// Reads the group's process CPU clock of the given Linux kind.
+    /// Reads the group's process CPU clock of the given kind.
     ///
-    /// Like Linux `cpu_clock_sample_group`, an armed group reads the running
-    /// accumulator lock-free; an inactive group walks the membership ledger.
-    /// PROF and VIRT come from the same raw tick-classified split as SCHED.
-    /// Call in task context without a run-queue or membership lock.
+    /// An armed group reads the running accumulator lock-free; an inactive
+    /// group walks the membership ledger. Every kind selects from one raw
+    /// sample: PROF and VIRT from the tick-classified split, SCHED from the
+    /// scheduler runtime it is accounted against. Call in task context without
+    /// a run-queue or membership lock.
     pub fn process_cpu_clock(&self, kind: ktime_types::CpuClockKind) -> ktime_types::TimeSpan {
         kind.span(&self.cpu_timer_group_sample())
     }
