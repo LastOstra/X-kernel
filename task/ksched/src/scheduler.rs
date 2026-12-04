@@ -73,6 +73,7 @@ impl<T, Owner: SharedOwner<SchedTask<T>>> ClassSet<T, Owner> {
 /// Per-CPU class arbitrator.
 pub struct Scheduler<T, Owner: SharedOwner<SchedTask<T>> = Arc<SchedTask<T>>> {
     clock: RqClock,
+    idle_runtime_ns: u64,
     curr: Option<Owner>,
     classes: ClassSet<T, Owner>,
 }
@@ -105,6 +106,7 @@ impl<T, Owner: SharedOwner<SchedTask<T>>> Scheduler<T, Owner> {
     pub fn new(idle: Owner, now_ns: u64) -> Self {
         Self {
             clock: RqClock::new(now_ns),
+            idle_runtime_ns: 0,
             curr: None,
             classes: ClassSet {
                 stop: StopClass::new(),
@@ -147,6 +149,21 @@ impl<T, Owner: SharedOwner<SchedTask<T>>> Scheduler<T, Owner> {
         }
     }
 
+    /// Total time on this queue's monotonic clock spent running the idle task.
+    /// Includes the open interval of a tickless idle CPU without charging it.
+    pub fn idle_runtime_ns(&self, now_ns: u64) -> u64 {
+        if self
+            .curr
+            .as_deref()
+            .is_some_and(|task| task.is_idle_class())
+        {
+            self.idle_runtime_ns
+                .saturating_add(now_ns.saturating_sub(self.clock.now_ns()))
+        } else {
+            self.idle_runtime_ns
+        }
+    }
+
     /// Advance the clock once, notify classes, then charge the runner.
     ///
     /// `elapsed` and `clock` both come from that single `advance`;
@@ -159,7 +176,9 @@ impl<T, Owner: SharedOwner<SchedTask<T>>> Scheduler<T, Owner> {
             return false;
         };
         let class = curr.sched_class();
-        if class != SchedClass::Idle && elapsed != 0 {
+        if class == SchedClass::Idle {
+            self.idle_runtime_ns = self.idle_runtime_ns.saturating_add(elapsed);
+        } else if elapsed != 0 {
             curr.account_runtime(elapsed, tok);
         }
         self.classes

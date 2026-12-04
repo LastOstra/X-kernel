@@ -23,6 +23,129 @@ fn build_basic_root(fs: Arc<SimpleFs>) -> kvfs::DirMaker {
     SimpleDir::new_maker(fs, Arc::new(root))
 }
 
+fn centiseconds(field: &str) -> u128 {
+    let (seconds, fraction) = field.split_once('.').unwrap();
+    seconds.parse::<u128>().unwrap() * 100 + fraction.parse::<u128>().unwrap()
+}
+
+#[def_test]
+fn uptime_is_read_only_and_matches_boottime_in_centiseconds() {
+    let fs = SimpleFs::new_with(&TEST_FILE_SYSTEM_TYPE, 0, build_basic_root).unwrap();
+    let root = Mount::new_root(&fs).root_path();
+    let before = ktime::boottime().span_since_origin().as_nanos() / 10_000_000;
+    let file = Filename::new("/uptime")
+        .open_with_flags_at(
+            &root,
+            &root,
+            OpenFlags::empty().bits(),
+            NodePermission::empty(),
+            NodePermission::empty(),
+            kcred::initial_cred(),
+        )
+        .unwrap();
+    assert_eq!(
+        file.path().getattr().unwrap().mode.permission().bits(),
+        0o444
+    );
+    let mut buf = [0u8; 96];
+    let count = file.read_from(&mut buf, &mut 0).unwrap();
+    let after = ktime::boottime().span_since_origin().as_nanos() / 10_000_000;
+    let line = core::str::from_utf8(&buf[..count]).unwrap();
+    let (boot, idle) = line.strip_suffix('\n').unwrap().split_once(' ').unwrap();
+    for field in [boot, idle] {
+        assert_eq!(field.split_once('.').unwrap().1.len(), 2);
+    }
+    assert!((before..=after).contains(&centiseconds(boot)));
+    let idle_at_read = centiseconds(idle);
+    let stat = Filename::new("/stat")
+        .open_with_flags_at(
+            &root,
+            &root,
+            OpenFlags::empty().bits(),
+            NodePermission::empty(),
+            NodePermission::empty(),
+            kcred::initial_cred(),
+        )
+        .unwrap();
+    let count = stat.read_from(&mut buf, &mut 0).unwrap();
+    let stat_idle = core::str::from_utf8(&buf[..count])
+        .unwrap()
+        .split_whitespace()
+        .nth(4)
+        .unwrap()
+        .parse::<u128>()
+        .unwrap();
+    assert!((idle_at_read..=ktask::cpu_idle_time_ns() / 10_000_000).contains(&stat_idle));
+}
+
+#[def_test(user)]
+fn uptime_rewind_and_stat_boot_time_track_the_readers_time_namespace() {
+    use kns::{NsFd, TimeNamespace, time::TimeNamespaceOffsets};
+    use ktime_types::{SystemTime, TimeSpec};
+
+    let process = kprocess::current_user_process();
+    let original = process.nsproxy().unwrap();
+    let offset = TimeSpec::from_parts(120, 750_000_000).unwrap();
+    let ns = TimeNamespace::with_offsets(TimeNamespaceOffsets {
+        monotonic: TimeSpec::ZERO,
+        boottime: offset,
+    });
+    let shifted = original.with_namespace(&NsFd::Time(Arc::new(ns))).unwrap();
+    let fs = SimpleFs::new_with(&TEST_FILE_SYSTEM_TYPE, 0, build_basic_root).unwrap();
+    let root = Mount::new_root(&fs).root_path();
+    let open = |name: &str| {
+        Filename::new(name)
+            .open_with_flags_at(
+                &root,
+                &root,
+                OpenFlags::empty().bits(),
+                NodePermission::empty(),
+                NodePermission::empty(),
+                kcred::initial_cred(),
+            )
+            .unwrap()
+    };
+    let stat = open("/stat");
+    let uptime = open("/uptime");
+    let mut old_line = [0u8; 96];
+    let mut pos = 0;
+    let start = ktime::boottime().span_since_origin().as_nanos() / 10_000_000;
+    let first = uptime.read_from(&mut old_line[..1], &mut pos).unwrap();
+    let end = ktime::boottime().span_since_origin().as_nanos() / 10_000_000;
+    process.apply_setns(shifted, None, None).unwrap();
+    let rest = uptime.read_from(&mut old_line[first..], &mut pos);
+    let mut new_line = [0u8; 96];
+    let shifted_cs = || {
+        offset
+            .adjust_span(ktime::boottime().span_since_origin())
+            .unwrap()
+            .unix_nanos() as u128
+            / 10_000_000
+    };
+    let shifted_start = shifted_cs();
+    let new_count = uptime.read_from(&mut new_line, &mut 0);
+    let shifted_end = shifted_cs();
+    let mut buf = [0u8; 256];
+    let result = stat.read_from(&mut buf, &mut 0);
+    let expected =
+        SystemTime::from_unix_nanos(ktime::boot_epoch().unix_nanos() - offset.as_nanos())
+            .unwrap()
+            .unix_seconds();
+    process.apply_setns(original, None, None).unwrap();
+    let first_field = |line: &[u8]| {
+        let text = core::str::from_utf8(line).unwrap();
+        centiseconds(text.split_once(' ').unwrap().0)
+    };
+    assert!((start..=end).contains(&first_field(&old_line[..first + rest.unwrap()])));
+    assert!((shifted_start..=shifted_end).contains(&first_field(&new_line[..new_count.unwrap()])));
+    let text = core::str::from_utf8(&buf[..result.unwrap()]).unwrap();
+    let actual = text
+        .lines()
+        .find_map(|line| line.strip_prefix("btime "))
+        .unwrap();
+    assert_eq!(actual.parse::<i64>().unwrap(), expected);
+}
+
 #[def_test(serial)]
 fn pty_nodes_report_limits_and_reject_root_writes() {
     let super_block = SimpleFs::new_with(&TEST_FILE_SYSTEM_TYPE, 0, build_basic_root).unwrap();

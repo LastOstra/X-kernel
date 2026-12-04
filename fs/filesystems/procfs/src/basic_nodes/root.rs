@@ -5,9 +5,9 @@
 use alloc::{borrow::Cow, format, string::String, sync::Arc};
 use core::fmt::Write;
 
-use kcpu_id_map::nr_cpus;
 use kfd_objects::inotify_limits::InotifyLimit;
 use kprocess::{AsThread, TaskStat, procfs};
+use ktime_types::{SystemTime, TimeSpec};
 use kvfs::{
     CommandFile, Dentry, DirMapping, GetattrQueryFlags, GetattrRequestMask, InodeOperations,
     Metadata, MetadataUpdate, MountIdmap, NodeFlags, NodePermission, Path, Permission, SimpleDir,
@@ -158,6 +158,32 @@ impl SimpleFileOps for UtsNameFile {
     }
 }
 
+fn reader_boottime_offset() -> VfsResult<TimeSpec> {
+    let task = ktask::current();
+    match task.try_as_thread() {
+        Some(thread) => Ok(thread.process().nsproxy()?.time_ns().boottime_offset()),
+        None => Ok(TimeSpec::ZERO),
+    }
+}
+
+fn read_uptime() -> VfsResult<String> {
+    const NANOS_PER_CENTISECOND: u128 = 10_000_000;
+    let boot = reader_boottime_offset()?
+        .adjust_span(ktime::boottime().span_since_origin())
+        .ok_or(VfsError::OutOfRange)?
+        .unix_nanos();
+    let sign = if boot < 0 { "-" } else { "" };
+    let boot_cs = boot.unsigned_abs() / NANOS_PER_CENTISECOND;
+    let idle_cs = ktask::cpu_idle_time_ns() / NANOS_PER_CENTISECOND;
+    Ok(format!(
+        "{sign}{}.{:02} {}.{:02}\n",
+        boot_cs / 100,
+        boot_cs % 100,
+        idle_cs / 100,
+        idle_cs % 100,
+    ))
+}
+
 pub(crate) fn add_root_entries(root: &mut DirMapping, fs: Arc<SimpleFs>) {
     root.add(
         "loadavg",
@@ -189,16 +215,11 @@ pub(crate) fn add_root_entries(root: &mut DirMapping, fs: Arc<SimpleFs>) {
         "cpuinfo",
         SimpleFile::new_regular(fs.clone(), super::cpuinfo::read),
     );
+    root.add("uptime", crate::single_record::new(fs.clone(), read_uptime));
     root.add(
         "stat",
         SimpleFile::new_regular(fs.clone(), || {
-            // Linux exposes aggregate CPU time in USER_HZ ticks. This kernel
-            // does not yet account per-thread CPU time (`TaskStat::utime` and
-            // `stime` stay zero), so the aggregate reports no busy time and
-            // idle is wall-clock uptime times the CPU count. `intr`, `ctxt`,
-            // `processes` and `softirq` are not tracked either and stay zero;
-            // `procs_running` is sampled from task state. The per-CPU lines a
-            // full SMP kernel prints are not synthesized here.
+            // USER_HZ busy ticks come from visible threads; idle ticks are system-wide.
             const USER_HZ: u64 = 100;
             let mut user = 0u64;
             let mut system = 0u64;
@@ -216,12 +237,12 @@ pub(crate) fn add_root_entries(root: &mut DirMapping, fs: Arc<SimpleFs>) {
                     }
                 }
             }
-            let uptime_ns = ktime::boottime().as_nanos_u64_saturating();
-            let uptime_ticks = uptime_ns / (1_000_000_000 / USER_HZ);
-            let idle = uptime_ticks
-                .saturating_mul(nr_cpus() as u64)
-                .saturating_sub(user.saturating_add(system));
-            let btime = ktime::realtime_coarse_seconds() - (uptime_ns / 1_000_000_000) as i64;
+            let idle = ktask::cpu_idle_time_ns() / u128::from(1_000_000_000 / USER_HZ);
+            let btime = SystemTime::from_unix_nanos(
+                ktime::boot_epoch().unix_nanos() - reader_boottime_offset()?.as_nanos(),
+            )
+            .ok_or(VfsError::OutOfRange)?
+            .unix_seconds();
             Ok(format!(
                 "cpu  {user} 0 {system} {idle} 0 0 0 0 0 0\nintr 0\nctxt 0\nbtime \
                  {btime}\nprocesses 0\nprocs_running {running}\nprocs_blocked 0\nsoftirq 0 0 0 0 \

@@ -107,6 +107,14 @@ impl Timekeeper {
         suspend: suspend::SuspendState::INITIAL,
     };
 
+    fn boot_epoch(&self) -> SystemTime {
+        self.correlation
+            .realtime_base
+            .checked_sub(self.correlation.monotonic_base.span_since_origin())
+            .and_then(|origin| origin.checked_sub(self.sleep_time))
+            .unwrap_or(SystemTime::MIN)
+    }
+
     fn snapshot(self, monotonic: MonotonicInstant) -> ClockSnapshot {
         ClockSnapshot {
             monotonic,
@@ -577,6 +585,17 @@ pub fn realtime_seconds() -> i64 {
 /// Locking: lock-free and valid in interrupt context; see [`realtime_coarse`].
 pub fn realtime_coarse_seconds() -> i64 {
     realtime_coarse().unix_seconds()
+}
+
+/// Returns the wall-clock timestamp at which system boot started.
+///
+/// Preserves the fractional part of the stored realtime correlation for
+/// consumers applying namespace offsets before rounding. A wall-clock step moves this timestamp; accounting
+/// for suspend moves realtime and boottime equally and preserves it.
+///
+/// Locking: takes the timekeeper read lock without sampling a hardware clock.
+pub fn boot_epoch() -> SystemTime {
+    TIMEKEEPER.read().boot_epoch()
 }
 
 /// Returns the current boot-time instant, including injected sleep intervals.

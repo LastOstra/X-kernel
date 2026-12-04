@@ -252,3 +252,5 @@ rescales the value even inside the current tick. The value keeps full sub-second
 precision of the correlation at the tick instant; filesystems apply
 `timestamp_truncate` separately. Consumers needing exact elapsed wall time
 (quota timers, RTC, tracing) keep using `realtime`.
+
+The Unix boot timestamp subtracts both the monotonic correlation base and accumulated sleep from correlated realtime. The result retains nanosecond precision so procfs can apply a time namespace offset before rounding. A wall-clock step changes the timestamp and a sleep injection preserves it.

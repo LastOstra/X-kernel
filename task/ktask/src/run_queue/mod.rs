@@ -126,6 +126,17 @@ impl RunQueueRegistry {
 
 static RUN_QUEUES: RunQueueRegistry = RunQueueRegistry::new();
 
+pub(crate) fn cpu_idle_time_ns() -> u128 {
+    (0..RUN_QUEUES.0.len())
+        .filter_map(|cpu| RUN_QUEUES.try_get(cpu))
+        .map(|rq| {
+            let _guard = kspin::NoPreemptIrqSave::new();
+            let scheduler = rq.scheduler.lock();
+            u128::from(scheduler.idle_runtime_ns(khal::time::monotonic_time_nanos()))
+        })
+        .sum()
+}
+
 #[inline(always)]
 fn current_run_queue_ptr() -> NonNull<RunQueue> {
     // The guard-free shared accessor is sound because `LazyInit<RunQueue>` is

@@ -558,3 +558,7 @@ shared `Scheduler::charge` consumes the delta from `RqClock::advance`. A
 non-Idle task is accumulated once before the class algorithm runs, independent
 of nice weight. Gaps spent blocked or migrating are not accumulated. A read
 returns only the committed value.
+
+Idle-class runtime is accumulated separately under the run-queue lock.
+`idle_runtime_ns` includes elapsed monotonic time in the current idle interval
+without advancing the scheduler or charging the idle entity as a runnable task.

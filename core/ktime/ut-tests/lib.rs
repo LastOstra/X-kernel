@@ -7,6 +7,29 @@ use unittest::{assert, assert_eq, def_test};
 use super::*;
 
 #[def_test]
+fn boot_epoch_rounds_only_after_subtraction_and_survives_sleep() {
+    let mut keeper = Timekeeper::INITIAL;
+    let now = MonotonicInstant::from_span_since_origin(TimeSpan::from_millis(1_750));
+    keeper
+        .set_realtime_checked(SystemTime::from_unix_seconds(100), now)
+        .unwrap();
+    // 100.000 - 1.750 seconds is 98.250, including at a later clock rebase.
+    let boot = SystemTime::from_unix_parts(98, 250_000_000).unwrap();
+    assert_eq!(keeper.boot_epoch(), boot);
+    keeper
+        .inject_sleeptime(TimeSpan::from_millis(2_500), now)
+        .unwrap();
+    assert_eq!(keeper.boot_epoch(), boot);
+    keeper
+        .set_realtime_checked(SystemTime::from_unix_seconds(110), now)
+        .unwrap();
+    assert_eq!(
+        keeper.boot_epoch(),
+        SystemTime::from_unix_parts(105, 750_000_000).unwrap()
+    );
+}
+
+#[def_test]
 fn correlation_preserves_elapsed_time() {
     let correlation = ClockCorrelation::new(
         MonotonicInstant::from_span_since_origin(TimeSpan::from_secs(4)),

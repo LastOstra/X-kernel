@@ -1244,6 +1244,11 @@ pub fn sched_stats_text() -> alloc::string::String {
     crate::run_queue::sched_stats_text()
 }
 
+/// Aggregate idle-task runtime across initialized CPUs, in monotonic nanoseconds.
+pub fn cpu_idle_time_ns() -> u128 {
+    crate::run_queue::cpu_idle_time_ns()
+}
+
 /// Dumps every task's backtrace through the shared snapshot service.
 ///
 /// Task snapshot support is an independently configured kernel capability

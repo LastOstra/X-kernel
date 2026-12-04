@@ -1473,12 +1473,16 @@ fn execution_runtime_excludes_blocked_idle_and_migration_gaps() {
     source.install_current(runner.clone(), 10);
     source.block_current(30);
     let idle_task = source.pick_next(30);
+    assert_eq!(source.idle_runtime_ns(880), 850);
+    assert_eq!(source.idle_runtime_ns(880), 850);
     source.update(1000, UpdateKind::Account);
+    assert_eq!(source.idle_runtime_ns(1000), 970);
     assert_eq!(idle_task.sum_exec_runtime_ns(), 0);
     assert_eq!(runner.sum_exec_runtime_ns(), 20);
     source.enqueue(runner.clone(), EnqueueKind::Wake { sync: false }, 1000);
     source.preempt_current(1000);
     assert!(Arc::ptr_eq(&source.pick_next(1000), &runner));
+    assert_eq!(source.idle_runtime_ns(1030), 970);
     source.migrate_current(1030);
     assert_eq!(runner.sum_exec_runtime_ns(), 50);
 

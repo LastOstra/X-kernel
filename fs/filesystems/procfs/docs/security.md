@@ -386,3 +386,6 @@ to the global stack.
 `/proc/net/ip_tables_names` lists the built-in IPv4 tables exposed by knet,
 with mode 0440 and no write operation. Table enumeration is global, like the
 current legacy table adapter; independent namespace rule stores are unsupported.
+
+`/proc/uptime` is read-only (0444). Readers can observe aggregate idle time;
+reading it neither charges the running task nor requires a remote CPU callback.
