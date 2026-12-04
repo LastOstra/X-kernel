@@ -3,7 +3,8 @@
 # Copyright 2026 KylinSoft Co., Ltd. <https://www.kylinos.cn/>
 # See LICENSES for license details.
 
-# Exercise the pre-push staleness check without touching the network.
+# Exercise the pre-push staleness check and intent kit line without touching
+# the network.
 set -euo pipefail
 HOOK="$(cd "$(dirname "$0")/.." && pwd)/pre-push"
 FIXTURE_ROOT=$(mktemp -d)
@@ -22,6 +23,17 @@ fetch) exit "${FETCH_STATUS:-0}" ;;
 rev-list)
     [[ "${COMPARE_FAIL:-0}" = 1 ]] && exit 99
     printf '%s\n' "${BEHIND_COUNT:-0}" ;;
+config)
+    # Only KIT_BRANCH has a kit; KIT_AT / KIT_REVS may be unset.
+    value=
+    case "${!#}" in
+    xreview.kitHint) value=${KIT_HINT:-} ;;
+    "branch.${KIT_BRANCH:-}.xreviewKit") value=${KIT_ID:-} ;;
+    "branch.${KIT_BRANCH:-}.xreviewKitAt") value=${KIT_AT:-} ;;
+    "branch.${KIT_BRANCH:-}.xreviewKitRevs") value=${KIT_REVS:-} ;;
+    esac
+    [[ -n "$value" ]] || exit 1
+    printf '%s\n' "$value" ;;
 *) exit 99 ;;
 esac
 STUB
@@ -42,7 +54,8 @@ fail() {
 # function: STDIN_TEXT (overrides PUSH_LINE; the githooks(5) deletion form
 # is '(delete) <zero> <remote-ref> <remote-sha>'), BEHIND_COUNT,
 # FETCH_STATUS, COMPARE_FAIL, BRANCH_NAME, SYMBOLIC_STATUS, SKIP_REBASE,
-# SKIP_ALL. An empty EXPECTED_OUTPUT_SUBSTRING asserts silent output; an
+# SKIP_ALL, SKIP_KIT, and the kit config KIT_BRANCH, KIT_ID, KIT_AT,
+# KIT_REVS, KIT_HINT (no kit unless KIT_BRANCH is set). An empty EXPECTED_OUTPUT_SUBSTRING asserts silent output; an
 # omitted EXPECTED_GIT_CALLS skips the call-log check.
 run_case() {
     local name=$1 expected_status=$2 expected_output=$3 expected_calls=${4:-}
@@ -52,7 +65,9 @@ run_case() {
         BRANCH_NAME="${BRANCH_NAME:-feat}" SYMBOLIC_STATUS="${SYMBOLIC_STATUS:-0}" \
         FETCH_STATUS="${FETCH_STATUS:-0}" BEHIND_COUNT="${BEHIND_COUNT:-0}" \
         COMPARE_FAIL="${COMPARE_FAIL:-0}" \
-        SKIP_REBASE="${SKIP_REBASE:-0}" SKIP_ALL="${SKIP_ALL:-0}" \
+        SKIP_REBASE="${SKIP_REBASE:-0}" SKIP_ALL="${SKIP_ALL:-0}" SKIP_KIT="${SKIP_KIT:-0}" \
+        KIT_BRANCH="${KIT_BRANCH:-}" KIT_ID="${KIT_ID:-kit-7K2M9Q4X1Z}" KIT_AT="${KIT_AT:-}" \
+        KIT_REVS="${KIT_REVS:-}" KIT_HINT="${KIT_HINT:-}" TZ="${TZ_NAME:-UTC}" \
         bash "$HOOK" <<<"${STDIN_TEXT:-$PUSH_LINE}" \
         > "$FIXTURE_ROOT/output" 2>&1 || status=$?
     [[ "$status" = "$expected_status" ]] || fail "$name exited $status, expected $expected_status"
@@ -103,3 +118,39 @@ assert_no_fetch other_branch_passes
 
 SYMBOLIC_STATUS=1 BRANCH_NAME= \
     run_case detached_head_passes 0 '' ''
+
+# --- The intent kit line: one per pushed branch with a kit, never blocking.
+KIT_LINE='intent: kit-7K2M9Q4X1Z last recorded 2026-12-04 01:38 (2 revisions); if the user changed the task since, run: make intent REASON='
+KIT_BRANCH=feat KIT_AT=2026-12-04T01:38:00Z KIT_REVS=2 \
+    run_case kit_branch_reports_recorded_time 0 "$KIT_LINE"
+[[ "$(wc -l < "$FIXTURE_ROOT/output")" = 1 ]] || fail 'kit_branch_reports_recorded_time printed more than one line'
+KIT_BRANCH=feat KIT_AT=2026-12-04T01:38:00Z KIT_REVS=1 TZ_NAME=Asia/Shanghai \
+    run_case kit_time_is_local 0 'last recorded 2026-12-04 09:38 (1 revision);'
+KIT_BRANCH=feat run_case kit_without_time_still_reports 0 'kit-7K2M9Q4X1Z last recorded at an unknown time;'
+KIT_BRANCH=other run_case no_kit_branch_is_silent 0 '' ''
+KIT_BRANCH=feat KIT_AT=2026-12-04T01:38:00Z KIT_HINT=false run_case kit_hint_false_is_silent 0 '' ''
+KIT_BRANCH=feat KIT_AT=2026-12-04T01:38:00Z SKIP_KIT=1 run_case skip_kit_is_silent 0 '' ''
+KIT_BRANCH=feat KIT_AT=2026-12-04T01:38:00Z SKIP_ALL=1 BEHIND_COUNT=3 run_case skip_all_hides_kit_line 0 '' ''
+
+# The line changes neither the staleness verdict nor the escape hatch.
+KIT_BRANCH=feat KIT_AT=2026-12-04T01:38:00Z BEHIND_COUNT=3 \
+    run_case kit_line_with_stale_branch_still_blocks 1 'pull --rebase' rev-list
+grep -qF 'intent: kit-7K2M9Q4X1Z last recorded 2026-12-04 01:38;' "$FIXTURE_ROOT/output" \
+    || fail 'kit_line_with_stale_branch_still_blocks lost the kit line'
+KIT_BRANCH=feat KIT_AT=2026-12-04T01:38:00Z BEHIND_COUNT=3 SKIP_REBASE=1 \
+    run_case kit_line_with_skip_rebase_still_passes 0 'intent: kit-7K2M9Q4X1Z' ''
+assert_no_fetch kit_line_with_skip_rebase_still_passes
+
+# Every pushed branch is reported, not only the checked-out one; tags never.
+STDIN_TEXT="$PUSH_LINE
+refs/heads/next 3333333333333333333333333333333333333333 refs/heads/next 4444444444444444444444444444444444444444
+refs/tags/next 5555555555555555555555555555555555555555 refs/tags/next 6666666666666666666666666666666666666666" \
+KIT_BRANCH=next KIT_AT=2026-12-04T01:38:00Z \
+    run_case kit_line_for_other_pushed_branch 0 'intent: kit-7K2M9Q4X1Z last recorded 2026-12-04 01:38;' rev-parse
+[[ "$(wc -l < "$FIXTURE_ROOT/output")" = 1 ]] || fail 'kit_line_for_other_pushed_branch printed more than one line'
+assert_no_fetch kit_line_for_other_pushed_branch
+
+if grep -nE 'curl|wget|https?://|xreview\.py' "$HOOK"; then
+    fail 'pre-push must not reach xreview'
+fi
+printf 'PASS: hook_does_not_reach_xreview\n'
