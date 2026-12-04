@@ -51,12 +51,12 @@ pub use registry::DYNAMIC_VIRQ_BASE;
 #[cfg(unittest)]
 pub use registry::RcuIndexProbe;
 #[cfg(any(target_arch = "x86_64", target_arch = "aarch64", unittest))]
-pub(crate) use registry::free_msi_if_unused;
-#[cfg(any(target_arch = "x86_64", target_arch = "aarch64", unittest))]
 pub(crate) use registry::publish_msi_reservation;
 pub(super) use registry::{
     IRQ_STATE, IrqState, resolve_prepared_locked, validate_resolution_domain,
 };
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64", unittest))]
+pub(crate) use registry::{can_free_msi, free_msi_batch_if_unused, free_msi_if_unused};
 
 #[cfg(unittest)]
 pub(crate) fn validate_resolution_domain_for_tests(

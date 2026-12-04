@@ -70,8 +70,8 @@ pub use backend::{
         IrqDeferredAffinityChip,
     },
     msi::{
-        MsiAllocation, MsiBatch, MsiKind, MsiMessage, alloc_msix, alloc_msix_batch, free_msix,
-        free_msix_batch,
+        MsiAllocation, MsiBatch, MsiKind, MsiMessage, alloc_msix, alloc_msix_batch, can_free_msix,
+        free_msix, free_msix_batch,
     },
     platform::{
         EdgeChip, FasteoiChip, FasteoiResend, GuestIrqInterface, Handler, IntrManagerIf, IrqFlow,

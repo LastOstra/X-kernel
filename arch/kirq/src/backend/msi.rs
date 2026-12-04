@@ -161,13 +161,17 @@ pub fn alloc_msix_batch(count: usize, affinity: IrqAffinity) -> Option<MsiBatch>
 /// remain retired, so the caller must retain the original batch identity for
 /// diagnostics rather than attempting to reuse a partial handle.
 pub fn free_msix_batch(batch: MsiBatch) -> bool {
-    let mut all = true;
-    for allocation in batch.allocations.into_iter().rev() {
-        if !free_msix(allocation.virq()) {
-            all = false;
-        }
+    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+    {
+        let virqs: alloc::vec::Vec<Virq> =
+            batch.allocations.iter().map(MsiAllocation::virq).collect();
+        state::free_msi_batch_if_unused(&virqs, MsiBackendIf::free_msi_vector)
     }
-    all
+    #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
+    {
+        let _ = batch;
+        false
+    }
 }
 
 /// Platform backend for MSI vector allocation and message composition.
@@ -247,7 +251,23 @@ pub fn alloc_msix(affinity: IrqAffinity) -> Option<MsiAllocation> {
 /// the mapping before returning the reservation; the old IRQ number must no longer
 /// be used. This function neither resets the device nor waits for its DMA.
 pub fn free_msix(virq: Virq) -> bool {
+    if !can_free_msix(virq) {
+        return false;
+    }
     free_msi(virq)
+}
+
+/// Query-side MSI release check; no mapping or reservation is consumed.
+pub fn can_free_msix(virq: Virq) -> bool {
+    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+    {
+        state::can_free_msi(virq)
+    }
+    #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
+    {
+        let _ = virq;
+        false
+    }
 }
 
 #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]

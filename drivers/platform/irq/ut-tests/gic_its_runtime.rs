@@ -11,6 +11,9 @@ fn qemu_its_mapc_mapd_and_creadr_advance_on_real_hardware() {
     if runtime::registered() {
         let devid = 1u32;
         runtime::qemu_mapc(0, 0).unwrap();
+        let mapc_creadr = runtime::qemu_creadr().expect("CREADR");
+        assert_ne!(mapc_creadr, 0);
+        assert_eq!(mapc_creadr & 1, 0, "MAPC SYNC completion");
         let event = super::alloc_event_id().expect("event id");
         super::bind(devid, event, 0).expect("MAPD/MAPTI binding");
 
@@ -51,6 +54,9 @@ fn qemu_its_mapc_mapd_and_creadr_advance_on_real_hardware() {
             Err(super::ItsBindingError::EventConflict)
         );
         super::teardown(devid, event).expect("binding teardown");
+        let teardown_creadr = runtime::qemu_creadr().expect("CREADR");
+        assert_ne!(teardown_creadr, 0);
+        assert_eq!(teardown_creadr & 1, 0, "teardown SYNC completion");
         assert!(super::free_event_id(event));
     }
 }

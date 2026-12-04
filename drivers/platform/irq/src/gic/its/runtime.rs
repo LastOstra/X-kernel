@@ -232,6 +232,13 @@ pub(super) fn qemu_mapc(icid: u16, target: u64) -> Result<(), QueueError> {
 }
 
 #[cfg(unittest)]
+pub(super) fn qemu_creadr() -> Option<u64> {
+    ITS_RUNTIME
+        .get()
+        .map(|runtime| runtime.queue.lock().creadr())
+}
+
+#[cfg(unittest)]
 pub(super) fn qemu_device_entry(devid: u32) -> Option<u64> {
     let runtime = ITS_RUNTIME.get()?;
     let phys = runtime.tables.device_entry_phys(devid as usize)?;
@@ -363,6 +370,11 @@ pub(super) enum BindError {
     Property,
 }
 
+fn log_sync(label: &str, runtime: &ItsRuntime) {
+    let creadr = runtime.queue.lock().creadr();
+    khal::kprintln!("ITS: {label} SYNC complete creadr={creadr:#x}");
+}
+
 /// Binds `(devid,eventid,icid)` through the B2d state machine.
 ///
 /// MAPD completes before Bound; MAPTI completes before Active; the LPI
@@ -405,6 +417,7 @@ pub(super) fn bind_event(devid: u32, eventid: u32, icid: u16) -> Result<(), Bind
             let _ = runtime.devices.lock().abort_devid(devid);
             return Err(BindError::Command(error));
         }
+        log_sync("MAPD", runtime);
         if !runtime.devices.lock().mark_bound(devid) {
             return Err(BindError::InvalidKey);
         }
@@ -426,6 +439,7 @@ pub(super) fn bind_event(devid: u32, eventid: u32, icid: u16) -> Result<(), Bind
         let _ = runtime.devices.lock().release_event(devid, eventid);
         return Err(BindError::Command(error));
     }
+    log_sync("MAPTI", runtime);
     if !runtime.property.enable(hwirq) {
         return Err(BindError::Property);
     }
@@ -435,6 +449,7 @@ pub(super) fn bind_event(devid: u32, eventid: u32, icid: u16) -> Result<(), Bind
     ]) {
         return Err(BindError::Command(error));
     }
+    log_sync("INV", runtime);
     if !bind_lpi(hwirq, devid, eventid) {
         return Err(BindError::EventConflict);
     }
@@ -478,6 +493,7 @@ pub(super) fn teardown_event(devid: u32, eventid: u32) -> Result<(), BindError> 
             .lock()
             .submit(&commands)
             .map_err(BindError::Command)?;
+        log_sync("teardown", runtime);
     }
     let itt_phys = runtime
         .tables
@@ -491,6 +507,7 @@ pub(super) fn teardown_event(devid: u32, eventid: u32) -> Result<(), BindError> 
             ItsCommand::sync(runtime.sync_target),
         ])
         .map_err(BindError::Command)?;
+    log_sync("MAPD-invalid", runtime);
     unbind_lpi(hwirq);
     let _ = runtime.devices.lock().release_event(devid, eventid);
     if runtime.devices.lock().has_events(devid) {

@@ -1283,6 +1283,15 @@ with the same event to fail. `its::map_msi` resolves consumer `msi-map` with
 carries the collection ID; RID formation and devid policy remain in the
 consumer/adapter, not ITS xlate.
 
+[4] adds the release contract: `free_msix` is split into `can_free_msix`
+(query) and `free_msi` (commit); `free_msix_batch` preflights every entry under
+one registry exclusion and, only if all pass, withdraws the whole batch in that
+same exclusion before any backend vector is released. A busy member therefore
+releases zero entries, as `batch_preflight_failure_releases_nothing` proves.
+The QEMU binding fixture explicitly emits MAPC for collection 0 and asserts a
+non-Stalled CREADR after MAPC, binding and teardown; each command's SYNC
+completion point is logged as `ITS: <step> SYNC complete creadr=...`.
+
 B2b deliberately does not choose a DISCARD/pending-table flow. The hardware has
 no per-line LPI mask register: masking an LPI needs the GICR LPI property table
 and `INVLPIR/INVALLR/SYNCR`, none of which this ticket builds. A no-op
