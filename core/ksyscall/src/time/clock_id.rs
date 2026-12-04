@@ -4,7 +4,10 @@
 
 //! Signed clock-ID parsing at the syscall boundary.
 
+use alloc::sync::Arc;
+
 use kfd_objects::timerfd::TimerFdClock;
+use kprocess::{AsThread, PidNamespace, Process, procfs};
 use ktime_types::{ClockId, CpuClockKind};
 use linux_raw_sys::general::{
     __kernel_clockid_t, CLOCK_BOOTTIME, CLOCK_MONOTONIC, CLOCK_MONOTONIC_COARSE,
@@ -83,34 +86,20 @@ fn cpu_clock_target(raw: i32) -> Option<(CpuClockKind, bool, u32)> {
     Some((kind, flags.per_thread(), target))
 }
 
-/// Resolves a supported process CPU clock (any kind, never a thread
-/// target) only when it names this process: zero means current, while a
-/// nonzero PID is namespace-relative. Other-process targets need a permission
-/// model this kernel does not have yet and stay unsupported.
-pub(super) fn current_process_cpu_clock(raw: i32, process_pid: u32) -> Option<CpuClockKind> {
-    let (kind, per_thread, target) = cpu_clock_target(raw)?;
-    (!per_thread && (target == 0 || target == process_pid)).then_some(kind)
-}
-
-/// Decodes the clock a `timer_create` may bind to, once, at the boundary:
-/// the static wall clocks plus an FD-encoded process CPU clock naming this
-/// process. Thread targets and other-process targets resolve to `None` here,
-/// so `ktimer` receives an already-discriminated [`ClockId`] and never
-/// re-parses the ABI. The supported subset is then selected by
-/// `PosixTimerClock::from_clock_id`, exactly as `timerfd_clock` restricts a
-/// decoded clock for timerfd.
-pub(super) fn timer_create_clock(raw: i32, process_pid: u32) -> Option<ClockId> {
-    if raw < 0 {
-        return current_process_cpu_clock(raw, process_pid).map(ClockId::ProcessCpu);
-    }
-    parse_clock_id(raw)
-}
-
-/// Resolves the clocks supported by clock_gettime/getres for the caller.
-pub(super) fn parse_query_clock_id(raw: __kernel_clockid_t, is_gettime: bool) -> Option<ClockId> {
-    if let Some(clock) = parse_clock_id(raw) {
-        return Some(clock);
-    }
+/// Resolves an FD-encoded CPU clock against the calling thread: the kind and
+/// scope its bits name, with the target required to name the caller — the
+/// caller's own process or one of its threads. A clock naming another task
+/// stays unresolved, because reading a foreign process's CPU time needs a
+/// permission model this kernel does not have yet.
+///
+/// `sampling` marks a call that reads the calling thread's own counters. Such
+/// a call may name the process clock by the caller's TID, and reaches a thread
+/// clock only when it names the caller, since it cannot route a sample to
+/// another thread. A validating call performs no sample: it requires a
+/// thread-scope target to name one of the caller's group threads and a
+/// process-scope target to name the group by its PID, the number that
+/// identifies the thread-group leader.
+fn caller_cpu_clock(raw: i32, sampling: bool) -> Option<ClockId> {
     let (kind, per_thread, target) = cpu_clock_target(raw)?;
     if target == 0 {
         // Zero names the current thread or process according to the
@@ -123,23 +112,47 @@ pub(super) fn parse_query_clock_id(raw: __kernel_clockid_t, is_gettime: bool) ->
     }
     let thread = kprocess::current_user_thread();
     let process = thread.process();
-    let tid_matches_current =
-        thread.task_number().nr_in(&process.active_pid_namespace()) == Some(target);
+    let namespace = process.active_pid_namespace();
+    let names_caller = thread.task_number().nr_in(&namespace) == Some(target);
     if per_thread {
-        // A thread clock resolves to the calling thread for gettime and getres
-        // alike: the thread path does not branch on the call kind.
-        // The query sampler reads only the current task's counters and is not
-        // routed to a target, so a sibling needs target-routed sampling (the
-        // lock-free per-thread counters and cross-task SCHED read already
-        // exist) — not timer delivery, which queries never perform.
-        tid_matches_current.then_some(ClockId::ThreadCpu(kind))
+        let resolves = if sampling {
+            names_caller
+        } else {
+            names_group_thread(process, &namespace, target)
+        };
+        resolves.then_some(ClockId::ThreadCpu(kind))
     } else {
-        // A process clock names the process by PID for both calls. Naming it by
-        // the current thread's TID is a `clock_gettime`-only shortcut, because
-        // getres requires the PID to identify the thread-group leader.
-        (target == process.visible_pid() || (is_gettime && tid_matches_current))
+        (target == process.visible_pid() || (sampling && names_caller))
             .then_some(ClockId::ProcessCpu(kind))
     }
+}
+
+/// Decodes the clock a validating call may name — `timer_create` and
+/// `clock_getres` take no sample, so the target must name this process or one
+/// of its group's threads. A thread clock is a clock this kernel can name but
+/// cannot arm a timer on, so it resolves here and `ktimer` reports it as
+/// unsupported — the same answer the named thread clock gets. Only a clock no
+/// caller of this process can name resolves to `None`, which the syscall
+/// rejects as an invalid clock ID.
+pub(super) fn validated_clock_id(raw: __kernel_clockid_t) -> Option<ClockId> {
+    parse_clock_id(raw).or_else(|| caller_cpu_clock(raw, false))
+}
+
+/// Decodes the clock `clock_gettime` samples. Sampling reads the calling
+/// thread's own counters, so a thread clock resolves only when it names the
+/// caller, which may also name its process by its own TID.
+pub(super) fn sampled_clock_id(raw: __kernel_clockid_t) -> Option<ClockId> {
+    parse_clock_id(raw).or_else(|| caller_cpu_clock(raw, true))
+}
+
+/// Whether `number` names one of `process`'s threads in `namespace`, the same
+/// view `/proc/<pid>/task` directory entries present.
+fn names_group_thread(process: &Arc<Process>, namespace: &Arc<PidNamespace>, number: u32) -> bool {
+    procfs::thread_ids(process).into_iter().any(|tid| {
+        procfs::thread_task(tid)
+            .ok()
+            .is_some_and(|task| task.as_thread().task_number().nr_in(namespace) == Some(number))
+    })
 }
 
 /// Restrict a semantic clock to the set supported by timerfd.

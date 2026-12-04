@@ -42,12 +42,27 @@ fn cpu_sample(utime_ns: u64, stime_ns: u64, runtime_ns: u64) -> TaskCputime {
     }
 }
 
+/// Every clock a caller can read but that has no POSIX-timer backing answers
+/// `OperationNotSupported`: the boundary already refused IDs naming no clock
+/// with `InvalidInput`, so the two errnos stay distinguishable.
 #[def_test]
 fn configuration_rejects_unsupported_clock() {
-    assert!(matches!(
-        configuration(ClockId::MonotonicRaw, PosixTimerCreateNotify::None),
-        Err(kerrno::KError::InvalidInput)
-    ));
+    for clock in [
+        ClockId::MonotonicRaw,
+        ClockId::RealtimeCoarse,
+        ClockId::MonotonicCoarse,
+        ClockId::ThreadCpu(CpuClockKind::Prof),
+        ClockId::ThreadCpu(CpuClockKind::Virt),
+        ClockId::ThreadCpu(CpuClockKind::Sched),
+    ] {
+        assert!(
+            matches!(
+                configuration(clock, PosixTimerCreateNotify::None),
+                Err(kerrno::KError::OperationNotSupported)
+            ),
+            "clock {clock:?} has no POSIX-timer backing"
+        );
+    }
 }
 
 #[def_test]
@@ -801,8 +816,7 @@ fn dequeue_cpu_time_gate_matches_the_manager_admission() {
 
 /// A POSIX timer binds any process CPU-clock kind (PROF/VIRT/SCHED) from the
 /// already-decoded semantic clock; the FD-encoded ABI is decoded once at the
-/// syscall boundary, not here. Thread CPU clocks need per-thread timers, and
-/// the raw/coarse wall clocks have no POSIX-timer mapping, so all are rejected.
+/// syscall boundary, not here.
 #[def_test]
 fn configuration_accepts_process_cpu_clock_kinds() {
     for kind in [CpuClockKind::Prof, CpuClockKind::Virt, CpuClockKind::Sched] {
@@ -810,27 +824,13 @@ fn configuration_accepts_process_cpu_clock_kinds() {
             configuration(ClockId::ProcessCpu(kind), PosixTimerCreateNotify::None).is_ok(),
             "process CPU clock kind {kind:?} must be accepted"
         );
-        assert!(
-            configuration(ClockId::ThreadCpu(kind), PosixTimerCreateNotify::None).is_err(),
-            "thread CPU clock kind {kind:?} must be rejected until per-thread timers exist"
-        );
-    }
-    for clock in [
-        ClockId::MonotonicRaw,
-        ClockId::RealtimeCoarse,
-        ClockId::MonotonicCoarse,
-    ] {
-        assert!(
-            configuration(clock, PosixTimerCreateNotify::None).is_err(),
-            "clock {clock:?} has no POSIX-timer mapping"
-        );
     }
 }
 
 /// Each POSIX CPU-clock kind caches its deadline on its own base, sharing
-/// that base with the interval timer of the same kind — Linux keeps both
-/// users in one `posix_cputimers.bases[]` entry and the tick reads a single
-/// `nextevt` per base.
+/// that base with the interval timer of the same kind: the tick reads one
+/// `nextevt` per base, so both users of a clock must publish into the same
+/// slot.
 #[def_test]
 fn posix_cpu_timer_kinds_route_to_their_bases() {
     let mut manager = ProcessTimerManager::new(1);
@@ -891,8 +891,8 @@ fn posix_cpu_timer_kinds_route_to_their_bases() {
 
 /// Every POSIX CPU timer reads its own clock from the one raw sample:
 /// PROF expires on `utime+stime`, VIRT on `utime`, SCHED on the scheduler
-/// runtime (Linux `store_samples` + per-base expiry selection). A sample that
-/// only carries the split must never mature a SCHED timer, and vice versa.
+/// runtime, each from its own base. A sample that only moves the split must
+/// never mature a SCHED timer, and vice versa.
 #[def_test]
 fn posix_cpu_timer_kinds_select_their_sample_clock() {
     let mut manager = ProcessTimerManager::new(1);

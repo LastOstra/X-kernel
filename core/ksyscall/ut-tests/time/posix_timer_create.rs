@@ -160,10 +160,12 @@ fn timer_create_validation_order_preserves_empty_owner() -> TestResult {
     outcome
 }
 
-/// The syscall boundary admits Linux FD-encoded process CPU clocks that name
-/// this process (zero PID or its own PID) with any `CPUCLOCK_*` kind, and
-/// rejects per-thread targets, the CLOCKFD-shaped values, and clocks naming
-/// some other process (which would need a permission model this kernel lacks).
+/// The syscall boundary admits FD-encoded process CPU clocks that name this
+/// process (zero PID or its own PID) with any kind, and rejects the
+/// CLOCKFD-shaped values and clocks naming some other process (which would
+/// need a permission model this kernel lacks). A thread clock is admitted by
+/// the boundary and refused by the timer layer: the clock is readable, only
+/// its timer backing is missing — the same answer the named thread clock gets.
 #[def_test(user, serial)]
 fn timer_create_admits_self_process_fd_cpu_clocks() -> TestResult {
     let mut created: alloc::vec::Vec<i32> = alloc::vec::Vec::new();
@@ -181,7 +183,20 @@ fn timer_create_admits_self_process_fd_cpu_clocks() -> TestResult {
             );
             created.push(output.read());
         }
-        for clock in [-4, -1, -48] {
+        // A per-thread clock names the caller, so the boundary admits it; the
+        // timer layer is what cannot arm it yet.
+        let thread_output = TestUserValue::from_value(-1i32).unwrap();
+        assert_eq!(
+            sys_timer_create(
+                -4,
+                UserConstPtr::default(),
+                UserPtr::from(thread_output.as_user_ptr()),
+            ),
+            Err(KError::OperationNotSupported),
+            "a thread clock must be refused as an unbacked timer"
+        );
+        assert_eq!(thread_output.read(), -1);
+        for clock in [-1, -48] {
             let output = TestUserValue::from_value(-1i32).unwrap();
             assert_eq!(
                 sys_timer_create(
@@ -190,7 +205,7 @@ fn timer_create_admits_self_process_fd_cpu_clocks() -> TestResult {
                     UserPtr::from(output.as_user_ptr()),
                 ),
                 Err(KError::InvalidInput),
-                "per-thread, CLOCKFD-shaped, or foreign-PID clock {clock} must be rejected"
+                "CLOCKFD-shaped or foreign-PID clock {clock} must be rejected"
             );
             assert_eq!(output.read(), -1);
         }

@@ -168,7 +168,7 @@ fn reservation_failure_is_before_admission_and_sigev_none_skips_it() {
             Err(KError::NoMemory)
         },
     );
-    assert!(matches!(result, Err(KError::InvalidInput)));
+    assert!(matches!(result, Err(KError::OperationNotSupported)));
     assert_eq!(attempts, 1);
 }
 

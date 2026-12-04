@@ -766,8 +766,9 @@ impl Process {
     /// # Errors
     ///
     /// Returns `KError::NoSuchProcess` when runtime or a requested target task
-    /// is gone. InvalidInput covers a wrong-process/exited target and invalid
-    /// configuration or exhausted manager identity space. Runtime lookup precedes
+    /// is gone. InvalidInput covers a wrong-process/exited target and an
+    /// exhausted manager identity space; a clock that cannot back a POSIX timer
+    /// reports OperationNotSupported. Runtime lookup precedes
     /// target capture and configuration validation. Target capture holds no
     /// timer-manager lock and allocates no target owner. NoMemory from record
     /// reservation returns before any timer ID is published. SIGEV_NONE skips

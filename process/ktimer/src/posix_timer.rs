@@ -74,7 +74,8 @@ impl PosixTimerConfig {
     /// POSIX dispatch. SIGEV_NONE retains no signal record and never sends.
     ///
     /// # Errors
-    /// Returns InvalidInput for an unsupported clock, or NoMemory if reservation fails.
+    /// Returns OperationNotSupported for a clock that cannot back a POSIX
+    /// timer, or NoMemory if reservation fails.
     pub fn new(
         clock: ClockId,
         notify: PosixTimerCreateNotify,
@@ -91,7 +92,7 @@ impl PosixTimerConfig {
         target: TimerSignalTarget,
         reserve: impl FnOnce(Weak<dyn TimerSignalOrigin>) -> KResult<PreparedTimerRecord>,
     ) -> KResult<Self> {
-        let clock = PosixTimerClock::from_clock_id(clock).ok_or(KError::InvalidInput)?;
+        let clock = PosixTimerClock::from_clock_id(clock)?;
         let record = match notify {
             PosixTimerCreateNotify::None => None,
             PosixTimerCreateNotify::Signal { .. } => Some(reserve(origin.clone())?),
@@ -172,7 +173,7 @@ pub(crate) enum PosixTimerClock {
     Realtime,
     Monotonic,
     Boottime,
-    /// A Linux process CPU clock; the kind selects which part of one raw
+    /// A process CPU clock; the kind selects which part of one raw
     /// `TaskCputime` sample drives this timer.
     ProcessCpu(CpuClockKind),
 }
@@ -180,20 +181,26 @@ pub(crate) enum PosixTimerClock {
 impl PosixTimerClock {
     /// Restricts an already-decoded semantic clock to the set a POSIX timer
     /// can bind to, mirroring `timerfd_clock`. The syscall boundary decodes
-    /// the raw ABI once (including the FD-encoded CPU-clock target), so this
-    /// only selects the supported kinds and never re-parses clock IDs.
-    pub(crate) fn from_clock_id(clock: ClockId) -> Option<Self> {
+    /// the raw ABI once (including the FD-encoded CPU-clock target) and rejects
+    /// an unknown clock id or a target the caller may not name, so every clock
+    /// that reaches here is one this kernel reads: what can be missing is the
+    /// timer, never the clock.
+    ///
+    /// # Errors
+    /// Returns OperationNotSupported for a readable clock that has no
+    /// POSIX-timer backing.
+    pub(crate) fn from_clock_id(clock: ClockId) -> KResult<Self> {
         match clock {
-            ClockId::Realtime => Some(Self::Realtime),
-            ClockId::Monotonic => Some(Self::Monotonic),
-            ClockId::Boottime => Some(Self::Boottime),
-            ClockId::ProcessCpu(kind) => Some(Self::ProcessCpu(kind)),
+            ClockId::Realtime => Ok(Self::Realtime),
+            ClockId::Monotonic => Ok(Self::Monotonic),
+            ClockId::Boottime => Ok(Self::Boottime),
+            ClockId::ProcessCpu(kind) => Ok(Self::ProcessCpu(kind)),
             // Thread CPU clocks need per-thread timers; the raw and coarse
             // wall clocks have no POSIX-timer mapping.
             ClockId::ThreadCpu(_)
             | ClockId::MonotonicRaw
             | ClockId::RealtimeCoarse
-            | ClockId::MonotonicCoarse => None,
+            | ClockId::MonotonicCoarse => Err(KError::OperationNotSupported),
         }
     }
 
@@ -361,9 +368,9 @@ impl PosixTimer {
         matches!(self.clock, PosixTimerClock::ProcessCpu(_))
     }
 
-    /// The Linux `CPUCLOCK_*` kind driving this timer, if it is a process CPU
-    /// clock. The kind value doubles as the CPU-timer base index, matching
-    /// Linux `posix_cputimers.bases[]`.
+    /// The CPU-clock base this timer reports into, if it is a process CPU
+    /// clock. The kind value doubles as the base index, so the timer and the
+    /// cached next deadline share one slot per clock.
     pub(crate) fn cpu_clock_base(&self) -> Option<usize> {
         match self.clock {
             PosixTimerClock::ProcessCpu(kind) => Some(kind as usize),

@@ -5099,7 +5099,7 @@ fn test_timer_creation_validates_after_runtime_lookup_before_admission() {
     let (process, _task) = process_with_address_space(9_153, mapped_test_address_space());
     assert_eq!(
         process.create_posix_timer(ClockId::MonotonicRaw, ktimer::PosixTimerCreateNotify::None),
-        Err(kerrno::KError::InvalidInput)
+        Err(kerrno::KError::OperationNotSupported)
     );
     let timer_id = process
         .create_posix_timer(ClockId::Monotonic, ktimer::PosixTimerCreateNotify::None)
