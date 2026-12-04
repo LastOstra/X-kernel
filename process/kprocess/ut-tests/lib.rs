@@ -4911,29 +4911,55 @@ fn test_cpu_timer_gate_skips_poll_before_runtime_lookup() {
     );
 }
 
-/// The thread CPU clock kinds read the current thread's own raw sample:
-/// VIRT the tick-committed user split, PROF the split sum, SCHED the
-/// scheduler runtime refreshed at read time (Linux `thread_group_cputime`
-/// for a single task and `task_sched_runtime`). The split only advances per
-/// tick, so two reads may agree; the runtime always moves with wall time.
+/// The thread CPU clock kinds read the current thread's own raw sample: VIRT
+/// the tick-committed user part, PROF the split sum, SCHED the scheduler
+/// runtime refreshed at read time. The split only advances per tick, so two
+/// reads may agree; the runtime always moves with wall time.
+///
+/// A tick can land anywhere inside the test and only ever adds to the split, so
+/// each clock is bracketed by the raw reads around it rather than compared with
+/// one snapshot. The bracketing is only meaningful once both parts of the split
+/// are non-zero and unequal, which is what the committed ticks below provide:
+/// without them a clock that reports the wrong part still satisfies every
+/// bound.
 #[def_test(user, serial)]
 fn thread_cpu_clock_kinds_select_the_thread_sample() {
-    let thread = crate::current_user_thread();
-    let (utime, stime) = thread.raw_cpu_time();
-    assert_eq!(
-        crate::current_thread_cpu_clock(ktime_types::CpuClockKind::Virt)
-            .as_nanos_u64_saturating(),
-        utime
+    // One user tick and one system tick, unequal and both non-zero: PROF must
+    // then exceed VIRT by exactly the system part.
+    const USER_TICK_NS: u64 = 1_000_000;
+    const SYSTEM_TICK_NS: u64 = 2_000_000;
+    let current = crate::current_user_thread();
+    let thread = &*current;
+    ktask::UserTaskRuntime::on_periodic_tick(thread, true, USER_TICK_NS);
+    ktask::UserTaskRuntime::on_periodic_tick(thread, false, SYSTEM_TICK_NS);
+
+    let (before_user, before_system) = thread.raw_cpu_time();
+    let virt = crate::current_thread_cpu_clock(ktime_types::CpuClockKind::Virt)
+        .as_nanos_u64_saturating();
+    let prof = crate::current_thread_cpu_clock(ktime_types::CpuClockKind::Prof)
+        .as_nanos_u64_saturating();
+    let (after_user, after_system) = thread.raw_cpu_time();
+    let before_sum = before_user.saturating_add(before_system);
+    let after_sum = after_user.saturating_add(after_system);
+    assert!(
+        before_user <= virt && virt <= after_user,
+        "VIRT {virt} left the thread's user counter {before_user}..={after_user}"
     );
-    assert_eq!(
-        crate::current_thread_cpu_clock(ktime_types::CpuClockKind::Prof)
-            .as_nanos_u64_saturating(),
-        utime.saturating_add(stime)
+    assert!(
+        before_sum <= prof && prof <= after_sum,
+        "PROF {prof} left the thread's split sum {before_sum}..={after_sum}"
     );
+    // Whichever side of the split a clock drops shows up here: summing VIRT or
+    // omitting the system part in PROF both collapse this gap.
+    assert!(
+        prof >= virt.saturating_add(SYSTEM_TICK_NS),
+        "PROF {prof} does not keep the {SYSTEM_TICK_NS} ns the thread spent in system mode over VIRT {virt}"
+    );
+
     let sched = crate::current_thread_cpu_clock(ktime_types::CpuClockKind::Sched);
     assert!(sched.as_nanos_u64_saturating() > 0, "a running thread has runtime");
-    // The SCHED clock refreshes per read like Linux `task_sched_runtime`;
-    // blocking always advances the execution clock.
+    // The SCHED clock refreshes the running interval per read, so blocking
+    // always advances the execution clock.
     ktask::sleep(TimeSpan::from_millis(1));
     assert!(
         crate::current_thread_cpu_clock(ktime_types::CpuClockKind::Sched) > sched,
@@ -4980,9 +5006,8 @@ fn armed_group_clock_reads_running_accumulator_not_a_walk() {
     let walked = process.cpu_timer_group_sample();
     let walked_prof_ns = walked.utime.saturating_add(walked.stime);
     assert!(walked_prof_ns > 0, "the fixture walk must be non-zero");
-    // Each CPU clock kind reads its own part of the one raw group sample
-    // (Linux `store_samples`): PROF the split sum, VIRT the user part, SCHED
-    // the scheduler runtime.
+    // Each CPU clock kind reads its own part of the one raw group sample:
+    // PROF the split sum, VIRT the user part, SCHED the scheduler runtime.
     assert_eq!(
         process
             .process_cpu_clock(ktime_types::CpuClockKind::Prof)
