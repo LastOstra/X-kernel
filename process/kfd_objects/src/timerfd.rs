@@ -355,6 +355,25 @@ impl TimerFd {
         value: TimeSpan,
         interval: TimeSpan,
     ) -> KResult<(TimeSpan, TimeSpan)> {
+        self.settime_with_clock_conversion(absolute, value, interval, |_, value| Ok(value))
+    }
+
+    /// Arms using the caller's absolute clock view. The conversion runs only
+    /// for a nonzero absolute input, before changing the current timer. A
+    /// converted deadline at the global origin is expired and remains armed.
+    ///
+    /// # Errors
+    /// Propagates conversion and deadline range errors, leaving the timer intact.
+    ///
+    /// # Panics
+    /// Has the same initialized timer-routing requirements as [`Self::settime`].
+    pub fn settime_with_clock_conversion(
+        &self,
+        absolute: bool,
+        value: TimeSpan,
+        interval: TimeSpan,
+        to_host: impl FnOnce(TimerFdClock, TimeSpan) -> KResult<TimeSpan>,
+    ) -> KResult<(TimeSpan, TimeSpan)> {
         let state = self.runtime.timer.handler();
         let now = if !absolute && state.clock == TimerFdClock::Realtime {
             TimerDeadline::Monotonic(monotonic_time())
@@ -366,7 +385,7 @@ impl TimerFd {
         } else {
             Some(
                 if absolute {
-                    TimerDeadline::from_absolute(state.clock, value)
+                    TimerDeadline::from_absolute(state.clock, to_host(state.clock, value)?)
                 } else {
                     now.checked_add(value)
                 }

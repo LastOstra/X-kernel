@@ -11,7 +11,7 @@ use kfutex::{FutexKey, FutexWakeOp, global_table};
 use kprocess::{
     AsThread, current_user_mm_id, current_user_process_address_space, current_user_thread,
 };
-use ktime_types::{MonotonicInstant, TimeSpan};
+use ktime_types::{ClockId, MonotonicInstant, TimeSpan};
 use linux_raw_sys::general::{
     FUTEX_CLOCK_REALTIME, FUTEX_CMD_MASK, FUTEX_CMP_REQUEUE, FUTEX_LOCK_PI, FUTEX_PRIVATE_FLAG,
     FUTEX_REQUEUE, FUTEX_TRYLOCK_PI, FUTEX_UNLOCK_PI, FUTEX_WAIT, FUTEX_WAIT_BITSET, FUTEX_WAKE,
@@ -135,8 +135,7 @@ fn parse_timeout(
                     .duration_since(ktime::realtime())
                     .unwrap_or(TimeSpan::ZERO)
             } else {
-                timeout
-                    .try_into_time_span()?
+                crate::time::host_deadline(ClockId::Monotonic, timeout.try_into_time_span()?)?
                     .saturating_sub(khal::time::monotonic_time().span_since_origin())
             }
         }

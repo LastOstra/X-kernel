@@ -1,5 +1,10 @@
 # kfd_objects — Design
 
+Timerfd programming optionally translates an absolute clock value at the syscall
+boundary after checking for a zero disarm request and before changing the live
+timer. The timer retains the resulting global deadline if the descriptor is
+shared with a process in a different time namespace.
+
 ## Fallible work callbacks
 
 Timerfd's REALTIME/BOOTTIME refresh work owns `KBox<dyn Fn() + Send + Sync>`.
