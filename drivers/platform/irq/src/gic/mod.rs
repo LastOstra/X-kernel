@@ -609,6 +609,9 @@ pub fn init_current_cpu() -> Result<(), GicInitError> {
 }
 
 pub fn set_trigger(interrupt_id: usize, edge: bool) {
+    if its::is_lpi(interrupt_id) {
+        return;
+    }
     match active_version() {
         GicVersion::V2 => gicv2::set_trigger(interrupt_id, edge),
         GicVersion::V3 => gicv3::set_trigger(interrupt_id, edge),
@@ -616,6 +619,9 @@ pub fn set_trigger(interrupt_id: usize, edge: bool) {
 }
 
 pub fn enable(irq: usize, enabled: bool) {
+    if its::is_lpi(irq) {
+        return;
+    }
     match active_version() {
         GicVersion::V2 => gicv2::enable(irq, enabled),
         GicVersion::V3 => gicv3::enable(irq, enabled),
@@ -834,6 +840,9 @@ impl kirq::IntrManagerIf {
     }
 
     fn configure(desc: kirq::IrqDesc) -> Result<(), kirq::IrqDescError> {
+        if its::is_lpi(desc.hwirq) {
+            return Ok(());
+        }
         match active_version() {
             GicVersion::V2 => gicv2::configure(desc),
             GicVersion::V3 => gicv3::configure(desc),
