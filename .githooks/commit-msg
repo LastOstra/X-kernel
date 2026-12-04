@@ -10,7 +10,8 @@
 # It blocks a commit only when the message has an Intent trailer that is
 # malformed or names a kit other than the branch's. `Intent: none` marks a
 # commit that deliberately carries no kit. Branches without a kit and
-# messages without the trailer always pass: the kit is optional.
+# messages without the trailer always pass; such a branch gets one hint on
+# its first commit (see below).
 #
 # The hook reads local git config only and never touches the network. When
 # its own git calls fail it lets the commit through.
@@ -97,7 +98,27 @@ if [ "$is_blocked" = 1 ]; then
 	exit 1
 fi
 
-[ -n "$kit" ] && [ "$has_intent" = 0 ] || exit 0
+# A branch without a kit and a message without the trailer: hint once per
+# branch, the same hint post-checkout gives. git runs post-checkout for
+# `git worktree add` from the checkout the command starts in, which may
+# predate that hook; the first commit runs this worktree's own hooks.
+if [ -z "$kit" ] && [ "$has_intent" = 0 ]; then
+	on_branch=$(git symbolic-ref --quiet --short HEAD 2>/dev/null) || on_branch=
+	case $on_branch in
+	'' | main | master) ;;
+	*)
+		if [ "$(git config --bool --get xreview.kitHint 2>/dev/null)" != false ] &&
+			[ -z "$(git config --get "branch.$on_branch.xreviewKitHinted" 2>/dev/null)" ]; then
+			git config "branch.$on_branch.xreviewKitHinted" true 2>/dev/null
+			echo 'hint: agents register this task'\''s intent kit with xreview before writing code; commits by hand need none. See "Intent kit" in docs/ai/skills/pr-ci-review/SKILL.md.' >&2
+			echo 'hint: hide this hint: git config xreview.kitHint false' >&2
+		fi
+		;;
+	esac
+	exit 0
+fi
+
+[ "$has_intent" = 0 ] || exit 0
 
 # Leave an empty or comment-only message alone. Git cleans the message after
 # this hook, and whether it drops "#" lines depends on --cleanup, which the

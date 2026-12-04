@@ -1,8 +1,8 @@
 #!/bin/sh
-# x-kernel shared post-checkout hook: one optional hint on a new branch.
+# x-kernel shared post-checkout hook: one hint on a new branch.
 #
 # When a checkout creates a branch, print a short hint, once per branch,
-# that an agent can register an intent kit for the task with xreview
+# that agents register an intent kit for the task with xreview
 # (docs/ai/skills/pr-ci-review/SKILL.md, "Intent kit"). The kit is optional
 # and review is the same without one, so this hook never blocks: git takes
 # its exit status as the checkout's, and it always exits 0. It reads and
@@ -33,6 +33,6 @@ esac
 # `git branch -d` drops this key with the branch. A failed write only means
 # the hint may show again.
 git config "branch.$branch.xreviewKitHinted" true 2>/dev/null
-echo "hint: optional: an agent can register this task's intent kit with xreview; review is the same without one. See docs/ai/skills/pr-ci-review/SKILL.md." >&2
+echo 'hint: agents register this task'\''s intent kit with xreview before writing code; commits by hand need none. See "Intent kit" in docs/ai/skills/pr-ci-review/SKILL.md.' >&2
 echo "hint: hide this hint: git config xreview.kitHint false" >&2
 exit 0

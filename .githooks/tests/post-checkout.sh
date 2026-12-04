@@ -45,7 +45,7 @@ git_case() {
     [[ "$status" = 0 ]] || fail "$name exited $status"
     case $expect in
     hint)
-        grep -q 'hint: optional: an agent can register' "$FIXTURE_ROOT/output" \
+        grep -q 'hint: agents register this task' "$FIXTURE_ROOT/output" \
             || fail "$name printed no hint"
         grep -q 'git config xreview.kitHint false' "$FIXTURE_ROOT/output" \
             || fail "$name hint does not say how to hide it"
