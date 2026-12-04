@@ -433,16 +433,19 @@ the syscall wait layer.
 ### Signed clock-ID validation
 
 Queries, wall-clock setting, clock sleeps and timerfd creation share signed
-clock-ID parsing. Queries and POSIX timer creation resolve encoded CPU
-clocks — process or thread, any kind — only within the caller's own process: a
-sampling query accepts the caller's own thread, a validating one any thread of
-that group, and neither reaches another process. An ID no caller here can name
-returns InvalidInput before user-memory access; a nameable clock with no timer
-backend is refused later, by admission, with OperationNotSupported.
-Recognizing an enum does not
-grant support for every syscall: the existing setter, sleep and timerfd subsets
-and their error ordering remain enforced. The timerfd backend accepts only
-`TimerFdClock`, so invalid integer IDs cannot silently select REALTIME.
+clock-ID parsing. Queries and POSIX timer creation resolve encoded CPU clocks —
+process or thread, any kind — only within the caller's own process: a sampling
+query accepts the caller's own thread, a validating one any thread of that
+group, and neither reaches another process. An ID no caller here can name
+returns InvalidInput before a clock is read or a timer is created; a nameable
+clock with no timer backend is refused later, by admission, with
+OperationNotSupported. Timer creation reads the notification record first, so a
+bad `sevp` answers EFAULT ahead of the clock checks, and an invalid
+notification answers EINVAL before the clock's own backing is asked for.
+Recognizing an enum does not grant support for every syscall: the existing
+setter, sleep and timerfd subsets and their error ordering remain enforced. The
+timerfd backend accepts only `TimerFdClock`, so invalid integer IDs cannot
+silently select REALTIME.
 
 ### Kernel log read-back (`syslog`)
 
