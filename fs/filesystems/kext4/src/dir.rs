@@ -21,8 +21,11 @@ impl Ext4DirPos {
     /// Creates a directory position from a raw directory-file byte offset.
     ///
     /// `read_dir_from` accepts offset zero, the logical end position, and
-    /// positions previously returned by directory streaming. Other offsets may
-    /// be rejected when they do not point at an ext4 directory record boundary.
+    /// positions previously returned by directory streaming. A position that
+    /// no longer lands on a record boundary because the directory was
+    /// modified concurrently is tolerated: streaming resumes past the
+    /// straddling record instead of failing, matching Linux readdir
+    /// semantics for concurrently modified directories.
     pub const fn new(offset: u64) -> Self {
         Self(offset)
     }
@@ -212,10 +215,10 @@ impl Ext4SbInfo<'_> {
         if inode.kind() != InodeKind::Directory {
             return Err(Ext4Error::Unsupported(UnsupportedKind::InodeKind));
         }
-        if pos.get() > inode.size() {
-            return Err(Ext4Error::InvalidDirectoryPosition);
-        }
-        if pos.get() == inode.size() {
+        // A position past the end of the directory ends the iteration: the
+        // caller may hold a stale cookie from before the directory shrank,
+        // and Linux reports end-of-directory rather than an error there.
+        if pos.get() >= inode.size() {
             return Ok(());
         }
 
@@ -292,14 +295,11 @@ impl Ext4SbInfo<'_> {
             .ok_or(Ext4Error::Corrupt(CorruptKind::Truncated))?;
         let leaf_blocks = self.decode_htree_root_leaf_blocks(inode, root_bytes, block_count)?;
 
-        let pos_block = pos.get() / block_size_u64;
-        if pos_block != 0
-            && leaf_blocks
-                .binary_search(&u32::try_from(pos_block).map_err(|_| Ext4Error::Overflow)?)
-                .is_err()
-        {
-            return Err(Ext4Error::InvalidDirectoryPosition);
-        }
+        // A stale cookie may point at a block that is no longer a leaf after
+        // the tree was rebalanced; do not reject it.  The scan below resumes
+        // from the first leaf block whose entries can still follow the
+        // caller's position, as Linux does for directories modified during
+        // iteration.
 
         if !scan_directory_block(
             root_bytes,
@@ -721,8 +721,13 @@ fn scan_directory_block(
             offset = next;
             continue;
         }
+        // The record straddling the start position was modified after the
+        // caller received its cookie (a merged or repacked record).  Treat it
+        // as already consumed and keep streaming, as Linux does, instead of
+        // failing the whole iteration with EINVAL.
         if entry_offset < start_pos.get() {
-            return Err(Ext4Error::InvalidDirectoryPosition);
+            offset = next;
+            continue;
         }
         if entry.is_checksum_tail() {
             if next != bytes.len() {

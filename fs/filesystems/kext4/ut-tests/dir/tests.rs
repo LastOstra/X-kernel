@@ -31,7 +31,7 @@ fn unknown_dirent_file_type_scans_as_unknown() {
 }
 
 #[def_test]
-fn non_boundary_start_position_is_invalid() {
+fn non_boundary_start_position_skips_straddling_record() {
     let mut bytes = [0; 12];
     put_u32(&mut bytes, 0x00, 2);
     put_u16(&mut bytes, 0x04, 12);
@@ -40,18 +40,20 @@ fn non_boundary_start_position_is_invalid() {
     bytes[0x08] = b'x';
 
     let mut emitted = false;
-    let error = scan_directory_block(&bytes, 4_096, 0, Ext4DirPos::new(1), 10, &mut |_| {
+    let result = scan_directory_block(&bytes, 4_096, 0, Ext4DirPos::new(1), 10, &mut |_| {
         emitted = true;
         Ok(true)
     })
-    .expect_err("reject non-boundary directory position");
+    .expect("tolerate non-boundary directory position");
 
-    assert_eq!(error, Ext4Error::InvalidDirectoryPosition);
+    // The record straddling the start position counts as consumed; the
+    // directory keeps streaming as Linux does after concurrent modification.
+    assert!(result);
     assert!(!emitted);
 }
 
 #[def_test]
-fn directory_stream_resumes_without_losing_entries_and_rejects_non_boundary() {
+fn directory_stream_resumes_without_losing_entries_and_tolerates_non_boundary() {
     use crate::superblock::test_fixtures::recovery_test_filesystem;
     struct OneEntry(Option<Vec<u8>>);
     impl Ext4DirSink for OneEntry {
@@ -100,12 +102,15 @@ fn directory_stream_resumes_without_losing_entries_and_rejects_non_boundary() {
         position = next;
     }
     assert_eq!(resumed, expected);
+    // A non-boundary position is treated as pointing inside the record that
+    // absorbed the caller's previous boundary: streaming resumes at the next
+    // record instead of failing the iteration.
     let mut sink = OneEntry(None);
-    assert_eq!(
-        filesystem.read_dir_from(&root, Ext4DirPos::new(1), &mut sink),
-        Err(Ext4Error::InvalidDirectoryPosition)
-    );
-    assert!(sink.0.is_none());
+    let next = filesystem
+        .read_dir_from(&root, Ext4DirPos::new(1), &mut sink)
+        .expect("tolerate non-boundary directory position");
+    assert!(sink.0.is_some());
+    assert!(next.get() > 1);
 }
 
 fn put_u16(bytes: &mut [u8], offset: usize, value: u16) {
