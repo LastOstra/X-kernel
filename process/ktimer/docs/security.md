@@ -144,9 +144,13 @@ global OOM, inject every atomic interleaving or validate a record-ready protocol
 ## Failure handling
 
 Process-facing fallible APIs return `KResult`; manager admission instead returns
-the unconsumed configuration with its error for unlocked cleanup. User-visible failures are `EINVAL`
-(unknown timer, unsupported clock, unrepresentable deadline, ID
-exhaustion). Documented panics are internal-invariant assertions
+the unconsumed configuration with its error for unlocked cleanup. User-visible failures are
+`EOPNOTSUPP` (a readable clock with no POSIX-timer backing: the thread CPU clocks,
+`CLOCK_MONOTONIC_RAW`, the two coarse clocks) and `EINVAL` (unknown timer, an
+unnameable clock ID at the syscall boundary, unrepresentable deadline, ID
+exhaustion). Each answers a different question, so one clock never gets both:
+the boundary rejects an ID no caller here can name, admission rejects a nameable
+clock that has no timer. Documented panics are internal-invariant assertions
 (clock-domain mismatch in interval accounting, monotonic-ITIMER arm) and
 one structural re-lookup `expect` in `set_posix_timer` — none reachable
 from validated user input. Clock-change poll-registration failure uses a bounded retry in the alarm
