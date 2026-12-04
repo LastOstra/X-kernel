@@ -2,10 +2,11 @@
 # x-kernel shared commit-msg hook: carry the branch's xreview intent kit.
 #
 # A branch opts in when an agent has registered an intent kit for its task
-# and stored the id with `git config branch.<branch>.xreviewKit <kit_id>`
-# (docs/ai/skills/pr-ci-review/SKILL.md, "Intent kit"). On such a branch the
-# hook appends `Intent: <kit_id>` to every message without an Intent trailer,
-# except a message of only comment lines, which it leaves alone and warns about.
+# and stored the id with `git config branch.<branch>.xreviewKit <kit_id>`;
+# `make intent` does both (docs/ai/skills/pr-ci-review/SKILL.md, "Intent
+# kit"). On such a branch the hook appends `Intent: <kit_id>` to every
+# message without an Intent trailer, except a message of only comment lines,
+# which it leaves alone and warns about.
 #
 # It blocks a commit only when the message has an Intent trailer that is
 # malformed or names a kit other than the branch's. `Intent: none` marks a
@@ -110,8 +111,7 @@ if [ -z "$kit" ] && [ "$has_intent" = 0 ]; then
 		if [ "$(git config --bool --get xreview.kitHint 2>/dev/null)" != false ] &&
 			[ -z "$(git config --get "branch.$on_branch.xreviewKitHinted" 2>/dev/null)" ]; then
 			git config "branch.$on_branch.xreviewKitHinted" true 2>/dev/null
-			echo 'hint: agents register this task'\''s intent kit with xreview before writing code; commits by hand need none. See "Intent kit" in docs/ai/skills/pr-ci-review/SKILL.md.' >&2
-			echo 'hint: hide this hint: git config xreview.kitHint false' >&2
+			echo "hint: agents record the task's intent before writing code: make intent <<'EOF' ... EOF (docs/ai/skills/pr-ci-review/SKILL.md, \"Intent kit\")." >&2
 		fi
 		;;
 	esac

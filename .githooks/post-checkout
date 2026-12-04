@@ -33,6 +33,5 @@ esac
 # `git branch -d` drops this key with the branch. A failed write only means
 # the hint may show again.
 git config "branch.$branch.xreviewKitHinted" true 2>/dev/null
-echo 'hint: agents register this task'\''s intent kit with xreview before writing code; commits by hand need none. See "Intent kit" in docs/ai/skills/pr-ci-review/SKILL.md.' >&2
-echo "hint: hide this hint: git config xreview.kitHint false" >&2
+echo "hint: agents record the task's intent before writing code: make intent <<'EOF' ... EOF (docs/ai/skills/pr-ci-review/SKILL.md, \"Intent kit\")." >&2
 exit 0

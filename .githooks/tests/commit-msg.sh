@@ -66,7 +66,7 @@ expect_intents() {
 git checkout -q -b plain
 # The first commit on a branch without a kit hints once; it never blocks. This
 # covers a worktree whose post-checkout ran from an older checkout.
-commit_case unbound_first_commit_hints 0 'hint: agents register this task' -m 'docs: plain'
+commit_case unbound_first_commit_hints 0 "hint: agents record the task's intent before writing code: make intent" -m 'docs: plain'
 expect_intents unbound_first_commit_hints ''
 [[ "$(git config --get branch.plain.xreviewKitHinted)" = true ]] || fail 'unbound_first_commit_hints left no marker'
 commit_case unbound_plain_message_passes 0 '' -m 'docs: plain again'
