@@ -24,6 +24,7 @@ use kvfs::{
 };
 use linux_raw_sys::general::__kernel_off_t;
 use linux_sysno::Sysno;
+use memfs::shmem;
 use osvm::{VirtPtr, VmBytes, VmBytesMut};
 use posix_types::{IoVec, IoVectorBuf, IoVectorBufIo, UserConstPtr, UserPtr};
 
@@ -394,7 +395,7 @@ pub fn sys_fallocate(
         return Err(KError::from(LinuxError::EFBIG));
     }
     let old_size = f.size();
-
+    let native_modes = f.supported_fallocate_modes();
     if base_mode == FallocateFlags::empty() {
         // Prefer a real backend (kext4 unwritten extents). Only a backend that
         // declares no fallocate capability (empty mask) is emulated; one that
@@ -404,7 +405,7 @@ pub fn sys_fallocate(
             Ok(()) => {}
             Err(error)
                 if error.canonicalize() == KError::OperationNotSupported
-                    && f.supported_fallocate_modes().is_empty() =>
+                    && native_modes.is_empty() =>
             {
                 if !keep_size {
                     let target_size = old_size.max(end);
@@ -423,9 +424,7 @@ pub fn sys_fallocate(
             Err(error) => return Err(error),
         }
     } else if base_mode == FallocateFlags::PUNCH_HOLE {
-        if f.supported_fallocate_modes()
-            .contains(FallocateFlags::PUNCH_HOLE)
-        {
+        if native_modes.contains(FallocateFlags::PUNCH_HOLE) {
             // Backend owns the release; its errors propagate.
             f.fallocate_as(flags, start, len_u, &cred)?;
         } else {
@@ -437,10 +436,8 @@ pub fn sys_fallocate(
             }
         }
     } else if base_mode == FallocateFlags::ZERO_RANGE {
-        if f.supported_fallocate_modes()
-            .contains(FallocateFlags::ZERO_RANGE)
-        {
-            // Backend owns the zeroing/allocation; its errors propagate.
+        if native_modes.contains(FallocateFlags::ZERO_RANGE) || shmem::is_shmem(f.path()) {
+            // Shmem rejects ZERO_RANGE before the generic fallback can change its size.
             f.fallocate_as(flags, start, len_u, &cred)?;
         } else {
             // Emulate zero-range by writing zeros. KEEP_SIZE only affects bytes

@@ -31,10 +31,10 @@ to `posix/mm`.
 - `mprotect()` must not upgrade existing shared file PTEs directly to writable;
   VMA permissions may become writable, but the PTE remains write-protected
   until a write fault marks the folio dirty.
-- For shmem/memfd files, shared writable mapping policy must be checked through
-  KFS inode-scoped seal state: `F_SEAL_WRITE` and `F_SEAL_FUTURE_WRITE` reject
-  new writable shared mappings and `mprotect(PROT_WRITE)` upgrades, while
-  `F_SEAL_WRITE` also rejects shared write faults.
+- For shmem/memfd files, the inode seal state serializes admission with seal
+  changes. `F_SEAL_WRITE` requires zero shared mappings with write capability.
+  After `F_SEAL_WRITE` or `F_SEAL_FUTURE_WRITE`, new read-only shared mappings
+  cannot upgrade to writable. Earlier mappings keep their admitted capability.
 - `FileSharedRuntime::msync` must sync only the inode-owned source mapping; it
   must not touch private anonymous COW state.
 
@@ -207,3 +207,14 @@ slot and cannot receive WRITE through this policy, even if the cached frame has
 few physical references. Fork-shared anonymous slots also remain write-protected.
 Mixed-page regression coverage checks unchanged frames at mprotect return and
 isolation of child snapshots and file contents after subsequent writes.
+
+### Shared write capability and seals
+
+A read-only shared VMA from a writable descriptor can retain maximum write
+permission. That capability must exclude WRITE sealing until completed
+PTE/TLB retirement, independently of current protection. mmap admission and
+WRITE sealing update the existing shmem seal/count state atomically. New
+read-only mappings after WRITE/FUTURE_WRITE lose maximum write permission;
+pre-existing capabilities survive FUTURE_WRITE and fork/mremap inheritance.
+Unpublished runtime drop and failed population release their registrations;
+cache invalidation and mprotect alone do not retire mapping capability.

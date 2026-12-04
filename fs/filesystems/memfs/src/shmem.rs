@@ -415,7 +415,7 @@ impl ShmemObjectState {
     }
 
     /// Checks whether ordinary write operations are allowed.
-    fn check_write_allowed(&self) -> VfsResult<()> {
+    pub(super) fn check_write_allowed(&self) -> VfsResult<()> {
         if self
             .seals()
             .intersects(ShmemSealSet::WRITE | ShmemSealSet::FUTURE_WRITE)
@@ -426,21 +426,12 @@ impl ShmemObjectState {
     }
 
     /// Checks whether resizing from `old_len` to `new_len` is allowed.
-    fn check_resize_allowed(&self, old_len: u64, new_len: u64) -> VfsResult<()> {
+    pub(super) fn check_resize_allowed(&self, old_len: u64, new_len: u64) -> VfsResult<()> {
         let seals = self.seals();
         if new_len < old_len && seals.contains(ShmemSealSet::SHRINK) {
             return Err(kvfs::VfsError::OperationNotPermitted);
         }
         if new_len > old_len && seals.contains(ShmemSealSet::GROW) {
-            return Err(kvfs::VfsError::OperationNotPermitted);
-        }
-        Ok(())
-    }
-
-    /// Checks whether a new writable shared mapping is allowed.
-    fn check_shared_writable_mapping_allowed(&self) -> VfsResult<()> {
-        let seals = self.seals();
-        if seals.intersects(ShmemSealSet::WRITE | ShmemSealSet::FUTURE_WRITE) {
             return Err(kvfs::VfsError::OperationNotPermitted);
         }
         Ok(())
@@ -477,23 +468,20 @@ impl ShmemObjectState {
         *shared_pages = shared_pages.saturating_sub(pages);
     }
 
-    /// Registers active writable `MAP_SHARED` pages for `F_SEAL_WRITE`
-    /// exclusion.
-    fn register_writable_shared_pages(&self, pages: usize) -> VfsResult<()> {
-        if pages == 0 {
-            return Ok(());
-        }
+    fn admit_shared_mapping(&self, pages: usize, is_write_requested: bool) -> VfsResult<bool> {
         let seals = self.seals.lock();
         if seals.intersects(ShmemSealSet::WRITE | ShmemSealSet::FUTURE_WRITE) {
-            return Err(kvfs::VfsError::OperationNotPermitted);
+            return if is_write_requested {
+                Err(kvfs::VfsError::OperationNotPermitted)
+            } else {
+                Ok(false)
+            };
         }
         let mut writable_shared_pages = self.writable_shared_pages.lock();
         *writable_shared_pages = writable_shared_pages
             .checked_add(pages)
             .ok_or(kvfs::VfsError::InvalidInput)?;
-        drop(writable_shared_pages);
-        drop(seals);
-        Ok(())
+        Ok(true)
     }
 
     fn duplicate_writable_shared_pages(&self, pages: usize) -> VfsResult<()> {
@@ -678,6 +666,14 @@ fn state_for_location(location: &Path) -> Option<Arc<ShmemObjectState>> {
         .shmem_state()
 }
 
+/// Reports whether the location belongs to tmpfs, including ordinary named files.
+pub fn is_shmem(location: &Path) -> bool {
+    location
+        .inode()
+        .private::<MemoryNode>()
+        .is_ok_and(|node| node.inode.fs.fs_type == TMPFS_MAGIC)
+}
+
 /// Returns memfd seal bits for a shmem location.
 pub fn seal_bits_for_location(location: &Path) -> VfsResult<u32> {
     state_for_location(location)
@@ -686,9 +682,13 @@ pub fn seal_bits_for_location(location: &Path) -> VfsResult<u32> {
 }
 
 /// Adds memfd seals to a shmem location.
+///
+/// The inode data lock serializes seal publication with length and data changes.
 pub fn add_seals_for_location(location: &Path, seal_bits: u32) -> VfsResult<()> {
     let new_seals = ShmemSealSet::from_bits(seal_bits).ok_or(kvfs::VfsError::InvalidInput)?;
     let state = state_for_location(location).ok_or(kvfs::VfsError::InvalidInput)?;
+    let inode = location.inode();
+    let _data_guard = inode.lock_data();
     state.add_seals(new_seals)
 }
 
@@ -704,14 +704,6 @@ pub fn check_write_allowed(location: &Path) -> VfsResult<()> {
 pub fn check_resize_allowed(location: &Path, old_len: u64, new_len: u64) -> VfsResult<()> {
     if let Some(state) = state_for_location(location) {
         state.check_resize_allowed(old_len, new_len)?;
-    }
-    Ok(())
-}
-
-/// Checks shmem policy before creating or upgrading a writable shared mapping.
-pub fn check_shared_writable_mapping_allowed(location: &Path) -> VfsResult<()> {
-    if let Some(state) = state_for_location(location) {
-        state.check_shared_writable_mapping_allowed()?;
     }
     Ok(())
 }
@@ -739,12 +731,23 @@ pub fn unregister_shared_pages(location: &Path, pages: usize) {
     }
 }
 
-/// Registers active writable shared pages for a shmem location.
-pub fn register_writable_shared_pages(location: &Path, pages: usize) -> VfsResult<()> {
+/// Admits a shared mapping of a write-capable file and returns whether it may
+/// acquire write protection. The caller owns the registered pages on success
+/// with `true`, including when the initial protection is read-only.
+///
+/// # Errors
+/// Returns OperationNotPermitted for a writable request after WRITE or
+/// FUTURE_WRITE sealing, or InvalidInput if the page count overflows.
+pub fn admit_shared_mapping(
+    location: &Path,
+    pages: usize,
+    is_write_requested: bool,
+) -> VfsResult<bool> {
     if let Some(state) = state_for_location(location) {
-        state.register_writable_shared_pages(pages)?;
+        state.admit_shared_mapping(pages, is_write_requested)
+    } else {
+        Ok(true)
     }
-    Ok(())
 }
 
 /// Adds writable pages inherited from an existing mapping of this location.
@@ -760,7 +763,7 @@ pub fn duplicate_writable_shared_pages(location: &Path, pages: usize) -> VfsResu
     Ok(())
 }
 
-/// Unregisters active writable shared pages for a shmem location.
+/// Releases shared pages admitted with write capability for a shmem location.
 pub fn unregister_writable_shared_pages(location: &Path, pages: usize) {
     if let Some(state) = state_for_location(location) {
         state.unregister_writable_shared_pages(pages);

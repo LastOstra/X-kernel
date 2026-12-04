@@ -400,3 +400,13 @@ directly. The caller finalizes pending TLB invalidation even when the backend
 fails, before returning or publishing VMA changes. Cleared PTEs retain managed
 physical holds through retirement; file content-token cleanup checks which PTEs
 were actually cleared, preserving references for an unchanged suffix.
+
+### File capability release ordering
+
+A removed writable PTE can remain usable through a stale TLB until the page
+table modification has completed invalidation. MM therefore retires external
+mapping registrations only after that completion, including teardown and
+failed eager population. Dropping a file mapping's write capability earlier
+could permit F_SEAL_WRITE while another CPU still has write access. Range
+retirement remains distinct from cache-page invalidation, which must retain
+the live VMA's maximum write capability.

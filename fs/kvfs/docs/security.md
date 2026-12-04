@@ -1185,3 +1185,13 @@ not mutate the file.
 Each tracked mapping owns an intrusive node with weak references to its inode and mount queue. The page-index lock serializes dirty notifications and observer replacement. Final teardown has exclusive access to the page index when it unlinks a dirty mapping. The worker releases the FIFO lock before upgrading weak inode references or entering the page cache, so eviction and I/O preserve this lock order.
 
 Background submission requires live writable lifecycle admission. Under invalidate exclusion, the worker revokes shared PTEs only across contiguous runs of selected dirty pages before snapshotting, so a later store faults and redirties the folio. A busy or unsupported notifier defers its run. Clean gaps retain their aliases. Revocation is restricted to shared aliases to preserve private COW data.
+
+### Size-changing metadata updates
+
+A size request retains inode, data and exclusive invalidate protection across
+filesystem validation, backing metadata mutation and visible/cache size
+publication. Filesystem setattr callbacks must not reacquire these locks or
+report an unsolicited size change. Non-size updates keep their existing lock
+behavior, including timestamp callers that already hold data protection.
+The shared mutation boundary lets an inode owner serialize seal publication
+with buffered writes, truncate and metadata-driven resizing.

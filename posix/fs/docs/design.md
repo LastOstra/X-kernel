@@ -400,7 +400,8 @@ may leave partially written fields beyond the returned byte count.
    `EOPNOTSUPP`.
 5. `PUNCH_HOLE`, `ZERO_RANGE` route to the backend when it declares the mode;
    otherwise they fall back to chunked zero writes, which free no blocks and
-   leave the range allocated.
+   leave the range allocated. Shmem objects reject unsupported `ZERO_RANGE`
+   before the fallback can grow or write the file.
 
 ### `FS_IOC_FIEMAP`
 
@@ -723,3 +724,10 @@ the append-only exception for a two-current-times touch.
 Inode flags continue to use copied u32 values at the ioctl boundary; KVFS
 and the concrete filesystem own authorization, mapped-write exclusion and
 journaled publication.
+
+## Native allocation and unsupported ZERO_RANGE
+
+Regular files on ext4 retain the existing ZERO_RANGE write fallback when the
+backend has no native ZERO_RANGE operation. Shmem objects reject ZERO_RANGE
+before any size change. The native shmem allocation operation handles plain
+allocation and KEEP_SIZE together with the inode's seal checks.

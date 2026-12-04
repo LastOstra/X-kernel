@@ -1036,14 +1036,16 @@ fn failed_protect_retires_tokens_for_the_already_cleared_prefix() {
     let next = runtime.start + PAGE_SIZE_4K;
     let readonly_file = crate::test_support::open_test_file(file.path().clone(), 0);
     let mut guard = mm.lock();
-    let next_runtime = crate::shared::new_shared_runtime(crate::shared::FileSharedRuntimeSpec {
+    let (next_runtime, _) = crate::shared::new_shared_runtime(crate::shared::FileSharedRuntimeSpec {
+        is_write_requested: false,
+        may_write: false,
         start: next,
         len: PAGE_SIZE_4K,
         file: readonly_file,
         offset: 0,
         mm_id: guard.mm_id(),
         invalidate: guard.invalidate_handle(&mm),
-    });
+    }).expect("admit read-only mapping");
     let flags = MappingFlags::USER | MappingFlags::READ | MappingFlags::WRITE;
     let next_vma = VmArea::new(
         next,

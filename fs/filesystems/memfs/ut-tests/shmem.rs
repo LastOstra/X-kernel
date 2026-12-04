@@ -29,6 +29,28 @@ fn memfd_files_express_file_copy_support() {
 }
 
 #[def_test]
+fn memfd_metadata_size_updates_obey_grow_and_shrink_seals() {
+    let object = create_memfd_file("metadata-seal", true, kcred::initial_cred()).unwrap();
+    let file = object.into_file(kcred::initial_cred()).unwrap();
+    file.truncate(4096).unwrap();
+    add_seals_for_location(
+        file.path(),
+        (ShmemSealSet::GROW | ShmemSealSet::SHRINK).bits(),
+    )
+    .unwrap();
+    for size in [0, 8192] {
+        assert_eq!(
+            file.path().dentry().update_metadata(kvfs::MetadataUpdate {
+                size: Some(size),
+                ..Default::default()
+            }),
+            Err(kvfs::VfsError::OperationNotPermitted)
+        );
+        assert_eq!(file.size(), 4096);
+    }
+}
+
+#[def_test]
 fn tmpfs_context_defaults_to_half_of_total_pages() {
     for (total_pages, limit) in [(2, 1), (3, 1), (256, 128)] {
         let options = parse_tmpfs_context_options(None, total_pages).unwrap();
@@ -52,7 +74,8 @@ fn tmpfs_zero_default_page_limit_allows_writes() {
             &TMPFS_TYPE,
             SuperBlockFlags::empty(),
             options.mount_options(),
-        ).unwrap();
+        )
+        .unwrap();
         let root = Mount::new_root(&fs).root_path();
         let file = kvfs::Filename::new("zero-default")
             .open_with_flags_at(
@@ -267,7 +290,8 @@ fn tmpfs_mount_options_apply_root_metadata() {
             root_uid: 1000,
             root_gid: 100,
         },
-    ).unwrap();
+    )
+    .unwrap();
     let metadata = fs.root_dir().metadata();
 
     assert_eq!(metadata.mode.permission().bits(), 0o700);
@@ -317,9 +341,10 @@ fn shmem_write_and_future_write_seals_reject_shared_writable_mapping() {
     );
 
     assert_eq!(
-        state.check_shared_writable_mapping_allowed(),
+        state.admit_shared_mapping(1, true),
         Err(kvfs::VfsError::OperationNotPermitted)
     );
+    assert_eq!(state.admit_shared_mapping(1, false), Ok(false));
     assert_eq!(
         state.check_shared_write_fault_allowed(),
         Err(kvfs::VfsError::OperationNotPermitted)
@@ -335,7 +360,7 @@ fn shmem_future_write_seal_allows_existing_shared_write_fault() {
     );
 
     assert_eq!(
-        state.check_shared_writable_mapping_allowed(),
+        state.admit_shared_mapping(1, true),
         Err(kvfs::VfsError::OperationNotPermitted)
     );
     assert_eq!(state.check_shared_write_fault_allowed(), Ok(()));
@@ -380,7 +405,7 @@ fn shmem_write_seal_rejects_active_writable_shared_pages() {
     );
 
     state.register_shared_pages(1).unwrap();
-    state.register_writable_shared_pages(1).unwrap();
+    assert_eq!(state.admit_shared_mapping(1, false), Ok(true));
     assert_eq!(state.shared_pages(), 1);
     assert_eq!(state.writable_shared_pages(), 1);
     assert_eq!(
@@ -425,21 +450,121 @@ fn memfd_write_seal_blocks_write_policy() {
 }
 
 #[def_test]
-fn memfd_resize_seals_block_growth_and_shrink_policy() {
-    let shmem = create_memfd_file("memfd:test", true, kcred::initial_cred()).unwrap();
+fn memfd_resize_seals_block_growth_and_shrink() {
+    let cred = kcred::initial_cred();
+    let shmem = create_memfd_file("memfd:test", true, cred.clone()).unwrap();
     let location = shmem.location();
 
+    location.truncate(4096, &cred).unwrap();
     assert_eq!(
         add_seals_for_location(location, (ShmemSealSet::GROW | ShmemSealSet::SHRINK).bits()),
         Ok(())
     );
     assert_eq!(
-        check_resize_allowed(location, 4096, 8192),
+        location.truncate(8192, &cred),
         Err(kvfs::VfsError::OperationNotPermitted)
     );
     assert_eq!(
-        check_resize_allowed(location, 4096, 0),
+        location.truncate(0, &cred),
         Err(kvfs::VfsError::OperationNotPermitted)
     );
-    assert_eq!(check_resize_allowed(location, 4096, 4096), Ok(()));
+    assert_eq!(location.truncate(4096, &cred), Ok(()));
+    assert_eq!(location.inode().size(), 4096);
+}
+
+#[def_test]
+fn memfd_buffered_writes_and_truncate_enforce_inode_seals() {
+    for seal in [ShmemSealSet::WRITE, ShmemSealSet::FUTURE_WRITE] {
+        let file = create_memfd_file("sealed-buffered-write", true, kcred::initial_cred())
+            .unwrap()
+            .into_file(kcred::initial_cred())
+            .unwrap();
+        file.truncate(4096).unwrap();
+        add_seals_for_location(file.path(), seal.bits()).unwrap();
+        assert_eq!(
+            file.write_from(b"X", &mut 0),
+            Err(kvfs::VfsError::OperationNotPermitted)
+        );
+        let mut byte = [1];
+        assert_eq!(file.read_from(&mut byte, &mut 0), Ok(1));
+        assert_eq!(byte, [0]);
+    }
+    let file = create_memfd_file("sealed-truncate", true, kcred::initial_cred())
+        .unwrap()
+        .into_file(kcred::initial_cred())
+        .unwrap();
+    file.truncate(4096).unwrap();
+    add_seals_for_location(file.path(), (ShmemSealSet::GROW | ShmemSealSet::SHRINK).bits())
+        .unwrap();
+    for size in [0, 8192] {
+        assert_eq!(file.truncate(size), Err(kvfs::VfsError::OperationNotPermitted));
+        assert_eq!(file.size(), 4096);
+    }
+    assert_eq!(file.truncate(4096), Ok(()));
+}
+
+#[def_test]
+fn memfd_grow_seal_preserves_completed_write_chunks_and_native_copy() {
+    let input = create_memfd_file("seal-copy-source", true, kcred::initial_cred())
+        .unwrap()
+        .into_file(kcred::initial_cred())
+        .unwrap();
+    let payload = alloc::vec![0x5a; 8192];
+    input.write_from(&payload, &mut 0).unwrap();
+    for size in [4096, 4100] {
+        let file = create_memfd_file("sealed-short-write", true, kcred::initial_cred())
+            .unwrap()
+            .into_file(kcred::initial_cred())
+            .unwrap();
+        file.truncate(size).unwrap();
+        add_seals_for_location(file.path(), ShmemSealSet::GROW.bits()).unwrap();
+        assert_eq!(file.write_from(&payload, &mut 0), Ok(4096));
+        assert_eq!(file.size(), size);
+        let mut tail = [1];
+        file.read_from(&mut tail, &mut 4095).unwrap();
+        assert_eq!(tail, [0x5a]);
+        if size > 4096 {
+            file.read_from(&mut tail, &mut 4096).unwrap();
+            assert_eq!(tail, [0]);
+        }
+        assert_eq!(file.copy_chunk_from(&input, 0, 0, 8192), Some(Ok(4096)));
+        assert_eq!(file.size(), size);
+    }
+}
+
+#[def_test]
+fn memfd_native_allocation_obeys_growth_seal_without_becoming_a_write() {
+    let file = create_memfd_file("sealed-allocation", true, kcred::initial_cred())
+        .unwrap()
+        .into_file(kcred::initial_cred())
+        .unwrap();
+    add_seals_for_location(file.path(), ShmemSealSet::WRITE.bits()).unwrap();
+    assert_eq!(file.fallocate(kvfs::FallocateFlags::empty(), 0, 4096), Ok(()));
+    assert_eq!(file.size(), 4096);
+    assert_eq!(file.fallocate(kvfs::FallocateFlags::ZERO_RANGE, 0, 8192),
+        Err(kvfs::VfsError::from(kerrno::LinuxError::EOPNOTSUPP)));
+    assert_eq!(file.size(), 4096);
+    add_seals_for_location(file.path(), ShmemSealSet::GROW.bits()).unwrap();
+    assert_eq!(file.fallocate(kvfs::FallocateFlags::KEEP_SIZE, 4096, 4096),
+        Err(kvfs::VfsError::OperationNotPermitted));
+    assert_eq!(file.size(), 4096);
+}
+
+#[def_test]
+fn named_tmpfs_files_use_shmem_allocation_policy_without_memfd_state() {
+    let fs = new_tmpfs(SuperBlockFlags::empty()).unwrap();
+    let root = Mount::new_root(&fs).root_path();
+    let file = kvfs::Filename::new("plain-tmpfs-allocation")
+        .open_with_flags_at(&root, &root, O_RDWR | O_CREAT | O_EXCL,
+            NodePermission::from_bits_truncate(0o600), NodePermission::empty(),
+            kcred::initial_cred())
+        .unwrap();
+    assert!(is_shmem(file.path()));
+    assert!(state_for_location(file.path()).is_none());
+    assert_eq!(file.fallocate(kvfs::FallocateFlags::ZERO_RANGE, 0, 4096),
+        Err(kvfs::VfsError::from(kerrno::LinuxError::EOPNOTSUPP)));
+    assert_eq!(file.size(), 0);
+    assert_eq!(file.fallocate(kvfs::FallocateFlags::empty(), 0, 4096), Ok(()));
+    assert_eq!(file.mapping().nrpages(), 1);
+    assert!(file.mapping().with_folio(0, |folio| folio.unwrap().is_dirty()).unwrap());
 }

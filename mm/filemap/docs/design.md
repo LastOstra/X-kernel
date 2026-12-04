@@ -155,9 +155,11 @@ sys_mmap
    dirty, and only then remaps the PTE writable.
 7. `mprotect(PROT_WRITE)` updates VMA permissions but keeps existing shared
    file PTEs write-protected, so write-fault dirty tracking is preserved.
-8. For shmem/memfd files, `F_SEAL_WRITE` and `F_SEAL_FUTURE_WRITE` reject new
-   writable shared mappings and `mprotect(PROT_WRITE)` upgrades. `F_SEAL_WRITE`
-   also rejects later shared write faults.
+8. For shmem/memfd files, mapping admission checks seals and registers the
+   maximum write capability together. `F_SEAL_WRITE` and
+   `F_SEAL_FUTURE_WRITE` reject new writable shared requests and remove maximum
+   write permission from new read-only ones. Existing mappings admitted with
+   write capability retain it through `mprotect()` and `F_SEAL_FUTURE_WRITE`.
 
 ### Private file fault
 
@@ -209,9 +211,9 @@ Supported now:
 - read-only file `MAP_SHARED`;
 - writable regular-file `MAP_SHARED` with write-fault dirty tracking;
 - filesystem `page_mkwrite` preparation for shared write faults;
-- memfd/shmem `F_SEAL_WRITE` and `F_SEAL_FUTURE_WRITE` enforcement for new
-  shared writable mappings and `mprotect(PROT_WRITE)`;
-- memfd/shmem `F_SEAL_WRITE` refusal while writable shared mappings are active,
+- memfd/shmem admission after `F_SEAL_WRITE` or `F_SEAL_FUTURE_WRITE`, and
+  `mprotect(PROT_WRITE)` for mappings admitted before and after the seal;
+- memfd/shmem `F_SEAL_WRITE` refusal while write-capable shared mappings are active,
   using filemap runtime registration against KFS inode-scoped shmem state;
 - file `MAP_PRIVATE` first fault;
 - file-private COW and fork isolation through `AnonPrivateObject`;
@@ -286,9 +288,9 @@ Live inode cache invalidation uses the registered file-view notifier's
 matching PTEs and completed TLB invalidation. A busy MM is reported to the
 address-space owner for retry, without blocking under its invalidate write lock.
 Shared read faults hold the address-space invalidate read lock through cache
-population and PTE publication. Shared mappings check file access and shmem
-seals at creation and permission changes. Write faults check current inode
-policy; transient admission contention is retried after releasing the MM.
+population and PTE publication. Shared mapping admission freezes maximum write capability under shmem seal
+policy. Permission changes check the admitted capability and live file access;
+write faults check current inode policy; transient admission contention is retried after releasing the MM.
 
 File runtime field order drops reverse-mapping registrations before file and
 backing-page references. Thus final file release can trigger filesystem teardown
@@ -346,3 +348,39 @@ slot before allowing exclusive backing to regain WRITE. Fork-shared anonymous
 copies and file-cache leaves stay read-only. The existing PTE walk handles mixed
 ranges without materializing holes or copying contents; permission downgrades
 skip the object lookup. Object offsets retain the runtime's anonymous origin.
+
+## Writable-capable shared mappings and memfd seals
+
+Each shared file runtime retains the maximum write capability admitted when
+the mapping is created. Read-only mappings from writable descriptors count
+for F_SEAL_WRITE exclusion, and reducing current protection does not release
+that capability. Split/fork/move runtimes inherit it; completed PTE/TLB
+retirement releases the registered ranges. Unpublished runtimes release their admission on drop; failed
+population releases it even when another reference retains the runtime.
+Registration and WRITE seal publication share the existing shmem seal/count
+synchronization.
+
+FUTURE_WRITE preserves write capability of mappings admitted before the seal,
+including an existing read-only mapping that may later gain write protection.
+New read-only mappings after WRITE/FUTURE_WRITE clear their maximum WRITE
+permission; new shared writable mappings fail. Private COW mappings retain
+their existing behavior. The runtime's maximum capability and registered
+ranges serve distinct roles: admission policy versus live range ownership.
+
+```mermaid
+flowchart LR
+    A[Shared mmap admission] --> B[Freeze maximum write capability]
+    B --> C[Register capable ranges]
+    C --> D[mprotect preserves capability]
+    C --> E[Fork or split inherits capability]
+    D --> F[Retirement unregisters ranges]
+    E --> F
+    F --> G[WRITE seal allowed when no capable range remains]
+```
+
+The semantic baseline is Linux v6.8 (`e8f897f4afef`):
+`mm/shmem.c` (`shmem_write_begin`, `shmem_setattr`, `shmem_fallocate`),
+`mm/memfd.c` (`memfd_add_seals`), `include/linux/mm.h` (`seal_check_write`),
+and `include/linux/fs.h` (`mapping_map_writable`, `mapping_deny_writable`).
+The regression scenarios originated in PR 1310. The executable probe and the
+contract mapping are documented in `docs/experiments/memfd-seal-io/README.md`.

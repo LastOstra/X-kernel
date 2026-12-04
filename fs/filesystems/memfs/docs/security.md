@@ -145,6 +145,10 @@ This crate contains no `unsafe`.
    - Mitigation: only adding seals is allowed (after `F_SEAL_SEAL`, every new seal is rejected);
      when `MFD_ALLOW_SEALING` is not set, `F_SEAL_SEAL` is applied at creation, matching Linux.
 
+Shmem truncate and buffered write enforce size and write seals under the
+inode data lock. Native copy uses the same destination write operation, and
+`F_ADD_SEALS` serializes seal publication through that lock.
+
 ## Failure Mode and Effects Analysis (FMEA)
 
 | Failure | Condition | Handling | Impact |
@@ -218,3 +222,15 @@ Buffered acceptance and visible size publication share the copied folio lock.
 The memfs write-end hook only updates size/metadata and cannot reacquire folios
 or wait for I/O. KVFS performs cancellation and cache rollback outside that
 lock, preserving the existing resident-page accounting and lifecycle owner.
+
+### Seal mutation and mapping capability ordering
+
+Seal publication and ordinary data/size changes share the inode data lock.
+The write-begin hook checks WRITE/FUTURE_WRITE and each chunk's GROW boundary;
+truncate and setattr compare against the VFS-visible size before changing
+backing metadata. Partial writes retain committed bytes. Native allocation
+validates GROW for KEEP_SIZE as well as growth; allocated zeroed folios stay
+dirty as volatile backing without bypassing ordinary write-seal checks.
+The seal/count mutex ordering atomically excludes WRITE sealing while any
+shared mapping retains maximum write capability. FUTURE_WRITE preserves
+already admitted capabilities and strips it from new read-only mappings.

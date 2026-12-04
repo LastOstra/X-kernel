@@ -554,6 +554,9 @@ impl MmSpace {
             vma.runtime()
                 .ok_or(KError::BadAddress)?
                 .on_invalidate_complete(overlap);
+            vma.runtime()
+                .ok_or(KError::BadAddress)?
+                .on_mapping_retired(overlap);
             if vma.is_accounted() {
                 commit::uncharge(overlap.size());
             }
@@ -648,6 +651,9 @@ impl MmSpace {
             vma.runtime()
                 .expect("runtime entry must exist for every VMA")
                 .on_invalidate_complete(vma.range());
+            vma.runtime()
+                .expect("runtime entry must exist for every VMA")
+                .on_mapping_retired(vma.range());
             if vma.is_accounted() {
                 commit::uncharge(vma.size());
             }
@@ -1253,7 +1259,9 @@ impl MmSpace {
                 runtime.unmap(vma.range(), &mut modify)?;
                 modify.finish();
             }
-            runtime.on_invalidate_complete(VirtAddrRange::from_start_size(start, size));
+            let range = VirtAddrRange::from_start_size(start, size);
+            runtime.on_invalidate_complete(range);
+            runtime.on_mapping_retired(range);
             self.vmas.unmap(start, size);
             if is_accounted {
                 commit::uncharge(size);

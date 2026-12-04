@@ -35,7 +35,10 @@ fn file_mapper(name: &str, length: usize, offset: usize) -> FileMapper {
             observer,
             invalidate,
         },
-        FileMappingMode::Shared,
+        FileMappingMode::Shared {
+            is_write_requested: true,
+            may_write: true,
+        },
     )
 }
 

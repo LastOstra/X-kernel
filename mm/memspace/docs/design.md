@@ -638,3 +638,15 @@ spans backend admission, PTE changes, synchronous `finish`, and VMA publication.
 Backend errors may leave an updated prefix; VMA flags change only after the
 backend succeeds. File runtimes release content tokens only for cleared leaves,
 including when a later leaf fails.
+
+## File mapping capability retirement
+
+Mapping-level policy registrations can outlive removed PTEs until TLB
+invalidation completes. Normal unmap, address-space teardown and failed
+population call `on_mapping_retired` after `on_invalidate_complete`, while
+retaining MM serialization. Transactional mremap uses the same callback for
+completed source retirement or an unpublished destination rollback. The
+callback releases only registrations belonging to the supplied range and
+must not re-enter MM or edit PTEs. Filemap uses this boundary for the
+VM_MAYWRITE capability that excludes F_SEAL_WRITE; cache invalidation and
+mprotect alone do not retire that capability.

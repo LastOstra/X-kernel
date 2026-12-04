@@ -9,7 +9,6 @@ use kerrno::KResult;
 use khal::paging::{MappingFlags, PageSize};
 use kvfs::{MmapMapper, VfsFile};
 use memaddr::{MemoryAddr, PhysAddrRange, VirtAddr};
-use memfs::shmem;
 use memspace::{InvalidateHandle, MmObserver, VmArea, VmRuntimeRef};
 
 use crate::{
@@ -87,7 +86,7 @@ impl MmapMapper for FileMapper {
     }
 
     fn map_file_backed(&mut self) -> kvfs::VfsResult<()> {
-        self.runtime = Some(build_file_runtime(
+        let (runtime, may_write) = build_file_runtime(
             self.req.start,
             self.req.length,
             &self.req.file,
@@ -99,7 +98,11 @@ impl MmapMapper for FileMapper {
                 observer: &self.req.observer,
                 invalidate: self.req.invalidate.clone(),
             },
-        )?);
+        )?;
+        if may_write == Some(false) {
+            self.req.max_flags.remove(MappingFlags::WRITE);
+        }
+        self.runtime = Some(runtime);
         Ok(())
     }
 
@@ -159,9 +162,12 @@ fn mmap_file(req: FileMmapRequest, mode: FileMappingMode) -> KResult<(VmArea, Vm
 pub fn mmap_shared_file(req: FileMmapRequest) -> KResult<(VmArea, VmRuntimeRef)> {
     if req.flags.contains(MappingFlags::WRITE) {
         req.file.check_shared_writable_mapping()?;
-        shmem::check_shared_writable_mapping_allowed(req.file.path())?;
     }
-    mmap_file(req, FileMappingMode::Shared)
+    let mode = FileMappingMode::Shared {
+        is_write_requested: req.flags.contains(MappingFlags::WRITE),
+        may_write: req.max_flags.contains(MappingFlags::WRITE),
+    };
+    mmap_file(req, mode)
 }
 
 /// Resolves a Linux `MAP_PRIVATE`-style file-backed mapping request.

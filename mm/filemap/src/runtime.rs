@@ -167,16 +167,24 @@ pub(crate) fn build_file_runtime(
     page_size: PageSize,
     mode: FileMappingMode,
     ctx: FileRuntimeContext<'_>,
-) -> KResult<VmRuntimeRef> {
+) -> KResult<(VmRuntimeRef, Option<bool>)> {
     match mode {
-        FileMappingMode::Shared => Ok(new_shared_runtime(FileSharedRuntimeSpec {
-            start,
-            len,
-            file: file.clone(),
-            offset,
-            mm_id: ctx.mm_id,
-            invalidate: ctx.invalidate,
-        })),
+        FileMappingMode::Shared {
+            is_write_requested,
+            may_write,
+        } => {
+            let (runtime, may_write) = new_shared_runtime(FileSharedRuntimeSpec {
+                is_write_requested,
+                may_write,
+                start,
+                len,
+                file: file.clone(),
+                offset,
+                mm_id: ctx.mm_id,
+                invalidate: ctx.invalidate,
+            })?;
+            Ok((runtime, Some(may_write)))
+        }
         FileMappingMode::Private => new_private_runtime(
             start,
             len,
@@ -185,7 +193,8 @@ pub(crate) fn build_file_runtime(
             offset as u64,
             None,
             Some(ctx),
-        ),
+        )
+        .map(|runtime| (runtime, None)),
     }
 }
 

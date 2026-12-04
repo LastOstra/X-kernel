@@ -28,7 +28,10 @@ unittest::path_mod_test!(mmap_tests, "../ut-tests/mmap.rs");
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum FileMappingMode {
     /// Linux `MAP_SHARED` / shared file-backed mapping.
-    Shared,
+    Shared {
+        is_write_requested: bool,
+        may_write: bool,
+    },
     /// Linux `MAP_PRIVATE` / private file-backed mapping.
     Private,
 }

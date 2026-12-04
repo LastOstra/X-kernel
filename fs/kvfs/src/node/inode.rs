@@ -458,6 +458,9 @@ pub trait InodeOperations: Send + Sync + 'static {
     /// Filesystems must omit fields they ignored and return any value they
     /// normalized to match their storage or protocol representation. KVFS
     /// publishes only the returned values to the resident inode.
+    /// For a size request the caller holds the inode data and exclusive cache
+    /// invalidation locks. Implementations must report a size only in response
+    /// to a size request and must not reacquire either lock in this callback.
     ///
     /// Authorization already happened at the VFS `Path` layer (`chown`,
     /// `chmod`, `set_times`, and `truncate` check ownership and write access
@@ -2094,9 +2097,8 @@ impl VfsInode {
 
     /// Updates the metadata of the node.
     ///
-    /// An applied size is published through
-    /// [`Self::update_size_after_backing_change`], so cached folios and
-    /// mappings are resized or invalidated before this returns.
+    /// Size requests hold the data and exclusive cache invalidation locks across
+    /// the filesystem callback and visible size publication.
     /// Acquires the inode lock, exclusive; callers must not already hold the
     /// inode or data locks. Timestamp requests use the dedicated typed entry.
     pub fn update_metadata(&self, dentry: &Dentry, update: MetadataUpdate) -> VfsResult<()> {
@@ -2222,12 +2224,18 @@ impl VfsInode {
         if changed && update.ctime.is_none() {
             update.ctime = Some(self.current_time());
         }
+        // Keep filesystem validation, backing metadata and visible/cache size
+        // under the same ordering as truncate and seal publication.
+        let _data_guard = update.size.map(|_| self.lock_data());
+        let _invalidate_guard = update
+            .size
+            .map(|_| self.mapping.lock_invalidate_exclusive());
         let applied = self
             .inode_operations
             .as_ref()
             .setattr(&MountIdmap, dentry, update)?;
         if let Some(size) = applied.size {
-            self.update_size_after_backing_change(size)?;
+            self.truncate_setsize(size)?;
         }
         if let Some(atime) = applied.atime {
             self.set_accessed_at(atime);

@@ -82,6 +82,7 @@ fn shared_and_private_runtime_share_same_file_source_object() {
         ),
         shared_ranges: Mutex::new(Vec::new()),
         writable_shared_ranges: Mutex::new(Vec::new()),
+        may_write: false,
     };
     let (_vma, private) = new_file_private_vma(
         VirtAddr::from_usize(0x20000),
@@ -218,6 +219,7 @@ fn msync_sync_dispatches_file_range_datasync_and_propagates_persistence_failure(
         ),
         shared_ranges: Mutex::new(Vec::new()),
         writable_shared_ranges: Mutex::new(Vec::new()),
+        may_write: false,
     }));
     let range = (3 * PAGE_SIZE_4K) as u64..(4 * PAGE_SIZE_4K) as u64;
     assert_eq!(runtime.msync(range.clone()), Ok(()));
@@ -255,14 +257,17 @@ fn shared_relocation_releases_seal_registrations(fail_preparation: bool) {
     let target = start + 0x80_000;
     let mm_id = mm.lock().mm_id();
     let invalidate = mm.lock().invalidate_handle(&mm);
-    let runtime = super::new_shared_runtime(super::FileSharedRuntimeSpec {
+    let (runtime, _) = super::new_shared_runtime(super::FileSharedRuntimeSpec {
+        is_write_requested: true,
+        may_write: true,
         start,
         len,
         file: file.clone(),
         offset: 0,
         mm_id,
         invalidate,
-    });
+    })
+    .expect("admit writable shared relocation mapping");
     let vma = VmArea::new(
         start,
         len,
@@ -383,14 +388,17 @@ fn live_cache_invalidation_removes_shared_ptes_before_releasing_pages() {
     let flags = MappingFlags::READ | MappingFlags::WRITE | MappingFlags::USER;
     let mm_id = mm.lock().mm_id();
     let invalidate = mm.lock().invalidate_handle(&mm);
-    let runtime = super::new_shared_runtime(super::FileSharedRuntimeSpec {
+    let (runtime, _) = super::new_shared_runtime(super::FileSharedRuntimeSpec {
+        is_write_requested: true,
+        may_write: true,
         start,
         len: PAGE_SIZE_4K,
         file: file.clone(),
         offset: 0,
         mm_id,
         invalidate,
-    });
+    })
+    .expect("admit live shared cache mapping");
     let vma = VmArea::new(
         start,
         PAGE_SIZE_4K,
@@ -537,14 +545,17 @@ fn write_only_shared_first_fault(after_protect: bool) {
     };
     let mm_id = mm.lock().mm_id();
     let invalidate = mm.lock().invalidate_handle(&mm);
-    let runtime = super::new_shared_runtime(super::FileSharedRuntimeSpec {
+    let (runtime, _) = super::new_shared_runtime(super::FileSharedRuntimeSpec {
+        is_write_requested: initial.contains(MappingFlags::WRITE),
+        may_write: true,
         start,
         len: PAGE_SIZE_4K,
         file: file.clone(),
         offset: 0,
         mm_id,
         invalidate,
-    });
+    })
+    .expect("admit shared write-fault mapping");
     let vma = VmArea::new(
         start,
         PAGE_SIZE_4K,
@@ -607,4 +618,90 @@ fn shared_write_only_mapping_resolves_first_write_without_read_permission() {
 #[def_test]
 fn shared_write_only_protection_resolves_a_previously_absent_page() {
     write_only_shared_first_fault(true);
+}
+
+fn sealable_mapping_request(
+    file: &Arc<kvfs::VfsFile>,
+    mm: &Arc<Mutex<MmSpace>>,
+    length: usize,
+) -> crate::mmap::FileMmapRequest {
+    let observer = memspace::MmObserver::new(mm);
+    let invalidate = observer.invalidate_handle();
+    crate::mmap::FileMmapRequest {
+        start: VirtAddr::from_usize(0x400_000),
+        length,
+        offset: 0,
+        page_size: PageSize::Size4K,
+        flags: MappingFlags::USER | MappingFlags::READ,
+        max_flags: MappingFlags::USER | MappingFlags::READ | MappingFlags::WRITE,
+        file: file.clone(),
+        mm_id: mm.lock().mm_id(),
+        observer,
+        invalidate,
+    }
+}
+
+#[def_test]
+fn readonly_shared_capability_survives_future_write_fork_and_partial_unmap() {
+    use linux_raw_sys::general::{F_SEAL_FUTURE_WRITE, F_SEAL_WRITE};
+    use memfs::shmem;
+
+    let file = shmem::create_memfd_file("maywrite-fork", true, kcred::initial_cred())
+        .unwrap().into_file(kcred::initial_cred()).unwrap();
+    file.truncate((2 * PAGE_SIZE_4K) as u64).unwrap();
+    let mm = Arc::new(Mutex::new(MmSpace::new_user_empty().unwrap()));
+    let req = sealable_mapping_request(&file, &mm, 2 * PAGE_SIZE_4K);
+    let start = req.start;
+    let (vma, runtime) = crate::mmap::mmap_shared_file(req).unwrap();
+    mm.lock().map_runtime_vma(vma, false, runtime).unwrap();
+    assert_eq!(shmem::add_seals_for_location(file.path(), F_SEAL_WRITE),
+        Err(kvfs::VfsError::ResourceBusy));
+    shmem::add_seals_for_location(file.path(), F_SEAL_FUTURE_WRITE).unwrap();
+    let writable = MappingFlags::USER | MappingFlags::READ | MappingFlags::WRITE;
+    mm.lock().protect(start, PAGE_SIZE_4K, writable).unwrap();
+    mm.lock().protect(start, PAGE_SIZE_4K, writable - MappingFlags::WRITE).unwrap();
+    let child = mm.lock().try_clone().unwrap();
+    mm.lock().unmap(start, PAGE_SIZE_4K).unwrap();
+    assert_eq!(shmem::add_seals_for_location(file.path(), F_SEAL_WRITE),
+        Err(kvfs::VfsError::ResourceBusy));
+    mm.lock().clear();
+    assert_eq!(shmem::add_seals_for_location(file.path(), F_SEAL_WRITE),
+        Err(kvfs::VfsError::ResourceBusy));
+    child.lock().clear();
+    assert_eq!(shmem::add_seals_for_location(file.path(), F_SEAL_WRITE), Ok(()));
+}
+
+#[def_test]
+fn failed_shared_population_releases_capability_while_runtime_is_retained() {
+    use linux_raw_sys::general::F_SEAL_WRITE;
+    use memfs::shmem;
+
+    let file = shmem::create_memfd_file("maywrite-populate-failure", true, kcred::initial_cred())
+        .unwrap().into_file(kcred::initial_cred()).unwrap();
+    file.truncate(PAGE_SIZE_4K as u64).unwrap();
+    let mm = Arc::new(Mutex::new(MmSpace::new_user_empty().unwrap()));
+    let req = sealable_mapping_request(&file, &mm, 2 * PAGE_SIZE_4K);
+    let start = req.start;
+    let (vma, runtime) = crate::mmap::mmap_shared_file(req).unwrap();
+    let retained = runtime.clone();
+    assert!(mm.lock().map_runtime_vma(vma, true, runtime).is_err());
+    assert!(mm.lock().find_vma(start).is_none());
+    assert_eq!(shmem::add_seals_for_location(file.path(), F_SEAL_WRITE), Ok(()));
+    drop(retained);
+}
+
+#[def_test]
+fn unpublished_shared_runtime_releases_capability_on_drop() {
+    use linux_raw_sys::general::F_SEAL_WRITE;
+    use memfs::shmem;
+
+    let file = shmem::create_memfd_file("maywrite-unpublished", true, kcred::initial_cred())
+        .unwrap().into_file(kcred::initial_cred()).unwrap();
+    let mm = Arc::new(Mutex::new(MmSpace::new_user_empty().unwrap()));
+    let req = sealable_mapping_request(&file, &mm, PAGE_SIZE_4K);
+    let (_vma, runtime) = crate::mmap::mmap_shared_file(req).unwrap();
+    assert_eq!(shmem::add_seals_for_location(file.path(), F_SEAL_WRITE),
+        Err(kvfs::VfsError::ResourceBusy));
+    drop(runtime);
+    assert_eq!(shmem::add_seals_for_location(file.path(), F_SEAL_WRITE), Ok(()));
 }

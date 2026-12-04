@@ -455,3 +455,12 @@ touch from explicit updates before resolving requested times; NOW plus OMIT is
 still explicit for append-only policy. Inode-flag ioctl
 requests use current subjective credentials; CAP_LINUX_IMMUTABLE is required
 for immutable/append-only transitions independently of opener credentials.
+
+### Sealed tmpfs space operations
+
+The syscall layer delegates plain allocation and KEEP_SIZE to the native
+filesystem operation, which owns seal validation and visible size publication.
+Unsupported ZERO_RANGE on anonymous and named tmpfs files fails before truncate
+or zero writes can mutate the object. Regular ext4 files keep the existing
+zero-write fallback. Ordinary buffered write failures retain the byte count
+already committed by earlier filesystem-approved chunks.

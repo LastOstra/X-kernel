@@ -22,7 +22,10 @@ use crate::runtime::{SharedFileSourceAdapter, SharedFileSourceSpec};
 pub(crate) struct FileSharedRuntimeInner {
     source: SharedFileSourceAdapter,
     shared_ranges: Mutex<Vec<VirtAddrRange>>,
+    // Counts VM_MAYWRITE capability until retirement, including read-only
+    // current protection. F_SEAL_WRITE excludes these mappings atomically.
     writable_shared_ranges: Mutex<Vec<VirtAddrRange>>,
+    may_write: bool,
 }
 
 impl FileSharedRuntimeInner {
@@ -69,20 +72,14 @@ impl FileSharedRuntimeInner {
         missing
     }
 
-    fn register_writable_shared_range(&self, range: VirtAddrRange, is_new: bool) -> KResult {
+    fn inherit_writable_shared_range(&self, range: VirtAddrRange) -> KResult {
         let mut ranges = self.writable_shared_ranges.lock();
         let missing = Self::missing_writable_ranges(range, &ranges);
         let pages = missing
             .iter()
             .map(|range| Self::writable_pages(*range))
             .sum();
-        let file = self.source.file();
-        file.verify_mode(FMode::WRITE)?;
-        if is_new {
-            shmem::register_writable_shared_pages(file.path(), pages)?;
-        } else {
-            shmem::duplicate_writable_shared_pages(file.path(), pages)?;
-        }
+        shmem::duplicate_writable_shared_pages(self.source.file().path(), pages)?;
         ranges.extend(missing);
         Ok(())
     }
@@ -150,6 +147,31 @@ impl FileSharedRuntimeInner {
     }
 }
 
+impl Drop for FileSharedRuntimeInner {
+    fn drop(&mut self) {
+        // An unpublished runtime can still own its initial seal admission.
+        let writable_pages = self
+            .writable_shared_ranges
+            .lock()
+            .iter()
+            .map(|range| Self::writable_pages(*range))
+            .sum();
+        let shared_pages = self
+            .shared_ranges
+            .lock()
+            .iter()
+            .map(|range| Self::writable_pages(*range))
+            .sum();
+        let path = self.source.file().path();
+        if writable_pages != 0 {
+            shmem::unregister_writable_shared_pages(path, writable_pages);
+        }
+        if shared_pages != 0 {
+            shmem::unregister_shared_pages(path, shared_pages);
+        }
+    }
+}
+
 #[derive(Clone)]
 pub(crate) struct FileSharedRuntime(pub(crate) Arc<FileSharedRuntimeInner>);
 
@@ -164,19 +186,15 @@ impl FileSharedRuntime {
             required_flags |= FMode::READ;
         }
         if flags.contains(MappingFlags::WRITE) {
+            if !self.0.may_write {
+                return Err(KError::PermissionDenied);
+            }
+            self.0.source.file().check_shared_writable_mapping()?;
             required_flags |= FMode::WRITE;
         }
 
         if !self.0.source.file().mode().contains(required_flags) {
             return Err(KError::PermissionDenied);
-        }
-        Ok(())
-    }
-
-    fn check_shared_writable_mapping_allowed(&self, flags: MappingFlags) -> KResult {
-        if flags.contains(MappingFlags::WRITE) {
-            self.0.source.file().check_shared_writable_mapping()?;
-            shmem::check_shared_writable_mapping_allowed(self.0.source.file().path())?;
         }
         Ok(())
     }
@@ -214,6 +232,7 @@ impl FileSharedRuntime {
             ),
             shared_ranges: Mutex::new(Vec::new()),
             writable_shared_ranges: Mutex::new(Vec::new()),
+            may_write: self.0.may_write,
         });
         Arc::new(Self(inner))
     }
@@ -240,15 +259,7 @@ impl FileSharedRuntime {
         _pt: &mut PageTableMut,
     ) -> KResult {
         self.check_flags(flags)?;
-        self.check_shared_writable_mapping_allowed(flags)?;
-        self.0.register_shared_range(range)?;
-        if flags.contains(MappingFlags::WRITE)
-            && let Err(err) = self.0.register_writable_shared_range(range, true)
-        {
-            self.0.unregister_shared_range(range);
-            return Err(err);
-        }
-        Ok(())
+        self.0.register_shared_range(range)
     }
 
     fn unmap_impl(&self, range: VirtAddrRange, pt: &mut PageTableMut) -> KResult {
@@ -261,27 +272,8 @@ impl FileSharedRuntime {
                 }
             }
         }
-        self.0.unregister_shared_range(range);
-        self.0.unregister_writable_shared_range(range);
+        // Mapping capabilities remain live until MM completes PTE/TLB retirement.
         Ok(())
-    }
-
-    fn protect_impl(
-        &self,
-        range: VirtAddrRange,
-        new_flags: MappingFlags,
-        pgtbl: &mut PageTableMut,
-    ) -> KResult {
-        self.check_flags(new_flags)?;
-        self.check_shared_writable_mapping_allowed(new_flags)?;
-        if new_flags.contains(MappingFlags::WRITE) {
-            self.0.register_writable_shared_range(range, true)?;
-        } else {
-            self.0.unregister_writable_shared_range(range);
-        }
-        pgtbl
-            .protect_region(range.start, range.size(), new_flags - MappingFlags::WRITE)
-            .map_err(map_paging_err)
     }
 
     fn handle_fault_impl(
@@ -370,11 +362,11 @@ impl VmRuntimeOps for FileSharedRuntime {
         self.map_impl(range, flags, pgtbl)
     }
 
-    fn open(&self, range: VirtAddrRange, flags: MappingFlags) -> KResult {
+    fn open(&self, range: VirtAddrRange, _flags: MappingFlags) -> KResult {
         self.0.register_shared_range(range)?;
         let result = (|| {
-            if flags.contains(MappingFlags::WRITE) {
-                self.0.register_writable_shared_range(range, false)?;
+            if self.0.may_write {
+                self.0.inherit_writable_shared_range(range)?;
             }
             self.0.source.extend_view_to(range.end)
         })();
@@ -400,7 +392,11 @@ impl VmRuntimeOps for FileSharedRuntime {
         flags: MappingFlags,
         pgtbl: &mut PageTableMut,
     ) -> KResult {
-        self.protect_impl(range, flags, pgtbl)
+        // mprotect changes current protection, not the admitted capability.
+        self.check_flags(flags)?;
+        pgtbl
+            .protect_region(range.start, range.size(), flags - MappingFlags::WRITE)
+            .map_err(map_paging_err)
     }
 
     fn handle_fault(
@@ -464,6 +460,8 @@ impl VmRuntimeOps for FileSharedRuntime {
 }
 
 pub(crate) struct FileSharedRuntimeSpec {
+    pub is_write_requested: bool,
+    pub may_write: bool,
     pub start: VirtAddr,
     pub len: usize,
     pub file: Arc<VfsFile>,
@@ -472,7 +470,26 @@ pub(crate) struct FileSharedRuntimeSpec {
     pub invalidate: InvalidateHandle,
 }
 
-pub(crate) fn new_shared_runtime(spec: FileSharedRuntimeSpec) -> VmRuntimeRef {
+pub(crate) fn new_shared_runtime(spec: FileSharedRuntimeSpec) -> KResult<(VmRuntimeRef, bool)> {
+    if spec.is_write_requested && !spec.may_write {
+        return Err(KError::PermissionDenied);
+    }
+    let mut writable_shared_ranges = Vec::new();
+    let may_write = if spec.may_write {
+        spec.file.verify_mode(FMode::WRITE)?;
+        let range = VirtAddrRange::new(spec.start, spec.start + spec.len);
+        let admitted = shmem::admit_shared_mapping(
+            spec.file.path(),
+            FileSharedRuntimeInner::writable_pages(range),
+            spec.is_write_requested,
+        )?;
+        if admitted {
+            writable_shared_ranges.push(range);
+        }
+        admitted
+    } else {
+        false
+    };
     let offset_page = (spec.offset / PAGE_SIZE_4K) as u64;
     let inner = Arc::new(FileSharedRuntimeInner {
         source: SharedFileSourceAdapter::new(
@@ -486,9 +503,13 @@ pub(crate) fn new_shared_runtime(spec: FileSharedRuntimeSpec) -> VmRuntimeRef {
             },
         ),
         shared_ranges: Mutex::new(Vec::new()),
-        writable_shared_ranges: Mutex::new(Vec::new()),
+        writable_shared_ranges: Mutex::new(writable_shared_ranges),
+        may_write,
     });
-    VmRuntimeRef::new_file_shared(Arc::new(FileSharedRuntime(inner)))
+    Ok((
+        VmRuntimeRef::new_file_shared(Arc::new(FileSharedRuntime(inner))),
+        may_write,
+    ))
 }
 
 unittest::path_mod_test!(tests, "../ut-tests/shared.rs");

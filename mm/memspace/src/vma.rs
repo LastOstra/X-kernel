@@ -78,9 +78,10 @@ pub trait VmRuntimeOps: Send + Sync {
     /// references belonging to this range and must not re-enter this MM or
     /// invalidate more PTEs.
     fn on_invalidate_complete(&self, _range: VirtAddrRange) {}
-    /// Rolls back or retires mapping-level registrations without touching PTEs
-    /// or anonymous backing slots. This is distinct from unmap and is used by
-    /// transactional mremap when a runtime registered external policy state.
+    /// Releases mapping-level registrations after PTE/TLB retirement, or rolls
+    /// back registrations for a mapping that was never published. Called for
+    /// unmap, address-space teardown, failed population and transactional mremap.
+    /// Implementations must not touch PTEs or anonymous backing slots, or re-enter MM.
     fn on_mapping_retired(&self, _range: VirtAddrRange) {}
     fn madvise_dontneed(
         &self,

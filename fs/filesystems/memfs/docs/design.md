@@ -212,6 +212,9 @@ further seals can be added (aligned with Linux).
 
 ## Concurrency model
 
+- Shmem truncate and buffered writes check seals under the inode data lock.
+  Native copy uses the same destination write operation. `F_ADD_SEALS` takes
+  the inode data lock before publishing seal bits.
 - Inode metadata is protected by `Mutex<Metadata>`.
 - The directory entry table is protected by `Mutex<HashMap<...>>`.
 - VFS inode identity within the same filesystem instance is initialized serially by the VFS-wide table, keyed by `(SuperBlock, ino)`;
@@ -316,3 +319,31 @@ generic write path holds no invalidate guard. simple_write_end publishes
 accepted inode size and MemoryNode updates its metadata before this handoff
 ends. Neither operation reenters the cache or waits for writeback; short-accept
 rollback waits are owned by KVFS after unlock.
+
+## Seal checks at owned mutation boundaries
+
+Buffered writes and the memfs native copy use the existing per-chunk
+`AddressSpaceOperations::write_begin`. WRITE/FUTURE_WRITE reject nonempty
+ordinary writes; GROW validates each chunk against the visible size. A later
+chunk failure preserves bytes already written. In particular, an 8192-byte
+write into a 4096-byte GROW-sealed file returns 4096, without clipping every
+request to EOF. The generic write-end path commits accepted size changes.
+
+Size-changing setattr, truncate and seal publication share the inode data
+lock. Memfs checks seals before changing backing metadata; the VFS publishes
+the visible size and cache invalidation before releasing the same locks.
+
+Native memfs allocation supports plain allocation and KEEP_SIZE. It checks
+GROW against the entire target range even for KEEP_SIZE, materializes zeroed
+cache folios and marks them dirty as volatile backing without ordinary writes.
+It publishes growth only after the allocation loop succeeds. WRITE alone does not prohibit allocation. The
+native callback accepts plain allocation and KEEP_SIZE. The syscall layer
+rejects ZERO_RANGE on anonymous and named tmpfs files before mutation. Regular
+files on ext4 retain their zero-write fallback. The existing hole-punch dispatch is unchanged.
+
+The semantic baseline is Linux v6.8 (`e8f897f4afef`):
+`mm/shmem.c` (`shmem_write_begin`, `shmem_setattr`, `shmem_fallocate`),
+`mm/memfd.c` (`memfd_add_seals`), `include/linux/mm.h` (`seal_check_write`),
+and `include/linux/fs.h` (`mapping_map_writable`, `mapping_deny_writable`).
+The regression scenarios originated in PR 1310. The executable probe and the
+contract mapping are documented in `docs/experiments/memfd-seal-io/README.md`.

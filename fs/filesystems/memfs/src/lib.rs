@@ -26,12 +26,12 @@ use ktime_types::SystemTime;
 #[cfg(unittest)]
 use kvfs::Mount;
 use kvfs::{
-    AddressSpace, AddressSpaceOperations, Dentry, DeviceId, DirContext, FileDirOperations,
-    FileOperations, FileSystemType, FsContext, FsContextOperations, InodeDirOperations,
-    InodeOperations, InodeSymlinkOperations, Kiocb, LockedDentry, Metadata, MetadataUpdate,
-    NodeFlags, NodePermission, NodeType, StatFs, SuperBlock, SuperBlockFlags, SuperBlockOperations,
-    Umode, VfsError, VfsFile, VfsInode, VfsInodeInit, VfsResult, WriteBeginRequest,
-    WriteEndRequest, WriteReservation, get_tree_nodev, inode_init_owner,
+    AddressSpace, AddressSpaceOperations, Dentry, DeviceId, DirContext, FallocateFlags,
+    FileDirOperations, FileOperations, FileSystemType, FsContext, FsContextOperations,
+    InodeDirOperations, InodeOperations, InodeSymlinkOperations, Kiocb, LockedDentry, Metadata,
+    MetadataUpdate, NodeFlags, NodePermission, NodeType, StatFs, SuperBlock, SuperBlockFlags,
+    SuperBlockOperations, Umode, VfsError, VfsFile, VfsInode, VfsInodeInit, VfsResult,
+    WriteBeginRequest, WriteEndRequest, WriteReservation, get_tree_nodev, inode_init_owner,
     libfs::{simple_getattr, simple_rename, simple_statfs, simple_write_end},
 };
 use pagecache::{CacheResidency, FolioRead};
@@ -726,6 +726,9 @@ impl InodeOperations for MemoryNode {
 
     fn set_len(&self, vfs_inode: &VfsInode, len: u64) -> VfsResult<()> {
         self.inode.as_file()?;
+        if let Some(state) = self.inode.shmem_state() {
+            state.check_resize_allowed(vfs_inode.size(), len)?;
+        }
         self.inode.metadata.lock().size = len;
         vfs_inode.truncate_setsize(len)
     }
@@ -766,12 +769,15 @@ impl InodeOperations for MemoryNode {
     fn setattr(
         &self,
         _idmap: &kvfs::MountIdmap,
-        _dentry: &Dentry,
+        dentry: &Dentry,
         update: MetadataUpdate,
     ) -> VfsResult<MetadataUpdate> {
         let mut metadata = self.inode.metadata.lock();
         if let Some(size) = update.size {
             self.inode.as_file()?;
+            if let Some(state) = self.inode.shmem_state() {
+                state.check_resize_allowed(dentry.inode_ref().size(), size)?;
+            }
             metadata.size = size;
         }
         if let Some(mode) = update.mode {
@@ -1090,9 +1096,9 @@ fn read_memory_file(iocb: &mut Kiocb<'_>, iter: &mut IovIterDest<'_>) -> VfsResu
 }
 
 /// The memfs native chunk copy: reads source data through the sparse memfs
-/// reader and writes it into `output` storage. Both
-/// sides are already memfs inodes — the caller downcasts before coming here
-/// — so the copy never touches the generic buffered pump.
+/// reader and writes into `output` using ordinary buffered write chunks.
+/// Both sides are validated memfs inodes. The target shares seal checks and
+/// partial-write handling with other buffered writes.
 fn move_copy_chunk(
     input: &VfsFile,
     input_pos: u64,
@@ -1203,6 +1209,43 @@ impl FileOperations for MemoryNode {
         }
     }
 
+    fn supported_fallocate_modes(&self) -> FallocateFlags {
+        FallocateFlags::KEEP_SIZE
+    }
+
+    fn fallocate(
+        &self,
+        file: &VfsFile,
+        flags: FallocateFlags,
+        offset: u64,
+        len: u64,
+    ) -> VfsResult<()> {
+        self.inode.as_file()?;
+        if !FallocateFlags::KEEP_SIZE.contains(flags) {
+            return Err(VfsError::OperationNotSupported);
+        }
+        let end = offset.checked_add(len).ok_or(VfsError::InvalidInput)?;
+        // VfsFile::fallocate holds the data and invalidation locks through
+        // allocation and size publication. Adding seals takes the same data lock.
+        let old_size = file.inode().size();
+        if let Some(state) = self.inode.shmem_state() {
+            state.check_resize_allowed(old_size, old_size.max(end))?;
+        }
+        let page = memaddr::PAGE_SIZE_4K as u64;
+        for index in offset / page..end.div_ceil(page) {
+            file.mapping().with_folio_or_create(index, |folio| {
+                // Volatile backing must stay resident like Linux SGP_FALLOC pages.
+                folio.mark_dirty();
+                Ok(())
+            })?;
+        }
+        if !flags.contains(FallocateFlags::KEEP_SIZE) && end > old_size {
+            file.inode().truncate_setsize(end)?;
+            self.inode.metadata.lock().size = end;
+        }
+        Ok(())
+    }
+
     fn write_iter(&self, iocb: &mut Kiocb<'_>, iter: &mut IovIterSource<'_>) -> VfsResult<usize> {
         self.inode.as_file()?;
         iocb.generic_file_write_iter(iter)
@@ -1258,10 +1301,20 @@ impl AddressSpaceOperations for MemoryAddressSpaceOperations {
     fn write_begin(
         &self,
         mapping: &AddressSpace,
-        _request: WriteBeginRequest,
+        request: WriteBeginRequest,
     ) -> VfsResult<WriteReservation> {
         let vfs_inode = mapping.inode().ok_or(VfsError::InvalidInput)?;
-        vfs_inode.private::<MemoryNode>()?.inode.as_file()?;
+        let node = vfs_inode.private::<MemoryNode>()?;
+        node.inode.as_file()?;
+        if let Some(state) = node.inode.shmem_state() {
+            state.check_write_allowed()?;
+            let end = request
+                .pos()
+                .checked_add(request.len() as u64)
+                .ok_or(VfsError::InvalidInput)?;
+            let old_size = vfs_inode.size();
+            state.check_resize_allowed(old_size, old_size.max(end))?;
+        }
         Ok(WriteReservation::new())
     }
 

@@ -32,7 +32,7 @@ fn private_runtime_from_reopened_file_uses_inode_owned_cached_object_identity() 
     ));
     let observer = MmObserver::new(&aspace);
     let invalidate = observer.invalidate_handle();
-    let runtime = build_file_runtime(
+    let (runtime, _) = build_file_runtime(
         VirtAddr::from_usize(0x20000),
         PAGE_SIZE_4K,
         &file,
