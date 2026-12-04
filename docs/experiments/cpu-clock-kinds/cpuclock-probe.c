@@ -2,7 +2,7 @@
 // Copyright 2025 KylinSoft Co., Ltd. <https://www.kylinos.cn/>
 // See LICENSES for license details.
 
-/* Guest smoke probe: Linux CPU clock kinds (PROF/VIRT/SCHED) through
+/* Guest smoke probe: the CPU clock kinds (PROF/VIRT/SCHED) through
  * clock_gettime + timer_create on FD-encoded self-process clocks. */
 #define _GNU_SOURCE
 #include <errno.h>
@@ -13,13 +13,14 @@
 #include <time.h>
 #include <unistd.h>
 
-/* Linux make_process_cpuclock(0, kind) / make_thread_cpuclock(0, kind). */
+/* Self clocks of each kind: the kind sits in the low bits, the per-thread bit
+ * above it, and the inverted target above both. Zero target, process scope. */
 #define P_PROF  (-8)
 #define P_VIRT  (-7)
 #define P_SCHED (-6)
 #define T_PROF  (-4)
 #define T_SCHED (-2)
-/* make_process_cpuclock(123457, CPUCLOCK_PROF): a foreign PID target. */
+/* The PROF encoding aimed at PID 123457: a foreign target. */
 #define FOREIGN (-987664)
 
 static volatile long sink;
@@ -103,8 +104,8 @@ int main(void)
     int fails = 0;
 
     /* 1. All five self-process/self-thread encodings read; the resolution
-     *    follows the kind (Linux posix_cpu_clock_getres): SCHED reports 1 ns,
-     *    PROF/VIRT report the tick period. */
+     *    follows the kind alone: SCHED reports 1 ns, PROF/VIRT report the tick
+     *    period. */
     if (clock_gettime(P_PROF, &p0) | clock_gettime(P_VIRT, &v0)
         | clock_gettime(P_SCHED, &s0) | clock_gettime(T_SCHED, &t0)
         | clock_gettime(T_PROF, &tp0)) {
@@ -158,31 +159,39 @@ int main(void)
     fails += cpu_timer_fires(P_VIRT, 50, 400);
     fails += cpu_timer_fires(P_PROF, 50, 400);
 
-    /* 4. Per-thread timer targets and foreign-PID clocks stay rejected. */
+    /* 4. A foreign-PID clock stays rejected (its target does not resolve),
+     *    while the calling thread's own thread clock is a valid timer target:
+     *    record which of the two the running kernel actually does. */
     {
         struct sigevent sev;
         timer_t id;
-        int t_err, f_err;
+        int err;
 
         memset(&sev, 0, sizeof(sev));
         sev.sigev_notify = SIGEV_SIGNAL;
         sev.sigev_signo = SIGALRM;
-        t_err = timer_create(T_SCHED, &sev, &id) == 0;
-        if (!t_err)
-            t_err = errno;
-        f_err = timer_create(FOREIGN, &sev, &id) == 0;
-        if (!f_err)
-            f_err = errno;
-        if (t_err && f_err)
-            printf("CPUCLOCK rejects errno=%d/%d PASS\n", t_err, f_err);
-        else
-            printf("CPUCLOCK rejects thread=%d foreign=%d FAIL\n", t_err, f_err);
-        if (!t_err)
+        if (timer_create(T_SCHED, &sev, &id) == 0) {
+            printf("CPUCLOCK thread-timer created\n");
             timer_delete(id);
-        if (!f_err)
+        } else {
+            printf("CPUCLOCK thread-timer rejected errno=%d\n", errno);
+        }
+
+        err = 0;
+        if (timer_create(FOREIGN, &sev, &id) == 0) {
             timer_delete(id);
-        if (!t_err || !f_err)
+        } else {
+            err = errno;
+        }
+        if (err == EINVAL) {
+            printf("CPUCLOCK foreign-timer errno=%d PASS\n", err);
+        } else if (err) {
+            printf("CPUCLOCK foreign-timer errno=%d FAIL\n", err);
             fails++;
+        } else {
+            printf("CPUCLOCK foreign-timer accepted FAIL\n");
+            fails++;
+        }
     }
 
     /* 5. The named process clock keeps its SCHED semantics at tick
