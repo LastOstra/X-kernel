@@ -107,11 +107,6 @@ impl LpiPropertyTable {
     }
 
     #[cfg(unittest)]
-    pub(super) fn bytes(&self) -> usize {
-        self.bytes
-    }
-
-    #[cfg(unittest)]
     pub(super) fn is_enabled(&self, hwirq: usize) -> bool {
         let Some(ptr) = self.byte_ptr(hwirq) else {
             return false;

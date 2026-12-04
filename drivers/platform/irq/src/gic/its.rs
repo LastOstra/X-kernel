@@ -15,8 +15,7 @@ use lazyinit::LazyInit;
 use memaddr::PhysAddr;
 
 const ITS_COMPATIBLE: &str = "arm,gic-v3-its";
-#[cfg(unittest)]
-pub mod device;
+mod device;
 mod event;
 mod queue;
 mod runtime;
@@ -641,6 +640,142 @@ pub fn registered() -> bool {
 #[cfg(unittest)]
 pub(super) fn registered_domain() -> Option<&'static ItsDomain> {
     ITS_DOMAIN.get()
+}
+
+/// Failure from the adapter-facing ITS binding API.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ItsBindingError {
+    /// The ITS runtime has not been published.
+    NotReady,
+    /// The devid/event/LPI key is not usable.
+    InvalidKey,
+    /// The KIRQ event ID has not been allocated.
+    EventNotAllocated,
+    /// The event/LPI is already bound, including a second devid.
+    EventConflict,
+    /// A command or property update failed; no successful completion is claimed.
+    Hardware,
+}
+
+fn map_bind_error(error: runtime::BindError) -> ItsBindingError {
+    match error {
+        runtime::BindError::NotReady => ItsBindingError::NotReady,
+        runtime::BindError::InvalidKey => ItsBindingError::InvalidKey,
+        runtime::BindError::EventNotAllocated => ItsBindingError::EventNotAllocated,
+        runtime::BindError::EventConflict => ItsBindingError::EventConflict,
+        runtime::BindError::Command(_) | runtime::BindError::Property => ItsBindingError::Hardware,
+    }
+}
+
+/// Binds one already-allocated event ID to `devid` and collection `icid`.
+///
+/// This is the `ItsDomain` binding API: devid stops at this boundary and does
+/// not enter KIRQ. The flow gate stays closed until the MAPTI binding and
+/// property enable complete.
+pub fn bind(devid: u32, eventid: u32, icid: u16) -> Result<(), ItsBindingError> {
+    runtime::bind_event(devid, eventid, icid).map_err(map_bind_error)
+}
+
+/// Tears down one binding through the fixed mask/INV/DISCARD/MAPD chain.
+pub fn teardown(devid: u32, eventid: u32) -> Result<(), ItsBindingError> {
+    runtime::teardown_event(devid, eventid).map_err(map_bind_error)
+}
+
+/// Failure while resolving a PCI `msi-map` entry.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum MsiMapError {
+    /// Firmware property access failed.
+    Firmware(FwError),
+    /// `msi-map-mask` or the map tuple is malformed.
+    InvalidEncoding,
+    /// The consumer has no usable `msi-parent` collection reference.
+    MissingParent,
+    /// The map target differs from the consumer's `msi-parent`.
+    TargetMismatch,
+    /// More than one map entry matches the masked RID.
+    Ambiguous,
+    /// `#msi-cells` is not the ITS binding's one event cell.
+    UnsupportedCells(u32),
+}
+
+/// One resolved consumer RID to ITS devid/event/collection binding.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct MsiMapTarget {
+    /// ITS firmware node selected by `msi-parent`.
+    pub its: FwNodeId,
+    /// Device ID from the matching `msi-map` entry.
+    pub devid: u32,
+    /// Event ID from the matching `msi-map` entry.
+    pub eventid: u32,
+    /// Collection ID from the consumer's `msi-parent` argument.
+    pub icid: u16,
+}
+
+/// Resolves `rid` through a consumer's `msi-map` and `msi-parent` properties.
+///
+/// The consumer owns RID/mask policy; this function does not translate an ITS
+/// event and does not allocate a devid or eventid. `msi-map-mask` is supported
+/// with its 16-bit default and rejects malformed/ambiguous entries.
+pub fn map_msi(
+    consumer: FwNode<'_>,
+    rid: u16,
+    msi_cells: u32,
+) -> Result<Option<MsiMapTarget>, MsiMapError> {
+    if msi_cells != 1 {
+        return Err(MsiMapError::UnsupportedCells(msi_cells));
+    }
+    let parent = consumer
+        .reference("msi-parent", 0, 1)
+        .map_err(MsiMapError::Firmware)?
+        .ok_or(MsiMapError::MissingParent)?;
+    let icid = parent
+        .args
+        .as_slice()
+        .first()
+        .copied()
+        .ok_or(MsiMapError::MissingParent)?;
+    let icid = u16::try_from(icid).map_err(|_| MsiMapError::InvalidEncoding)?;
+    let mask = match consumer.property("msi-map-mask") {
+        Ok(Some(property)) => {
+            let value = property.as_u32().map_err(MsiMapError::Firmware)?;
+            if value > u32::from(u16::MAX) {
+                return Err(MsiMapError::InvalidEncoding);
+            }
+            value as u16
+        }
+        Ok(None) => u16::MAX,
+        Err(error) => return Err(MsiMapError::Firmware(error)),
+    };
+    let mut found = None;
+    consumer
+        .map_entries("msi-map", 1, 2, &mut |entry| {
+            if found.is_some() {
+                return;
+            }
+            let Some(base) = entry.before.as_slice().first().copied() else {
+                return;
+            };
+            let Some(devid) = entry.after.as_slice().first().copied() else {
+                return;
+            };
+            let Some(eventid) = entry.after.as_slice().get(1).copied() else {
+                return;
+            };
+            if base & u32::from(mask) != u32::from(rid) & u32::from(mask) {
+                return;
+            }
+            if entry.target.id() != parent.node.id() {
+                return;
+            }
+            found = Some(MsiMapTarget {
+                its: entry.target.id(),
+                devid,
+                eventid,
+                icid,
+            });
+        })
+        .map_err(MsiMapError::Firmware)?;
+    Ok(found)
 }
 
 /// Allocates one event ID for the aarch64 MSI backend.

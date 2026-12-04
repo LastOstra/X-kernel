@@ -63,27 +63,51 @@ impl DeviceAllocator {
         }
     }
 
-    /// Allocates a nonzero devid with `event_count` event slots.
-    pub(super) fn alloc_devid(&mut self, event_count: usize) -> Option<u32> {
-        if event_count == 0 || event_count > self.max_vectors {
-            return None;
+    /// Reserves an adapter-selected devid with `event_count` event slots.
+    ///
+    /// Devid 0 and an already-reserved devid are rejected. The allocator never
+    /// chooses a devid itself; msi-map/Requester ID is the owner.
+    pub(super) fn reserve_devid(&mut self, devid: u32, event_count: usize) -> bool {
+        if devid == 0 || event_count == 0 || event_count > self.max_vectors {
+            return false;
         }
-        for devid in 1..self.max_devices {
-            let word = devid / 64;
-            let bit = 1u64 << (devid % 64);
-            if self.devids[word] & bit != 0 {
-                continue;
-            }
-            assert!(devid != 0, "devid 0 must never be allocated");
-            self.devids[word] |= bit;
-            self.slots[devid] = Some(DeviceSlot {
-                event_count,
-                state: DeviceState::Reserved,
-                used_events: 0,
-            });
-            return Some(devid as u32);
+        let Ok(index) = usize::try_from(devid) else {
+            return false;
+        };
+        if index >= self.max_devices {
+            return false;
         }
-        None
+        let word = index / 64;
+        let bit = 1u64 << (index % 64);
+        if self.devids[word] & bit != 0 {
+            return false;
+        }
+        self.devids[word] |= bit;
+        self.slots[index] = Some(DeviceSlot {
+            event_count,
+            state: DeviceState::Reserved,
+            used_events: 0,
+        });
+        true
+    }
+
+    /// Claims one event for a bound/active device.
+    pub(super) fn bind_event(&mut self, devid: u32, event: u32) -> bool {
+        let slot = self.slot_mut(devid);
+        let Some(slot) = slot else {
+            return false;
+        };
+        if !matches!(slot.state, DeviceState::Bound | DeviceState::Active) {
+            return false;
+        }
+        let Ok(event) = usize::try_from(event) else {
+            return false;
+        };
+        if event >= slot.event_count || slot.used_events & (1u64 << event) != 0 {
+            return false;
+        }
+        slot.used_events |= 1u64 << event;
+        true
     }
 
     /// Marks a reserved device bound after MAPD+SYNC completes.
@@ -122,22 +146,6 @@ impl DeviceAllocator {
         true
     }
 
-    /// Claims one free event ID for a bound/active device.
-    pub(super) fn alloc_event(&mut self, devid: u32) -> Option<u32> {
-        let slot = self.slot_mut(devid)?;
-        if !matches!(slot.state, DeviceState::Bound | DeviceState::Active) {
-            return None;
-        }
-        for event in 0..slot.event_count {
-            let bit = 1u64 << event;
-            if slot.used_events & bit == 0 {
-                slot.used_events |= bit;
-                return Some(event as u32);
-            }
-        }
-        None
-    }
-
     /// Releases one event only after DISCARD+SYNC completed.
     pub(super) fn release_event(&mut self, devid: u32, event: u32) -> bool {
         let Some(slot) = self.slot_mut(devid) else {
@@ -153,6 +161,21 @@ impl DeviceAllocator {
             return false;
         }
         slot.used_events &= !(1u64 << event);
+        true
+    }
+
+    /// Rolls back a reservation after MAPD failed before Bound.
+    pub(super) fn abort_devid(&mut self, devid: u32) -> bool {
+        let Some(slot) = self.slot(devid) else {
+            return false;
+        };
+        if slot.state != DeviceState::Reserved || slot.used_events != 0 {
+            return false;
+        }
+        self.slots[devid as usize] = None;
+        let word = devid as usize / 64;
+        let bit = 1u64 << (devid as usize % 64);
+        self.devids[word] &= !bit;
         true
     }
 

@@ -12,6 +12,7 @@ use lazyinit::LazyInit;
 use super::{
     super::lpi::LpiPropertyTable,
     ItsBoot,
+    device::DeviceAllocator,
     event::EventPool,
     queue::{COMMAND_QUEUE_BYTES, CommandQueue, QueueError},
     tables::{ItsTablePolicy, ItsTableSizing, ItsTables, TableError},
@@ -61,7 +62,6 @@ impl LpiBindings {
             .copied()
     }
 
-    #[cfg(unittest)]
     fn insert(&mut self, binding: LpiBinding) -> bool {
         if self.get(binding.hwirq).is_some() {
             return false;
@@ -73,7 +73,6 @@ impl LpiBindings {
         true
     }
 
-    #[cfg(unittest)]
     fn remove(&mut self, hwirq: usize) -> Option<LpiBinding> {
         let slot = self
             .entries
@@ -89,6 +88,7 @@ struct ItsRuntime {
     property: LpiPropertyTable,
     lpi_bindings: SpinLock<NoOp, LpiBindings>,
     events: SpinLock<NoOp, EventPool>,
+    devices: SpinLock<NoOp, DeviceAllocator>,
     sync_target: u64,
     translater_address: u64,
 }
@@ -161,6 +161,8 @@ pub(super) fn init(boot: ItsBoot) -> Result<(), RuntimeError> {
     let property = LpiPropertyTable::new(kaddr_layout::p2v(property_phys), property_bytes);
     let (_, max_vectors) = tables.key_capacity();
     let events = EventPool::new(max_vectors);
+    let (max_devices, _) = tables.key_capacity();
+    let devices = DeviceAllocator::new(max_devices, max_vectors);
     let translater_address = boot.descriptor.base + 0x10040;
     let runtime = ItsRuntime {
         tables,
@@ -168,6 +170,7 @@ pub(super) fn init(boot: ItsBoot) -> Result<(), RuntimeError> {
         property,
         lpi_bindings: SpinLock::new(LpiBindings::new()),
         events: SpinLock::new(events),
+        devices: SpinLock::new(devices),
         sync_target,
         translater_address,
     };
@@ -229,21 +232,6 @@ pub(super) fn qemu_mapc(icid: u16, target: u64) -> Result<(), QueueError> {
 }
 
 #[cfg(unittest)]
-pub(super) fn qemu_mapd(devid: u32, event_count: u32) -> Result<usize, QueueError> {
-    // SAFETY: as above: test-only single-threaded access to the boot runtime.
-    let runtime = ITS_RUNTIME.get().ok_or(QueueError::Faulted)?;
-    let itt_phys = runtime
-        .tables
-        .itt_device_phys(devid as usize)
-        .ok_or(QueueError::InvalidRing)?;
-    runtime.queue.lock().submit(&[
-        ItsCommand::mapd(devid, itt_phys as u64, event_count, true),
-        ItsCommand::sync(runtime.sync_target),
-    ])?;
-    Ok(itt_phys)
-}
-
-#[cfg(unittest)]
 pub(super) fn qemu_device_entry(devid: u32) -> Option<u64> {
     let runtime = ITS_RUNTIME.get()?;
     let phys = runtime.tables.device_entry_phys(devid as usize)?;
@@ -257,13 +245,6 @@ pub(super) fn qemu_device_entry(devid: u32) -> Option<u64> {
 }
 
 #[cfg(unittest)]
-pub(super) fn qemu_creadr() -> Option<u64> {
-    ITS_RUNTIME
-        .get()
-        .map(|runtime| runtime.queue.lock().creadr())
-}
-
-#[cfg(unittest)]
 pub(super) fn qemu_itt_phys(devid: u32) -> Option<usize> {
     ITS_RUNTIME.get()?.tables.itt_device_phys(devid as usize)
 }
@@ -272,7 +253,6 @@ pub(super) fn qemu_itt_phys(devid: u32) -> Option<usize> {
 ///
 /// B2d [2] calls this only after MAPTI+SYNC completes; the flow gate uses the
 /// binding presence so an LPI cannot be mapped without its INV/SYNC identity.
-#[cfg(unittest)]
 pub(super) fn bind_lpi(hwirq: usize, devid: u32, event: u32) -> bool {
     let Some(runtime) = ITS_RUNTIME.get() else {
         return false;
@@ -288,7 +268,6 @@ pub(super) fn bind_lpi(hwirq: usize, devid: u32, event: u32) -> bool {
 }
 
 /// Removes an LPI binding after DISCARD+SYNC has completed.
-#[cfg(unittest)]
 pub(super) fn unbind_lpi(hwirq: usize) -> bool {
     ITS_RUNTIME
         .get()
@@ -367,11 +346,158 @@ fn lpi_no_retrigger(_desc: kirq::IrqDesc) -> bool {
     false
 }
 
-#[cfg(unittest)]
-pub(super) fn property_bytes() -> usize {
-    ITS_RUNTIME
-        .get()
-        .map_or(0, |runtime| runtime.property.bytes())
+/// Failure from the adapter-facing ITS binding API.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) enum BindError {
+    /// Runtime is not published.
+    NotReady,
+    /// devid/event is zero-level invalid or outside capacity.
+    InvalidKey,
+    /// The event ID was not allocated by the KIRQ backend.
+    EventNotAllocated,
+    /// The same event/LPI is already bound to another devid.
+    EventConflict,
+    /// A command failed; no state transition is claimed.
+    Command(QueueError),
+    /// The property table rejected the LPI index.
+    Property,
+}
+
+/// Binds `(devid,eventid,icid)` through the B2d state machine.
+///
+/// MAPD completes before Bound; MAPTI completes before Active; the LPI
+/// binding and property enable are published only after those commands. The
+/// event ID remains owned by the KIRQ backend and is not freed here.
+pub(super) fn bind_event(devid: u32, eventid: u32, icid: u16) -> Result<(), BindError> {
+    let runtime = ITS_RUNTIME.get().ok_or(BindError::NotReady)?;
+    if devid == 0 || eventid as usize >= runtime.tables.lpi_count() {
+        return Err(BindError::InvalidKey);
+    }
+    if !runtime.events.lock().is_allocated(eventid) {
+        return Err(BindError::EventNotAllocated);
+    }
+    let hwirq = 8192 + eventid as usize;
+    if hwirq >= 8192 + runtime.tables.lpi_count() {
+        return Err(BindError::InvalidKey);
+    }
+    if runtime.lpi_bindings.lock().get(hwirq).is_some() {
+        return Err(BindError::EventConflict);
+    }
+
+    let state = runtime.devices.lock().state(devid);
+    let need_mapd = state.is_none();
+    if need_mapd {
+        if !runtime
+            .devices
+            .lock()
+            .reserve_devid(devid, eventid as usize + 1)
+        {
+            return Err(BindError::InvalidKey);
+        }
+        let itt_phys = runtime
+            .tables
+            .itt_device_phys(devid as usize)
+            .ok_or(BindError::InvalidKey)?;
+        if let Err(error) = runtime.queue.lock().submit(&[
+            ItsCommand::mapd(devid, itt_phys as u64, eventid + 1, true),
+            ItsCommand::sync(runtime.sync_target),
+        ]) {
+            let _ = runtime.devices.lock().abort_devid(devid);
+            return Err(BindError::Command(error));
+        }
+        if !runtime.devices.lock().mark_bound(devid) {
+            return Err(BindError::InvalidKey);
+        }
+    } else if !matches!(
+        state,
+        Some(super::device::DeviceState::Bound | super::device::DeviceState::Active)
+    ) {
+        return Err(BindError::InvalidKey);
+    }
+
+    if !runtime.devices.lock().bind_event(devid, eventid) {
+        return Err(BindError::EventConflict);
+    }
+    if let Err(error) = runtime.queue.lock().submit(&[
+        ItsCommand::mapti(devid, eventid, hwirq as u32, icid),
+        ItsCommand::sync(runtime.sync_target),
+    ]) {
+        runtime.devices.lock().mark_quiescing(devid);
+        let _ = runtime.devices.lock().release_event(devid, eventid);
+        return Err(BindError::Command(error));
+    }
+    if !runtime.property.enable(hwirq) {
+        return Err(BindError::Property);
+    }
+    if let Err(error) = runtime.queue.lock().submit(&[
+        ItsCommand::inv(devid, eventid),
+        ItsCommand::sync(runtime.sync_target),
+    ]) {
+        return Err(BindError::Command(error));
+    }
+    if !bind_lpi(hwirq, devid, eventid) {
+        return Err(BindError::EventConflict);
+    }
+    if !runtime.devices.lock().mark_active(devid) {
+        unbind_lpi(hwirq);
+        return Err(BindError::InvalidKey);
+    }
+    Ok(())
+}
+
+/// Full adapter teardown after the device owner has stopped production.
+pub(super) fn teardown_event(devid: u32, eventid: u32) -> Result<(), BindError> {
+    let runtime = ITS_RUNTIME.get().ok_or(BindError::NotReady)?;
+    let hwirq = 8192 + eventid as usize;
+    let binding = runtime
+        .lpi_bindings
+        .lock()
+        .get(hwirq)
+        .ok_or(BindError::InvalidKey)?;
+    if binding.devid != devid {
+        return Err(BindError::InvalidKey);
+    }
+    if !runtime.devices.lock().mark_quiescing(devid) {
+        return Err(BindError::InvalidKey);
+    }
+    if !runtime.property.disable(hwirq) {
+        return Err(BindError::Property);
+    }
+    for commands in [
+        [
+            ItsCommand::inv(devid, eventid),
+            ItsCommand::sync(runtime.sync_target),
+        ],
+        [
+            ItsCommand::discard(devid, eventid),
+            ItsCommand::sync(runtime.sync_target),
+        ],
+    ] {
+        runtime
+            .queue
+            .lock()
+            .submit(&commands)
+            .map_err(BindError::Command)?;
+    }
+    let itt_phys = runtime
+        .tables
+        .itt_device_phys(devid as usize)
+        .ok_or(BindError::InvalidKey)?;
+    runtime
+        .queue
+        .lock()
+        .submit(&[
+            ItsCommand::mapd(devid, itt_phys as u64, 0, false),
+            ItsCommand::sync(runtime.sync_target),
+        ])
+        .map_err(BindError::Command)?;
+    unbind_lpi(hwirq);
+    let _ = runtime.devices.lock().release_event(devid, eventid);
+    if runtime.devices.lock().has_events(devid) {
+        return Err(BindError::InvalidKey);
+    }
+    let _ = runtime.devices.lock().release_devid(devid);
+    Ok(())
 }
 
 #[cfg(unittest)]
@@ -389,11 +515,6 @@ pub(super) fn test_lpi_enabled(hwirq: usize) -> bool {
     ITS_RUNTIME
         .get()
         .is_some_and(|runtime| runtime.property.is_enabled(hwirq))
-}
-
-#[cfg(unittest)]
-pub(super) fn test_bind_lpi(hwirq: usize, devid: u32, event: u32) -> bool {
-    bind_lpi(hwirq, devid, event)
 }
 
 /// Allocates one device-visible event ID for the MSI backend.

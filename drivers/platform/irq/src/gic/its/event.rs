@@ -35,6 +35,11 @@ impl EventPool {
         None
     }
 
+    pub(super) fn is_allocated(&self, event: u32) -> bool {
+        let event = event as usize;
+        event < self.max_events && self.used & (1u64 << event) != 0
+    }
+
     pub(super) fn free(&mut self, event: u32) -> bool {
         let event = event as usize;
         let Some(bit) = 1u64.checked_shl(event as u32) else {

@@ -409,7 +409,6 @@ impl ItsTables {
     }
 
     /// ITT slot physical base for one devid.
-    #[cfg(unittest)]
     pub(super) fn itt_device_phys(&self, devid: usize) -> Option<usize> {
         if devid >= self.sizing.max_devices {
             return None;

@@ -1272,6 +1272,17 @@ reverse order. Devid binding remains in the irq driver's ITS domain
 (`devid,eventid,icid`), never in KIRQ. `alloc_msix`'s architecture cfg now
 includes aarch64; the x86 transaction is unchanged.
 
+The adapter-facing binding is `its::bind(devid, eventid, icid)`: it reserves
+the msi-map-selected devid, completes MAPD before Bound, completes MAPTI before
+Active, enables the LPI property, sends `INV`+`SYNC`, and only then publishes
+the flow-visible binding. `its::teardown` runs the fixed mask/INV/DISCARD/MAPD
+chain. A second devid targeting the same event/LPI returns
+`ItsBindingError::EventConflict`; the test binds devid 1 then requires devid 2
+with the same event to fail. `its::map_msi` resolves consumer `msi-map` with
+`msi-map-mask` (16-bit default), validates the target against `msi-parent`, and
+carries the collection ID; RID formation and devid policy remain in the
+consumer/adapter, not ITS xlate.
+
 B2b deliberately does not choose a DISCARD/pending-table flow. The hardware has
 no per-line LPI mask register: masking an LPI needs the GICR LPI property table
 and `INVLPIR/INVALLR/SYNCR`, none of which this ticket builds. A no-op

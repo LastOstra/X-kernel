@@ -17,19 +17,21 @@ fn teardown_sequence_is_inv_discard_then_mapd_invalid() {
 fn full_scan_never_allocates_zero() {
     let mut allocator = DeviceAllocator::new(MAX_DEVICES, 1);
     for expected in 1..MAX_DEVICES {
-        assert_eq!(allocator.alloc_devid(1), Some(expected as u32));
+        assert!(allocator.reserve_devid(expected as u32, 1));
     }
-    assert_eq!(allocator.alloc_devid(1), None);
+    assert!(!allocator.reserve_devid(1, 1));
     assert_eq!(allocator.state(0), None);
 }
 
 #[def_test]
 fn event_release_requires_quiescing_devid_release() {
     let mut allocator = DeviceAllocator::new(MAX_DEVICES, 2);
-    let devid = allocator.alloc_devid(2).unwrap();
+    let devid = 7;
+    assert!(allocator.reserve_devid(devid, 2));
     assert!(allocator.mark_bound(devid));
     assert!(allocator.mark_active(devid));
-    let event = allocator.alloc_event(devid).unwrap();
+    assert!(allocator.bind_event(devid, 0));
+    let event = 0;
     assert!(allocator.has_events(devid));
     assert!(!allocator.release_devid(devid));
     assert!(allocator.mark_quiescing(devid));
