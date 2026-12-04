@@ -13,6 +13,8 @@
 //! treats a missing `dma-ranges` as an unlimited window, never uses a firmware
 //! window as a device mask, and never invents coherency.
 
+use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
 use driver_os_api::{DmaInfo, DmaWindow};
 use khal::firmware::devices::{FirmwareDevice, FwDmaError, FwDmaWindow, FwError, FwNode};
 
@@ -216,6 +218,141 @@ fn qemu_virt_mmio_window(node: FwNode<'_>) -> Result<FwDmaWindow, DmaConfigurati
         cpu_addr: start,
         size,
     })
+}
+
+/// Coherency fallback for PCI endpoints, decided by platform policy.
+///
+/// `true` is only allowed where a proof exists. x86 qualifies architecturally
+/// — PCI Express transactions are snooped by the host bridge, so endpoint DMA
+/// is cache-coherent with CPU memory by the bus definition and no per-board
+/// evidence is needed. Every other machine keeps `n`: a wrong `true` risks
+/// corruption, a wrong `false` only performs extra cache maintenance. A board
+/// whose DTS carries no `dma-coherent` therefore defaults to non-coherent;
+/// flipping it needs a DT declaration or board-validated evidence, never a
+/// silent edit.
+const PCI_DMA_PLATFORM_DEFAULT: bool = cfg!(feature = "pci-dma-default-coherent");
+
+/// DT generic PCI host-bridge compatibles. Vendor-specific host nodes (for
+/// example a SoC-native controller without a generic compatible) are not
+/// matched: no matched node is the `Undeclared` outcome, which lands on the
+/// fail-safe default rather than guessing from a binding we cannot read.
+const PCI_HOST_COMPATIBLES: [&str; 2] = ["pci-host-ecam-generic", "pci-host-cam-generic"];
+
+/// Outcome of the Device Tree stage of the PCI endpoint coherency chain.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum PciCoherencyResolution {
+    /// A matched host bridge declares coherency explicitly; the firmware
+    /// query already folds in ancestor inheritance up to the root.
+    Declared(bool),
+    /// Firmware is present but no matched host node carries a declaration.
+    Undeclared,
+    /// Reading the matched host node's coherency failed; no default may
+    /// erase a firmware error (module rule).
+    FirmwareError(FwError),
+    /// No firmware device description at all (for example ACPI platforms).
+    NoFirmware,
+}
+
+static PCI_DMA_FALLBACK_COUNT: AtomicUsize = AtomicUsize::new(0);
+static PCI_DMA_FALLBACK_WARNED: AtomicBool = AtomicBool::new(false);
+
+/// Resolve the DMA view carried by every PCI endpoint descriptor.
+///
+/// The window is the explicit 64-bit identity policy — no IOMMU translation
+/// exists today, and [`DmaWindow::IDENTITY`] is a stated policy, never a
+/// missing-data default. The mask is DMA64: modern virtio endpoints drive
+/// full-width addresses. Coherency resolves through the chain documented on
+/// [`PCI_DMA_PLATFORM_DEFAULT`]: a DT declaration wins, then the platform
+/// Kconfig default, then the fail-safe non-coherent value.
+///
+/// `None` leaves the endpoint on the defensive StaticHal arm; the fallback
+/// telemetry in the virtio glue counts every such hit.
+pub(crate) fn pci_endpoint_dma_view() -> Option<DmaInfo> {
+    pci_endpoint_dma_view_from(resolve_pci_coherency())
+}
+
+/// Decision half, split from the firmware walk so tests pin every branch on
+/// all architectures. A fallback use increments the telemetry counter and,
+/// warn-once, names the path and the value taken: on real hardware this one
+/// log line must answer which coherency assumption the boot relied on.
+fn pci_endpoint_dma_view_from(resolution: PciCoherencyResolution) -> Option<DmaInfo> {
+    let coherent = match resolution {
+        PciCoherencyResolution::Declared(value) => value,
+        PciCoherencyResolution::Undeclared | PciCoherencyResolution::NoFirmware => {
+            PCI_DMA_FALLBACK_COUNT.fetch_add(1, Ordering::Relaxed);
+            if !PCI_DMA_FALLBACK_WARNED.swap(true, Ordering::Relaxed) {
+                let path = match resolution {
+                    PciCoherencyResolution::NoFirmware => "no firmware description (ACPI)",
+                    _ => "no dma-coherent declaration",
+                };
+                let proof = if PCI_DMA_PLATFORM_DEFAULT {
+                    "Kconfig:KFEAT_PCI_DMA_DEFAULT_COHERENT=y (x86 architectural guarantee)"
+                } else {
+                    "Kconfig unset: fail-safe hard default, extra cache maintenance over an \
+                     unproven coherent"
+                };
+                log::warn!(
+                    "virtio DMA view: PCI endpoint coherency fallback path={path} \
+                     value={PCI_DMA_PLATFORM_DEFAULT} [{proof}]"
+                );
+            }
+            PCI_DMA_PLATFORM_DEFAULT
+        }
+        PciCoherencyResolution::FirmwareError(error) => {
+            // A firmware read failure is never erased by a default (module
+            // rule): leave the endpoint without a view to the defensive arm.
+            log::warn!("virtio DMA view: PCI host coherency read failed: {error:?}");
+            return None;
+        }
+    };
+    DmaInfo::new(u64::MAX, DmaWindow::IDENTITY, coherent).ok()
+}
+
+/// DT stage: the first matched PCI host bridge with an explicit declaration
+/// wins (single-host reality). A later multi-host platform must key this by
+/// the endpoint's own bridge; that belongs with the IOMMU/identity-gate
+/// work, not to a guessed tie-break here.
+fn resolve_pci_coherency() -> PciCoherencyResolution {
+    let Some(root) = khal::firmware::fwnode_root() else {
+        return PciCoherencyResolution::NoFirmware;
+    };
+    scan_host_nodes(root)
+}
+
+fn scan_host_nodes(root: FwNode<'_>) -> PciCoherencyResolution {
+    for node in root.descendants() {
+        // A disabled host bridge describes hardware the OS must not use;
+        // its declaration must not decide coherency for the live one. An
+        // unreadable status counts as unavailable, the same convention the
+        // compatible-driven discovery walk uses.
+        if !node.is_available().unwrap_or(false) {
+            continue;
+        }
+        if !node
+            .firmware_ids()
+            .any(|id| PCI_HOST_COMPATIBLES.contains(&id))
+        {
+            continue;
+        }
+        match node.dma_effective_coherency() {
+            Ok(Some(value)) => return PciCoherencyResolution::Declared(value),
+            Ok(None) => {}
+            Err(error) => return PciCoherencyResolution::FirmwareError(error),
+        }
+    }
+    PciCoherencyResolution::Undeclared
+}
+
+/// Telemetry: how many endpoint views were built on the platform fallback.
+#[cfg(unittest)]
+pub(crate) fn pci_dma_fallback_count() -> usize {
+    PCI_DMA_FALLBACK_COUNT.load(Ordering::Relaxed)
+}
+
+#[cfg(unittest)]
+pub(crate) fn reset_pci_dma_fallbacks() {
+    PCI_DMA_FALLBACK_COUNT.store(0, Ordering::Relaxed);
+    PCI_DMA_FALLBACK_WARNED.store(false, Ordering::Relaxed);
 }
 
 unittest::path_mod_test!(tests, "../ut-tests/firmware_dma.rs");

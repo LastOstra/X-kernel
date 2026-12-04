@@ -90,6 +90,7 @@ arm_timer_resume_fixup = [
 ]
 rootfs_secondary_block = ["dep:fs_boot", "kruntime/rootfs-secondary-block"]
 pci_non_ecam = ["kdriver/pci-non-ecam"]
+pci_dma_default_coherent = ["kdriver/pci-dma-default-coherent"]
 
 # Platform wiring
 platform_kplat_aarch64 = ["dep:kplat-aarch64", "fp-simd", "smp", "dev_log"]

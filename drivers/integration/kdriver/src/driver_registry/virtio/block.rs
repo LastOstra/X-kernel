@@ -24,7 +24,7 @@ use kspin::SpinNoIrq;
 use virtio::{Transport, VirtIoBlkDev, ops::VirtioDeviceOps};
 
 use super::{
-    device_ops::{BLK_QUEUE_SIZE, dma_backend_from_view},
+    device_ops::{BLK_QUEUE_SIZE, dma_backend_or_degrade},
     glue::VirtIoHalImpl,
 };
 use crate::{block_completion, block_completion_dispatch::BlockIoReclaimer};
@@ -138,7 +138,7 @@ pub(super) fn activate<T: Transport + Send + 'static>(
     let provider = crate::resource::resource_provider();
     // Each arm is its own monomorph (distinct DMA backends); both flow
     // into the same type-erased activation tail (the rng knife's shape).
-    if let Ok(backend) = dma_backend_from_view(dma_view) {
+    if let Some(backend) = dma_backend_or_degrade(dma_view)? {
         let wake: WakeSlot = Arc::new(SpinNoIrq::new(None));
         let signal_wake = wake.clone();
         let ops = virtio::ops_shell::OpsShell::<
@@ -157,10 +157,11 @@ pub(super) fn activate<T: Transport + Send + 'static>(
         )?);
         activate_device(ctx, device, wake)
     } else {
-        // No firmware DMA view (today: the PCI path, whose description is
-        // out of scope until the M4 confluence): the legacy static HAL
-        // keeps the historical behavior (same fallback the rng knife
-        // documents; equivalence-pinned by the activation tests).
+        // Defensive arm: no view, or an identity view the backend refuses
+        // (non-coherent). A non-identity window fails the probe in the
+        // classifier instead of bypassing an unmodeled translation here.
+        // Counted so the normal path staying on the backend is provable.
+        super::device_ops::note_static_hal_fallback("blk");
         let wake: WakeSlot = Arc::new(SpinNoIrq::new(None));
         let signal_wake = wake.clone();
         let ops = virtio::ops_shell::OpsShell::<

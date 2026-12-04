@@ -37,6 +37,7 @@ ignored = [
 
 [features]
 pci-non-ecam = []
+pci-dma-default-coherent = []
 net = ["dep:net", "kclass/net"]
 block = ["dep:block", "kclass/block", "dep:ktask", "dep:kcompletion", "dep:kirq", "dep:intrusive-collections", "dep:kcpu_id_map"]
 hwrng = ["dep:hwrng", "kclass/hwrng", "dep:ktask", "dep:kcompletion"]

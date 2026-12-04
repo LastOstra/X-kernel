@@ -259,6 +259,10 @@ impl BusBackend for PciBackend {
                 }),
                 transport: None,
                 resources: SmallVec::new(),
+                // Deliberately None: the host bridge is not a DMA initiator,
+                // its consumers read topology. A view here would invite the
+                // misreading that the bridge carries the endpoints' DMA
+                // window — endpoints own theirs.
                 dma: None,
                 driver: self.host_driver.clone(),
             }) {
@@ -363,6 +367,8 @@ impl BusBackend for PciBackend {
                 }),
                 transport: None,
                 resources: SmallVec::new(),
+                // Bridges do not initiate DMA; see the host-bridge note
+                // above for why None is the decision, not an omission.
                 dma: None,
                 driver: self.bridge_driver.clone(),
             }) {
@@ -545,6 +551,10 @@ impl BusBackend for PciBackend {
                 subsystem_device_id: dev_info.subsystem_device_id,
             });
 
+            // Endpoints carry their resolved DMA view so the virtio glue's
+            // device-scoped backend is the normal path. `None` here means
+            // the firmware read failed (the resolver never guesses); the
+            // defensive StaticHal arm in the glue counts that hit.
             context.register_device(kdevice::DeviceDescSpec {
                 bus_id: ep_bus,
                 parent,
@@ -553,7 +563,7 @@ impl BusBackend for PciBackend {
                 identity,
                 transport,
                 resources,
-                dma: None,
+                dma: crate::firmware_dma::pci_endpoint_dma_view(),
                 intx,
                 firmware_node: None,
             })?;

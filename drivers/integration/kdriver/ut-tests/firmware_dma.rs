@@ -581,3 +581,329 @@ fn real_dt_corruption_does_not_reach_the_platform_policy() {
         Err(DmaConfigurationError::Firmware(FwError::InvalidValue))
     );
 }
+
+// -- PCI endpoint DMA view (coherency fallback chain) ------------------------
+
+/// Identity assertion shared by every build arm: the view must be the full
+#[def_test(serial)]
+fn endpoint_view_uses_declared_coherency_verbatim() {
+    reset_pci_dma_fallbacks();
+    let coherent = pci_endpoint_dma_view_from(PciCoherencyResolution::Declared(true))
+        .expect("declared view builds");
+    assert_eq!(coherent.coherent(), true);
+    assert!(coherent.window().is_identity());
+    assert_eq!(coherent.mask(), u64::MAX);
+    let incoherent = pci_endpoint_dma_view_from(PciCoherencyResolution::Declared(false))
+        .expect("declared-false view builds");
+    assert_eq!(incoherent.coherent(), false);
+    // A DT declaration is not a fallback: no telemetry may move (negative
+    // control for "the fallback branch is the only counted path").
+    assert_eq!(pci_dma_fallback_count(), 0);
+}
+
+#[def_test(serial)]
+fn endpoint_view_falls_back_and_counts_each_use() {
+    reset_pci_dma_fallbacks();
+    let view = pci_endpoint_dma_view_from(PciCoherencyResolution::Undeclared)
+        .expect("fallback still builds a view");
+    // The fallback value comes from the platform policy only; configs
+    // without a proof are n (fail-safe), so the test must not hard-code a
+    // direction — it reads the same const production reads.
+    assert_eq!(view.coherent(), PCI_DMA_PLATFORM_DEFAULT);
+    assert!(view.window().is_identity());
+    assert_eq!(view.mask(), u64::MAX);
+    assert_eq!(pci_dma_fallback_count(), 1);
+    // Second endpoint: counted again (warn is once, count is per use —
+    // the seal reads the count, not the log line).
+    let _ = pci_endpoint_dma_view_from(PciCoherencyResolution::NoFirmware);
+    assert_eq!(pci_dma_fallback_count(), 2);
+}
+
+#[def_test(serial)]
+fn endpoint_view_firmware_error_refuses_instead_of_defaulting() {
+    reset_pci_dma_fallbacks();
+    assert_eq!(
+        pci_endpoint_dma_view_from(PciCoherencyResolution::FirmwareError(FwError::InvalidValue)),
+        None,
+        "a firmware read failure must erase nothing into a default"
+    );
+    assert_eq!(
+        pci_dma_fallback_count(),
+        0,
+        "the error path is not a coherency fallback: it is a refusal"
+    );
+}
+
+/// A tiny navigable tree so `scan_host_nodes` runs its real `descendants()`
+/// walk instead of a shortcut: root → [non-PCI child, host A, host B].
+struct HostNode {
+    available: bool,
+    parent: Option<u32>,
+    first_child: Option<u32>,
+    next_sibling: Option<u32>,
+    compatible: &'static [&'static str],
+    coherent: Result<Option<bool>, FwError>,
+}
+
+struct HostOps {
+    nodes: &'static [HostNode],
+}
+
+impl<'a> FwNodeOps<'a> for HostOps {
+    fn source(&self) -> FwSource {
+        FwSource::DeviceTree
+    }
+    fn name(&self, id: FwNodeId) -> Option<&'a str> {
+        self.nodes.get(id.raw() as usize).map(|_| "host-node")
+    }
+    fn parent(&self, id: FwNodeId) -> Option<FwNodeId> {
+        self.nodes
+            .get(id.raw() as usize)?
+            .parent
+            .map(FwNodeId::new)
+    }
+    fn first_child(&self, id: FwNodeId) -> Option<FwNodeId> {
+        self.nodes
+            .get(id.raw() as usize)?
+            .first_child
+            .map(FwNodeId::new)
+    }
+    fn next_sibling(&self, id: FwNodeId) -> Option<FwNodeId> {
+        self.nodes
+            .get(id.raw() as usize)?
+            .next_sibling
+            .map(FwNodeId::new)
+    }
+    fn is_available(&self, id: FwNodeId) -> Result<bool, FwError> {
+        self.nodes
+            .get(id.raw() as usize)
+            .map(|n| n.available)
+            .ok_or(FwError::InvalidNode)
+    }
+    fn is_interrupt_controller(&self, id: FwNodeId) -> Result<bool, FwError> {
+        let _ = id;
+        Ok(false)
+    }
+    fn firmware_id(&self, id: FwNodeId, index: usize) -> Option<&'a str> {
+        self.nodes
+            .get(id.raw() as usize)?
+            .compatible
+            .get(index)
+            .copied()
+    }
+    fn property(&self, _id: FwNodeId, _name: &str) -> Result<Option<FwProperty<'a>>, FwError> {
+        Ok(None)
+    }
+    fn mmio_resource(
+        &self,
+        _id: FwNodeId,
+        _index: usize,
+    ) -> Result<Option<FwMmioResource<'a>>, FwError> {
+        Ok(None)
+    }
+    fn dma_window(&self, _id: FwNodeId) -> Result<Option<FwDmaWindow>, FwDmaError> {
+        Ok(None)
+    }
+    fn dma_effective_coherency(&self, id: FwNodeId) -> Result<Option<bool>, FwError> {
+        let node = self
+            .nodes
+            .get(id.raw() as usize)
+            .ok_or(FwError::InvalidNode)?;
+        node.coherent
+    }
+    fn irq_spec(&'a self, _id: FwNodeId, _index: usize) -> Result<Option<FwIrqSpec<'a>>, FwError> {
+        Ok(None)
+    }
+    fn reference(
+        &'a self,
+        _id: FwNodeId,
+        _property: &str,
+        _index: usize,
+        _arg_cells: usize,
+    ) -> Result<Option<FwReference<'a>>, FwError> {
+        Ok(None)
+    }
+}
+
+/// root(0) → child "test,plain"(1, not a host binding)
+///         → host(2, ecam-generic, coherent Ok(None))
+///         → host(3, cam-generic, coherent Ok(Some(true)))
+static HOSTS: &[HostNode] = &[
+    HostNode {
+        parent: None,
+        available: true,
+        first_child: Some(1),
+        next_sibling: None,
+        compatible: &["test,root"],
+        coherent: Ok(None),
+    },
+    HostNode {
+        parent: Some(0),
+        available: true,
+        first_child: None,
+        next_sibling: Some(2),
+        compatible: &["test,plain"],
+        coherent: Ok(Some(true)),
+    },
+    HostNode {
+        parent: Some(0),
+        available: true,
+        first_child: None,
+        next_sibling: Some(3),
+        compatible: &["pci-host-ecam-generic"],
+        coherent: Ok(None),
+    },
+    HostNode {
+        parent: Some(0),
+        available: true,
+        first_child: None,
+        next_sibling: None,
+        compatible: &["pci-host-cam-generic"],
+        coherent: Ok(Some(true)),
+    },
+];
+
+static HOST_OPS: HostOps = HostOps { nodes: HOSTS };
+
+fn host_root() -> FwNode<'static> {
+    FwNode::new(&HOST_OPS, FwNodeId::new(0))
+}
+
+#[def_test]
+fn scan_finds_declared_host_through_real_walk() {
+    assert_eq!(
+        scan_host_nodes(host_root()),
+        PciCoherencyResolution::Declared(true),
+        "the second host bridge declares coherent; the first only matched"
+    );
+}
+
+#[def_test]
+fn scan_undeclared_when_hosts_say_nothing() {
+    // Strip every host declaration (coherent=Ok(None)): the walk must
+    // report Undeclared, which is what makes the fallback chain prove it
+    // is really consulted.
+    static BARE: &[HostNode] = &[
+        HostNode {
+            parent: None,
+            available: true,
+            first_child: Some(1),
+            next_sibling: None,
+            compatible: &["test,root"],
+            coherent: Ok(None),
+        },
+        HostNode {
+            parent: Some(0),
+            available: true,
+            first_child: None,
+            next_sibling: None,
+            compatible: &["pci-host-ecam-generic"],
+            coherent: Ok(None),
+        },
+    ];
+    static BARE_OPS: HostOps = HostOps { nodes: BARE };
+    let root = FwNode::new(&BARE_OPS, FwNodeId::new(0));
+    assert_eq!(
+        scan_host_nodes(root),
+        PciCoherencyResolution::Undeclared,
+        "no declaration anywhere must reach the fallback, not a guess"
+    );
+}
+
+#[def_test]
+fn scan_propagates_firmware_error() {
+    static BROKEN: &[HostNode] = &[
+        HostNode {
+            parent: None,
+            available: true,
+            first_child: Some(1),
+            next_sibling: None,
+            compatible: &["test,root"],
+            coherent: Ok(None),
+        },
+        HostNode {
+            parent: Some(0),
+            available: true,
+            first_child: None,
+            next_sibling: None,
+            compatible: &["pci-host-ecam-generic"],
+            coherent: Err(FwError::InvalidValue),
+        },
+    ];
+    static BROKEN_OPS: HostOps = HostOps { nodes: BROKEN };
+    let root = FwNode::new(&BROKEN_OPS, FwNodeId::new(0));
+    assert_eq!(
+        scan_host_nodes(root),
+        PciCoherencyResolution::FirmwareError(FwError::InvalidValue),
+        "a firmware failure on the matched host is reported, never defaulted"
+    );
+}
+
+#[def_test]
+fn non_host_compatible_never_decides_coherency() {
+    // "test,plain" carries coherent=Ok(Some(true)) but is NOT a matched
+    // host binding; scanning must stay Undeclared so an unrelated node
+    // cannot authorize the coherent bet.
+    static ONLY_PLAIN: &[HostNode] = &[
+        HostNode {
+            parent: None,
+            available: true,
+            first_child: Some(1),
+            next_sibling: None,
+            compatible: &["test,root"],
+            coherent: Ok(None),
+        },
+        HostNode {
+            parent: Some(0),
+            available: true,
+            first_child: None,
+            next_sibling: None,
+            compatible: &["test,plain"],
+            coherent: Ok(Some(true)),
+        },
+    ];
+    static PLAIN_OPS: HostOps = HostOps { nodes: ONLY_PLAIN };
+    let root = FwNode::new(&PLAIN_OPS, FwNodeId::new(0));
+    assert_eq!(scan_host_nodes(root), PciCoherencyResolution::Undeclared);
+}
+
+#[def_test]
+fn disabled_host_declaration_never_decides_coherency() {
+    // A host bridge the firmware disabled describes hardware the OS must
+    // not use; its dma-coherent must not authorize the coherent bet for
+    // the live host. Only the enabled host's (absent) declaration counts,
+    // so the walk lands on Undeclared and the fail-safe fallback applies.
+    static MIXED: &[HostNode] = &[
+        HostNode {
+            available: true,
+            parent: None,
+            first_child: Some(1),
+            next_sibling: None,
+            compatible: &["test,root"],
+            coherent: Ok(None),
+        },
+        HostNode {
+            available: false,
+            parent: Some(0),
+            first_child: None,
+            next_sibling: Some(2),
+            compatible: &["pci-host-ecam-generic"],
+            coherent: Ok(Some(true)),
+        },
+        HostNode {
+            available: true,
+            parent: Some(0),
+            first_child: None,
+            next_sibling: None,
+            compatible: &["pci-host-cam-generic"],
+            coherent: Ok(None),
+        },
+    ];
+    static MIXED_OPS: HostOps = HostOps { nodes: MIXED };
+    let root = FwNode::new(&MIXED_OPS, FwNodeId::new(0));
+    assert_eq!(
+        scan_host_nodes(root),
+        PciCoherencyResolution::Undeclared,
+        "the disabled host's coherent=true must be ignored"
+    );
+}

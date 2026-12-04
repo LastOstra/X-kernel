@@ -47,6 +47,10 @@ pub(super) struct HalCounts {
 
 static ALLOC_CALLS: AtomicUsize = AtomicUsize::new(0);
 static DEALLOC_CALLS: AtomicUsize = AtomicUsize::new(0);
+/// Device-domain coherent byte tallies (pages * 4096) for the same reason
+/// as the mapping counters above: process-wide provider bytes leak.
+static ALLOC_BYTES: AtomicUsize = AtomicUsize::new(0);
+static DEALLOC_BYTES: AtomicUsize = AtomicUsize::new(0);
 static SHARE_CALLS: AtomicUsize = AtomicUsize::new(0);
 static UNSHARE_CALLS: AtomicUsize = AtomicUsize::new(0);
 static SHARE_BYTES: AtomicUsize = AtomicUsize::new(0);
@@ -63,6 +67,8 @@ pub(super) fn reset_counts() {
     for counter in [
         &ALLOC_CALLS,
         &DEALLOC_CALLS,
+        &ALLOC_BYTES,
+        &DEALLOC_BYTES,
         &SHARE_CALLS,
         &UNSHARE_CALLS,
         &SHARE_BYTES,
@@ -103,6 +109,7 @@ unsafe impl virtio::VirtIoHal for CountingVirtIoHal {
         access_platform: bool,
     ) -> (PhysAddr, NonNull<u8>) {
         ALLOC_CALLS.fetch_add(1, Ordering::SeqCst);
+        ALLOC_BYTES.fetch_add(pages * 4096, Ordering::SeqCst);
         let allocation = <super::glue::VirtIoHalImpl as virtio::VirtIoHal>::dma_alloc(
             pages,
             direction,
@@ -121,6 +128,7 @@ unsafe impl virtio::VirtIoHal for CountingVirtIoHal {
         access_platform: bool,
     ) -> i32 {
         DEALLOC_CALLS.fetch_add(1, Ordering::SeqCst);
+        DEALLOC_BYTES.fetch_add(pages * 4096, Ordering::SeqCst);
         // SAFETY: Forwarded unchanged; the caller upholds the allocation contract.
         unsafe {
             <super::glue::VirtIoHalImpl as virtio::VirtIoHal>::dma_dealloc(
@@ -369,13 +377,17 @@ impl DmaSnapshot {
     /// Captures the provider's current in-use resources.
     pub(super) fn capture() -> Self {
         let stats = driver_os_api_xkernel::dma_test_stats();
+        let hal = counts();
+        // Net over this scenario's counters (reset at scenario start):
+        // device-domain by construction, immune to other devices' traffic.
         Self {
-            active_mappings: stats.active_mappings,
-            active_mapping_bytes: stats.active_mapping_bytes,
+            active_mappings: hal.share_calls.saturating_sub(hal.unshare_calls),
+            active_mapping_bytes: hal.share_bytes.saturating_sub(hal.unshare_bytes),
             bounce_used_bytes: stats.bounce_used_bytes,
             bounce_total_bytes: stats.bounce_total_bytes,
-            coherent_allocations: stats.coherent_allocations,
-            coherent_bytes: stats.coherent_bytes,
+            coherent_allocations: hal.alloc_calls.saturating_sub(hal.dealloc_calls),
+            coherent_bytes: ALLOC_BYTES.load(Ordering::SeqCst)
+                .saturating_sub(DEALLOC_BYTES.load(Ordering::SeqCst)),
         }
     }
 

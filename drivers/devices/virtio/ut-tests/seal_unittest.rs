@@ -203,3 +203,36 @@ fn blk_protocol_layout_matches_vendor_and_spec() {
     let unknown = BlkResp::from_status_for_test(0x7e);
     assert!(matches!(unknown.result(), Err(driver_base::DriverError::Io)));
 }
+
+#[def_test]
+fn static_hal_fallback_arms_stay_four_and_counted() {
+    // The StaticHal arms are DEFENSIVE only: every production path supplies
+    // a DMA view, so the arms' existence is tolerated exactly at the audited
+    // count, and each must keep its telemetry call — an arm that stopped
+    // counting would let a regression hide behind a healthy-looking zero.
+    const GLUE: &str =
+        include_str!("../../../integration/kdriver/src/driver_registry/virtio/glue.rs");
+    const BLOCK: &str =
+        include_str!("../../../integration/kdriver/src/driver_registry/virtio/block.rs");
+    const ACTIVATE_MMIO: &str =
+        include_str!("../../../integration/kdriver/src/driver_registry/virtio/activate_mmio.rs");
+
+    let arms = |src: &str| {
+        code_lines(src)
+            .filter(|line| line.contains("StaticHal::default()"))
+            .count()
+    };
+    let counts = |src: &str| {
+        code_lines(src)
+            .filter(|line| line.contains("note_static_hal_fallback("))
+            .count()
+    };
+
+    // net + 9p share glue.rs; blk and rng own their files.
+    assert_eq!(arms(GLUE), 2, "glue.rs must keep exactly the net and 9p arms");
+    assert_eq!(counts(GLUE), 2, "each glue arm must count itself");
+    assert_eq!(arms(BLOCK), 1, "block.rs keeps the single blk arm");
+    assert_eq!(counts(BLOCK), 1, "the blk arm must count itself");
+    assert_eq!(arms(ACTIVATE_MMIO), 1, "activate_mmio.rs keeps the single rng arm");
+    assert_eq!(counts(ACTIVATE_MMIO), 1, "the rng arm must count itself");
+}

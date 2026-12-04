@@ -244,7 +244,17 @@ pub(crate) fn read_all_available(len: usize) -> Vec<SourceSample> {
 }
 
 fn include_in_reseed(source: &dyn EntropySource) -> bool {
-    if !source.availability().is_available() {
+    include_in_reseed_for(source, source.availability())
+}
+
+/// The reseed rule as a pure function of a captured availability value.
+///
+/// `include_in_reseed` reads availability live; device presence can change
+/// while the unit-test kernel boots (an async probe flips `virtio-rng`
+/// between two reads), so tests of the rule must pass their own snapshot
+/// and compare it against that same value, not a second observation.
+fn include_in_reseed_for(source: &dyn EntropySource, availability: SourceAvailability) -> bool {
+    if !availability.is_available() {
         return false;
     }
 

@@ -72,9 +72,13 @@ fn test_eager_reseed_excludes_host_trusted() {
 #[cfg(feature = "entropy_virtio_rng")]
 #[def_test]
 fn test_host_source_reseed_requires_availability() {
+    // One snapshot drives both sides: reading availability twice let the
+    // boot-time device probe flip the source between the reads, which made
+    // this assertion fail without any product defect.
+    let availability = VIRTIO_RNG_SOURCE.availability();
     assert_eq!(
-        include_in_reseed(&VIRTIO_RNG_SOURCE),
-        VIRTIO_RNG_SOURCE.availability().is_available()
+        include_in_reseed_for(&VIRTIO_RNG_SOURCE, availability),
+        availability.is_available()
     );
 }
 

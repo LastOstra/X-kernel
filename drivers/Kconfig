@@ -19,6 +19,24 @@ config KFEAT_PCI_NON_ECAM
       Enable the PCI quirks needed on guests whose PCI fabric does not behave
       like a fully standard ECAM implementation.
 
+config KFEAT_PCI_DMA_DEFAULT_COHERENT
+    bool "PCI endpoint DMA is cache-coherent by platform guarantee"
+    default y if ARCH_X86_64
+    help
+      Fallback coherency for PCI endpoints when Device Tree carries no
+      dma-coherent declaration on the host bridge. A DT declaration always
+      wins; this option only decides the value used in the absence of
+      firmware evidence.
+
+      Only platforms with a proof may select this. x86 qualifies through
+      the architecture itself: PCIe transactions are snooped by the host
+      bridge, so endpoint DMA is coherent with CPU memory by definition
+      of the bus. Arm64/RISC-V boards are NOT architecturally coherent;
+      leave this n there (fail-safe direction: a false coherent corrupts
+      data, a false non-coherent only performs extra cache maintenance).
+      Flipping a board to y requires a DT declaration or board-validated
+      evidence, never a silent edit.
+
 config PCI_ECAM_BASE
     hex "PCI ECAM Base Address"
     default 0x40100000000

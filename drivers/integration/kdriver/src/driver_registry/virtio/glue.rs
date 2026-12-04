@@ -67,8 +67,8 @@ cfg_if! {
                         Box::new(device) as kclass::prelude::NetDeviceImpl
                     }};
                 }
-                let device = match super::device_ops::dma_backend_from_view(dma_view) {
-                    Ok(backend) => {
+                let device = match super::device_ops::dma_backend_or_degrade(dma_view)? {
+                    Some(backend) => {
                         let ops = virtio::ops_shell::OpsShell::<
                             T,
                             VirtIoHalImpl,
@@ -81,10 +81,14 @@ cfg_if! {
                             { super::device_ops::NET_QUEUE_DEPTH },
                         >::try_new(ops)?)
                     }
-                    Err(_) => {
-                        // No firmware DMA view (today: PCI, deferred until
-                        // the M4 confluence): legacy static-HAL behavior,
-                        // equivalence-pinned (rng/blk arm shape).
+                    None => {
+                        // Defensive arm: no view, or an identity view the
+                        // backend refuses (non-coherent). A non-identity
+                        // window never lands here — the classifier fails the
+                        // probe instead of bypassing an unmodeled
+                        // translation. Counted so the normal path staying on
+                        // the backend is provable.
+                        super::device_ops::note_static_hal_fallback("net");
                         let ops = virtio::ops_shell::OpsShell::<
                             T,
                             VirtIoHalImpl,
@@ -123,7 +127,7 @@ cfg_if! {
                 // resource (find_vqs Polled registers nothing regardless,
                 // the None resource keeps that intent visible here).
                 let provider = crate::resource::resource_provider();
-                if let Ok(backend) = super::device_ops::dma_backend_from_view(dma_view) {
+                if let Some(backend) = super::device_ops::dma_backend_or_degrade(dma_view)? {
                     let ops = virtio::ops_shell::OpsShell::<
                         T,
                         VirtIoHalImpl,
@@ -132,6 +136,9 @@ cfg_if! {
                     >::new(transport, None, backend, provider);
                     Ok(Box::new(virtio::VirtIo9pDev::<_>::try_new(ops)?))
                 } else {
+                    // Defensive arm (see the net arm): counted so the
+                    // normal path staying on the backend is provable.
+                    super::device_ops::note_static_hal_fallback("9p");
                     let ops = virtio::ops_shell::OpsShell::<
                         T,
                         VirtIoHalImpl,
