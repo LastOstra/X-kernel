@@ -17,9 +17,9 @@ pub enum ClockId {
     Realtime,
     /// Monotonic elapsed time excluding suspended time.
     Monotonic,
-    /// CPU time consumed by a process, of the selected Linux clock kind.
+    /// CPU time consumed by a process, of the selected clock kind.
     ProcessCpu(CpuClockKind),
-    /// CPU time consumed by a thread, of the selected Linux clock kind.
+    /// CPU time consumed by a thread, of the selected clock kind.
     ThreadCpu(CpuClockKind),
     /// Unadjusted monotonic clock.
     MonotonicRaw,

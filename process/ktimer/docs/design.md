@@ -777,21 +777,21 @@ outbound `siginfo` union using its full-width pointer member.
   operations take one caller-supplied raw `TaskCputime` snapshot of the same
   process, so every timer in a pass shares a single time base. Each CPU clock
   reads its own part of that snapshot through the one `CpuClockKind::span`
-  mapping (Linux `store_samples`): `ITIMER_VIRTUAL` and a POSIX VIRT timer
-  use user time, `ITIMER_PROF` and a POSIX PROF timer use user plus system,
-  and a POSIX SCHED timer (the named `CLOCK_PROCESS_CPUTIME_ID`, or its
-  FD-encoded form at PID 0) uses scheduler runtime. `timer_create` accepts
-  the Linux process CPU clocks of any `CPUCLOCK_PROF`/`VIRT`/`SCHED` kind.
-  The syscall boundary in `ksyscall` decodes the raw clock ID once —
-  including the FD-encoded negative form, whose target it validates as this
-  process — and passes the discriminated `ClockId` down;
-  `PosixTimerClock::from_clock_id` only restricts that decoded clock to the
-  timer-supported subset (mirroring `timerfd_clock`) and never re-parses the
-  ABI. Thread CPU clocks stay rejected until per-thread timers exist. Like
-  Linux `posix-cpu-timers`, none of them consumes the adjusted split.
-  A POSIX CPU timer caches its deadline on its kind's base, shared with the
-  interval timer of the same kind — Linux keeps both users in one
-  `posix_cputimers.bases[]` entry.
+  mapping: `ITIMER_VIRTUAL` and a POSIX VIRT timer use user time,
+  `ITIMER_PROF` and a POSIX PROF timer use user plus system, and a POSIX SCHED
+  timer (the named `CLOCK_PROCESS_CPUTIME_ID`, or its FD-encoded form at PID 0)
+  uses scheduler runtime. The syscall boundary in `ksyscall` decodes the raw
+  clock ID once — including the FD-encoded negative form, whose target it
+  validates as the calling process or one of its threads — and passes the
+  discriminated `ClockId` down; `PosixTimerClock::from_clock_id` only restricts
+  that decoded clock to the timer-supported subset (mirroring
+  `timerfd_clock`) and never re-parses the ABI. A thread CPU clock is a clock
+  this kernel reads but cannot arm a timer on until per-thread tick sampling
+  exists, so it reports `EOPNOTSUPP` — the clock is valid, only the timer is
+  missing — while `EINVAL` stays reserved for a clock ID no caller can name,
+  which the boundary rejects. None of these clocks consumes the adjusted
+  split. A POSIX CPU timer caches its deadline on its kind's base, the entry
+  the tick compares and that the interval timer of the same kind shares.
   While the group is armed, `kprocess` supplies that snapshot from the running
   group accumulator lock-free (Linux `check_process_timers` /
   `cpu_clock_sample_group`); only an inactive group falls back to a membership

@@ -6,29 +6,29 @@
 
 use crate::TimeSpan;
 
-/// Which CPU-time signal a CPU clock reports, mirroring Linux `CPUCLOCK_*`.
+/// Which CPU-time signal a CPU clock reports.
 ///
-/// The three kinds are the only CPU clocks Linux encodes into a clock ID
-/// (`CPUCLOCK_PROF`, `CPUCLOCK_VIRT`, `CPUCLOCK_SCHED`); every consumer of a
-/// CPU clock — `clock_gettime`, POSIX timer expiry, interval timers — selects
-/// one reading from the same raw sample through [`CpuClockKind::span`].
+/// The three kinds are the only CPU clocks an encoded clock ID can name; every
+/// consumer of a CPU clock — `clock_gettime`, POSIX timer expiry, interval
+/// timers — selects one reading from the same raw sample through
+/// [`CpuClockKind::span`].
 ///
-/// The discriminants mirror the Linux `CPUCLOCK_*` values, which double as the
-/// `posix_cputimers` base indices every CPU-timer consumer caches against.
+/// The discriminants are the CPU-timer base indices every consumer caches
+/// against, so a kind also names the slot holding its expiry times.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum CpuClockKind {
-    /// User plus system CPU time (`CPUCLOCK_PROF`).
+    /// User plus system CPU time.
     Prof  = 0,
-    /// User-mode CPU time only (`CPUCLOCK_VIRT`).
+    /// User-mode CPU time only.
     Virt  = 1,
-    /// Scheduler execution runtime (`CPUCLOCK_SCHED`).
+    /// Scheduler execution runtime.
     Sched = 2,
 }
 
 impl CpuClockKind {
-    /// Names a kind from the Linux `CPUCLOCK_WHICH` field of an encoded CPU
-    /// clock. `CLOCKFD` (the next value) denotes a dynamic clock resolved
-    /// through a file descriptor and stays unsupported.
+    /// Names a kind from the kind field of an encoded CPU clock ID. The value
+    /// above these three denotes a dynamic clock resolved through a file
+    /// descriptor, which is not a CPU-time signal and stays unsupported.
     pub fn from_cpuclock_which(which: u32) -> Option<Self> {
         match which {
             0 => Some(Self::Prof),
@@ -40,8 +40,8 @@ impl CpuClockKind {
 
     /// Selects this clock's reading from one raw sample.
     ///
-    /// This is the single expression of Linux `store_samples()`: PROF is the
-    /// split sum, VIRT the user part, SCHED the scheduler runtime. CPU clocks
+    /// This is the single expression of the sample-to-clock mapping: PROF is
+    /// the split sum, VIRT the user part, SCHED the scheduler runtime. Clocks
     /// and timers consume the raw sample; only stat-style views adjust it.
     pub fn span(self, sample: &TaskCputime) -> TimeSpan {
         match self {

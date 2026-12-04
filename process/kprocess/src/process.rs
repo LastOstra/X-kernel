@@ -47,9 +47,9 @@ use crate::{
 pub(crate) const NO_VISIBLE_PARENT: u32 = u32::MAX;
 
 /// Number of CPU-clock bases a process CPU timer can target: PROF, VIRT, SCHED.
-/// Matches Linux `CPUCLOCK_MAX` and the `posix_cputimers.bases[]` array. Each
-/// base is indexed by its [`ktime_types::CpuClockKind`] discriminant, which
-/// mirrors the Linux `CPUCLOCK_*` value, so no separate index constants exist.
+/// Each base is indexed by its [`ktime_types::CpuClockKind`] discriminant — the
+/// kind is the slot number that caches its expiry times — so no separate index
+/// constants exist.
 pub(crate) const CPU_TIMER_BASES: usize = 3;
 /// Stored in a `cpu_timer_nextevt` base when no timer is armed on that clock,
 /// like Linux `expiry_cache_is_inactive` (all bases `U64_MAX`).

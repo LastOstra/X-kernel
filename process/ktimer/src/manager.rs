@@ -230,8 +230,7 @@ impl ProcessTimerManager {
         }
         for timer in self.posix_timers.values() {
             // Each POSIX CPU timer reports into the base of its own clock kind,
-            // sharing it with the legacy interval timer on the same clock
-            // (Linux `posix_cputimers.bases[CPUCLOCK_*]`).
+            // sharing it with the legacy interval timer on the same clock.
             if let Some(base) = timer.cpu_clock_base()
                 && let Some(deadline_ns) = timer.cpu_deadline_ns()
                 && deadline_ns < nextevt[base]
@@ -536,8 +535,8 @@ impl ProcessTimerManager {
     fn timer_clock_now(timer_type: ITimerType, sample: &TaskCputime) -> TimerInstant {
         match timer_type {
             ITimerType::Real => TimerInstant::Monotonic(monotonic_time()),
-            // The legacy timers alias Linux CPU clock kinds: VIRTUAL is
-            // `CPUCLOCK_VIRT`, PROF is `CPUCLOCK_PROF`. Sharing
+            // The legacy interval timers are CPU clocks under their own names:
+            // VIRTUAL samples the VIRT signal, PROF samples PROF. Sharing
             // `CpuClockKind::span` with POSIX timers keeps one mapping.
             ITimerType::Virtual => TimerInstant::ProcessCpu(
                 ProcessCpuInstant::from_span_since_origin(CpuClockKind::Virt.span(sample)),

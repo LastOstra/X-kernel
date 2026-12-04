@@ -8,7 +8,8 @@ realtime.
 
 ## Scope
 
-- `src/clock_id.rs`: the `ClockId` semantic enum passed across modules; it is not bound to Linux ABI values.
+- `src/clock_id.rs`: the `ClockId` semantic enum passed across modules; it is not bound to Linux ABI values, and its CPU variants carry a `CpuClockKind`.
+- `src/cputime.rs`: `CpuClockKind`, the CPU-time signal a clock reports, and `TaskCputime`, the raw sample it selects from.
 - `src/span.rs`: `TimeSpan`, a non-negative time length.
 - `src/instant.rs`: `Instant<C>`, a clock-domain instant distinguished by marker types.
 - `src/system_time.rs`: signed Unix wall-clock time.

@@ -163,15 +163,14 @@ pub fn with_current_user_thread<R>(f: impl FnOnce(&Thread) -> R) -> R {
     f(thread)
 }
 
-/// Samples the calling thread's CPU clock of the given Linux kind.
+/// Samples the calling thread's CPU clock of the given kind.
 ///
-/// Mirrors Linux `cpu_clock_sample`, dispatching by kind so each reads only
-/// what it needs:
+/// The read dispatches by kind so each clock only reads what it needs:
 ///
-/// * SCHED is the scheduler view (`task_sched_runtime()`): reading charges the
-///   running interval before the value returns.
-/// * PROF and VIRT read the raw tick-classified split (`task_cputime()`): the
-///   interval still running is not charged, so they advance per tick only.
+/// * SCHED is the scheduler view: reading charges the running interval before
+///   the value returns.
+/// * PROF and VIRT read the raw tick-classified split: the interval still
+///   running is not charged, so they advance per tick only.
 ///
 /// Neither consumes the user/system split adjusted for interval timers and
 /// rusage. [`CpuClockKind::span`] remains the full-sample mapping for consumers

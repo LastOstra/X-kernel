@@ -378,9 +378,9 @@ view through process cleanup, despite losing TID visibility, and transfers its
 counters and runtime before process-exit publication. Task references acquired for the
 snapshot are retained until after each batch releases the membership lock;
 the snapshot uses only a fixed-size stack buffer and does not allocate.
-`process_cpu_clock(kind)` selects one Linux CPU clock from the sampled
-ledger through the single `CpuClockKind::span` mapping (`store_samples`):
-PROF the split sum, VIRT the user part, SCHED the scheduler runtime.
+`process_cpu_clock(kind)` selects one CPU clock from the sampled ledger
+through the single `CpuClockKind::span` mapping: PROF the split sum, VIRT the
+user part, SCHED the scheduler runtime.
 `process_cpu_times` adjusts the raw
 split against the runtime and feeds times,
 getrusage and wait. CPU interval timers instead consume one raw
@@ -432,10 +432,9 @@ running accumulator existed.
 
 The thread CPU clock samples the same scheduler ledger directly. The SCHED
 kind advances at read time: the running delta is committed before the value
-returns, so the caller never observes its own elapsed on-CPU time as missing
-(Linux `task_sched_runtime`). The PROF and VIRT kinds read the tick-committed
-raw user/system split, so they only advance per tick, exactly like Linux
-`task_cputime()` feeding `CPUCLOCK_PROF`/`CPUCLOCK_VIRT`. Each kind reads
+returns, so the caller never observes its own elapsed on-CPU time as missing.
+The PROF and VIRT kinds read the tick-committed raw user/system split, so they
+advance per tick only. Each kind reads
 only what it needs rather than building a full sample; `CpuClockKind::span`
 remains the single mapping for consumers that already hold one (group
 sampling, the tick). The sampler takes no thread handle because only the
@@ -467,15 +466,14 @@ scheduler validation, TEE access or mapping access execute while the documented
 owner lock is held and must avoid recursive acquisition/incompatible lock order.
 Timer initialization is once-only and requires timer/signal/task runtime ready.
 Raw tick accounting depends on the periodic tick; the adjustment history
-depends on monotonic scheduler runtime. The named
-CPU clocks depend on the scheduler runtime ledger instead:
-`current_thread_cpu_clock(kind)` dispatches by kind like Linux
-`cpu_clock_sample`: SCHED alone refreshes the scheduler runtime, requiring an
-initialized current task and run queue, never sleeping, and must be called
-without the local run-queue lock; PROF and VIRT read the raw tick split
-lock-free and never touch the scheduler. `Process::process_cpu_clock(kind)`
-requires task context with neither the run-queue nor the membership lock held: an armed group
-reads the running accumulator lock-free, while an inactive group samples in
+depends on monotonic scheduler runtime. Of the CPU clock kinds only SCHED reads
+that ledger: `current_thread_cpu_clock(kind)` dispatches by kind — SCHED alone
+refreshes the scheduler runtime, requiring an initialized current task and run
+queue, never sleeping, and must be called without the local run-queue lock;
+PROF and VIRT read the raw tick split lock-free and never touch the scheduler.
+`Process::process_cpu_clock(kind)` requires task context with neither the
+run-queue nor the membership lock held: an armed group reads the running
+accumulator lock-free, while an inactive group samples in
 bounded, allocation-free batches and retries on membership changes. A periodic
 CPU-timer poll samples the running accumulator directly and takes only the
 manager mutex, so it never walks membership.
