@@ -299,6 +299,13 @@ operations are located outside the boundary of this crate.
   delayed-allocation aggregate must keep the same single source of truth, and must not be recomputed per `minixdf` or loosen space admission.
 - An external xattr name decoded from disk must reject an embedded NUL, consistent with Linux/e2fsck corruption
   handling.
+- Readdir retains only previously validated directory block bytes across HTree repacking.
+  The reader's cookie selects a position inside the captured file size, and the normal
+  record decoder still checks the block bounds before emitting names. The writer holds
+  mount write exclusion while retaining the old image and replacing the block. Readers
+  from the same layout share a sparse block map. Each repack copies the original bytes
+  at most once across all live layouts. The inode's weak references allow the images
+  to be freed when the last reader of a layout finishes, reads from offset zero or closes.
 - Directory record lengths must be interpreted by the sole encode/decode entry of `RawDirectoryEntry` according to Linux on-disk semantics. The fixed fields, on-disk hash version and tree depth of the HTree root
   must be validated by the shared root decoder; on-disk versions `3/4/5` are
   illegal metadata, and version `6` is a legal SIPHASH format, but a mutation lacking the fscrypt name key must return `Unsupported` before selecting or writing an HTree leaf based on

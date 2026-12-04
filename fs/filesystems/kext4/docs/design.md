@@ -927,6 +927,23 @@ the metadata change. Orlov top-level directory placement goes through a separate
 default version all get the same Orlov starting flex; this may change the directory placement of older KExt4, but it restores
 Linux allocator semantics and does not change the on-disk HTree format.
 
+KExt4 returns directory byte offsets as `getdents64` cookies. Removing a
+linear entry can merge its space into the preceding record. A resumed scan
+skips that record and continues at the next boundary. HTree conversion and
+leaf splitting also move live names across cookie boundaries. On a partial
+read of an index-capable directory, the open file description joins the
+current directory layout before releasing the mount read guard. The layout
+records the directory size at that point.
+
+Before a writer repacks a block, it saves the checked original bytes for the
+layouts that still cover that block. Each layout retains its earliest image
+of the block. Its readers visit the original byte positions and stop before
+newly appended leaves, so a moved name is returned once. Ordinary inserts
+and removals in other blocks remain visible. Independent opens can share a
+layout and duplicated descriptors share the same stream. Rewinding to zero
+starts a fresh traversal. Completing the scan or closing the file releases
+the stream's layout reference.
+
 The kext4 KVFS-layer callbacks for create, mkdir, mknod and symlink receive the `&Cred` of the same operation and first use
 `inode_init_owner()` to derive mode/UID/GID from the parent inode, `fsuid/fsgid` and the setgid inheritance rules,
 and then pass the explicit `uid` and `gid` parameters into the KExt4 namei transaction. The core inode constructor does not read the current task,

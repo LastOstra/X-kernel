@@ -1814,6 +1814,7 @@ impl Ext4SbInfo<'_> {
         let root_access = self
             .metadata_io
             .write_access(FilesystemBlock::new(root_physical.get()), handle)?;
+        directory.preserve_directory_block(0, &old_root);
         replace_metadata_access_bytes(&root_access, root)?;
 
         let leaf_access = self
@@ -2435,6 +2436,11 @@ impl Ext4SbInfo<'_> {
         let old_access = self
             .metadata_io
             .write_access(FilesystemBlock::new(target.leaf_physical.get()), handle)?;
+        let block_start = target
+            .leaf_logical
+            .checked_mul(block_size_u64)
+            .ok_or(Ext4Error::Overflow)?;
+        directory.preserve_directory_block(block_start, &old_bytes);
         replace_metadata_access_bytes(&old_access, left_bytes)?;
 
         let new_access = self

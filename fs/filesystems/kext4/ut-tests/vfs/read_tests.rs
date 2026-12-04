@@ -868,3 +868,93 @@ fn allocator_prefetch_pins_survive_reclaim_without_mount_exclusion() {
     drop(filesystem.read_metadata_block(block).unwrap());
     assert_eq!(device.destinations.lock().len(), reads + 1);
 }
+
+#[def_test]
+fn directory_streams_resume_across_conversion_and_leaf_splits() {
+    use alloc::format;
+
+    use crate::{
+        disk::features::{CompatFeatures, ReadOnlyCompatFeatures},
+        superblock::test_fixtures::{
+            recovery_test_filesystem_with_free_blocks, set_allocator_feature_bits,
+        },
+    };
+
+    let (mut fs, _device) = recovery_test_filesystem_with_free_blocks(900);
+    set_allocator_feature_bits(
+        &mut fs,
+        CompatFeatures::DIR_INDEX,
+        ReadOnlyCompatFeatures::empty(),
+    );
+    let root = fs.internal_iget(InodeNumber::new(2)).unwrap();
+    let ts = Ext4Timestamp::new(149, 0);
+    let directory = fs
+        .create_directory(&root, b"indexed", 0o755, 0, 0, ts)
+        .unwrap();
+    let target = fs
+        .create_regular_file(&root, b"target", 0o644, 0, 0, ts)
+        .unwrap();
+    let (sb, root_file) = cached_file(fs, directory, SuperBlockFlags::empty(), OpenFlags::empty());
+    let directory = root_file.inode().downcast::<Ext4Inode>().unwrap();
+    let mount = ext4_private(&sb).unwrap();
+    let read = |file: &VfsFile, limit: usize| {
+        let mut names = Vec::new();
+        let mut sink = |name: &str, _, _, _| {
+            if names.len() == limit {
+                return false;
+            }
+            names.push(name.as_bytes().to_vec());
+            true
+        };
+        file.iterate_dir(&mut DirContext::new(0, &mut sink))
+            .unwrap();
+        names
+    };
+    let open = || {
+        kvfs::dentry_open(
+            root_file.path().clone(),
+            OpenFlags::empty().bits(),
+            kcred::initial_cred(),
+        )
+        .unwrap()
+    };
+    let mut readers = Vec::new();
+    let mut split_size = 0;
+    for index in 0..80 {
+        // Stop one stream in the linear block and another inside a full
+        // indexed leaf. Both cookies come from normal partial reads.
+        if index == 5 || index == 36 {
+            assert_eq!(mount.read().is_indexed_directory(&directory), index == 36);
+            let expected = read(&open(), usize::MAX);
+            let file = open();
+            let limit = if index == 5 { 3 } else { 22 };
+            let prefix = read(&file, limit);
+            assert_eq!(prefix, expected[..limit]);
+            readers.push((file, prefix, expected));
+            split_size = directory.size();
+        }
+        let name = format!("{index:03}{}", "x".repeat(150 + index * 37 % 96));
+        mount
+            .write(&sb)
+            .link(&directory, name.as_bytes(), &target, ts)
+            .unwrap();
+        if index == 36 {
+            assert!(directory.size() > split_size);
+        }
+    }
+    assert!(directory.size() > split_size + sb.block_size());
+    let current = read(&open(), usize::MAX);
+    for (file, mut seen, expected) in readers {
+        // Names added during iteration may appear. Every pre-existing name
+        // must still occur exactly once across the two reads.
+        seen.extend(
+            read(&file, usize::MAX)
+                .into_iter()
+                .filter(|name| expected.contains(name)),
+        );
+        assert_eq!(seen, expected);
+        assert!(read(&file, usize::MAX).is_empty());
+        file.llseek(0, 0).unwrap();
+        assert_eq!(read(&file, usize::MAX), current);
+    }
+}

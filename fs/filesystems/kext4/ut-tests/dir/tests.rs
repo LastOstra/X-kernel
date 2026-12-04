@@ -80,6 +80,7 @@ fn directory_stream_resumes_without_losing_entries_and_tolerates_non_boundary() 
         .into_iter()
         .map(|entry| Vec::from(entry.name_bytes()))
         .collect();
+    let mut stream = DirectoryStream::default();
     let mut position = Ext4DirPos::new(0);
     let mut resumed = Vec::new();
     // One final call verifies EOF. A bound prevents a broken iterator
@@ -87,7 +88,7 @@ fn directory_stream_resumes_without_losing_entries_and_tolerates_non_boundary() 
     for _ in 0..=expected.len() {
         let mut sink = OneEntry(None);
         let next = filesystem
-            .read_dir_from(&root, position, &mut sink)
+            .read_dir_from(&root, position, &mut stream, &mut sink)
             .unwrap();
         match sink.0 {
             Some(name) => {
@@ -107,7 +108,7 @@ fn directory_stream_resumes_without_losing_entries_and_tolerates_non_boundary() 
     // record instead of failing the iteration.
     let mut sink = OneEntry(None);
     let next = filesystem
-        .read_dir_from(&root, Ext4DirPos::new(1), &mut sink)
+        .read_dir_from(&root, Ext4DirPos::new(1), &mut stream, &mut sink)
         .expect("tolerate non-boundary directory position");
     assert!(sink.0.is_some());
     assert!(next.get() > 1);

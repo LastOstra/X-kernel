@@ -9,6 +9,7 @@ use core::ops::Range;
 
 use iov_iter::{IovIterDest, IovIterSource};
 use kerrno::LinuxError;
+use ksync::Mutex;
 use ktime_types::SystemTime;
 use kvfs::{
     AddressSpace, AddressSpaceOperations, BatchWriteRunTail, BatchedWriteOperations,
@@ -29,6 +30,7 @@ use crate::{
     Ext4DirSink, Ext4Error, Ext4Inode, Ext4InodeMetadataUpdate, Ext4InodeStat, Ext4Result,
     Ext4SyncIntent, Ext4Timestamp, Ext4XattrNameRef, Ext4XattrNameSink, Ext4XattrNamespace,
     Ext4XattrSetMode, InodeKind, InodeNumber, LogicalBlock,
+    dir::DirectoryStream,
     disk::inode::EXT4_ROOT_INO,
     superblock::{Ext4SbInfo, Ext4StatFsMode},
 };
@@ -2129,9 +2131,23 @@ impl FileDirOperations for Ext4Inode {
     fn iterate_shared(&self, file: &VfsFile, ctx: &mut DirContext<'_>) -> VfsResult<usize> {
         let super_block = ext4_super_block(file.inode())?;
         let ext4 = ext4_private(&super_block)?;
+        // KVFS serializes iterate and seek on the open description, including
+        // this lazy initialization. Duplicated descriptors share the cursor.
+        let stream = file
+            .private_data_get::<Mutex<DirectoryStream>>()
+            .unwrap_or_else(|| {
+                let stream = Arc::new(Mutex::new(DirectoryStream::default()));
+                file.set_private_data(Arc::clone(&stream));
+                stream
+            });
         let mut sink = KvfsDirSink { ctx, count: 0 };
         ext4.read()
-            .read_dir_from(self, Ext4DirPos::new(sink.ctx.pos()), &mut sink)
+            .read_dir_from(
+                self,
+                Ext4DirPos::new(sink.ctx.pos()),
+                &mut stream.lock(),
+                &mut sink,
+            )
             .map_err(into_vfs_err)?;
         Ok(sink.count)
     }

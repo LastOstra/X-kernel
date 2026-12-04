@@ -2,8 +2,12 @@
 // Copyright 2025 KylinSoft Co., Ltd. <https://www.kylinos.cn/>
 // See LICENSES for license details.
 
-use alloc::{vec, vec::Vec};
+pub(crate) mod layout;
+
+use alloc::{sync::Arc, vec, vec::Vec};
 use core::str;
+
+use layout::DirectoryLayout;
 
 use crate::{
     BlockMapping, ChecksumTarget, CorruptKind, Ext4Error, Ext4Result, Ext4SbInfo, FilesystemBlock,
@@ -127,6 +131,15 @@ pub trait Ext4DirSink {
     fn emit(&mut self, entry: Ext4DirEntryRef<'_>, next_pos: Ext4DirPos) -> Ext4Result<bool>;
 }
 
+/// State of one open directory description. Rewinding starts a fresh traversal.
+#[derive(Default)]
+pub(crate) enum DirectoryStream {
+    #[default]
+    Fresh,
+    Reading(Arc<DirectoryLayout>),
+    End(Ext4DirPos),
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 struct ScannedDirectoryEntry<'a> {
     name: &'a [u8],
@@ -145,22 +158,34 @@ impl Ext4SbInfo<'_> {
     /// Reads all supported directory entries from a directory inode.
     pub(crate) fn read_dir(&self, inode: &Ext4Inode) -> Ext4Result<Vec<DirectoryEntry>> {
         let mut entries = Vec::new();
-        self.scan_directory_from(inode, Ext4DirPos::new(0), |entry| {
+        self.scan_directory_from(inode, Ext4DirPos::new(0), None, |entry| {
             entries.push(DirectoryEntry::from_scanned(entry));
             Ok(true)
         })?;
         Ok(entries)
     }
 
-    /// Streams supported directory entries starting at an ext4 directory byte position.
+    /// Resumes one open directory stream at a byte cookie. Keep `stream`
+    /// across calls on the same description, under the mount read guard.
+    /// Offset zero starts over using the current directory layout.
     pub(crate) fn read_dir_from(
         &self,
         inode: &Ext4Inode,
         pos: Ext4DirPos,
+        stream: &mut DirectoryStream,
         sink: &mut dyn Ext4DirSink,
     ) -> Ext4Result<Ext4DirPos> {
+        if pos.get() == 0 {
+            *stream = DirectoryStream::Fresh;
+        } else if matches!(stream, DirectoryStream::End(end) if *end == pos) {
+            return Ok(pos);
+        }
+        let layout = match &*stream {
+            DirectoryStream::Reading(layout) => Some(layout.as_ref()),
+            _ => None,
+        };
         let mut next_pos = pos;
-        self.scan_directory_from(inode, pos, |entry| {
+        let result = self.scan_directory_from(inode, pos, layout, |entry| {
             let entry_ref = Ext4DirEntryRef {
                 name: entry.name,
                 inode: entry.inode,
@@ -173,7 +198,20 @@ impl Ext4SbInfo<'_> {
             }
             next_pos = emitted_next_pos;
             Ok(true)
-        })?;
+        });
+        // The shared mount guard still excludes splits here. Only streams that
+        // may need another block after this call have to register a layout.
+        if self.superblock().features().has_dir_index()
+            && (inode.has_indexed_directory()
+                || inode.size() == u64::from(self.layout().block_size()))
+        {
+            if matches!(result, Ok(true)) && (next_pos != pos || layout.is_some()) {
+                *stream = DirectoryStream::End(next_pos);
+            } else if next_pos != pos && layout.is_none() {
+                *stream = DirectoryStream::Reading(inode.directory_layout());
+            }
+        }
+        result?;
         Ok(next_pos)
     }
 
@@ -193,7 +231,7 @@ impl Ext4SbInfo<'_> {
         name: &[u8],
     ) -> Ext4Result<Option<DirectoryEntry>> {
         let mut found = None;
-        self.scan_directory_from(directory, Ext4DirPos::new(0), |entry| {
+        self.scan_directory_from(directory, Ext4DirPos::new(0), None, |entry| {
             if entry.name == name {
                 found = Some(DirectoryEntry::from_scanned(entry));
                 return Ok(false);
@@ -207,8 +245,9 @@ impl Ext4SbInfo<'_> {
         &self,
         inode: &Ext4Inode,
         pos: Ext4DirPos,
-        visitor: F,
-    ) -> Ext4Result<()>
+        layout: Option<&DirectoryLayout>,
+        mut visitor: F,
+    ) -> Ext4Result<bool>
     where
         F: for<'a> FnMut(ScannedDirectoryEntry<'a>) -> Ext4Result<bool>,
     {
@@ -218,14 +257,28 @@ impl Ext4SbInfo<'_> {
         // A position past the end of the directory ends the iteration: the
         // caller may hold a stale cookie from before the directory shrank,
         // and Linux reports end-of-directory rather than an error there.
-        if pos.get() >= inode.size() {
-            return Ok(());
+        let size = inode.size();
+        let end = layout.map_or(size, |layout| layout.size.min(size));
+        if pos.get() >= end {
+            return Ok(true);
         }
 
+        // Conversion repacks the only linear block into a root and one or
+        // more leaves. The retained block covers that stream's entire layout.
+        if let Some(original) = layout.and_then(|layout| layout.original_block(0)) {
+            return scan_directory_block(
+                &original,
+                original.len(),
+                0,
+                pos,
+                self.superblock().inodes_count(),
+                &mut visitor,
+            );
+        }
         if self.is_indexed_directory(inode) {
-            self.scan_indexed_directory_from(inode, pos, visitor)
+            self.scan_indexed_directory_from(inode, pos, layout, visitor)
         } else {
-            self.scan_linear_directory_from(inode, pos, visitor)
+            self.scan_linear_directory_from(inode, pos, end, visitor)
         }
     }
 
@@ -233,8 +286,9 @@ impl Ext4SbInfo<'_> {
         &self,
         inode: &Ext4Inode,
         pos: Ext4DirPos,
+        end: u64,
         mut visitor: F,
-    ) -> Ext4Result<()>
+    ) -> Ext4Result<bool>
     where
         F: for<'a> FnMut(ScannedDirectoryEntry<'a>) -> Ext4Result<bool>,
     {
@@ -245,7 +299,7 @@ impl Ext4SbInfo<'_> {
         let mut block_start = (pos.get() / block_size_u64)
             .checked_mul(block_size_u64)
             .ok_or(Ext4Error::Overflow)?;
-        while block_start < inode.size() {
+        while block_start < end {
             let logical_block = block_start / block_size_u64;
             let read_len =
                 self.read_directory_block(inode, logical_block, block_size, &mut block)?;
@@ -259,21 +313,22 @@ impl Ext4SbInfo<'_> {
                 self.superblock().inodes_count(),
                 &mut visitor,
             )? {
-                break;
+                return Ok(false);
             }
             block_start = block_start
                 .checked_add(u64::try_from(read_len).map_err(|_| Ext4Error::Overflow)?)
                 .ok_or(Ext4Error::Overflow)?;
         }
-        Ok(())
+        Ok(true)
     }
 
     fn scan_indexed_directory_from<F>(
         &self,
         inode: &Ext4Inode,
         pos: Ext4DirPos,
+        layout: Option<&DirectoryLayout>,
         mut visitor: F,
-    ) -> Ext4Result<()>
+    ) -> Ext4Result<bool>
     where
         F: for<'a> FnMut(ScannedDirectoryEntry<'a>) -> Ext4Result<bool>,
     {
@@ -295,12 +350,6 @@ impl Ext4SbInfo<'_> {
             .ok_or(Ext4Error::Corrupt(CorruptKind::Truncated))?;
         let leaf_blocks = self.decode_htree_root_leaf_blocks(inode, root_bytes, block_count)?;
 
-        // A stale cookie may point at a block that is no longer a leaf after
-        // the tree was rebalanced; do not reject it.  The scan below resumes
-        // from the first leaf block whose entries can still follow the
-        // caller's position, as Linux does for directories modified during
-        // iteration.
-
         if !scan_directory_block(
             root_bytes,
             block_size,
@@ -309,7 +358,7 @@ impl Ext4SbInfo<'_> {
             self.superblock().inodes_count(),
             &mut visitor,
         )? {
-            return Ok(());
+            return Ok(false);
         }
 
         let mut block = vec![0; block_size];
@@ -325,13 +374,21 @@ impl Ext4SbInfo<'_> {
                 continue;
             }
 
-            let read_len =
-                self.read_directory_block(inode, logical_block_u64, block_size, &mut block)?;
-            if read_len != block_size {
-                return Err(Ext4Error::Corrupt(CorruptKind::Truncated));
+            if layout.is_some_and(|layout| block_start >= layout.size) {
+                break;
             }
-            let block_bytes = block.get(..read_len).ok_or(Ext4Error::OutOfBounds)?;
-            self.verify_directory_block(inode, logical_block_u64, block_bytes)?;
+            let original = layout.and_then(|layout| layout.original_block(block_start));
+            let block_bytes = if let Some(bytes) = original.as_deref() {
+                bytes
+            } else {
+                let read_len =
+                    self.read_directory_block(inode, logical_block_u64, block_size, &mut block)?;
+                if read_len != block_size {
+                    return Err(Ext4Error::Corrupt(CorruptKind::Truncated));
+                }
+                self.verify_directory_block(inode, logical_block_u64, &block)?;
+                &block
+            };
             if !scan_directory_block(
                 block_bytes,
                 block_size,
@@ -340,10 +397,10 @@ impl Ext4SbInfo<'_> {
                 self.superblock().inodes_count(),
                 &mut visitor,
             )? {
-                return Ok(());
+                return Ok(false);
             }
         }
-        Ok(())
+        Ok(true)
     }
 
     pub(crate) fn decode_htree_root_leaf_blocks(

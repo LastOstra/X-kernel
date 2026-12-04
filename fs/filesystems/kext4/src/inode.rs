@@ -2,7 +2,7 @@
 // Copyright 2025 KylinSoft Co., Ltd. <https://www.kylinos.cn/>
 // See LICENSES for license details.
 
-use alloc::{collections::BTreeMap, sync::Arc, vec::Vec};
+use alloc::{boxed::Box, collections::BTreeMap, sync::Arc, vec::Vec};
 use core::{
     fmt,
     sync::atomic::{AtomicBool, AtomicU16, AtomicU32, AtomicU64, Ordering},
@@ -16,6 +16,7 @@ use crate::{
     BlockMapping, ChecksumTarget, CorruptKind, Ext4Error, Ext4Result, Ext4SbInfo, FilesystemBlock,
     InodeNumber, LogicalBlock, UnsupportedKind,
     buffer::MetadataWriteAccess,
+    dir::layout::{DirectoryLayout, DirectoryLayouts},
     disk::{checksum, extent as disk_extent, inode as disk_inode},
     extent::InodeMappingRoot,
     file::RegularWriteMetadata,
@@ -851,6 +852,7 @@ enum InodePublication {
 }
 
 struct Ext4InodeState {
+    directory_layouts: Option<Box<DirectoryLayouts>>,
     metadata: Ext4InodeMetadata,
     sync_target: InodeSyncTarget,
     datasync_target: InodeSyncTarget,
@@ -1046,6 +1048,7 @@ impl Ext4Inode {
             no_quota: AtomicBool::new(false),
             visible_size: AtomicU64::new(visible_size),
             state: RwLock::new(Ext4InodeState {
+                directory_layouts: None,
                 metadata,
                 sync_target: InodeSyncTarget::Untracked,
                 datasync_target: InodeSyncTarget::Untracked,
@@ -1066,6 +1069,19 @@ impl Ext4Inode {
             writeback_lock: Mutex::new(()),
             writeback_io: Arc::new(crate::writeback_io::InodeWritebackIo::new()),
             prealloc_map: InodePreallocMap::new(),
+        }
+    }
+
+    pub(crate) fn directory_layout(&self) -> Arc<DirectoryLayout> {
+        sync::write_lock(&self.state)
+            .directory_layouts
+            .get_or_insert_with(Box::default)
+            .current(self.size())
+    }
+
+    pub(crate) fn preserve_directory_block(&self, block_start: u64, original: &[u8]) {
+        if let Some(layouts) = &mut sync::write_lock(&self.state).directory_layouts {
+            layouts.preserve(block_start, original);
         }
     }
 
