@@ -769,9 +769,10 @@ device and arbitrate by absolute-ns deadline:
 
 1. The IRQ entry first calls the `register_timer_irq_note` hook (watchdog
    hardlock heartbeat counts any timer IRQ, not only the 4s sample). The
-   due periodic tick runs the user-runtime accounting hook and requests the
-   current runtime's deferred timer work; other timer IRQs do not account CPU
-   time. The tick's user/system classification comes from
+   due periodic tick charges the system-wide busy time (`busy_time::charge`,
+   see "System-wide busy CPU time"), then runs the user-runtime accounting hook
+   and requests the current runtime's deferred timer work; other timer IRQs do
+   not account CPU time. The tick's user/system classification comes from
    `khal::context::active_exception_user_mode()`, which reads the interrupted
    exception frame's privilege level on the owning CPU; with no active frame
    published it falls back to kernel/system context. The handler charges the
@@ -889,6 +890,29 @@ eligible even while prepared delivery is deferred by overload protection.
 `ktask` still uses deferred preemption: the timer path usually only sets
 pending; the real `preempt_resched()` runs at the next safe point where
 preemption is allowed again.
+
+### System-wide busy CPU time
+
+`busy_time` keeps the cumulative user/system nanoseconds the periodic tick has
+charged to working CPUs. The provider is the tick itself: `on_timer_fire()`
+calls `busy_time::charge()` once per due periodic tick, classified by the
+interrupted exception frame, and not at all on a CPU whose current task is the
+idle task. The only consumer is `/proc/stat`'s busy columns, which reach the
+counters through `kprocess::procfs::busy_cpu_time_ns()` and convert them to
+USER_HZ ticks; per-task counters are charged by the same tick afterwards.
+
+The system total is kept here rather than derived from those per-task counters
+because of lifetime: a task's CPU time dies with its thread group, so summing
+the counters a `/proc` walk can reach loses what an exited group earned for the
+length of its zombie window and permanently once its identity is reaped.
+Charging the tick where the time is consumed makes the total independent of any
+task's lifecycle, and it also accounts for time spent in kernel tasks, which
+have no user CPU-time counters at all.
+
+Shared state is two `AtomicU64` counters. Each CPU's periodic tick is the only
+writer of the column it charges, from the timer IRQ with interrupts masked, so
+the adds are `Relaxed`; readers run in any context and observe a value that has
+only ever grown, so no cross-column coherence is required or provided.
 
 ### Preemption and the kspin interface
 
