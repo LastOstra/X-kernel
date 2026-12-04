@@ -19,7 +19,7 @@ mod data;
 mod erased;
 
 pub(crate) use context::ContextPermit;
-pub use context::{PmContext, ProbeContext, RemoveContext};
+pub use context::{DeviceLiveness, PmContext, ProbeContext, RemoveContext};
 pub(crate) use data::DriverData;
 pub use erased::BoxedDriver;
 pub(crate) use erased::ErasedCallError;

@@ -10,7 +10,7 @@ use fwnode::{FwError, FwIrqSpec, FwNode, FwNodeId, FwNodeOps, FwProperty, FwRefe
 use driver_os_api::{DmaInfo, DmaWindow};
 use kspin::SpinNoPreempt;
 use lazyinit::LazyInit;
-use unittest::{assert_eq, def_test};
+use unittest::{assert_eq, assert_ne, def_test};
 
 use super::*;
 use crate::{DeviceDriver, DeviceState, IntxRouteStatus, PlatformIdentity, find_device};
@@ -1581,6 +1581,7 @@ fn test_stale_remove_observation_does_not_tear_down_rebound_binding() {
                 id,
                 DescDisposition::Requeue,
                 Some(&old),
+                crate::DeviceLiveness::Live,
                 &permit,
             ),
             Err(DriverError::ResourceBusy),
@@ -2746,3 +2747,196 @@ fn ledger_critical_sections_avoid_registry_lookups() {
         "registry lookups inside dependency-ledger guard scopes: {violations:?}"
     );
 }
+
+// -- R4-s1: teardown liveness plumbing + slot-address lookup -------------
+
+/// Records what the remove callback sees, so tests can assert the liveness
+/// value reaches drivers unchanged through the managed path.
+struct LivenessRecordingDriver;
+
+static SEEN_GONE_LIVENESS: AtomicUsize = AtomicUsize::new(usize::MAX);
+
+impl DeviceDriver for LivenessRecordingDriver {
+    type Data = ();
+    fn name(&self) -> &'static str {
+        "liveness-recording"
+    }
+    fn device_kind(&self) -> DeviceKind {
+        DeviceKind::Char
+    }
+    fn bus_types(&self) -> &'static [BusTypeId] {
+        &[BusTypeId::PLATFORM]
+    }
+    fn matcher(&self) -> &dyn crate::DeviceMatcher {
+        static M: crate::CompatibleAliasMatcher = crate::CompatibleAliasMatcher("liveness");
+        &M
+    }
+    fn probe_device(&self, _ctx: &crate::ProbeContext<'_>) -> DriverResult<()> {
+        Ok(())
+    }
+    fn remove(
+        &self,
+        ctx: &crate::RemoveContext<'_>,
+        _data: Option<&mut Self::Data>,
+    ) -> DriverResult<()> {
+        SEEN_GONE_LIVENESS.store(
+            matches!(ctx.liveness(), DeviceLiveness::Gone) as usize,
+            Ordering::SeqCst,
+        );
+        Ok(())
+    }
+}
+
+fn add_slot_device(bus: &Arc<BusInstance>, alias: &'static str, slot: u8) -> DeviceDesc {
+    device_desc_add(DeviceDescSpec {
+        bus_id: bus.id(),
+        parent: None,
+        location: DeviceLocation::Pci {
+            segment: 0,
+            bus: 0,
+            device: slot,
+            function: 0,
+        },
+        origin: DiscoveryOrigin::PlatformStatic,
+        identity: DeviceIdentity::Platform(PlatformIdentity {
+            alias: Some(alias),
+            firmware_id: None,
+        }),
+        transport: None,
+        resources: ResourceSet::new(),
+        dma: None,
+        intx: None,
+        firmware_node: None,
+    })
+    .unwrap()
+}
+
+fn add_char_device(bus: &Arc<BusInstance>, alias: &'static str, slot: u8) -> DeviceDesc {
+    device_desc_add(DeviceDescSpec {
+        bus_id: bus.id(),
+        parent: None,
+        // PlatformStatic shape: the platform bus type only binds
+        // firmware-alias matchers on locations its own discovery uses;
+        // the slot-address lookup test below covers the Pci shape.
+        location: DeviceLocation::PlatformStatic { id: slot as u16 },
+        origin: DiscoveryOrigin::PlatformStatic,
+        identity: DeviceIdentity::Platform(PlatformIdentity {
+            alias: Some(alias),
+            firmware_id: None,
+        }),
+        transport: None,
+        resources: ResourceSet::new(),
+        dma: None,
+        intx: None,
+        firmware_node: None,
+    })
+    .unwrap()
+}
+
+#[def_test(serial)]
+fn find_device_by_location_resolves_the_slot_and_prefers_first_registration() {
+    let bus = reset_model();
+    let first = add_slot_device(&bus, "dup-a", 5);
+    // The identical slot published twice (the pre-R4 duplicate pathology):
+    // the lookup must be deterministic and name the first registration.
+    let dup = add_slot_device(&bus, "dup-a", 5);
+    assert_ne!(first.device_id(), dup.device_id());
+    let other = add_slot_device(&bus, "other-a", 6);
+
+    let found = crate::find_device_by_location(
+        bus.id(),
+        DeviceLocation::Pci {
+            segment: 0,
+            bus: 0,
+            device: 5,
+            function: 0,
+        },
+    );
+    assert_eq!(found, Some(first.device_id()));
+
+    // Misses are None, not the duplicate: different slot, unknown bus.
+    assert_eq!(
+        crate::find_device_by_location(
+            bus.id(),
+            DeviceLocation::Pci {
+                segment: 0,
+                bus: 0,
+                device: 6,
+                function: 0,
+            },
+        ),
+        Some(other.device_id())
+    );
+    assert_eq!(
+        crate::find_device_by_location(
+            BusId::new(9999),
+            DeviceLocation::Pci {
+                segment: 0,
+                bus: 0,
+                device: 5,
+                function: 0,
+            },
+        ),
+        None
+    );
+    // A platform-shaped location is addressable too (not PCI-special-cased).
+    assert_eq!(
+        crate::find_device_by_location(bus.id(), DeviceLocation::PlatformStatic { id: 42 }),
+        None
+    );
+}
+
+#[def_test(serial)]
+fn default_entry_and_explicit_live_reach_the_same_terminal_state() {
+    // The zero-drift pin for the Live default: the old signature and
+    // with_liveness(Live) must behave identically end to end.
+    let bus = reset_model();
+    register_driver_object(Arc::new(MatchingDriver));
+    let a = add_char_device(&bus, "matched", 7);
+    let b = add_char_device(&bus, "matched", 8);
+    assert_eq!(crate::probe_device_desc(a.id()).unwrap(), crate::ProbeOutcome::Activated);
+    assert_eq!(crate::probe_device_desc(b.id()).unwrap(), crate::ProbeOutcome::Activated);
+
+    remove_device_managed(a.device_id()).unwrap();
+    remove_device_managed_with_liveness(b.device_id(), DeviceLiveness::Live).unwrap();
+
+    // Managed removal requeues the descriptor: the stable object survives
+    // unbound (Discovered), and both entries must land identically —
+    // that equivalence, not the specific state, is the drift pin.
+    assert_eq!(find_device(a.device_id()).unwrap().state(), DeviceState::Discovered);
+    assert_eq!(find_device(b.device_id()).unwrap().state(), DeviceState::Discovered);
+    // Identical error surfaces too: unknown ids answer the same under both.
+    let ghost = DeviceId::new(2147483000);
+    assert_eq!(
+        remove_device_managed(ghost).err(),
+        remove_device_managed_with_liveness(ghost, DeviceLiveness::Live).err()
+    );
+}
+
+#[def_test(serial)]
+fn gone_liveness_reaches_the_remove_callback_on_the_unmodified_path() {
+    let bus = reset_model();
+    register_driver_object(Arc::new(LivenessRecordingDriver));
+    let gone = add_char_device(&bus, "liveness", 9);
+    let live = add_char_device(&bus, "liveness", 10);
+    assert_eq!(
+        crate::probe_device_desc(gone.id()).unwrap(),
+        crate::ProbeOutcome::Activated
+    );
+    assert_eq!(
+        crate::probe_device_desc(live.id()).unwrap(),
+        crate::ProbeOutcome::Activated
+    );
+
+    SEEN_GONE_LIVENESS.store(usize::MAX, Ordering::SeqCst);
+    remove_device_managed_with_liveness(gone.device_id(), DeviceLiveness::Gone).unwrap();
+    assert_eq!(SEEN_GONE_LIVENESS.load(Ordering::SeqCst), 1);
+    assert_eq!(find_device(gone.device_id()).unwrap().state(), DeviceState::Discovered);
+
+    // The default entry still delivers Live (no accidental Gone leakage).
+    SEEN_GONE_LIVENESS.store(usize::MAX, Ordering::SeqCst);
+    remove_device_managed(live.device_id()).unwrap();
+    assert_eq!(SEEN_GONE_LIVENESS.load(Ordering::SeqCst), 0);
+    assert_eq!(find_device(live.device_id()).unwrap().state(), DeviceState::Discovered);
+}
+

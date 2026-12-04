@@ -743,6 +743,78 @@ fn test_remove_waits_for_inflight_probe() {
 }
 
 #[def_test(serial)]
+/// A5 red line at the liveness seam: `Gone` waits for an in-flight probe
+/// exactly like `Live` — the terminal-state contract does not branch on
+/// liveness (only drivers' hardware contact may). Clone of the Live pin
+/// above with the Gone entry substituted.
+fn test_gone_removal_waits_for_inflight_probe_too() {
+    let bus = setup();
+    kdevice::register_driver_object(driver("inflight-a", "inflight", |_| Ok(())));
+
+    let desc = desc(&bus, 7, "inflight");
+    assert_eq!(kdevice::probe_device_desc(desc.id()).unwrap(), ProbeOutcome::Activated);
+    let device_id = bound_record(&bus, &desc).unwrap().id;
+
+    let entered = Arc::new(Semaphore::new(0));
+    let release = Arc::new(Semaphore::new(0));
+    let (probe_entered, probe_release) = (entered.clone(), release.clone());
+    let target = desc.id();
+    test_hooks::install_pause_hook(Arc::new(move |point| {
+        if let BindingPause::ProbeHoldingLock { desc_id } = point
+            && desc_id == target
+        {
+            probe_entered.release();
+            probe_release.acquire();
+        }
+    }));
+
+    let probe_outcome = cell();
+    let probe_slot = probe_outcome.clone();
+    let holder = ktask::spawn(move || {
+        set_cell(&probe_slot, kdevice::probe_device_desc(target).unwrap());
+    });
+    let probe_paused = wait_permit(&entered);
+    if !probe_paused {
+        release.release();
+        let _ = reap(&holder);
+        test_hooks::clear_pause_hook();
+        assert!(probe_paused, "probe never reached ProbeHoldingLock");
+    }
+
+    let remove_result = cell();
+    let remove_slot = remove_result.clone();
+    let remover = ktask::spawn(move || {
+        set_cell(&remove_slot, kdevice::remove_device_managed_with_liveness(
+            device_id,
+            kdevice::DeviceLiveness::Gone,
+        ));
+    });
+    let remover_blocked = wait_until_blocked(&remover);
+    // The remover must not have committed while the probe holds the lock.
+    let observed_state = kdevice::find_device(device_id).map(|device| device.state());
+
+    release.release();
+    let holder_code = reap(&holder);
+    let remover_code = reap(&remover);
+    test_hooks::clear_pause_hook();
+
+    assert_eq!(
+        remover_blocked,
+        Ok(()),
+        "remover was not parked on the probe-held binding lock: {remover_blocked:?}"
+    );
+    assert_eq!(observed_state, Some(DeviceState::Active));
+    assert_eq!(holder_code, Ok(0));
+    assert_eq!(remover_code, Ok(0));
+    assert_eq!(get_cell(&probe_outcome), Some(ProbeOutcome::Skipped));
+    assert_eq!(get_cell(&remove_result), Some(Ok(())));
+    let retained = kdevice::find_device(device_id).expect("unbind keeps the stable object");
+    assert_eq!(retained.state(), DeviceState::Discovered);
+    assert!(retained.binding_ref().is_none());
+    assert!(bus.devices_snapshot().is_empty());
+}
+
+#[def_test(serial)]
 fn test_remove_waits_for_adoption_publish_window() {
     let bus = setup();
     let trace = subscribe_events();

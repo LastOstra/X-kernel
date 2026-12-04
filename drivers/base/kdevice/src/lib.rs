@@ -123,9 +123,9 @@ pub use device_node::{
     unregister_device_node_for_publication,
 };
 pub use driver::{
-    BoxedDriver, CompatibleAliasMatcher, DeviceDriver, DeviceMatcher, DriverId, DriverInfo,
-    DriverObject, FirmwareMatchSpec, MatchResult, NeverMatcher, PciDeviceId, PciIdsMatcher,
-    PmContext, ProbeContext, ProbeStats, RemoveContext, VirtioTypeMatcher,
+    BoxedDriver, CompatibleAliasMatcher, DeviceDriver, DeviceLiveness, DeviceMatcher, DriverId,
+    DriverInfo, DriverObject, FirmwareMatchSpec, MatchResult, NeverMatcher, PciDeviceId,
+    PciIdsMatcher, PmContext, ProbeContext, ProbeStats, RemoveContext, VirtioTypeMatcher,
 };
 pub use driver_base::{Device, DeviceKind, DriverError, DriverResult};
 #[cfg(unittest)]
@@ -171,7 +171,7 @@ pub use lifecycle::{
     dispatch::{subscribe_device_event_kind, subscribe_device_removed},
     event::{DeviceEvent, DeviceEventKind},
     probe_device_desc, register_bus_instance, register_driver_object, remove_device_managed,
-    unregister_device_desc,
+    remove_device_managed_with_liveness, unregister_device_desc,
 };
 pub(crate) use registry::device_registry;
 /// Snapshot every live device object as a strong handle.
@@ -187,8 +187,9 @@ pub fn lookup_supplier_ref(id: crate::DeviceId) -> Option<SupplierRef> {
 }
 pub use registry::{
     bus_infos_snapshot, device_descs_snapshot, device_records_snapshot, driver_infos_snapshot,
-    find_bus, find_bus_by_name, find_device, find_device_desc, find_driver, find_driver_by_name,
-    firmware_match_specs_for_bus_type, init_device_registry, register_bus_type,
+    find_bus, find_bus_by_name, find_device, find_device_by_location, find_device_desc,
+    find_driver, find_driver_by_name, firmware_match_specs_for_bus_type, init_device_registry,
+    register_bus_type,
 };
 #[cfg(unittest)]
 pub use registry::{reset_and_setup_platform_bus_for_tests, reset_device_registry_for_tests};

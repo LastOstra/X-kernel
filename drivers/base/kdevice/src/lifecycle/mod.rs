@@ -29,7 +29,9 @@ use crate::{
     DiscoveryOrigin, DriverObject, MatchResult, ResourceSet,
     device::{BindingSource, DataInstallError, DataInstallFailureKind},
     device_registry,
-    driver::{BoxedDriver, ContextPermit, ErasedCallError, ProbeContext, RemoveContext},
+    driver::{
+        BoxedDriver, ContextPermit, DeviceLiveness, ErasedCallError, ProbeContext, RemoveContext,
+    },
     init_device_registry,
     registry::DeviceDescState,
     topology::relations::{
@@ -671,7 +673,8 @@ fn recover_failed_data_install(
         Some(binding) => binding,
         None => fatal_data_invariant(desc_id, device.id(), "install-remove", error),
     };
-    let remove_ctx = RemoveContext::new(device.clone(), remove_binding, permit);
+    let remove_ctx =
+        RemoveContext::new(device.clone(), remove_binding, DeviceLiveness::Live, permit);
     let mut data = data;
     match driver.remove_erased(&remove_ctx, Some(&mut data)) {
         Ok(()) => {}
@@ -1283,9 +1286,14 @@ fn unregister_device_desc_inner(id: DeviceDescId) -> Result<(), DriverError> {
             }
             Ok(())
         }
-        Target::Bound(device_id) => {
-            remove_bound_device_locked(id, device_id, DescDisposition::Delete, None, &permit)
-        }
+        Target::Bound(device_id) => remove_bound_device_locked(
+            id,
+            device_id,
+            DescDisposition::Delete,
+            None,
+            DeviceLiveness::Live,
+            &permit,
+        ),
     }
 }
 
@@ -1300,6 +1308,7 @@ fn remove_bound_device_locked(
     device_id: DeviceId,
     disposition: DescDisposition,
     expected_binding: Option<&BindingRef>,
+    liveness: DeviceLiveness,
     permit: &ContextPermit<'_>,
 ) -> Result<(), DriverError> {
     // Re-read everything after the wait; the snapshots taken before it may be
@@ -1371,7 +1380,7 @@ fn remove_bound_device_locked(
         Some(binding) => binding,
         None => fatal_data_invariant(desc_id, device_id, "remove-context", DriverError::BadState),
     };
-    let remove_ctx = RemoveContext::new(device.clone(), remove_binding, permit);
+    let remove_ctx = RemoveContext::new(device.clone(), remove_binding, liveness, permit);
     let mut data = match remove_ctx.take_data() {
         Ok(data) => data,
         Err(_) => fatal_data_invariant(desc_id, device_id, "take", DriverError::BadState),
@@ -1429,10 +1438,30 @@ fn remove_bound_device_locked(
 /// while this call waited for the descriptor lock, or references to the
 /// device are still outstanding. The caller may retry later; no eventual
 /// completion is guaranteed.
+/// Mark a device removed with the default liveness assumption: the
+/// hardware is present and drivers may talk to it (`DeviceLiveness::Live`).
+/// Equivalent to `remove_device_managed_with_liveness(id, Live)`; every
+/// existing caller keeps this exact behavior.
 pub fn remove_device_managed(id: DeviceId) -> Result<(), DriverError> {
+    remove_device_managed_with_liveness(id, DeviceLiveness::Live)
+}
+
+/// Mark a device removed, telling drivers whether the hardware is still
+/// there.
+///
+/// `Gone` licenses drivers that implement a degraded path to skip all
+/// config/MMIO contact (retire waiters instead of draining, release
+/// instead of resetting). It changes NOTHING else: the state machine,
+/// the dependency/ledger propagation, and the contract of waiting for an
+/// in-flight probe to reach a terminal state are byte-for-byte the paths
+/// `Live` takes — a vanished device must not turn into a bypassed exit.
+pub fn remove_device_managed_with_liveness(
+    id: DeviceId,
+    liveness: DeviceLiveness,
+) -> Result<(), DriverError> {
     let supplier_ref = crate::lookup_supplier_ref(id);
     let prepared = prepare_supplier_exit(id)?;
-    let result = remove_device_managed_inner(id);
+    let result = remove_device_managed_inner(id, liveness);
     if prepared {
         match &result {
             Ok(()) => complete_supplier_exit(id, supplier_ref.clone()),
@@ -1445,7 +1474,7 @@ pub fn remove_device_managed(id: DeviceId) -> Result<(), DriverError> {
     result
 }
 
-fn remove_device_managed_inner(id: DeviceId) -> Result<(), DriverError> {
+fn remove_device_managed_inner(id: DeviceId, liveness: DeviceLiveness) -> Result<(), DriverError> {
     // Locate the unique descriptor backing this device before waiting. Zero or
     // multiple descriptors mean the 1:1 invariant is broken; do not touch the
     // device in that case.
@@ -1468,6 +1497,7 @@ fn remove_device_managed_inner(id: DeviceId) -> Result<(), DriverError> {
         id,
         DescDisposition::Requeue,
         observed_binding.as_ref(),
+        liveness,
         &permit,
     )
 }

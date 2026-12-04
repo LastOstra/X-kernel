@@ -13,8 +13,8 @@ use lazyinit::LazyInit;
 
 use crate::{
     BusId, BusInfo, BusInstance, BusTypeId, BusTypeObject, DeviceDesc, DeviceDescId,
-    DeviceEventKind, DeviceId, DeviceObject, DeviceRecord, DriverId, DriverInfo, DriverObject,
-    FirmwareMatchSpec,
+    DeviceEventKind, DeviceId, DeviceLocation, DeviceObject, DeviceRecord, DriverId, DriverInfo,
+    DriverObject, FirmwareMatchSpec,
     lifecycle::{event::DeviceEventCallback, subscribers::DeviceEventSubscribers},
 };
 
@@ -215,6 +215,23 @@ impl DeviceRegistry {
     /// Find a device object.
     pub(crate) fn find_device(&self, id: DeviceId) -> Option<Arc<DeviceObject>> {
         self.devices.get(&id).cloned()
+    }
+
+    /// Find the live device registered at exactly this bus and location.
+    ///
+    /// Single-device lookup (the `find_*` family): the id is the winner
+    /// under lowest-first iteration, so an over-counted location (a
+    /// duplicate published by an older rescan) resolves deterministically
+    /// to the first registration.
+    pub(crate) fn find_device_by_location(
+        &self,
+        bus_id: BusId,
+        location: DeviceLocation,
+    ) -> Option<DeviceId> {
+        self.devices
+            .iter()
+            .find(|(_, device)| device.bus_id() == bus_id && device.location() == location)
+            .map(|(id, _)| *id)
     }
 
     /// Register a descriptor with the binding lock object that will serialize
@@ -524,7 +541,11 @@ pub fn find_driver(id: DriverId) -> Option<Arc<DriverObject>> {
     device_registry().find_driver(id)
 }
 
-/// Snapshot all discovery descriptors.
+/// Find the device id published at exactly this bus and slot address.
+pub fn find_device_by_location(bus_id: BusId, location: DeviceLocation) -> Option<DeviceId> {
+    device_registry().find_device_by_location(bus_id, location)
+}
+
 pub fn device_descs_snapshot() -> Vec<DeviceDesc> {
     device_registry().device_descs_snapshot()
 }

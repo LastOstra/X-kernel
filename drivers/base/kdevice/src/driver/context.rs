@@ -160,6 +160,27 @@ impl<'a> ProbeContext<'a> {
     }
 }
 
+/// Whether the hardware behind a device is still expected to answer.
+///
+/// Carried into every remove callback so a driver can distinguish an
+/// ordinary unbind (the device may be re-bound later; talk to it) from
+/// the removal of a device that vanished (its config/MMIO windows may
+/// read all-ones or fault: touching them risks corrupting unrelated
+/// memory rather than just failing). The state machine, dependency
+/// ledger and event ordering are IDENTICAL for both values — liveness
+/// only licenses the driver to skip hardware contact; it never lets
+/// any path bypass waiting for an in-flight probe to reach a terminal
+/// state.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum DeviceLiveness {
+    /// The device is present and its registers are safe to access.
+    Live,
+    /// The device is gone; drivers must degrade to no-hardware-contact
+    /// teardown (retire waiters, release resources, never reset or
+    /// drain the device).
+    Gone,
+}
+
 /// Context for one remove lifecycle callback.
 ///
 /// ```compile_fail
@@ -170,6 +191,7 @@ impl<'a> ProbeContext<'a> {
 pub struct RemoveContext<'a> {
     device: Arc<DeviceObject>,
     binding: BindingRef,
+    liveness: DeviceLiveness,
     _permit: &'a ContextPermit<'a>,
     _not_send_sync: PhantomData<*mut ()>,
 }
@@ -178,11 +200,13 @@ impl<'a> RemoveContext<'a> {
     pub(crate) fn new(
         device: Arc<DeviceObject>,
         binding: BindingRef,
+        liveness: DeviceLiveness,
         permit: &'a ContextPermit<'a>,
     ) -> Self {
         Self {
             device,
             binding,
+            liveness,
             _permit: permit,
             _not_send_sync: PhantomData,
         }
@@ -198,6 +222,14 @@ impl<'a> RemoveContext<'a> {
         &self.binding
     }
 
+    /// Hardware expectation for this removal. `Live` is the ordinary
+    /// unbind; drivers only skip hardware contact on `Gone` (and only
+    /// if they implement the degraded path — an unadapted driver
+    /// keeps its current behavior, which is correct for `Live`).
+    pub const fn liveness(&self) -> DeviceLiveness {
+        self.liveness
+    }
+
     /// Take this exact binding's Data for removal.
     pub(crate) fn take_data(&self) -> Result<Option<DriverData>, DataTakeError> {
         self.device.take_data(self.binding.runtime())
@@ -210,7 +242,7 @@ impl<'a> RemoveContext<'a> {
     ) -> Option<R> {
         let binding = device.binding_ref_for_removal()?;
         let permit = ContextPermit::for_test();
-        let ctx = RemoveContext::new(device, binding, &permit);
+        let ctx = RemoveContext::new(device, binding, DeviceLiveness::Live, &permit);
         Some(f(&ctx))
     }
 }
