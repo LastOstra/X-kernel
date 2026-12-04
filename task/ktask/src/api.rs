@@ -506,13 +506,17 @@ pub fn on_timer_fire() {
     let periodic_due = consume_periodic_tick(now_ns);
     if periodic_due
         && let Some(current_task) = current_may_uninit()
-        && let Some(runtime) = current_task.user_runtime()
+        && !current_task.is_idle()
     {
         // Classify by the interrupted frame, not the mode this CPU is in while
         // handling the IRQ. No active frame means kernel context, charged as
-        // system time.
+        // system time. A task's own counters only exist for a user task, but
+        // this CPU is busy either way, so the system total takes the tick first.
         let user_tick = khal::context::active_exception_user_mode().unwrap_or(false);
-        runtime.on_periodic_tick(user_tick, ktime::TICK_NS);
+        crate::busy_time::charge(user_tick, ktime::TICK_NS);
+        if let Some(runtime) = current_task.user_runtime() {
+            runtime.on_periodic_tick(user_tick, ktime::TICK_NS);
+        }
     }
 
     let sched_due = {

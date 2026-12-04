@@ -96,3 +96,13 @@ pub fn thread_ids(process: &Arc<Process>) -> alloc::vec::Vec<Tid> {
 pub fn thread_group_member_count(process: &Process) -> usize {
     process.unreleased_thread_count()
 }
+
+/// Cumulative user/system nanoseconds the periodic tick has charged to working
+/// CPUs.
+///
+/// This is the source of `/proc/stat`'s busy columns: the tick charges it
+/// because that is where busy time is consumed, so a thread group's exit, reap
+/// or auto-reap cannot take the time it earned out of a system total.
+pub fn busy_cpu_time_ns() -> (u64, u64) {
+    ktask::busy_time::cpu_time_ns()
+}

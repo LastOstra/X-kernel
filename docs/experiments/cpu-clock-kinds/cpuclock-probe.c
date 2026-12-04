@@ -10,6 +10,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/wait.h>
 #include <time.h>
 #include <unistd.h>
 
@@ -96,6 +97,23 @@ static int cpu_timer_fires(int clock, long long interval_ms, long long spin_ms)
     sigprocmask(SIG_UNBLOCK, &set, NULL);
     timer_delete(id);
     return fail;
+}
+
+/* The busy columns of /proc/stat: user + system, in USER_HZ ticks. */
+static int read_busy(unsigned long long *busy)
+{
+    unsigned long long user, nice, system, idle;
+    FILE *f = fopen("/proc/stat", "r");
+    int ok;
+
+    if (!f)
+        return -1;
+    ok = fscanf(f, "cpu %llu %llu %llu %llu", &user, &nice, &system, &idle) == 4;
+    fclose(f);
+    if (!ok)
+        return -1;
+    *busy = user + system;
+    return 0;
 }
 
 int main(void)
@@ -209,6 +227,46 @@ int main(void)
             printf("CPUCLOCK named-eq delta=%lld FAIL\n", d);
         if (d >= 10 * 1000000LL)
             fails++;
+    }
+
+    /* 6. The busy columns are charged where time is consumed, so neither a
+     *    child that exited without being waited for nor reaping it afterwards
+     *    may take the ticks it earned out of the system total. */
+    {
+        unsigned long long before = 0, zombied = 0, reaped = 0;
+        int ok = read_busy(&before) == 0;
+        pid_t kid = ok ? fork() : -1;
+
+        if (kid == 0) {
+            spin_user_ms(300);
+            _exit(0);
+        }
+        ok = kid > 0;
+        if (ok) {
+            /* Nothing waits here: the child exits as a zombie, so its thread
+             * group leaves the /proc process walk while its ledger is still
+             * its own. */
+            sleep(2);
+            ok = read_busy(&zombied) == 0;
+            waitpid(kid, NULL, 0);
+            ok = ok && read_busy(&reaped) == 0;
+        }
+        if (!ok) {
+            printf("CPUCLOCK busy child=%ld FAIL\n", (long)kid);
+            fails++;
+        } else if (zombied < before || reaped < zombied) {
+            printf("CPUCLOCK busy before=%llu zombie=%llu reaped=%llu FAIL\n",
+                   before, zombied, reaped);
+            fails++;
+        } else if (zombied < before + 25) {
+            /* ~300 ms of user time is ~30 ticks; it has to show up. */
+            printf("CPUCLOCK busy child-missing before=%llu zombie=%llu FAIL\n",
+                   before, zombied);
+            fails++;
+        } else {
+            printf("CPUCLOCK busy before=%llu zombie=%llu reaped=%llu PASS\n",
+                   before, zombied, reaped);
+        }
     }
 
     printf("CPUCLOCK %s\n", fails ? "FAIL" : "PASS");

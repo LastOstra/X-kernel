@@ -49,6 +49,8 @@ unittest::path_mod_test!(tests_timer_irq, "../ut-tests/tests_timer_irq.rs");
 
 #[macro_use]
 mod api;
+/// System-wide busy CPU time charged by the periodic tick.
+pub mod busy_time;
 pub mod cpu_park;
 mod lock_owner;
 mod park;

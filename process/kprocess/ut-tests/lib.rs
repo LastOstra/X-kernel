@@ -2780,6 +2780,60 @@ fn test_lifecycle_accumulates_exited_thread_and_child_cpu_time() {
     proc.free();
 }
 
+/// `/proc/stat`'s busy columns are charged by the periodic tick, not
+/// reconstructed from the ledgers a `/proc` walk can reach: a thread group
+/// leaves that walk when its last member exits and does not return when its
+/// identity is retired, so a ledger-sourced total would dip for the zombie
+/// window and lose the time outright after the reap.
+#[def_test(serial)]
+fn busy_cpu_time_outlives_the_thread_group_that_earned_it() {
+    const USER_TICK_NS: u64 = 1_000_000;
+    const SYSTEM_TICK_NS: u64 = 2_000_000;
+    let init = ensure_init();
+    let proc = init.fork(610);
+    let thread = publish_test_thread(&proc, 610);
+
+    // The tick's charge entry, which the periodic tick is the only caller of.
+    // Both columns take their own tick; other CPUs keep ticking in between, so
+    // the charged amounts are lower bounds.
+    let (base_user, base_system) = procfs::busy_cpu_time_ns();
+    ktask::busy_time::charge(true, USER_TICK_NS);
+    ktask::busy_time::charge(false, SYSTEM_TICK_NS);
+    let (charged_user, charged_system) = procfs::busy_cpu_time_ns();
+    assert!(
+        charged_user >= base_user.saturating_add(USER_TICK_NS)
+            && charged_system >= base_system.saturating_add(SYSTEM_TICK_NS),
+        "the charged tick did not reach the system busy columns: \
+         {base_user}/{base_system} -> {charged_user}/{charged_system}"
+    );
+
+    // The zombie window: no published member is left, so the /proc walk cannot
+    // reach the group that earned those ticks.
+    assert!(process_exit::finish_thread_exit(&proc, &thread, 0, true));
+    proc.exit_with_publication(ProcessExitPublication::WaitableZombie);
+    assert!(
+        !procfs::visible_processes()
+            .iter()
+            .any(|process| Arc::ptr_eq(process, &proc)),
+        "the window this test needs: an exited group is not reachable from /proc"
+    );
+    let (zombie_user, zombie_system) = procfs::busy_cpu_time_ns();
+    assert!(
+        zombie_user >= charged_user && zombie_system >= charged_system,
+        "busy time left the system total when the group exited: \
+         {charged_user}/{charged_system} -> {zombie_user}/{zombie_system}"
+    );
+
+    // Retiring the identity releases the group's ledger for good.
+    assert!(wait_reap::try_reap_zombie_process(&proc));
+    let (reaped_user, reaped_system) = procfs::busy_cpu_time_ns();
+    assert!(
+        reaped_user >= zombie_user && reaped_system >= zombie_system,
+        "busy time left the system total when the group was reaped: \
+         {zombie_user}/{zombie_system} -> {reaped_user}/{reaped_system}"
+    );
+}
+
 #[def_test(serial)]
 fn test_visible_parent_pid_tracks_parent_relation_cache() {
     let init = ensure_init();
