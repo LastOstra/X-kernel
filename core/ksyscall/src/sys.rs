@@ -16,7 +16,7 @@ use kbuild_config::ARCH;
 use kerrno::{KError, KResult};
 use khal::mem;
 use kprocess::current_user_process;
-use ktime_types::TimeSpan;
+use ktime_types::{TimeSpan, TimeSpec};
 use linux_raw_sys::{
     ctypes::c_char,
     general::{
@@ -108,18 +108,26 @@ pub(crate) fn sys_uname(name: UserPtr<new_utsname>) -> KResult<isize> {
 /// Unlike `clock_gettime(CLOCK_BOOTTIME)`, this ABI has no nanosecond field:
 /// its value can exceed `timespec.tv_sec` by one for the same instant.
 /// See <https://github.com/torvalds/linux/blob/v6.6/kernel/sys.c#L2601-L2611>.
-fn sysinfo_uptime_seconds(elapsed: TimeSpan) -> isize {
-    elapsed
-        .as_secs()
-        .saturating_add(u64::from(elapsed.subsec_nanos() != 0))
-        .min(isize::MAX as u64) as isize
+fn sysinfo_uptime_seconds(elapsed: TimeSpan, offset: TimeSpec) -> isize {
+    let Some(adjusted) = offset.adjust_span(elapsed) else {
+        // Adding non-negative elapsed time to a signed offset can only overflow upwards.
+        return isize::MAX;
+    };
+    adjusted
+        .unix_seconds()
+        .saturating_add(i64::from(adjusted.subsec_nanos() != 0))
+        .clamp(isize::MIN as i64, isize::MAX as i64) as isize
 }
 
 /// Get general system information such as uptime, process count and memory unit
 pub(crate) fn sys_sysinfo(info: UserPtr<k_sysinfo>) -> KResult<isize> {
     let mut kinfo = k_sysinfo::default();
     // Keep uptime on the same clock source as CLOCK_BOOTTIME.
-    kinfo.uptime = sysinfo_uptime_seconds(ktime::boottime().span_since_origin()) as _;
+    let offset = current_user_process()
+        .nsproxy()?
+        .time_ns()
+        .boottime_offset();
+    kinfo.uptime = sysinfo_uptime_seconds(ktime::boottime().span_since_origin(), offset) as _;
     kinfo.procs = kprocess::system_view::process_count() as _;
     kinfo.mem_unit = 1;
 

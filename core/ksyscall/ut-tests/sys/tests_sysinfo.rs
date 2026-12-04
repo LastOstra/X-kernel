@@ -2,10 +2,11 @@
 // Copyright 2025 KylinSoft Co., Ltd. <https://www.kylinos.cn/>
 // See LICENSES for license details.
 
-use alloc::vec;
+use alloc::{sync::Arc, vec};
 use core::mem::{offset_of, size_of};
 
-use ktime_types::TimeSpan;
+use kns::{NsFd, TimeNamespace, time::TimeNamespaceOffsets};
+use ktime_types::{TimeSpan, TimeSpec};
 use linux_raw_sys::general::{CLOCK_BOOTTIME, timespec};
 use posix_types::{UserPtr, system::k_sysinfo};
 use unittest::def_test;
@@ -15,21 +16,59 @@ use super::{sys_sysinfo, sysinfo_uptime_seconds};
 
 #[def_test]
 fn test_sysinfo_uptime_rounding_and_saturation() {
-    assert_eq!(sysinfo_uptime_seconds(TimeSpan::from_secs(0)), 0);
-    assert_eq!(sysinfo_uptime_seconds(TimeSpan::from_nanos(1)), 1);
-    assert_eq!(sysinfo_uptime_seconds(TimeSpan::from_secs(2)), 2);
     assert_eq!(
-        sysinfo_uptime_seconds(TimeSpan::from_nanos(2_000_000_001)),
+        sysinfo_uptime_seconds(TimeSpan::from_secs(0), TimeSpec::ZERO),
+        0
+    );
+    assert_eq!(
+        sysinfo_uptime_seconds(TimeSpan::from_nanos(1), TimeSpec::ZERO),
+        1
+    );
+    assert_eq!(
+        sysinfo_uptime_seconds(TimeSpan::from_secs(2), TimeSpec::ZERO),
+        2
+    );
+    assert_eq!(
+        sysinfo_uptime_seconds(TimeSpan::from_nanos(2_000_000_001), TimeSpec::ZERO),
         3
     );
     assert_eq!(
-        sysinfo_uptime_seconds(TimeSpan::from_secs(u64::MAX)),
+        sysinfo_uptime_seconds(TimeSpan::from_secs(u64::MAX), TimeSpec::ZERO),
         isize::MAX
     );
 }
 
+#[def_test]
+fn test_sysinfo_rounds_after_time_namespace_offset() {
+    let elapsed = TimeSpan::from_nanos(2_250_000_000);
+    let forward = TimeSpec::from_parts(120, 750_000_000).unwrap();
+    let backward = TimeSpec::from_parts(-2, 500_000_000).unwrap();
+    assert_eq!(sysinfo_uptime_seconds(elapsed, forward), 123);
+    assert_eq!(sysinfo_uptime_seconds(elapsed, backward), 1);
+}
+
 #[def_test(user)]
 fn test_sysinfo_uptime_matches_boot_clock() {
+    assert_uptime_matches_boot_clock();
+}
+
+#[def_test(user)]
+fn test_sysinfo_uptime_in_time_namespace() {
+    let process = kprocess::current_user_process();
+    let original = process.nsproxy().unwrap();
+    let time_ns = TimeNamespace::with_offsets(TimeNamespaceOffsets {
+        monotonic: TimeSpec::ZERO,
+        boottime: TimeSpec::from_parts(120, 750_000_000).unwrap(),
+    });
+    let shifted = original
+        .with_namespace(&NsFd::Time(Arc::new(time_ns)))
+        .unwrap();
+    process.apply_setns(shifted, None, None).unwrap();
+    assert_uptime_matches_boot_clock();
+    process.apply_setns(original, None, None).unwrap();
+}
+
+fn assert_uptime_matches_boot_clock() {
     let size = size_of::<k_sysinfo>();
     let buf = TestUserBuffer::new(size).unwrap();
     let clock = TestUserValue::from_value(timespec {
