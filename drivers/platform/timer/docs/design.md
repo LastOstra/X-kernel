@@ -66,9 +66,10 @@ a platform-static selection is reported as a discovery failure.
 
 On ARM, `config_from_device_tree` reads firmware configuration and `init`
 establishes shared state. `init_percpu` enables each CPU's timer and IRQ after
-local interrupt-controller initialization. The physical timer uses the physical
-counter directly; the virtual timer subtracts the counter value captured at
-initialization. The `vmm` feature selects EL2 physical-timer writes and assumes
+local interrupt-controller initialization. Both timer modes measure elapsed
+ticks from the selected counter sampled at boot. A physical counter that was
+already running therefore contributes only ticks elapsed since initialization.
+The `vmm` feature selects EL2 physical-timer writes and assumes
 that the platform has established the required EL2 execution environment.
 
 On RISC-V, `init` installs the platform timebase and IRQ; `kplat-riscv64` takes

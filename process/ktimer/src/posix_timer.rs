@@ -316,17 +316,16 @@ impl PosixTimer {
             self.clock
         };
         let now = armed_clock.now(process_sched_runtime);
-        let deadline = if value.is_zero() {
-            None
+        let (interval, deadline) = if value.is_zero() {
+            (TimeSpan::ZERO, None)
         } else {
-            Some(
-                if absolute {
-                    armed_clock.absolute_deadline(value)
-                } else {
-                    now.checked_add(value)
-                }
-                .ok_or(KError::InvalidInput)?,
-            )
+            let deadline = if absolute {
+                armed_clock.absolute_deadline(value)
+            } else {
+                now.checked_add(value)
+            }
+            .ok_or(KError::InvalidInput)?;
+            (interval, Some(deadline))
         };
         let old = self.snapshot(process_sched_runtime);
         // Snapshot in the old domain before replacing the armed clock.

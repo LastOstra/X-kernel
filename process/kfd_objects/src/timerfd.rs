@@ -337,9 +337,9 @@ impl TimerFd {
 
     /// Programs the timer and returns the previous (interval, remaining) pair.
     /// Runs in sleepable task context; concurrent programming is serialized.
-    /// Zero value disarms and clears unread expirations. A periodic timer keeps
-    /// accumulating elapsed intervals while unread, without recurring IRQ work;
-    /// the next notification is armed when a read consumes its count.
+    /// A zero value disarms and clears unread expirations while preserving the
+    /// supplied interval for queries. A periodic timer keeps accumulating elapsed
+    /// intervals while unread. A read consumes the count and rearms its notification.
     ///
     /// # Errors
     ///
@@ -390,11 +390,7 @@ impl TimerFd {
         // must never account against the replacement setting.
         inner.armed_at = ktime::clock_reading().change_id;
         inner.deadline = deadline;
-        inner.interval = if deadline.is_some() {
-            interval
-        } else {
-            TimeSpan::ZERO
-        };
+        inner.interval = interval;
         inner.expirations = 0;
         let fired = {
             let now = inner.now();

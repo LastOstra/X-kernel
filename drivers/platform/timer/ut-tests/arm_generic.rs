@@ -69,6 +69,36 @@ fn bounded_countdown_matches_wide_integer_reference() {
     }
 }
 
+#[def_test]
+fn boot_origin_uses_the_selected_running_counter() {
+    use core::sync::atomic::{AtomicU64, Ordering};
+
+    use super::{TimerMode, ticks_since_origin};
+
+    const PHYSICAL: u64 = 8_000_000_000;
+    const VIRTUAL: u64 = 61_000_000;
+    for (mode, boot) in [
+        (TimerMode::Physical, PHYSICAL),
+        (TimerMode::Virtual, VIRTUAL),
+    ] {
+        let origin = AtomicU64::new(0);
+        mode.capture_boot_origin(&origin, |selected| match selected {
+            TimerMode::Physical => PHYSICAL,
+            TimerMode::Virtual => VIRTUAL,
+        });
+        let origin = origin.load(Ordering::Relaxed);
+        assert_eq!(origin, boot);
+        assert_eq!(ticks_since_origin(boot, origin), 0);
+        assert_eq!(ticks_since_origin(boot + 17, origin), 17);
+
+        #[cfg(feature = "arm-timer-resume-fixup")]
+        {
+            let mut counter = super::resume_counter::ResumeCounter::new();
+            counter.initialize(boot + 3, origin);
+            assert_eq!(counter.sample(boot + 17).ticks, 17);
+        }
+    }
+}
 
 #[def_test]
 fn unexpected_counter_below_origin_does_not_wrap() {

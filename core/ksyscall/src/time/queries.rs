@@ -4,6 +4,8 @@
 
 //! Time query and setter syscall adapters.
 
+use core::ffi::c_int;
+
 use kerrno::{KError, KResult};
 use khal::time::monotonic_time;
 use ktime_types::{ClockId, SystemTime, TimeSpan, TimeSpec};
@@ -61,10 +63,15 @@ pub(crate) fn sys_clock_gettime(
     Ok(0)
 }
 
-/// Returns the current wall-clock time of day.
-pub(crate) fn sys_gettimeofday(ts: UserPtr<timeval>) -> KResult<isize> {
-    if let Some(ts) = ts.check_non_null() {
-        ts.write_vm(timeval::from_system_time(ktime::realtime()))?;
+/// Writes the wall-clock time and the kernel's legacy timezone to the requested outputs.
+pub(crate) fn sys_gettimeofday(tv: UserPtr<timeval>, tz: UserPtr<[c_int; 2]>) -> KResult<isize> {
+    if let Some(tv) = tv.check_non_null() {
+        tv.write_vm(timeval::from_system_time(ktime::realtime()))?;
+    }
+    if let Some(tz) = tz.check_non_null() {
+        // Linux struct timezone holds tz_minuteswest followed by tz_dsttime.
+        // Both retain their boot defaults because the kernel has no timezone setter.
+        tz.write_vm([0, 0])?;
     }
     Ok(0)
 }

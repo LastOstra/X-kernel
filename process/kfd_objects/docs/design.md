@@ -143,9 +143,11 @@ Timer state is disarmed (`deadline=None`) or armed with a monotonic/realtime/boo
 deadline. Expiration of a one-shot timer increments the saturated count and
 clears the deadline. A periodic timer counts overdue periods and advances its
 deadline by that many intervals; representational overflow can clear the next
-deadline. Read consumes accumulated expirations. `settime` with zero value clears
-the interval/count/deadline. Validation happens before cancellation, preserving
-the previous timer when a new deadline is unrepresentable.
+deadline. Read consumes accumulated expirations. Setting `it_value` to zero
+clears the deadline and unread expirations. `timerfd_gettime` and the next
+`timerfd_settime` with an `old_value` report the interval supplied when
+disarming and zero remaining time. Validation happens before cancellation,
+preserving the previous timer when a new deadline is unrepresentable.
 
 Periodic notification is one-shot: after expiration the core node stays idle
 until read consumes the count and arms the next deadline. Read, poll, gettime

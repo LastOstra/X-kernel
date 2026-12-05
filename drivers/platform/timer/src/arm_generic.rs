@@ -83,6 +83,11 @@ impl TimerMode {
         }
     }
 
+    fn capture_boot_origin(self, origin: &AtomicU64, read_counter: impl FnOnce(Self) -> u64) {
+        // Either hardware counter may have started before this kernel booted.
+        origin.store(read_counter(self), Ordering::Relaxed);
+    }
+
     fn preferred_interrupt_names(self) -> &'static [&'static str] {
         match self {
             // VHE: EL2 accesses to CNTP_*_EL0 are redirected to CNTHP_*_EL2
@@ -201,9 +206,8 @@ impl kiface_time_api::ClockResumeIf {
 }
 
 /// Initializes the ARM generic timer from a platform-provided
-/// configuration: validates the IRQ and frequency, records the counter
-/// epoch (physical mode starts at 0; virtual mode snapshots the current
-/// count), and installs the count-to-nanoseconds ratio.
+/// configuration: validates the IRQ and frequency, captures the boot counter
+/// value, and installs the count-to-nanoseconds ratio.
 ///
 /// # Panics
 ///
@@ -213,11 +217,9 @@ pub fn init(config: TimerConfig) {
     assert!(config.irq != 0, "ARM generic timer IRQ must be non-zero");
     TIMER_IRQ.store(config.irq, Ordering::Relaxed);
     TIMER_MODE.store(config.mode.as_usize(), Ordering::Relaxed);
-    let init_ticks = match config.mode {
-        TimerMode::Physical => 0,
-        TimerMode::Virtual => raw_now_ticks(),
-    };
-    TIMER_INIT_TICKS.store(init_ticks, Ordering::Relaxed);
+    config
+        .mode
+        .capture_boot_origin(&TIMER_INIT_TICKS, read_counter);
     #[cfg(feature = "arm-timer-resume-fixup")]
     RESUME_COUNTER
         .lock()
@@ -606,10 +608,15 @@ fn request_remote_timer_fixup() {
 
 #[inline]
 fn raw_now_ticks() -> u64 {
+    read_counter(mode())
+}
+
+#[inline]
+fn read_counter(mode: TimerMode) -> u64 {
     // Serialize raw sampling only for the optional recovery path.
     #[cfg(feature = "arm-timer-resume-fixup")]
     aarch64_cpu::asm::barrier::isb(aarch64_cpu::asm::barrier::SY);
-    match mode() {
+    match mode {
         TimerMode::Physical => CNTPCT_EL0.get(),
         TimerMode::Virtual => CNTVCT_EL0.get(),
     }

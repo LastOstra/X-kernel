@@ -319,12 +319,14 @@ pair, not user copying, process liveness or authorization outside that owner loc
 
 ## Optional time-query output and query-only clocks
 
-A NULL gettimeofday timeval skips all user access and clock sampling. A
-non-NULL timeval still uses the checked user-copy boundary. clock_settime
-rejects query-only clocks before user memory is read or the privileged setter
-is entered; rejecting CLOCK_REALTIME_COARSE does not relax any authorization
-for CLOCK_REALTIME. No unsafe operations, lock changes or additional privileges
-are introduced.
+`gettimeofday` copies each requested output through `UserPtr::write_vm`.
+It samples the clock only for a non-NULL `timeval`. A fault on that output
+returns EFAULT before the timezone copy. A fault on the timezone output
+returns EFAULT after any successful timeval copy. The two timezone fields
+are initialized kernel constants.
+
+`clock_settime` rejects query-only clocks before reading user memory or
+entering the privileged setter. Setting CLOCK_REALTIME requires CAP_SYS_TIME.
 
 ## Poll result-array handling
 

@@ -808,6 +808,8 @@ intervals (drift-free), saturating at the clock maximum. A non-
 representable nonzero deadline is rejected with an error *before* any
 state changes — it is never silently treated as a disarm request.
 `settime` on a POSIX timer resets pending-signal and overrun state.
+An explicit disarm clears the POSIX timer interval, so both a query and
+the old setting returned on rearm report a zero interval and zero remaining time.
 
 POSIX timer notifications add a generation counter (`signal_seq`), bumped
 on every re-arm: a dequeued signal whose sequence no longer matches is
