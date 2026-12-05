@@ -10,8 +10,7 @@
 //! - Timer query (`timerfd_gettime`)
 
 use kerrno::{KError, KResult};
-use kfd_objects::timerfd::{TimerFd, TimerFdClock};
-use ktime_types::ClockId;
+use kfd_objects::timerfd::TimerFd;
 use linux_raw_sys::general::{
     O_RDWR, TFD_CLOEXEC, TFD_NONBLOCK, TFD_TIMER_ABSTIME, TFD_TIMER_CANCEL_ON_SET, itimerspec,
     timespec,
@@ -74,12 +73,7 @@ pub(crate) fn sys_timerfd_settime(
     let tfd = TimerFd::from_file(&file)?;
     let (old_interval, old_remaining) =
         tfd.settime_with_clock_conversion(absolute, value, interval, |clock, deadline| {
-            let clock = match clock {
-                TimerFdClock::Realtime => ClockId::Realtime,
-                TimerFdClock::Monotonic => ClockId::Monotonic,
-                TimerFdClock::Boottime => ClockId::Boottime,
-            };
-            super::host_deadline(clock, deadline)
+            super::host_deadline(clock.into(), deadline)
         })?;
 
     if let Some(old_value) = old_value.check_non_null() {

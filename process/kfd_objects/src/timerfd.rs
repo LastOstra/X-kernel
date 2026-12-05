@@ -23,7 +23,7 @@ use kpoll::{IoEvents, PollContext, PollRegisterError, PollSet, Pollable};
 use kspin::SpinNoIrq;
 use ksync::Mutex;
 use ktask::future::block_on;
-use ktime_types::{BoottimeInstant, MonotonicInstant, SystemTime, TimeSpan};
+use ktime_types::{BoottimeInstant, ClockId, MonotonicInstant, SystemTime, TimeSpan};
 use kvfs::{FMode, FileOperations, OpenFlags, VfsFile, VfsInode, poll_file_io};
 /// Supported clock domains for a timerfd. Syscall adapters validate raw clock IDs
 /// before constructing this type; relative REALTIME arming uses MONOTONIC.
@@ -35,6 +35,16 @@ pub enum TimerFdClock {
     Monotonic,
     /// Elapsed time including explicitly injected sleep.
     Boottime,
+}
+
+impl From<TimerFdClock> for ClockId {
+    fn from(clock: TimerFdClock) -> Self {
+        match clock {
+            TimerFdClock::Realtime => Self::Realtime,
+            TimerFdClock::Monotonic => Self::Monotonic,
+            TimerFdClock::Boottime => Self::Boottime,
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
