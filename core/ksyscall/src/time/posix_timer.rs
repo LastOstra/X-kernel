@@ -9,7 +9,7 @@ use alloc::sync::Arc;
 use kerrno::{KError, KResult};
 use kprocess::{AsThread, Pid};
 use ksignal::Signo;
-use ktimer::{PosixTimerCreateNotify, PosixTimerSigValue, TimerSigValue};
+use ktimer::{PosixTimerCreateNotify, PosixTimerMode, PosixTimerSigValue, TimerSigValue};
 use linux_raw_sys::general::{
     CLOCK_PROCESS_CPUTIME_ID, SIGEV_NONE, SIGEV_SIGNAL, SIGEV_THREAD_ID, TIMER_ABSTIME, itimerspec,
 };
@@ -132,7 +132,18 @@ pub(crate) fn sys_timer_settime(
 
     let current_thread = kprocess::current_user_thread();
     let process = current_thread.process().clone();
-    let (old, delivery) = process.set_posix_timer(timerid, absolute, interval, value)?;
+    // Capture the caller's offsets before the timer-manager lock. The manager
+    // selects the offset for the timer it actually arms under that lock.
+    let mode = if absolute && !value.is_zero() {
+        let offsets = process.nsproxy()?.time_ns().offsets();
+        PosixTimerMode::Absolute {
+            monotonic_offset: offsets.monotonic,
+            boottime_offset: offsets.boottime,
+        }
+    } else {
+        absolute.into()
+    };
+    let (old, delivery) = process.set_posix_timer(timerid, mode, interval, value)?;
 
     if let Some(old_value) = old_value.check_non_null() {
         old_value.write_vm(build_itimerspec(old.0, old.1))?;

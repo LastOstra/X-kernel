@@ -8,14 +8,17 @@ use kerrno::LinuxError;
 use kns::{NsFd, NsProxy, TimeNamespace, time::TimeNamespaceOffsets};
 use ktime_types::{TimeSpan, TimeSpec};
 use linux_raw_sys::general::{
-    CLOCK_BOOTTIME, CLOCK_MONOTONIC, FUTEX_PRIVATE_FLAG, FUTEX_WAIT_BITSET, TFD_NONBLOCK,
-    TFD_TIMER_ABSTIME, TIMER_ABSTIME, itimerspec, timespec,
+    CLOCK_BOOTTIME, CLOCK_MONOTONIC, FUTEX_PRIVATE_FLAG, FUTEX_WAIT_BITSET, SIGEV_NONE,
+    TFD_NONBLOCK, TFD_TIMER_ABSTIME, TIMER_ABSTIME, itimerspec, timespec,
 };
-use posix_types::{TimeSpanLike, UserConstPtr, UserPtr};
-use unittest::{assert, assert_eq, def_test};
+use posix_types::{SystemTimeLike, TimeSpanLike, UserConstPtr, UserPtr, k_sigevent};
+use unittest::{TestResult, assert, assert_eq, def_test};
 use unittest_support::TestUserValue;
 
-use super::{sys_clock_gettime, sys_clock_nanosleep, sys_timerfd_create, sys_timerfd_settime};
+use super::{
+    sys_clock_gettime, sys_clock_nanosleep, sys_timer_create, sys_timer_delete, sys_timer_gettime,
+    sys_timer_settime, sys_timerfd_create, sys_timerfd_settime,
+};
 
 struct PreviousNamespace(Arc<NsProxy>);
 
@@ -164,23 +167,79 @@ fn timerfd_past_namespace_deadline_expires_and_zero_disarms() {
 
 #[def_test]
 fn deadline_conversion_preserves_fraction_floor_and_upper_bound() {
-    use super::subtract_offset;
-
     let positive = TimeSpec::from_parts(2, 250_000_000).unwrap();
     let negative = TimeSpec::from_parts(-3, 750_000_000).unwrap();
     assert_eq!(
-        subtract_offset(TimeSpan::from_millis(1), positive),
+        TimeSpan::from_millis(1).saturating_sub_offset(positive),
         TimeSpan::ZERO
     );
     assert_eq!(
-        subtract_offset(TimeSpan::from_millis(3250), positive),
+        TimeSpan::from_millis(3250).saturating_sub_offset(positive),
         TimeSpan::from_secs(1)
     );
     assert_eq!(
-        subtract_offset(TimeSpan::from_secs(1), negative),
+        TimeSpan::from_secs(1).saturating_sub_offset(negative),
         TimeSpan::from_millis(3250)
     );
-    assert_eq!(subtract_offset(TimeSpan::MAX, negative), TimeSpan::MAX);
+    assert_eq!(TimeSpan::MAX.saturating_sub_offset(negative), TimeSpan::MAX);
     let distant = TimeSpan::new(i64::MAX as u64, 999_999_999);
-    assert_eq!(subtract_offset(distant, TimeSpec::ZERO), distant);
+    assert_eq!(distant.saturating_sub_offset(TimeSpec::ZERO), distant);
+}
+
+fn check_posix_absolute_timer(clock: u32) -> TestResult {
+    let mut event = TestUserValue::<k_sigevent>::new().unwrap();
+    let mut notify = event.read();
+    notify.sigev_notify = SIGEV_NONE as _;
+    event.write(notify);
+    let id = TestUserValue::from_value(-1i32).unwrap();
+    sys_timer_create(
+        clock as _,
+        UserPtr::from(event.as_user_ptr()).as_const(),
+        UserPtr::from(id.as_user_ptr()),
+    )
+    .unwrap();
+    let timer = id.read();
+    // Keep the input positive even if the test runs just after boot.
+    let deadline = clock_now(clock).saturating_add(TimeSpan::from_secs(600));
+    let monotonic = TimeSpec::from_parts(-120, 0).unwrap();
+    let boottime = TimeSpec::from_parts(360, 0).unwrap();
+    let offset = if clock == CLOCK_MONOTONIC {
+        monotonic
+    } else {
+        boottime
+    };
+    let setting = TestUserValue::from_value(itimerspec {
+        it_interval: timespec::from_time_span(TimeSpan::ZERO),
+        it_value: timespec::from_system_time(offset.adjust_span(deadline).unwrap()),
+    })
+    .unwrap();
+    // Only the task arming the timer sees the shifted clocks.
+    {
+        let _ns = shift(monotonic, boottime);
+        sys_timer_settime(
+            timer,
+            TIMER_ABSTIME as _,
+            UserPtr::from(setting.as_user_ptr()).as_const(),
+            UserPtr::default(),
+        )
+        .unwrap();
+    }
+    let before = clock_now(clock);
+    sys_timer_gettime(timer, UserPtr::from(setting.as_user_ptr())).unwrap();
+    let after = clock_now(clock);
+    let remaining = setting.read().it_value.try_into_time_span().unwrap();
+    sys_timer_delete(timer).unwrap();
+    assert!(remaining >= deadline.saturating_sub(after));
+    assert!(remaining <= deadline.saturating_sub(before));
+    TestResult::Ok
+}
+
+#[def_test(user, serial)]
+fn posix_timer_monotonic_absolute_uses_arming_namespace() -> TestResult {
+    check_posix_absolute_timer(CLOCK_MONOTONIC)
+}
+
+#[def_test(user, serial)]
+fn posix_timer_boottime_absolute_uses_arming_namespace() -> TestResult {
+    check_posix_absolute_timer(CLOCK_BOOTTIME)
 }

@@ -2,13 +2,16 @@
 
 ## Absolute namespace-clock deadlines
 
-Absolute `clock_nanosleep`, `timerfd_settime` and monotonic
+Absolute `clock_nanosleep`, `timerfd_settime`, POSIX `timer_settime` and monotonic
 `FUTEX_WAIT_BITSET` subtract the calling task's clock offset at syscall entry.
 Absolute MONOTONIC and BOOTTIME deadlines enter the scheduler in their original
 global clock domain. REALTIME is system-wide. Relative waits, periodic intervals
 and captured restart deadlines keep their original values. A deadline before
-the global origin has already expired. The timerfd ABI checks for disarm before
-translation so a nonzero deadline can expire at the origin.
+the global origin has already expired. Timerfd and POSIX timers check the original
+value for disarm before translation, so a nonzero deadline can expire at the
+origin. POSIX timer arming snapshots the caller's offsets before locking the
+timer manager. The timer's bound clock selects the offset inside the same
+transaction that programs it. Remaining times are durations.
 
 ## Exec fixture owner preparation
 

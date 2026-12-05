@@ -15,7 +15,7 @@ use crate::{
     Pid,
     delivery::{TimerDelivery, TimerSignal},
     interval_timer::{ITIMER_SIGNAL_CAPACITY, ITimer, TimerInstant, timer_signal},
-    posix_timer::{PosixTimer, PosixTimerConfig, PosixTimerCreateError},
+    posix_timer::{PosixTimer, PosixTimerConfig, PosixTimerCreateError, PosixTimerMode},
 };
 
 const ITIMER_REAL_INDEX: usize = ITimerType::Real as usize;
@@ -319,6 +319,9 @@ impl ProcessTimerManager {
     /// `TIMER_ABSTIME` deadline interpretation. `signal_seq` is bumped so
     /// in-flight notifications from the previous arming become stale.
     ///
+    /// Absolute MONOTONIC and BOOTTIME values use the offsets supplied in
+    /// `mode`. A nonzero input that translates to zero is already due.
+    ///
     /// # Returns
     ///
     /// A must-use update retaining previous state, immediate delivery and old
@@ -339,7 +342,7 @@ impl ProcessTimerManager {
     pub fn set_posix_timer(
         &mut self,
         timer_id: i32,
-        absolute: bool,
+        mode: impl Into<PosixTimerMode>,
         interval: TimeSpan,
         value: TimeSpan,
         process_sched_runtime: TimeSpan,
@@ -350,7 +353,7 @@ impl ProcessTimerManager {
             .posix_timers
             .get_mut(&timer_id)
             .ok_or(KError::InvalidInput)?
-            .settime(absolute, interval, value, process_sched_runtime)?;
+            .settime(mode, interval, value, process_sched_runtime)?;
 
         self.next_posix_signal_seq = signal_seq.checked_add(1);
         #[expect(

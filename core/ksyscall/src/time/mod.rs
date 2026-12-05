@@ -5,7 +5,7 @@
 //! Time-related syscall adapters.
 
 use kerrno::KResult;
-use ktime_types::{ClockId, TimeSpan, TimeSpec};
+use ktime_types::{ClockId, TimeSpan};
 
 mod clock_id;
 mod itimer;
@@ -31,13 +31,7 @@ pub(crate) fn host_deadline(clock: ClockId, deadline: TimeSpan) -> KResult<TimeS
             .boottime_offset(),
         _ => return Ok(deadline),
     };
-    Ok(subtract_offset(deadline, offset))
-}
-
-fn subtract_offset(deadline: TimeSpan, offset: TimeSpec) -> TimeSpan {
-    // Both operands, including TimeSpan::MAX, fit in i128 nanoseconds.
-    let nanos = deadline.as_nanos() as i128 - offset.as_nanos();
-    TimeSpan::try_from_nanos(nanos.max(0) as u128).unwrap_or(TimeSpan::MAX)
+    Ok(deadline.saturating_sub_offset(offset))
 }
 
 unittest::path_mod_test!(

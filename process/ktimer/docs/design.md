@@ -727,6 +727,11 @@ dequeue-validation callback; `ksyscall` owns ABI parsing (timespec
 conversion, `timer_create`/`settime` argument decode). Wall-clock wakeup is
 provided by the crate's global alarm task.
 
+For absolute POSIX timers the caller supplies its monotonic and boottime
+namespace offsets at arming. The timer manager selects the bound clock while
+programming the timer. It stores a deadline in that clock's global domain,
+so a later namespace change does not move the expiry.
+
 ## Scope
 
 ```text
