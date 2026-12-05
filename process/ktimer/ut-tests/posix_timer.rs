@@ -167,6 +167,26 @@ fn reservation_failure_is_before_admission_and_sigev_none_skips_it() {
 }
 
 #[def_test]
+fn disarming_posix_timer_clears_interval_in_snapshots() {
+    let mut timer = new_timer(
+        PosixTimerClock::Monotonic,
+        PosixTimerCreateNotify::None,
+        1,
+        1,
+    );
+    let zero = TimeSpan::ZERO;
+    let interval = TimeSpan::from_millis(1250);
+    timer.settime(false, interval, zero, zero).unwrap();
+    assert_eq!(timer.snapshot(zero), (zero, zero));
+
+    let old = timer
+        .settime(false, interval, TimeSpan::from_secs(60), zero)
+        .unwrap();
+    assert_eq!(old, (zero, zero));
+    assert_eq!(timer.snapshot(zero).0, interval);
+}
+
+#[def_test]
 fn relative_realtime_overflow_preserves_timer_state() {
     let mut timer = new_timer(
         PosixTimerClock::Realtime,

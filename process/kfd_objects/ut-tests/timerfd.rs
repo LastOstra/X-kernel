@@ -334,6 +334,25 @@ fn test_timerfd_settime_disarm() {
 }
 
 #[def_test]
+fn test_timerfd_disarm_preserves_supplied_interval() {
+    let tfd = TimerFd::new(TimerFdClock::Monotonic).unwrap();
+    let past = TimeSpan::from_nanos(1);
+    tfd.settime(true, past, TimeSpan::ZERO).unwrap();
+    assert!(tfd.poll().contains(IoEvents::IN));
+
+    let interval = TimeSpan::from_millis(1250);
+    tfd.settime(false, TimeSpan::ZERO, interval).unwrap();
+    assert_eq!(tfd.gettime(), (interval, TimeSpan::ZERO));
+    assert!(!tfd.poll().contains(IoEvents::IN));
+    assert_eq!(tfd.read_expirations(), Err(KError::WouldBlock));
+
+    let old = tfd.settime(true, past, TimeSpan::ZERO).unwrap();
+    assert_eq!(old, (interval, TimeSpan::ZERO));
+    assert_eq!(tfd.read_expirations().unwrap(), 1);
+    assert_eq!(tfd.gettime(), (TimeSpan::ZERO, TimeSpan::ZERO));
+}
+
+#[def_test]
 fn test_timerfd_invalid_deadline_preserves_state() {
     let tfd = TimerFd::new(TimerFdClock::Realtime).unwrap();
     let deadline = TimerDeadline::Realtime(SystemTime::from_unix_seconds(100));

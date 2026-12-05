@@ -6,7 +6,7 @@ use kerrno::{KError, KResult};
 use ktime_types::NANOS_PER_SEC;
 use linux_raw_sys::general::{
     CLOCK_MONOTONIC, CLOCK_MONOTONIC_COARSE, CLOCK_PROCESS_CPUTIME_ID, CLOCK_REALTIME,
-    CLOCK_REALTIME_COARSE, CLOCK_THREAD_CPUTIME_ID, timespec,
+    CLOCK_REALTIME_COARSE, CLOCK_THREAD_CPUTIME_ID, timespec, timeval,
 };
 use posix_types::{UserConstPtr, UserPtr};
 use unittest::{assert, assert_eq, def_test};
@@ -20,8 +20,52 @@ fn clock_nanos(clock: i32, output: &TestUserValue<timespec>) -> KResult<i64> {
 }
 
 #[def_test]
-fn gettimeofday_accepts_null_timeval() {
-    assert_eq!(super::sys_gettimeofday(UserPtr::default()), Ok(0));
+fn gettimeofday_accepts_two_null_outputs() {
+    assert_eq!(
+        super::sys_gettimeofday(UserPtr::default(), UserPtr::default()),
+        Ok(0)
+    );
+}
+
+#[def_test(user)]
+fn gettimeofday_writes_the_kernel_timezone_without_a_timeval() {
+    let tz = TestUserValue::from_value([123, 456]).unwrap();
+    let tz_ptr = UserPtr::from(tz.as_user_ptr());
+    assert_eq!(super::sys_gettimeofday(UserPtr::default(), tz_ptr), Ok(0));
+    assert_eq!(tz.read(), [0, 0]);
+}
+
+#[def_test(user)]
+fn gettimeofday_copies_timeval_before_timezone() {
+    let mut tv = TestUserValue::from_value(timeval {
+        tv_sec: 0,
+        tv_usec: -1,
+    })
+    .unwrap();
+    let mut tz = TestUserValue::from_value([123, 456]).unwrap();
+    let tv_ptr = UserPtr::from(tv.as_user_ptr());
+    let tz_ptr = UserPtr::from(tz.as_user_ptr());
+
+    assert_eq!(super::sys_gettimeofday(tv_ptr, tz_ptr), Ok(0));
+    assert!((0..1_000_000).contains(&tv.read().tv_usec));
+    assert_eq!(tz.read(), [0, 0]);
+
+    tz.write([123, 456]);
+    assert_eq!(
+        super::sys_gettimeofday(UserPtr::from(1usize), tz_ptr),
+        Err(KError::BadAddress)
+    );
+    assert_eq!(tz.read(), [123, 456]);
+
+    tv.write(timeval {
+        tv_sec: 0,
+        tv_usec: -1,
+    });
+    assert_eq!(
+        super::sys_gettimeofday(tv_ptr, UserPtr::from(1usize)),
+        Err(KError::BadAddress)
+    );
+    assert!((0..1_000_000).contains(&tv.read().tv_usec));
 }
 
 #[def_test(user)]

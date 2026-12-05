@@ -293,8 +293,9 @@ successful exec, ordinary preparation errors, and VM-sharing peer isolation.
   `ERESTARTNOHAND`: handler delivery changes this to `EINTR` regardless of
   `SA_RESTART`, while no handler delivery restarts the syscall. The supported
   aarch64, riscv64, and loongarch64 syscall tables have no `pause` entry.
-- `task/cpu_time.rs`: `times`; owners in `kprocess` process CPU-time
-  accounting and `khal` clock queries.
+- `task/cpu_time.rs`: `times` returns elapsed clock ticks from `khal`.
+  When the caller supplies a buffer, it also copies process and child CPU
+  times from `kprocess`.
 - `task/rusage.rs`: `getrusage`; owner `kprocess` CPU-time sampling state.
 - `task/limits.rs`: `getrlimit` / `setrlimit` / `prlimit64`; owner the
   process resource/rlimit state held by `kprocess::ProcessRuntime`.
@@ -635,14 +636,17 @@ used as the oracle. This tests owner concurrency, not user-thread syscall setup.
 
 ## Time-query argument compatibility
 
-`gettimeofday` accepts a NULL timeval pointer and returns zero without reading
-the wall clock or copying output. A non-NULL pointer keeps the existing timeval
-conversion and user-copy path. `clock_settime` accepts only CLOCK_REALTIME;
-CLOCK_REALTIME_COARSE remains query-only, as in Linux. Unsupported clock IDs
-return EINVAL before reading the supplied timespec or reaching the privileged
-wall-clock setter. CLOCK_REALTIME continues to use the existing pointer, range
-and privilege checks. This does not change coarse-query resolution or timezone
-handling.
+The Linux `gettimeofday` syscall accepts two optional outputs. A caller that
+requests a `timeval` gets the realtime clock in seconds and microseconds.
+A caller that requests a `timezone` gets the kernel defaults of zero minutes
+west of UTC and zero for the obsolete DST field. X-Kernel has no configurable
+kernel timezone. With both pointers NULL the call succeeds without sampling
+the clock.
+
+`clock_settime` accepts only CLOCK_REALTIME. CLOCK_REALTIME_COARSE remains
+query-only, as in Linux. Unsupported clock IDs return EINVAL before reading
+the supplied timespec or reaching the privileged wall-clock setter.
+CLOCK_REALTIME uses the existing pointer, range and privilege checks.
 
 The query-only clock regression runs in a fresh user task, first demonstrates
 that its non-NULL input fails the real user-copy path, then checks EINVAL for

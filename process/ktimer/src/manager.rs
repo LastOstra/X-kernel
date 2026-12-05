@@ -315,8 +315,8 @@ impl ProcessTimerManager {
     /// Arms or re-arms a POSIX timer and returns its previous state plus any
     /// delivery that already expired at `settime`.
     ///
-    /// A zero `value` disarms the timer. Absolute values select the
-    /// `TIMER_ABSTIME` deadline interpretation. `signal_seq` is bumped so
+    /// A zero `value` disarms the timer and clears its interval. Absolute values
+    /// select the `TIMER_ABSTIME` deadline interpretation. `signal_seq` is bumped so
     /// in-flight notifications from the previous arming become stale.
     ///
     /// Absolute MONOTONIC and BOOTTIME values use the offsets supplied in

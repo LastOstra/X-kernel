@@ -828,7 +828,7 @@ pub fn handle_syscall(
         // time
         #[cfg(target_arch = "x86_64")]
         Sysno::time => sys_time(uctx.arg0().into()),
-        Sysno::gettimeofday => sys_gettimeofday(uctx.arg0().into()),
+        Sysno::gettimeofday => sys_gettimeofday(uctx.arg0().into(), uctx.arg1().into()),
         Sysno::settimeofday => sys_settimeofday(uctx.arg0().into(), uctx.arg1().into()),
         Sysno::times => sys_times(uctx.arg0().into()),
         Sysno::clock_gettime => sys_clock_gettime(uctx.arg0() as _, uctx.arg1().into()),
