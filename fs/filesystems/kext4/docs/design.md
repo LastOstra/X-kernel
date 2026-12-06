@@ -927,6 +927,13 @@ the metadata change. Orlov top-level directory placement goes through a separate
 default version all get the same Orlov starting flex; this may change the directory placement of older KExt4, but it restores
 Linux allocator semantics and does not change the on-disk HTree format.
 
+Directory iteration uses a byte offset as its resume cookie. Each read uses
+the current directory layout and returns entries whose records start at or
+after that offset. A cookie at or beyond the current size yields EOF. Indexed
+directories visit leaves in logical block order, so a cookie inside an index
+node resumes at the next leaf. If a split moves entries across the cookie,
+the reader can miss or revisit those entries.
+
 The kext4 KVFS-layer callbacks for create, mkdir, mknod and symlink receive the `&Cred` of the same operation and first use
 `inode_init_owner()` to derive mode/UID/GID from the parent inode, `fsuid/fsgid` and the setgid inheritance rules,
 and then pass the explicit `uid` and `gid` parameters into the KExt4 namei transaction. The core inode constructor does not read the current task,

@@ -303,6 +303,9 @@ operations are located outside the boundary of this crate.
   must be validated by the shared root decoder; on-disk versions `3/4/5` are
   illegal metadata, and version `6` is a legal SIPHASH format, but a mutation lacking the fscrypt name key must return `Unsupported` before selecting or writing an HTree leaf based on
   that hash.
+- A directory cookie is a lower bound on record offsets. The scanner walks
+  record lengths from the start of the block and checks their bounds before
+  using the cookie to skip a record.
 - HTree signedness must be owned uniformly by the mount state: the default hash is validated at mount time, and signedness must not be interpreted when `DIR_INDEX` is not enabled;
   explicit unsigned takes precedence over signed, and when neither is specified the current Linux
   unsigned-char choice is followed; policy resolution must not write to disk, a writable mount may persist that default only after the root inode is initialized successfully and before the superblock is
