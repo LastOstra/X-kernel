@@ -14,15 +14,6 @@ use kcred::{NamespaceId, UserNamespace, initial_user_namespace};
 use kspin::SpinNoIrq;
 use ktime_types::TimeSpec;
 
-/// The pair of clock offsets owned by one time namespace.
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
-pub struct TimeNamespaceOffsets {
-    /// Offset added to `CLOCK_MONOTONIC` (and its coarse/raw variants).
-    pub monotonic: TimeSpec,
-    /// Offset added to `CLOCK_BOOTTIME`.
-    pub boottime: TimeSpec,
-}
-
 /// Time namespace.
 ///
 /// A namespace starts writable and freezes permanently when its first member

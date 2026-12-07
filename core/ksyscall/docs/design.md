@@ -9,7 +9,8 @@ global clock domain. REALTIME is system-wide. Relative waits, periodic intervals
 and captured restart deadlines keep their original values. A deadline before
 the global origin has already expired. Timerfd and POSIX timers check the original
 value for disarm before translation, so a nonzero deadline can expire at the
-origin. POSIX timer arming snapshots the caller's offsets before locking the
+origin. All four arming paths use the same conversion on the offset snapshot.
+POSIX timer arming snapshots the caller's offsets before locking the
 timer manager. The timer's bound clock selects the offset inside the same
 transaction that programs it. Remaining times are durations.
 

@@ -9,7 +9,8 @@ use alloc::sync::Weak;
 use kerrno::{KError, KResult};
 use ksignal::{PreparedTimerRecord, Signo, TimerSignalOrigin, TimerSignalTarget};
 use ktime_types::{
-    BoottimeInstant, MonotonicInstant, ProcessCpuInstant, SystemTime, TimeSpan, TimeSpec,
+    BoottimeInstant, ClockId, MonotonicInstant, ProcessCpuInstant, SystemTime,
+    TimeNamespaceOffsets, TimeSpan,
 };
 use linux_raw_sys::general::{
     CLOCK_BOOTTIME, CLOCK_MONOTONIC, CLOCK_PROCESS_CPUTIME_ID, CLOCK_REALTIME,
@@ -169,62 +170,6 @@ impl TimerSigValue {
     }
 }
 
-/// Interpretation of the initial expiration supplied to POSIX timer_settime.
-#[derive(Clone, Copy)]
-pub enum PosixTimerMode {
-    /// Duration from arming on the timer's clock.
-    Relative,
-    /// Deadline in the caller's clock view at arming.
-    Absolute {
-        /// Offset added to the caller's monotonic clock.
-        monotonic_offset: TimeSpec,
-        /// Offset added to the caller's boottime clock.
-        boottime_offset: TimeSpec,
-    },
-}
-
-impl PosixTimerMode {
-    fn global_deadline(self, deadline: TimerInstant) -> TimerInstant {
-        match (self, deadline) {
-            (
-                Self::Absolute {
-                    monotonic_offset, ..
-                },
-                TimerInstant::Monotonic(instant),
-            ) => TimerInstant::Monotonic(MonotonicInstant::from_span_since_origin(
-                instant
-                    .span_since_origin()
-                    .saturating_sub_offset(monotonic_offset),
-            )),
-            (
-                Self::Absolute {
-                    boottime_offset, ..
-                },
-                TimerInstant::Boottime(instant),
-            ) => TimerInstant::Boottime(BoottimeInstant::from_span_since_origin(
-                instant
-                    .span_since_origin()
-                    .saturating_sub_offset(boottime_offset),
-            )),
-            _ => deadline,
-        }
-    }
-}
-
-/// Kernel callers can program absolute deadlines directly in the global clocks.
-impl From<bool> for PosixTimerMode {
-    fn from(absolute: bool) -> Self {
-        if absolute {
-            Self::Absolute {
-                monotonic_offset: TimeSpec::ZERO,
-                boottime_offset: TimeSpec::ZERO,
-            }
-        } else {
-            Self::Relative
-        }
-    }
-}
-
 #[derive(Clone, Copy, Eq, PartialEq)]
 pub(crate) enum PosixTimerClock {
     Realtime,
@@ -363,13 +308,12 @@ impl PosixTimer {
 
     pub(crate) fn settime(
         &mut self,
-        mode: impl Into<PosixTimerMode>,
+        absolute: bool,
+        offsets: TimeNamespaceOffsets,
         interval: TimeSpan,
         value: TimeSpan,
         process_sched_runtime: TimeSpan,
     ) -> KResult<(TimeSpan, TimeSpan)> {
-        let mode = mode.into();
-        let absolute = matches!(mode, PosixTimerMode::Absolute { .. });
         let armed_clock = if !absolute && self.clock == PosixTimerClock::Realtime {
             PosixTimerClock::Monotonic
         } else {
@@ -380,7 +324,13 @@ impl PosixTimer {
             (TimeSpan::ZERO, None)
         } else {
             let deadline = if absolute {
-                armed_clock.absolute_deadline(value)
+                let clock = match armed_clock {
+                    PosixTimerClock::Realtime => ClockId::Realtime,
+                    PosixTimerClock::Monotonic => ClockId::Monotonic,
+                    PosixTimerClock::Boottime => ClockId::Boottime,
+                    PosixTimerClock::ProcessCpu => ClockId::ProcessCpu,
+                };
+                armed_clock.absolute_deadline(offsets.to_host(clock, value))
             } else {
                 now.checked_add(value)
             }
@@ -389,10 +339,7 @@ impl PosixTimer {
         };
         let old = self.snapshot(process_sched_runtime);
         // Snapshot in the old domain before replacing the armed clock.
-        self.spec.replace(
-            interval,
-            deadline.map(|instant| mode.global_deadline(instant)),
-        );
+        self.spec.replace(interval, deadline);
         self.armed_clock = armed_clock;
         self.pending_signal = false;
         self.queued_overrun = 0;

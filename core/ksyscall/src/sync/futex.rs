@@ -135,7 +135,11 @@ fn parse_timeout(
                     .duration_since(ktime::realtime())
                     .unwrap_or(TimeSpan::ZERO)
             } else {
-                crate::time::host_deadline(ClockId::Monotonic, timeout.try_into_time_span()?)?
+                let deadline = timeout.try_into_time_span()?;
+                let ns = kprocess::current_user_process().nsproxy()?;
+                ns.time_ns()
+                    .offsets()
+                    .to_host(ClockId::Monotonic, deadline)
                     .saturating_sub(khal::time::monotonic_time().span_since_origin())
             }
         }

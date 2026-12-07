@@ -19,6 +19,7 @@ mod clock_id;
 mod cputime;
 mod frequency;
 mod instant;
+mod namespace_offsets;
 mod span;
 mod system_time;
 mod time_spec;
@@ -32,6 +33,7 @@ pub use instant::{
     Boottime, BoottimeInstant, Instant, Monotonic, MonotonicInstant, ProcessCpu, ProcessCpuInstant,
     ThreadCpu, ThreadCpuInstant,
 };
+pub use namespace_offsets::TimeNamespaceOffsets;
 pub use span::TimeSpan;
 pub use system_time::{SystemTime, SystemTimeError};
 pub use time_spec::TimeSpec;

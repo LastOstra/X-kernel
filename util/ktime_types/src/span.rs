@@ -4,7 +4,7 @@
 
 use core::{fmt, time::Duration};
 
-use crate::{NANOS_PER_SEC, TimeSpec};
+use crate::NANOS_PER_SEC;
 
 /// A non-negative length of time.
 ///
@@ -154,13 +154,6 @@ impl TimeSpan {
             Some(value) => value,
             None => Self::ZERO,
         }
-    }
-
-    /// Subtracts a signed clock offset, clamping to the representable span.
-    pub fn saturating_sub_offset(self, offset: TimeSpec) -> Self {
-        // Both operands, including TimeSpan::MAX, fit in i128 nanoseconds.
-        let nanos = self.as_nanos() as i128 - offset.as_nanos();
-        Self::try_from_nanos(nanos.max(0) as u128).unwrap_or(Self::MAX)
     }
 }
 

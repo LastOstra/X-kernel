@@ -181,10 +181,9 @@ fn sleep_absolute(clock: ClockId, raw_req: timespec) -> KResult<isize> {
             .map_err(KError::from)
             .and_then(|inner| inner)
     } else {
-        sleep_domain(
-            clock,
-            super::host_deadline(clock, raw_req.try_into_time_span()?)?,
-        )
+        let deadline = raw_req.try_into_time_span()?;
+        let ns = kprocess::current_user_process().nsproxy()?;
+        sleep_domain(clock, ns.time_ns().offsets().to_host(clock, deadline))
     };
     match outcome {
         Ok(()) => Ok(0),

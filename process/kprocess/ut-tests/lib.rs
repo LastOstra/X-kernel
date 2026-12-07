@@ -5357,6 +5357,7 @@ fn test_returned_record_progresses_rearmed_cpu_one_shot_without_another_tick() {
             .set_posix_timer(
                 timer_id,
                 false,
+                Default::default(),
                 TimeSpan::ZERO,
                 TimeSpan::from_nanos(1),
                 TimeSpan::ZERO,
@@ -5369,6 +5370,7 @@ fn test_returned_record_progresses_rearmed_cpu_one_shot_without_another_tick() {
             .set_posix_timer(
                 timer_id,
                 true,
+                Default::default(),
                 TimeSpan::ZERO,
                 TimeSpan::from_nanos(1),
                 TimeSpan::from_nanos(2),

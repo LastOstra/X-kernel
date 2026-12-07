@@ -71,10 +71,7 @@ pub(crate) fn sys_timerfd_settime(
 
     let file = kprocess::current_files().get_file(fd)?;
     let tfd = TimerFd::from_file(&file)?;
-    let (old_interval, old_remaining) =
-        tfd.settime_with_clock_conversion(absolute, value, interval, |clock, deadline| {
-            super::host_deadline(clock.into(), deadline)
-        })?;
+    let (old_interval, old_remaining) = tfd.settime(absolute, value, interval)?;
 
     if let Some(old_value) = old_value.check_non_null() {
         old_value.write_vm(itimerspec {

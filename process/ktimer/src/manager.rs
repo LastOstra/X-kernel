@@ -8,14 +8,14 @@ use alloc::{collections::BTreeMap, vec::Vec};
 
 use kerrno::{KError, KResult};
 use khal::time::monotonic_time;
-use ktime_types::{ProcessCpuInstant, TaskCputime, TimeSpan};
+use ktime_types::{ProcessCpuInstant, TaskCputime, TimeNamespaceOffsets, TimeSpan};
 use posix_types::ITimerType;
 
 use crate::{
     Pid,
     delivery::{TimerDelivery, TimerSignal},
     interval_timer::{ITIMER_SIGNAL_CAPACITY, ITimer, TimerInstant, timer_signal},
-    posix_timer::{PosixTimer, PosixTimerConfig, PosixTimerCreateError, PosixTimerMode},
+    posix_timer::{PosixTimer, PosixTimerConfig, PosixTimerCreateError},
 };
 
 const ITIMER_REAL_INDEX: usize = ITimerType::Real as usize;
@@ -342,7 +342,8 @@ impl ProcessTimerManager {
     pub fn set_posix_timer(
         &mut self,
         timer_id: i32,
-        mode: impl Into<PosixTimerMode>,
+        absolute: bool,
+        offsets: TimeNamespaceOffsets,
         interval: TimeSpan,
         value: TimeSpan,
         process_sched_runtime: TimeSpan,
@@ -353,7 +354,7 @@ impl ProcessTimerManager {
             .posix_timers
             .get_mut(&timer_id)
             .ok_or(KError::InvalidInput)?
-            .settime(mode, interval, value, process_sched_runtime)?;
+            .settime(absolute, offsets, interval, value, process_sched_runtime)?;
 
         self.next_posix_signal_seq = signal_seq.checked_add(1);
         #[expect(

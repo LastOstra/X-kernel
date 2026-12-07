@@ -6,7 +6,7 @@ use alloc::sync::Arc;
 
 use kerrno::LinuxError;
 use kns::{NsFd, NsProxy, TimeNamespace, time::TimeNamespaceOffsets};
-use ktime_types::{TimeSpan, TimeSpec};
+use ktime_types::{ClockId, TimeSpan, TimeSpec};
 use linux_raw_sys::general::{
     CLOCK_BOOTTIME, CLOCK_MONOTONIC, FUTEX_PRIVATE_FLAG, FUTEX_WAIT_BITSET, SIGEV_NONE,
     TFD_NONBLOCK, TFD_TIMER_ABSTIME, TIMER_ABSTIME, itimerspec, timespec,
@@ -167,23 +167,26 @@ fn timerfd_past_namespace_deadline_expires_and_zero_disarms() {
 
 #[def_test]
 fn deadline_conversion_preserves_fraction_floor_and_upper_bound() {
-    let positive = TimeSpec::from_parts(2, 250_000_000).unwrap();
-    let negative = TimeSpec::from_parts(-3, 750_000_000).unwrap();
+
+    let offsets = TimeNamespaceOffsets {
+        monotonic: TimeSpec::from_parts(2, 250_000_000).unwrap(),
+        boottime: TimeSpec::from_parts(-3, 750_000_000).unwrap(),
+    };
     assert_eq!(
-        TimeSpan::from_millis(1).saturating_sub_offset(positive),
+        offsets.to_host(ClockId::Monotonic, TimeSpan::from_millis(1)),
         TimeSpan::ZERO
     );
     assert_eq!(
-        TimeSpan::from_millis(3250).saturating_sub_offset(positive),
+        offsets.to_host(ClockId::Monotonic, TimeSpan::from_millis(3250)),
         TimeSpan::from_secs(1)
     );
     assert_eq!(
-        TimeSpan::from_secs(1).saturating_sub_offset(negative),
+        offsets.to_host(ClockId::Boottime, TimeSpan::from_secs(1)),
         TimeSpan::from_millis(3250)
     );
-    assert_eq!(TimeSpan::MAX.saturating_sub_offset(negative), TimeSpan::MAX);
+    assert_eq!(offsets.to_host(ClockId::Boottime, TimeSpan::MAX), TimeSpan::MAX);
     let distant = TimeSpan::new(i64::MAX as u64, 999_999_999);
-    assert_eq!(distant.saturating_sub_offset(TimeSpec::ZERO), distant);
+    assert_eq!(offsets.to_host(ClockId::Realtime, distant), distant);
 }
 
 fn check_posix_absolute_timer(clock: u32) -> TestResult {

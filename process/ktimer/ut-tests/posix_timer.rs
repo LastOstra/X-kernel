@@ -49,6 +49,7 @@ fn rearmed_one_shot_waits_for_old_record_without_overwriting_payload() {
     timer
         .settime(
             false,
+            Default::default(),
             TimeSpan::ZERO,
             TimeSpan::from_nanos(1),
             TimeSpan::ZERO,
@@ -65,6 +66,7 @@ fn rearmed_one_shot_waits_for_old_record_without_overwriting_payload() {
     timer
         .settime(
             false,
+            Default::default(),
             TimeSpan::ZERO,
             TimeSpan::from_nanos(1),
             TimeSpan::from_nanos(1),
@@ -176,11 +178,11 @@ fn disarming_posix_timer_clears_interval_in_snapshots() {
     );
     let zero = TimeSpan::ZERO;
     let interval = TimeSpan::from_millis(1250);
-    timer.settime(false, interval, zero, zero).unwrap();
+    timer.settime(false, Default::default(), interval, zero, zero).unwrap();
     assert_eq!(timer.snapshot(zero), (zero, zero));
 
     let old = timer
-        .settime(false, interval, TimeSpan::from_secs(60), zero)
+        .settime(false, Default::default(), interval, TimeSpan::from_secs(60), zero)
         .unwrap();
     assert_eq!(old, (zero, zero));
     assert_eq!(timer.snapshot(zero).0, interval);
@@ -197,6 +199,7 @@ fn relative_realtime_overflow_preserves_timer_state() {
     timer
         .settime(
             false,
+            Default::default(),
             TimeSpan::from_secs(2),
             TimeSpan::from_secs(10),
             TimeSpan::ZERO,
@@ -207,6 +210,7 @@ fn relative_realtime_overflow_preserves_timer_state() {
     assert_eq!(
         timer.settime(
             false,
+            Default::default(),
             TimeSpan::ZERO,
             TimeSpan::MAX,
             TimeSpan::ZERO,
@@ -242,6 +246,7 @@ fn whole_counter_width_expirations_saturate_instead_of_wrapping() {
     timer
         .settime(
             false,
+            Default::default(),
             TimeSpan::from_nanos(1),
             TimeSpan::from_nanos(1),
             TimeSpan::ZERO,
@@ -275,6 +280,7 @@ fn realtime_rearming_snapshots_the_previous_clock_domain() {
     timer
         .settime(
             false,
+            Default::default(),
             TimeSpan::from_secs(2),
             TimeSpan::from_secs(60),
             TimeSpan::ZERO,
@@ -291,6 +297,7 @@ fn realtime_rearming_snapshots_the_previous_clock_domain() {
     let old = timer
         .settime(
             true,
+            Default::default(),
             TimeSpan::ZERO,
             absolute,
             TimeSpan::ZERO,
@@ -305,6 +312,7 @@ fn realtime_rearming_snapshots_the_previous_clock_domain() {
     let old = timer
         .settime(
             false,
+            Default::default(),
             TimeSpan::ZERO,
             TimeSpan::from_secs(60),
             TimeSpan::ZERO,
@@ -328,6 +336,7 @@ fn boottime_alarm_preserves_original_deadline() {
     timer
         .settime(
             false,
+            Default::default(),
             TimeSpan::ZERO,
             TimeSpan::from_secs(60),
             TimeSpan::ZERO,

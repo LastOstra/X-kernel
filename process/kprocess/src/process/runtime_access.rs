@@ -16,7 +16,7 @@ use khal::paging::MappingFlags;
 use ksignal::api::ProcessSignalManager;
 use ksync::{Mutex, MutexGuard};
 use ktime_types::{TaskCputime, TimeSpan};
-use ktimer::{PosixTimerConfig, PosixTimerCreateNotify, PosixTimerMode, TimerDelivery};
+use ktimer::{PosixTimerConfig, PosixTimerCreateNotify, TimerDelivery};
 use memaddr::VirtAddr;
 use memspace::{
     InvalidateHandle, MmObserver, MmSpace, MremapSource, MsyncPolicy, PageFaultOutcome,
@@ -840,7 +840,7 @@ impl Process {
     pub fn set_posix_timer(
         &self,
         timer_id: i32,
-        mode: impl Into<PosixTimerMode>,
+        absolute: bool,
         interval: TimeSpan,
         value: TimeSpan,
     ) -> KResult<((TimeSpan, TimeSpan), Option<TimerDelivery>)> {
@@ -848,9 +848,20 @@ impl Process {
         // SCHED deadline and seeds the accumulator on a rising edge.
         let sample = self.cpu_timer_group_sample();
         let process_sched_runtime = TimeSpan::from_nanos(sample.sum_exec_runtime);
-        let mode = mode.into();
+        let offsets = if absolute {
+            self.nsproxy()?.time_ns().offsets()
+        } else {
+            Default::default()
+        };
         self.with_timer_manager_mut(sample, |manager| {
-            manager.set_posix_timer(timer_id, mode, interval, value, process_sched_runtime)
+            manager.set_posix_timer(
+                timer_id,
+                absolute,
+                offsets,
+                interval,
+                value,
+                process_sched_runtime,
+            )
         })
         .map(|update| update.finish())
     }

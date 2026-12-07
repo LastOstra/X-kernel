@@ -71,6 +71,7 @@ fn process_cpu_posix_timer_uses_scheduler_runtime() {
         .set_posix_timer(
             timer_id,
             false,
+            Default::default(),
             TimeSpan::ZERO,
             TimeSpan::from_nanos(5),
             TimeSpan::from_nanos(10),
@@ -154,6 +155,7 @@ fn cleared_timer_map_retains_owners_until_unlocked_release() {
             .set_posix_timer(
                 timer_id,
                 false,
+                Default::default(),
                 TimeSpan::ZERO,
                 TimeSpan::from_nanos(10),
                 TimeSpan::ZERO,
@@ -221,6 +223,7 @@ fn generation_exhaustion_preserves_armed_timer_and_allows_deletion() {
             .set_posix_timer(
                 -1,
                 false,
+                Default::default(),
                 TimeSpan::ZERO,
                 TimeSpan::ZERO,
                 TimeSpan::ZERO
@@ -232,6 +235,7 @@ fn generation_exhaustion_preserves_armed_timer_and_allows_deletion() {
         manager.set_posix_timer(
             timer_id,
             false,
+            Default::default(),
             TimeSpan::ZERO,
             TimeSpan::MAX,
             TimeSpan::from_nanos(1),
@@ -243,6 +247,7 @@ fn generation_exhaustion_preserves_armed_timer_and_allows_deletion() {
         .set_posix_timer(
             timer_id,
             false,
+            Default::default(),
             TimeSpan::from_nanos(3),
             TimeSpan::from_nanos(10),
             TimeSpan::ZERO,
@@ -256,6 +261,7 @@ fn generation_exhaustion_preserves_armed_timer_and_allows_deletion() {
         manager.set_posix_timer(
             timer_id,
             false,
+            Default::default(),
             TimeSpan::ZERO,
             TimeSpan::ZERO,
             TimeSpan::ZERO
@@ -319,6 +325,7 @@ fn rejected_admission_returns_configuration_without_publishing() {
         .set_posix_timer(
             timer_id,
             false,
+            Default::default(),
             TimeSpan::ZERO,
             TimeSpan::from_nanos(1),
             TimeSpan::ZERO,
@@ -383,6 +390,7 @@ fn test_any_cpu_timer_armed_tracks_arm_and_disarm() {
         .set_posix_timer(
             timer_id,
             false,
+            Default::default(),
             TimeSpan::from_nanos(5),
             TimeSpan::from_nanos(5),
             TimeSpan::ZERO,
@@ -541,6 +549,7 @@ fn cpu_timer_nextevt_uses_earliest_posix_sched_deadline() {
         .set_posix_timer(
             first,
             false,
+            Default::default(),
             TimeSpan::ZERO,
             TimeSpan::from_nanos(50),
             TimeSpan::from_nanos(100),
@@ -551,6 +560,7 @@ fn cpu_timer_nextevt_uses_earliest_posix_sched_deadline() {
         .set_posix_timer(
             second,
             false,
+            Default::default(),
             TimeSpan::ZERO,
             TimeSpan::from_nanos(30),
             TimeSpan::from_nanos(100),
@@ -580,6 +590,7 @@ fn test_posix_timer_signal_seq_invalidates_stale_signal() {
         .set_posix_timer(
             timer_id,
             false,
+            Default::default(),
             TimeSpan::ZERO,
             TimeSpan::from_nanos(1),
             TimeSpan::ZERO,
@@ -606,6 +617,7 @@ fn test_posix_timer_signal_seq_invalidates_stale_signal() {
         .set_posix_timer(
             timer_id,
             false,
+            Default::default(),
             TimeSpan::ZERO,
             TimeSpan::from_nanos(10),
             TimeSpan::from_nanos(1),
@@ -646,6 +658,7 @@ fn dequeued_notification_absorbs_intervals_due_before_delivery() {
         .set_posix_timer(
             timer_id,
             false,
+            Default::default(),
             TimeSpan::from_nanos(3),
             TimeSpan::from_nanos(2),
             TimeSpan::ZERO,
@@ -717,6 +730,7 @@ fn dequeued_notification_rearms_the_advanced_alarm() {
         .set_posix_timer(
             timer_id,
             true,
+            Default::default(),
             TimeSpan::from_millis(1),
             past,
             TimeSpan::ZERO,
@@ -779,6 +793,7 @@ fn dequeue_cpu_time_gate_matches_the_manager_admission() {
         .set_posix_timer(
             timer_id,
             false,
+            Default::default(),
             TimeSpan::from_nanos(3),
             TimeSpan::from_nanos(2),
             TimeSpan::ZERO,
@@ -803,6 +818,7 @@ fn dequeue_cpu_time_gate_matches_the_manager_admission() {
         .set_posix_timer(
             timer_id,
             false,
+            Default::default(),
             TimeSpan::from_nanos(3),
             TimeSpan::from_nanos(2),
             TimeSpan::from_nanos(2),
