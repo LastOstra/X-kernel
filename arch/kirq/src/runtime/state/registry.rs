@@ -588,9 +588,6 @@ impl IrqState {
     /// WARNING: revisit this invariant whenever the publish/free ordering changes,
     /// otherwise the guard can stop holding.
     ///
-    /// # Safety
-    /// The caller successfully preflighted before registry exclusion and must
-    /// retire the returned records after restoring context, before other callbacks.
     /// Query-side half of MSI release. It takes no ownership and makes no
     /// state change; callers must still revalidate under registry exclusion.
     #[cfg(any(target_arch = "x86_64", target_arch = "aarch64", unittest))]
@@ -609,6 +606,9 @@ impl IrqState {
                 .is_some_and(|reservation| reservation.hwirq() == entry.desc.hwirq)
     }
 
+    /// # Safety
+    /// The caller successfully preflighted before registry exclusion and must
+    /// retire the returned records after restoring context, before other callbacks.
     #[cfg(any(target_arch = "x86_64", target_arch = "aarch64", unittest))]
     pub(in crate::runtime) unsafe fn withdraw_msi(
         &mut self,
