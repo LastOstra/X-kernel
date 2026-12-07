@@ -95,8 +95,9 @@ driver-os-api-xkernel / kirq / khal / kdma / memspace / driver crates
   `ARCH_DMA_DEFAULT_COHERENT` value. That exception is scoped to the machine
   root, available nodes and `simple-bus` containers; it is not a general
   fallback. The resulting `DmaInfo` is a constraint passed to `kdma`; it does
-  not itself authorize a mapping, and `None` means no resolved view. Platform
-  Hwrng probe fails without a view instead of falling back to the static HAL.
+  not itself authorize a mapping, and `None` means no resolved view. An Hwrng
+  probe without a drivable view fails by name; the kernel consumer path has no
+  fallback backend to silently degrade to.
 - `kdriver` and `driver-os-api-xkernel` trust `memspace::iomap_device` to reject mappings
   of invalid physical address ranges.
 - `driver-os-api-xkernel` trusts `kdma::allocate_dma_memory` and

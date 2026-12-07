@@ -713,7 +713,7 @@ transports:
    - `DeviceKind::Input` → local `virtio/input.rs` activation → devres IRQ registration → PCI INTx enable when applicable → `kclass::publish_input`
    - `DeviceKind::Vsock` → local `virtio/vsock.rs` activation → devres IRQ registration → PCI INTx enable when applicable → `kclass::publish_vsock`; an MMIO device whose capability carries no IRQ resource takes the polling fallback, which registers no handler and publishes a polled device
    - `DeviceKind::Fs9p` → `VirtIo9p::try_new` → `kclass::publish_virtio_9p`
-   - `DeviceKind::Hwrng` (platform/MMIO only) → `VirtIoRng::try_new_with_dma`.
+   - `DeviceKind::Hwrng` (MMIO and PCI alike) → `VirtIoRng::try_new_with_dma`.
      The firmware device's resolved `DmaInfo` is wrapped in
      `XKernelDeviceDma` and `virtio::DeviceDmaBackend`, so every queue ring
      and request buffer is allocated or mapped through that device's capability.
@@ -721,9 +721,12 @@ transports:
      not `VIRTIO_F_ACCESS_PLATFORM` is negotiated, this wiring admits only an
      identity window (the QEMU case) and fails others with `Unsupported`; that
      is a scoped consumer restriction, not a judgment about the window itself.
-     A platform Hwrng device without a resolved view fails the probe; it never
-     falls back to the static HAL. PCI Hwrng, whose firmware DMA description is
-     out of scope, keeps `VirtIoRng::try_new` and the static HAL.
+     Every Hwrng (platform and PCI both, since the M4-R1 confluence gave PCI
+     endpoints their own view) runs on the device-scoped backend; one without a
+     drivable view fails the probe by name. There is no fallback backend in the
+     kernel consumer path — the legacy arm was retired (MS-H-1a) so a
+     firmware-silent device stays unclaimed rather than DMA'ing without cache
+     maintenance.
 
 `DeviceDmaBackend` (in `drivers/devices/virtio/src/device_dma.rs`) is the
 private bridge between `driver_os_api::DeviceDma` and the vendor's raw
@@ -732,8 +735,12 @@ private bridge between `driver_os_api::DeviceDma` and the vendor's raw
 release stay paired with the operation that created them. Queue setup requires
 zero-filled allocations; that is part of the `DeviceDma::alloc_coherent`
 contract and implemented by `XKernelDeviceDma`, not assumed from the page
-allocator. The vendor queue and RNG types are generic over the backend, with
-`StaticHal` as the default so existing drivers and tests are unchanged.
+allocator. The vendor queue and RNG types stay generic over the backend (the
+vendor crate still carries its legacy default backend for its own tests — that
+retirement is a separate vendor line, MS-H-1b); x-kernel's virtio consumer arms
+always supply the device-scoped `XKernelDeviceDma` backend and refuse the load
+by name when no drivable view exists, rather than falling back to a legacy
+no-cache-maintenance backend.
 
 ### Resource management (devres)
 

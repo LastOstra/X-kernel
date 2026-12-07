@@ -11,9 +11,6 @@
 
 use driver_base::{DeviceKind, DriverError, DriverResult};
 use driver_os_api::{DmaInfo, IrqResource};
-// `DeviceLocation` is referenced only by the virtio-rng dispatch arm.
-#[cfg(feature = "virtio-rng")]
-use kdevice::DeviceLocation;
 
 use super::{VirtioBindingData, capability::capability_for_supplier};
 /// Activate a platform VirtIO function through its transport's capability.
@@ -69,35 +66,6 @@ pub(super) fn activate_virtio_mmio(
         capability.irq(),
         capability.dma_view(),
     )
-}
-
-/// Selects the RNG DMA construction path (design §3).
-///
-/// An MMIO function descriptor carries no resources of its own: its DMA view
-/// arrives through the transport capability. A PCI endpoint carries its own
-/// descriptor view and uses it through the same `Some` arm; `Ok(None)`
-/// remains only for a PCI endpoint whose firmware read failed (defensive
-/// arm, counted at use). An MMIO function
-/// without a resolved view is refused — the round-2 regression read the
-/// resource-less function descriptor here and silently returned
-/// `Unsupported` for every MMIO RNG. This helper is the only consumer of the
-/// dispatch's `dma_view` parameter; bypassing it makes the helper dead code,
-/// which the denied `dead_code` lint turns into a build failure.
-#[cfg(feature = "virtio-rng")]
-pub(super) fn rng_dma_view(
-    location: &DeviceLocation,
-    dma_view: Option<DmaInfo>,
-) -> Result<Option<DmaInfo>, DriverError> {
-    match (location, dma_view) {
-        // A PCI endpoint without a view means its firmware read failed:
-        // it keeps the legacy constructor (defensive arm, counted at use).
-        (DeviceLocation::Pci { .. }, None) => Ok(None),
-        (_, Some(info)) => Ok(Some(info)),
-        (_, None) => {
-            log::warn!("virtio-rng: platform function has no resolved firmware DMA view");
-            Err(DriverError::Unsupported)
-        }
-    }
 }
 
 /// `dma_view` carries the resolved firmware DMA window for the function:
@@ -157,25 +125,17 @@ pub(super) fn dispatch_virtio_try_new<T: virtio::Transport + Send + 'static>(
         }
         #[cfg(feature = "virtio-rng")]
         DeviceKind::Hwrng => {
-            // A view that can drive the device-scoped backend selects it; any
-            // other outcome — no view, or a view the backend rejects (a
-            // non-coherent endpoint) — degrades to the legacy static HAL,
-            // matching the net/blk/9p arms. `rng_dma_view` still refuses an
-            // MMIO function with no resolved view, so that error propagates.
+            // MS-H-1a: one path, one failure mode. A view that can drive the
+            // device-scoped backend publishes; anything else (no view, or an
+            // identity view the backend rejects as non-coherent) refuses the
+            // load by name — matching the net/blk/9p arms. The classifier
+            // errors on a non-identity window (unmodeled translation) before
+            // any of this. The retired no-view special-casing helper (the
+            // round-2 regression pin) is subsumed: EVERY function kind now
+            // refuses the same way, and dma_view keeps exactly one consumer.
             let provider = crate::resource::resource_provider();
             let completion = crate::rng_completion::new_rng_completion();
-            // `rng_dma_view` still refuses an MMIO function with no resolved
-            // view; the classifier then refuses a non-identity window loudly
-            // (unmodeled translation) and degrades only an identity view the
-            // backend rejects (a non-coherent endpoint) to the counted
-            // static-HAL arm.
-            let backend = super::device_ops::dma_backend_or_degrade(rng_dma_view(
-                &ctx.device().location(),
-                dma_view,
-            )?)?;
-            // Each arm is its own monomorph (backends are distinct types);
-            // both publish through the same dyn HwrngDeviceImpl.
-            match backend {
+            match super::device_ops::dma_backend_or_degrade(dma_view)? {
                 Some(backend) => {
                     let ops = <virtio::ops_shell::OpsShell<
                         _,
@@ -187,17 +147,11 @@ pub(super) fn dispatch_virtio_try_new<T: virtio::Transport + Send + 'static>(
                     kclass::publish_hwrng(ctx, device)?;
                 }
                 None => {
-                    super::device_ops::note_static_hal_fallback("rng");
-                    let ops = <virtio::ops_shell::OpsShell<
-                        _,
-                        super::glue::VirtIoHalImpl,
-                        virtio::StaticHal<super::glue::VirtIoHalImpl>,
-                        { super::device_ops::RNG_QUEUE_DEPTH },
-                    >>::new(
-                        transport, irq, virtio::StaticHal::default(), provider
+                    log::error!(
+                        "virtio-rng: refusing load — no drivable DMA view (missing or \
+                         non-coherent)"
                     );
-                    let device = virtio::VirtIoRngDev::try_new(ops, completion)?;
-                    kclass::publish_hwrng(ctx, device)?;
+                    return Err(DriverError::Unsupported);
                 }
             }
             Ok(VirtioBindingData::NoPrivateState)

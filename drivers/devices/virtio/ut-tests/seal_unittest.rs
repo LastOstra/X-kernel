@@ -205,34 +205,28 @@ fn blk_protocol_layout_matches_vendor_and_spec() {
 }
 
 #[def_test]
-fn static_hal_fallback_arms_stay_four_and_counted() {
-    // The StaticHal arms are DEFENSIVE only: every production path supplies
-    // a DMA view, so the arms' existence is tolerated exactly at the audited
-    // count, and each must keep its telemetry call — an arm that stopped
-    // counting would let a regression hide behind a healthy-looking zero.
-    const GLUE: &str =
-        include_str!("../../../integration/kdriver/src/driver_registry/virtio/glue.rs");
-    const BLOCK: &str =
-        include_str!("../../../integration/kdriver/src/driver_registry/virtio/block.rs");
-    const ACTIVATE_MMIO: &str =
-        include_str!("../../../integration/kdriver/src/driver_registry/virtio/activate_mmio.rs");
-
-    let arms = |src: &str| {
-        code_lines(src)
-            .filter(|line| line.contains("StaticHal::default()"))
-            .count()
-    };
-    let counts = |src: &str| {
-        code_lines(src)
-            .filter(|line| line.contains("note_static_hal_fallback("))
-            .count()
-    };
-
-    // net + 9p share glue.rs; blk and rng own their files.
-    assert_eq!(arms(GLUE), 2, "glue.rs must keep exactly the net and 9p arms");
-    assert_eq!(counts(GLUE), 2, "each glue arm must count itself");
-    assert_eq!(arms(BLOCK), 1, "block.rs keeps the single blk arm");
-    assert_eq!(counts(BLOCK), 1, "the blk arm must count itself");
-    assert_eq!(arms(ACTIVATE_MMIO), 1, "activate_mmio.rs keeps the single rng arm");
-    assert_eq!(counts(ACTIVATE_MMIO), 1, "the rng arm must count itself");
+fn static_hal_construction_stays_out_of_integration_consumers() {
+    // MS-H-1a: the defensive StaticHal arms were replaced by named load
+    // refusal — no integration-layer virtio consumer or dispatch file may
+    // reference the legacy backend at all, in code or in comments (the
+    // vendor-side type retirement is a separate line). The PCI dispatch
+    // file belongs in the list because it owns the endpoint DMA view and
+    // feeds the same constructors: a fallback re-added there would be the
+    // silent-degrade path this pin forbids.
+    const FILES: [&str; 6] = [
+        include_str!("../../../integration/kdriver/src/driver_registry/virtio/glue.rs"),
+        include_str!("../../../integration/kdriver/src/driver_registry/virtio/block.rs"),
+        include_str!("../../../integration/kdriver/src/driver_registry/virtio/activate_mmio.rs"),
+        include_str!("../../../integration/kdriver/src/driver_registry/virtio/activate_pci.rs"),
+        include_str!("../../../integration/kdriver/src/driver_registry/virtio/device_ops.rs"),
+        include_str!("../../../integration/kdriver/src/bus/pci_backend.rs"),
+    ];
+    for (index, src) in FILES.iter().enumerate() {
+        for line in src.lines() {
+            assert!(
+                !line.contains("StaticHal"),
+                "integration consumer {index} references StaticHal (code or comment): {line}"
+            );
+        }
+    }
 }

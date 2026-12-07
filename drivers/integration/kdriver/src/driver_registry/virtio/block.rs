@@ -136,8 +136,9 @@ pub(super) fn activate<T: Transport + Send + 'static>(
 ) -> DriverResult<BlockActivation> {
     let irq = irq.ok_or(DriverError::InvalidInput)?;
     let provider = crate::resource::resource_provider();
-    // Each arm is its own monomorph (distinct DMA backends); both flow
-    // into the same type-erased activation tail (the rng knife's shape).
+    // The device-backend arm is its own monomorph; it is also the only arm
+    // that flows into the type-erased activation tail (the rng knife's
+    // shape) — the no-view arm refuses the load below and returns.
     if let Some(backend) = dma_backend_or_degrade(dma_view)? {
         let wake: WakeSlot = Arc::new(SpinNoIrq::new(None));
         let signal_wake = wake.clone();
@@ -157,28 +158,13 @@ pub(super) fn activate<T: Transport + Send + 'static>(
         )?);
         activate_device(ctx, device, wake)
     } else {
-        // Defensive arm: no view, or an identity view the backend refuses
-        // (non-coherent). A non-identity window fails the probe in the
-        // classifier instead of bypassing an unmodeled translation here.
-        // Counted so the normal path staying on the backend is provable.
-        super::device_ops::note_static_hal_fallback("blk");
-        let wake: WakeSlot = Arc::new(SpinNoIrq::new(None));
-        let signal_wake = wake.clone();
-        let ops = virtio::ops_shell::OpsShell::<
-            T,
-            VirtIoHalImpl,
-            virtio::StaticHal<VirtIoHalImpl>,
-            { BLK_QUEUE_SIZE as usize },
-        >::new(transport, Some(irq), virtio::StaticHal::default(), provider);
-        let device = Arc::new(VirtIoBlkDev::try_new_irq(
-            ops,
-            Arc::new(move || {
-                if let Some(reclaimer) = signal_wake.lock().as_ref().and_then(Weak::upgrade) {
-                    reclaimer.mark_pending();
-                }
-            }),
-        )?);
-        activate_device(ctx, device, wake)
+        // Named load refusal (MS-H-1a): missing view, or an identity view
+        // the device backend rejects (non-coherent). A non-identity window
+        // already errored in the classifier. The legacy silent-degrade arm
+        // is retired — a block device must not run without cache
+        // maintenance guarantees.
+        log::error!("virtio-blk: refusing load — no drivable DMA view (missing or non-coherent)");
+        Err(DriverError::Unsupported)
     }
 }
 

@@ -18,7 +18,7 @@ use cfg_if::cfg_if;
     feature = "virtio-socket",
     feature = "virtio-9p"
 ))]
-use driver_base::DriverResult;
+use driver_base::{DriverError, DriverResult};
 use driver_os_api::{DmaAllocation, DmaDirection, DmaMapping, DmaOp, DmaSpec, MmioOp, MmioRegion};
 use virtio::{BufferDirection, PhysAddr, VirtIoHal};
 
@@ -82,29 +82,19 @@ cfg_if! {
                         >::try_new(ops)?)
                     }
                     None => {
-                        // Defensive arm: no view, or an identity view the
-                        // backend refuses (non-coherent). A non-identity
-                        // window never lands here — the classifier fails the
-                        // probe instead of bypassing an unmodeled
-                        // translation. Counted so the normal path staying on
-                        // the backend is provable.
-                        super::device_ops::note_static_hal_fallback("net");
-                        let ops = virtio::ops_shell::OpsShell::<
-                            T,
-                            VirtIoHalImpl,
-                            virtio::StaticHal<VirtIoHalImpl>,
-                            { super::device_ops::NET_QUEUE_DEPTH },
-                        >::new(
-                            transport,
-                            irq,
-                            virtio::StaticHal::default(),
-                            provider,
-                        )
-                        .with_interrupt_delivery(delivery);
-                        finish!(virtio::VirtIoNetDev::<
-                            _,
-                            { super::device_ops::NET_QUEUE_DEPTH },
-                        >::try_new(ops)?)
+                        // Named load refusal (MS-H-1a): missing view, or an
+                        // identity view the device backend rejects
+                        // (non-coherent). The legacy silent-degrade arm is
+                        // retired; the descriptor pairs this line with the
+                        // lifecycle probe-failure log naming device and
+                        // slot. Recovery is a firmware declaration (DT
+                        // dma-coherent) or a board-proven platform default,
+                        // never a backend that skips cache maintenance.
+                        log::error!(
+                            "virtio-net: refusing load — no drivable DMA view (missing or \
+                             non-coherent)"
+                        );
+                        return Err(DriverError::Unsupported);
                     }
                 };
                 Ok(device)
@@ -136,16 +126,12 @@ cfg_if! {
                     >::new(transport, None, backend, provider);
                     Ok(Box::new(virtio::VirtIo9pDev::<_>::try_new(ops)?))
                 } else {
-                    // Defensive arm (see the net arm): counted so the
-                    // normal path staying on the backend is provable.
-                    super::device_ops::note_static_hal_fallback("9p");
-                    let ops = virtio::ops_shell::OpsShell::<
-                        T,
-                        VirtIoHalImpl,
-                        virtio::StaticHal<VirtIoHalImpl>,
-                        { virtio::P9_QUEUE_DEPTH },
-                    >::new(transport, None, virtio::StaticHal::default(), provider);
-                    Ok(Box::new(virtio::VirtIo9pDev::<_>::try_new(ops)?))
+                    // Named load refusal (see the net arm).
+                    log::error!(
+                        "virtio-9p: refusing load — no drivable DMA view (missing or \
+                         non-coherent)"
+                    );
+                    Err(DriverError::Unsupported)
                 }
             }
         }

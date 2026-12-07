@@ -14,7 +14,7 @@ use kdevice::{
     BusTypeId, DeviceDesc, DeviceDescSpec, DeviceIdentity, DeviceLocation, DiscoveryOrigin,
     MatchResult, PciIdentity, PlatformIdentity, ResourceSet, TransportInfo, device_desc_add,
 };
-use unittest::{assert, assert_eq, def_test};
+use unittest::{assert, assert_eq, assert_ne, def_test};
 
 use super::make_virtio_driver;
 use crate::driver_registry::virtio::ids::{VIRTIO_MMIO_COMPATIBLE, virtio_type};
@@ -580,20 +580,19 @@ fn function_defers_until_transport_binds() -> unittest::TestResult {
 // end-to-end arm wiring where a registrable line exists.
 #[cfg(all(feature = "virtio-rng", target_arch = "x86_64"))]
 #[def_test(serial)]
-fn rng_non_coherent_view_degrades_to_counted_static_hal() -> unittest::TestResult {
-    // Full-stack nail for the dispatch arm selection: the fault lives in the
-    // arm, so the lock turns here. A transport carrying a non-coherent DMA
-    // view (the state of a PCI endpoint whose platform cannot prove
-    // coherency — the device-scoped backend refuses it) must still activate:
-    // the arm degrades to the legacy static HAL and counts the hit. Before
-    // the fix the construction error propagated and the probe failed.
+fn rng_non_coherent_view_refuses_load() -> unittest::TestResult {
+    // MS-H-1a: a transport whose view the device-scoped backend cannot
+    // drive (missing, or non-coherent on an identity window) must REFUSE
+    // the load with a named error instead of silently degrading to a
+    // legacy backend that performs no cache maintenance. The function
+    // probe must surface the failure (descriptor stays unclaimed) and no
+    // hwrng device may be published.
     use driver_os_api::{DmaInfo, DmaWindow, IrqOp, IrqTrigger};
     use kdevice::{ProbeOutcome, probe_device_desc, register_driver_object};
     const BASE: usize = 0x5b70_0000;
     const SIZE: usize = 0x200;
     let _guard = super::virtio_mmio_support::MMIO_FIXTURE_LOCK.lock();
     crate::driver_registry::virtio::reset_capabilities_for_tests();
-    crate::driver_registry::virtio::device_ops::reset_static_hal_fallbacks();
     let (_bt, bus) = kdevice::reset_and_setup_platform_bus_for_tests("virtio-mmio-rng-degrade-bus");
     let _fixture = super::virtio_mmio_support::install(BASE, virtio_type::RNG, virtio::DeviceType::EntropySource);
     let _td = register_driver_object(
@@ -653,19 +652,13 @@ fn rng_non_coherent_view_degrades_to_counted_static_hal() -> unittest::TestResul
     // Transport binds first (publishes the capability with the bad view);
     // the function probe then exercises the rng dispatch arm end to end.
     assert_eq!(probe_device_desc(t.id()).unwrap(), ProbeOutcome::Activated);
-    assert_eq!(
+    assert_ne!(
         probe_device_desc(f.id()).unwrap(),
         ProbeOutcome::Activated,
-        "a refused backend must degrade the arm, not fail the probe"
-    );
-    assert_eq!(
-        crate::driver_registry::virtio::device_ops::static_hal_fallback_count(),
-        1,
-        "the degradation must be counted exactly once"
+        "an undrivable view must refuse the load, never degrade"
     );
     kclass::remove_class_device_for_tests(f.device_id());
     crate::driver_registry::virtio::reset_capabilities_for_tests();
-    crate::driver_registry::virtio::device_ops::reset_static_hal_fallbacks();
     super::virtio_mmio_support::clear();
     unittest::TestResult::Ok
 }
@@ -735,8 +728,8 @@ fn transport_capability_carries_firmware_dma_view() -> unittest::TestResult {
     // reading it from the function's own (resource-less) descriptor, so
     // virtio-rng on the MMIO chain could never activate. The capability must
     // carry the transport descriptor's firmware DMA view (design §3).
-    // The consumer side is pinned by the rng_dma_view unit tests below plus
-    // the denied dead_code lint (bypassing the helper fails the build);
+    // The consumer side is pinned by the dispatch-level refusal nail
+    // (rng_non_coherent_view_refuses_load) and the arm-shape seal;
     // end-to-end activation needs a real IRQ and is nailed by the aarch64
     // MMIO runtime evidence (virtio-rng listed as an entropy source).
     const BASE: usize = 0x5b60_0000;
@@ -796,43 +789,4 @@ fn transport_capability_carries_firmware_dma_view() -> unittest::TestResult {
     crate::driver_registry::virtio::reset_capabilities_for_tests();
     super::virtio_mmio_support::clear();
     unittest::TestResult::Ok
-}
-
-#[cfg(feature = "virtio-rng")]
-#[def_test]
-fn rng_dma_view_selects_by_location_and_view() {
-    use driver_base::DriverError;
-    use kdevice::DeviceLocation;
-
-    let dma = driver_os_api::DmaInfo::new(0xffff_ffff, driver_os_api::DmaWindow::IDENTITY, true)
-        .expect("identity DMA window");
-    let mmio = DeviceLocation::FirmwareNode { id: 1 };
-    // MMIO function with the transport capability's view: use it.
-    assert_eq!(
-        super::activate_mmio::rng_dma_view(&mmio, Some(dma)).unwrap(),
-        Some(dma),
-        "the capability DMA view must reach the RNG constructor"
-    );
-    // MMIO function without a view: refuse instead of silently degrading —
-    // this is the exact arm the round-2 regression fell into.
-    assert!(matches!(
-        super::activate_mmio::rng_dma_view(&mmio, None),
-        Err(DriverError::Unsupported)
-    ));
-    // A PCI endpoint view from its own descriptor reaches the constructor
-    // through the same arm as MMIO; `None` (a firmware read that failed)
-    // still selects the defensive plain constructor, which counts itself
-    // for the zero-hit sentinel.
-    let pci = DeviceLocation::Pci {
-        segment: 0,
-        bus: 0,
-        device: 1,
-        function: 0,
-    };
-    assert_eq!(super::activate_mmio::rng_dma_view(&pci, None).unwrap(), None);
-    assert_eq!(
-        super::activate_mmio::rng_dma_view(&pci, Some(dma)).unwrap(),
-        Some(dma),
-        "the PCI endpoint DMA view must reach the RNG constructor"
-    );
 }

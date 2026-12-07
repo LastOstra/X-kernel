@@ -128,8 +128,9 @@ pub(super) fn activate(
     config: &mut pci::PciConfigAccess,
     bdf: pci::DeviceFunction,
 ) -> DriverResult<()> {
-    // SET_PVCLOCK_PAGE contains a guest physical address. The static HAL uses
-    // the platform's direct DMA window and cannot translate a per-device IOVA.
+    // SET_PVCLOCK_PAGE contains a guest physical address. The device backend
+    // here is the platform's direct (identity) DMA window; it cannot translate
+    // a per-device IOVA, so a non-identity window must not reach this write.
     if kbuild_config::PHYS_BUS_OFFSET != 0
         || ctx.device().dma().is_some_and(|info| {
             info.window() != driver_os_api::DmaWindow::IDENTITY

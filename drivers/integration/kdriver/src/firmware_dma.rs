@@ -265,8 +265,8 @@ static PCI_DMA_FALLBACK_WARNED: AtomicBool = AtomicBool::new(false);
 /// [`PCI_DMA_PLATFORM_DEFAULT`]: a DT declaration wins, then the platform
 /// Kconfig default, then the fail-safe non-coherent value.
 ///
-/// `None` leaves the endpoint on the defensive StaticHal arm; the fallback
-/// telemetry in the virtio glue counts every such hit.
+/// `None` means the endpoint has no drivable view; the virtio consumer arms
+/// refuse the load by name rather than falling back to a legacy backend.
 pub(crate) fn pci_endpoint_dma_view() -> Option<DmaInfo> {
     pci_endpoint_dma_view_from(resolve_pci_coherency())
 }

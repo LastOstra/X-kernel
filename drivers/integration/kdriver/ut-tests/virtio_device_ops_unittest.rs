@@ -2,44 +2,18 @@
 // Copyright 2025 KylinSoft Co., Ltd. <https://www.kylinos.cn/>
 // See LICENSES for license details.
 
-//! The StaticHal zero-hit sentinel.
+//! DMA-view classification for the virtio consumer arms.
 //!
-//! The production assertion ("fallback count is zero in a live run") only
-//! means something if the sensor demonstrably moves when the arm is hit.
-//! These tests are the positive control: they fire the arm deliberately and
-//! require the counter to answer, so a future refactor that drops the
-//! `note_static_hal_fallback` calls fails the source-shape pin instead of
-//! silently reporting a healthy zero.
+//! After the legacy fallback arms were replaced by named load refusal, the
+//! pins here are: the classifier's three-state rule (usable identity view
+//! builds the device backend; a refused identity view or no view yields the
+//! refusal signal; a non-identity window errors at the gate), and the
+//! provider-level refusals the arms key on.
 
 use driver_os_api::DmaWindow;
-use unittest::{assert, assert_eq, def_test};
+use unittest::{assert, def_test};
 
 use super::*;
-
-#[def_test(serial)]
-fn fallback_sentinel_counts_and_resets() {
-    reset_static_hal_fallbacks();
-    assert_eq!(static_hal_fallback_count(), 0, "clean baseline");
-
-    // Each defensive arm increments exactly once per hit; the warn line is
-    // emitted on the first hit only (a nonzero count still proves liveness).
-    note_static_hal_fallback("blk");
-    assert_eq!(static_hal_fallback_count(), 1, "first hit must be counted");
-    note_static_hal_fallback("net");
-    note_static_hal_fallback("9p");
-    assert_eq!(
-        static_hal_fallback_count(),
-        3,
-        "every arm's hit accumulates on the shared counter"
-    );
-
-    reset_static_hal_fallbacks();
-    assert_eq!(
-        static_hal_fallback_count(),
-        0,
-        "reset clears the accumulator for the next scenario"
-    );
-}
 
 #[def_test(serial)]
 fn dma_view_identity_gate_rejects_non_identity_window() {
@@ -70,10 +44,8 @@ fn dma_view_identity_gate_rejects_non_identity_window() {
 #[def_test(serial)]
 fn non_coherent_identity_view_is_refused_by_the_backend() {
     // The provider performs no cache maintenance for non-coherent devices
-    // and refuses them. Every consumer arm must treat that refusal as the
-    // signal to degrade to the legacy static HAL — never as a probe error
-    // (a hard failure here would strand the device on platforms whose
-    // coherency is unproven, where failing safe must still mean working).
+    // and refuses them. That refusal is the signal the consumer arms turn
+    // into a named load refusal (MS-H-1a) — there is no fallback backend.
     let incoherent =
         DmaInfo::new(0xffff_ffff, DmaWindow::IDENTITY, false).expect("identity window");
     assert!(
@@ -83,12 +55,12 @@ fn non_coherent_identity_view_is_refused_by_the_backend() {
 }
 
 #[def_test(serial)]
-fn classifier_degrades_only_refusable_identity_views() {
-    // The one degrade rule every consumer arm shares:
-    // - no view → defensive arm (Ok(None));
+fn classifier_maps_views_to_build_or_refuse() {
+    // The one rule every consumer arm shares:
+    // - no view → refuse (Ok(None));
     // - identity view the backend accepts → device-scoped backend;
-    // - identity view the backend refuses (non-coherent) → defensive arm;
-    // - NON-identity window → Err. The static HAL would program the device
+    // - identity view the backend refuses (non-coherent) → refuse (Ok(None));
+    // - NON-identity window → Err. A fallback backend would program the device
     //   with untranslated global bus addresses, silently bypassing the
     //   firmware-described translation: the probe must fail instead.
     assert!(dma_backend_or_degrade(None).unwrap().is_none());
@@ -103,7 +75,7 @@ fn classifier_degrades_only_refusable_identity_views() {
         DmaInfo::new(0xffff_ffff, DmaWindow::IDENTITY, false).expect("identity view");
     assert!(
         dma_backend_or_degrade(Some(incoherent)).unwrap().is_none(),
-        "a non-coherent identity view degrades to the defensive arm"
+        "a non-coherent identity view yields the refuse signal"
     );
 
     let shifted = view_with_window(
@@ -111,7 +83,7 @@ fn classifier_degrades_only_refusable_identity_views() {
     );
     assert!(
         dma_backend_or_degrade(Some(shifted)).is_err(),
-        "a non-identity window must fail the probe, never reach the static HAL"
+        "a non-identity window must fail the probe, never build a backend"
     );
 }
 

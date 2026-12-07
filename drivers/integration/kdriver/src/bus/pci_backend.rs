@@ -552,9 +552,9 @@ impl BusBackend for PciBackend {
             });
 
             // Endpoints carry their resolved DMA view so the virtio glue's
-            // device-scoped backend is the normal path. `None` here means
-            // the firmware read failed (the resolver never guesses); the
-            // defensive StaticHal arm in the glue counts that hit.
+            // device-scoped backend is the only path. `None` here means the
+            // firmware read failed (the resolver never guesses); the glue
+            // then refuses the load by name — no fallback backend is built.
             context.register_device(kdevice::DeviceDescSpec {
                 bus_id: ep_bus,
                 parent,
