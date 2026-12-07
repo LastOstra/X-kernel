@@ -1252,10 +1252,9 @@ devid/eventid. Its contract is deliberately stricter than Linux's IDA:
    (L1352-L1360), and frees the device only after `its_send_mapd(dev, 0)` +
    `its_free_device` (L3645-L3652). The property/INV part is
    `lpi_write_config`/`its_send_inv` (L1511-L1543, L1298-L1305).
-5. **QEMU uses a real allocated devid.** The test calls
-   `DeviceAllocator::alloc_devid`; `TEST_DEVID=0` is reserved only for the
-   future CPU `GITS_TRANSLATER` injection path, never for a normal device
-   mapping.
+5. **QEMU uses a real allocated devid.** The test reserves a nonzero devid
+   through `DeviceAllocator`; `TEST_DEVID=0` is reserved only for the future
+   CPU `GITS_TRANSLATER` injection path, never for a normal device mapping.
 
 ### B2d [3] MSI backend seam
 
@@ -1292,13 +1291,39 @@ The QEMU binding fixture explicitly emits MAPC for collection 0 and asserts a
 non-Stalled CREADR after MAPC, binding and teardown; each command's SYNC
 completion point is logged as `ITS: <step> SYNC complete creadr=...`.
 
-For a second delivery of the same event while the Line is running, Linux marks
-the ITS LPI with `irqd_set_resend_when_in_progress` (irq-gic-v3-its.c L3712)
-and `its_irq_retrigger` re-issues `GITS_CMD_INT` (L1850, L1841-L1842). Our
-`FasteoiResend::HardwareOnly(lpi_retrigger)` does the same: it submits
-`INT(devid,event)` + `SYNC` instead of a no-op. The QEMU fixture triggers the
-same event twice and requires the handler count to reach two; the second
-arrival may hit the running window, so the retrigger path is exercised.
+### B2d [5] LPI retrigger, MsiBatch, telemetry
+
+**Retrigger contract.** A second arrival of the same LPI event while the Line
+is running is not a software queue entry. Linux marks the ITS LPI with
+`irqd_set_resend_when_in_progress` (irq-gic-v3-its.c L3712); its
+`its_irq_retrigger` re-issues `GITS_CMD_INT` (function L1850, send at
+L1841-L1842). Our `LPI_CHIP` uses the same `FasteoiResend::HardwareOnly`
+shape as the SPI chip: `lpi_retrigger` resolves the persistent
+`(devid,event)` binding and submits `GITS_CMD_INT` + `SYNC`. It returns false
+if the binding or command submission is unavailable, which retains KIRQ's
+pending resend rather than fabricating an interrupt. The QEMU fixture sends
+the same event twice and requires handler count two; the second send may land
+inside the running window, exercising this path.
+
+**MsiBatch contract.** `alloc_msix_batch` is all-or-nothing: a partial
+allocation is freed in reverse before returning `None`. `free_msix_batch`
+calls `can_free_msix` for every member under one registry exclusion, then
+withdraws every member in that same exclusion before any backend vector is
+released. Any busy/unknown member returns false with zero descriptors removed;
+`batch_preflight_failure_releases_nothing` is the fixture. The x86 single
+`free_msix` transaction remains the reference implementation.
+
+**Telemetry format.** Each binding/teardown command sequence logs its SYNC
+completion as exactly:
+
+```text
+ITS: <step> SYNC complete creadr=<hex>
+```
+
+with steps `MAPD`, `MAPTI`, `INV`, `teardown`, `MAPD-invalid`; the QEMU test
+also asserts the raw CREADR is nonzero and bit 0 (`Stalled`) is clear after
+MAPC and after teardown. Telemetry is diagnostic only; CREADR is the
+completion authority.
 
 B2b deliberately does not choose a DISCARD/pending-table flow. The hardware has
 no per-line LPI mask register: masking an LPI needs the GICR LPI property table
