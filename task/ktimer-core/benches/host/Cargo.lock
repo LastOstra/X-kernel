@@ -47,7 +47,7 @@ dependencies = [
 
 [[package]]
 name = "kerrno"
-version = "0.3.0-dev"
+version = "0.3.0-rc1"
 dependencies = [
  "linux_sysno",
  "log",
@@ -57,14 +57,14 @@ dependencies = [
 
 [[package]]
 name = "ktime_types"
-version = "0.3.0-dev"
+version = "0.3.0-rc1"
 dependencies = [
  "unittest",
 ]
 
 [[package]]
 name = "linux_sysno"
-version = "0.3.0-dev"
+version = "0.3.0-rc1"
 dependencies = [
  "unittest",
 ]
@@ -77,7 +77,7 @@ checksum = "f9f8bd3e56ce4dfc153cf470fffbfa98c7620958b312ca5c3a4b8d5181fd13c6"
 
 [[package]]
 name = "macros"
-version = "0.3.0-dev"
+version = "0.3.0-rc1"
 dependencies = [
  "proc-macro-crate",
  "proc-macro2",
@@ -237,7 +237,7 @@ checksum = "e6e4313cd5fcd3dad5cafa179702e2b244f760991f45397d14d4ebf38247da75"
 
 [[package]]
 name = "unittest"
-version = "0.3.0-dev"
+version = "0.3.0-rc1"
 dependencies = [
  "macros",
 ]

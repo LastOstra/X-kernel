@@ -1,6 +1,6 @@
 [package]
 name = "kbandwidth"
-version = "0.3.0-dev"
+version.workspace = true
 edition = "2021"
 license = "Apache-2.0"
 

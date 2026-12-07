@@ -69,7 +69,7 @@ ignored = ["unittest"]
 ignored-paths = ["**/ut-tests/*.rs", "**/tests/host/*.rs"]
 
 [workspace.package]
-version = "0.3.0-dev"
+version = "0.3.0-rc1"
 edition = "2024"
 license = "Apache-2.0"
 

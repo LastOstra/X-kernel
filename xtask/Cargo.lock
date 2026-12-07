@@ -599,11 +599,11 @@ dependencies = [
 
 [[package]]
 name = "kaddr_layout"
-version = "0.3.0-dev"
+version = "0.3.0-rc1"
 
 [[package]]
 name = "kernel-image-metadata"
-version = "0.3.0-dev"
+version = "0.3.0-rc1"
 
 [[package]]
 name = "lcov2cobertura"

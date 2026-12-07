@@ -13,7 +13,7 @@ dependencies = [
 
 [[package]]
 name = "acpi"
-version = "0.3.0-dev"
+version = "0.3.0-rc1"
 dependencies = [
  "kaddr_layout",
  "lazyinit",
@@ -21,7 +21,7 @@ dependencies = [
 
 [[package]]
 name = "alloc-engine"
-version = "0.3.0-dev"
+version = "0.3.0-rc1"
 dependencies = [
  "intrusive-collections",
  "unittest",
@@ -139,11 +139,11 @@ dependencies = [
 
 [[package]]
 name = "kaddr_layout"
-version = "0.3.0-dev"
+version = "0.3.0-rc1"
 
 [[package]]
 name = "kalloc"
-version = "0.3.0-dev"
+version = "0.3.0-rc1"
 dependencies = [
  "alloc-engine",
  "cfg-if",
@@ -160,7 +160,7 @@ dependencies = [
 
 [[package]]
 name = "kalloc-types"
-version = "0.3.0-dev"
+version = "0.3.0-rc1"
 dependencies = [
  "bitflags 2.13.2",
  "kalloc",
@@ -170,7 +170,7 @@ dependencies = [
 
 [[package]]
 name = "karch"
-version = "0.3.0-dev"
+version = "0.3.0-rc1"
 dependencies = [
  "aarch64-cpu",
  "cfg-if",
@@ -188,11 +188,11 @@ dependencies = [
 
 [[package]]
 name = "kbuild_config"
-version = "0.3.0-dev"
+version = "0.3.0-rc1"
 
 [[package]]
 name = "kcpu_id_map"
-version = "0.3.0-dev"
+version = "0.3.0-rc1"
 dependencies = [
  "acpi",
  "cpumask",
@@ -205,7 +205,7 @@ dependencies = [
 
 [[package]]
 name = "kcpu_slot"
-version = "0.3.0-dev"
+version = "0.3.0-rc1"
 dependencies = [
  "kaddr_layout",
  "kbuild_config",
@@ -216,7 +216,7 @@ dependencies = [
 
 [[package]]
 name = "kerrno"
-version = "0.3.0-dev"
+version = "0.3.0-rc1"
 dependencies = [
  "linux_sysno",
  "log",
@@ -226,7 +226,7 @@ dependencies = [
 
 [[package]]
 name = "kfinalize"
-version = "0.3.0-dev"
+version = "0.3.0-rc1"
 dependencies = [
  "kalloc-types",
  "klazy",
@@ -235,7 +235,7 @@ dependencies = [
 
 [[package]]
 name = "kiface"
-version = "0.3.0-dev"
+version = "0.3.0-rc1"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -244,7 +244,7 @@ dependencies = [
 
 [[package]]
 name = "kiface-cpu-api"
-version = "0.3.0-dev"
+version = "0.3.0-rc1"
 dependencies = [
  "kcpu_id_map",
  "kerrno",
@@ -253,7 +253,7 @@ dependencies = [
 
 [[package]]
 name = "kiface-task-api"
-version = "0.3.0-dev"
+version = "0.3.0-rc1"
 dependencies = [
  "kcpu_id_map",
  "kiface",
@@ -262,7 +262,7 @@ dependencies = [
 
 [[package]]
 name = "klazy"
-version = "0.3.0-dev"
+version = "0.3.0-rc1"
 dependencies = [
  "paste",
  "unittest",
@@ -270,7 +270,7 @@ dependencies = [
 
 [[package]]
 name = "ksched"
-version = "0.3.0-dev"
+version = "0.3.0-rc1"
 dependencies = [
  "intrusive-collections",
  "kbuild_config",
@@ -280,7 +280,7 @@ dependencies = [
 
 [[package]]
 name = "kspin"
-version = "0.3.0-dev"
+version = "0.3.0-rc1"
 dependencies = [
  "karch",
  "kcpu_slot",
@@ -292,7 +292,7 @@ dependencies = [
 
 [[package]]
 name = "ktask-types"
-version = "0.3.0-dev"
+version = "0.3.0-rc1"
 dependencies = [
  "unittest",
 ]
@@ -305,7 +305,7 @@ checksum = "17f03abfebdaaf0fad16790237a0348baf84886d3ade460db13bae59e614a180"
 
 [[package]]
 name = "linux_sysno"
-version = "0.3.0-dev"
+version = "0.3.0-rc1"
 dependencies = [
  "unittest",
 ]
@@ -328,7 +328,7 @@ dependencies = [
 
 [[package]]
 name = "macros"
-version = "0.3.0-dev"
+version = "0.3.0-rc1"
 dependencies = [
  "proc-macro-crate",
  "proc-macro2",
@@ -338,7 +338,7 @@ dependencies = [
 
 [[package]]
 name = "memaddr"
-version = "0.3.0-dev"
+version = "0.3.0-rc1"
 dependencies = [
  "unittest",
 ]
@@ -360,7 +360,7 @@ dependencies = [
 
 [[package]]
 name = "of"
-version = "0.3.0-dev"
+version = "0.3.0-rc1"
 dependencies = [
  "lazyinit",
  "log",
@@ -371,7 +371,7 @@ dependencies = [
 
 [[package]]
 name = "page-meta"
-version = "0.3.0-dev"
+version = "0.3.0-rc1"
 dependencies = [
  "klazy",
  "memaddr",
@@ -453,7 +453,7 @@ checksum = "8188909339ccc0c68cfb5a04648313f09621e8b87dc03095454f1a11f6c5d436"
 
 [[package]]
 name = "rs_fdtree"
-version = "0.3.0-dev"
+version = "0.3.0-rc1"
 
 [[package]]
 name = "rustversion"
@@ -568,7 +568,7 @@ checksum = "a2c754d6c33795a1c324727428e5a7dedb5b06195f9890bdbcba760d3e246563"
 
 [[package]]
 name = "unittest"
-version = "0.3.0-dev"
+version = "0.3.0-rc1"
 dependencies = [
  "macros",
 ]
