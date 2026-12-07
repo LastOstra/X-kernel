@@ -16,7 +16,7 @@ use ktime_types::TimeSpan;
 use unittest::def_test;
 
 use super::*;
-use crate::SourceRemainder;
+use crate::ProviderRemainder;
 
 struct Probe {
     pending: AtomicUsize,
@@ -28,10 +28,10 @@ struct Probe {
     last_cpu: AtomicUsize,
 }
 
-impl PartitionWorkSource for Arc<Probe> {
+impl ExecutionProvider for Arc<Probe> {
     type Execution = Arc<Probe>;
 
-    fn acquire(&self) -> (Option<Self::Execution>, SourceRemainder) {
+    fn acquire(&self) -> (Option<Self::Execution>, ProviderRemainder) {
         match self
             .pending
             .fetch_update(Ordering::AcqRel, Ordering::Acquire, |n| n.checked_sub(1))
@@ -39,12 +39,12 @@ impl PartitionWorkSource for Arc<Probe> {
             Ok(n) => (
                 Some(self.clone()),
                 if n > 1 {
-                    SourceRemainder::More
+                    ProviderRemainder::More
                 } else {
-                    SourceRemainder::Empty
+                    ProviderRemainder::Empty
                 },
             ),
-            Err(_) => (None, SourceRemainder::Empty),
+            Err(_) => (None, ProviderRemainder::Empty),
         }
     }
 }
@@ -71,12 +71,12 @@ impl AcquiredExecution for Arc<Probe> {
     }
 }
 
-fn prepare() -> (Arc<NormalService<Arc<Probe>>>, usize) {
+fn prepare() -> (Arc<TaskContextService<Arc<Probe>>>, usize) {
     prepare_on(khal::percpu::this_cpu_id())
 }
 
-fn prepare_on(cpu: LogicalCpuId) -> (Arc<NormalService<Arc<Probe>>>, usize) {
-    let service = NormalService::new(
+fn prepare_on(cpu: LogicalCpuId) -> (Arc<TaskContextService<Arc<Probe>>>, usize) {
+    let service = TaskContextService::new(
         cpu,
         NonZeroUsize::new(2).unwrap(),
         kalloc_types::AllocFlags::NOWAIT,
@@ -87,9 +87,9 @@ fn prepare_on(cpu: LogicalCpuId) -> (Arc<NormalService<Arc<Probe>>>, usize) {
 
 fn prepare_with_policy(
     cpu: LogicalCpuId,
-    policy: NormalFreezePolicy,
-) -> (Arc<NormalService<Arc<Probe>>>, usize) {
-    let service = NormalService::new_with_policy(
+    policy: TaskContextFreezePolicy,
+) -> (Arc<TaskContextService<Arc<Probe>>>, usize) {
+    let service = TaskContextService::new_with_policy(
         cpu,
         NonZeroUsize::new(2).unwrap(),
         kalloc_types::AllocFlags::NOWAIT,
@@ -100,8 +100,8 @@ fn prepare_with_policy(
 }
 
 fn prepare_service(
-    service: Arc<NormalService<Arc<Probe>>>,
-) -> (Arc<NormalService<Arc<Probe>>>, usize) {
+    service: Arc<TaskContextService<Arc<Probe>>>,
+) -> (Arc<TaskContextService<Arc<Probe>>>, usize) {
     let worker = {
         let mut workers = service.workers.lock();
         // Keep retirement policy out of this isolated one-thread wait probe.
@@ -116,7 +116,7 @@ fn prepare_service(
 }
 
 fn start(
-    service: &Arc<NormalService<Arc<Probe>>>,
+    service: &Arc<TaskContextService<Arc<Probe>>>,
     run: impl FnOnce() + Send + 'static,
 ) -> ktask::KtaskRef {
     start_on(service.cpu, run)
@@ -141,7 +141,7 @@ fn until(mut ready: impl FnMut() -> bool) {
     }
 }
 
-fn stop(service: &NormalService<Arc<Probe>>, worker: usize, task: ktask::KtaskRef) {
+fn stop(service: &TaskContextService<Arc<Probe>>, worker: usize, task: ktask::KtaskRef) {
     until(|| {
         matches!(
             service.workers.lock().pool.state(worker),
@@ -185,7 +185,7 @@ fn probe(pending: usize, sleep_in_callback: bool) -> Arc<Probe> {
 fn normal_worker_consumes_prestart_demand_and_sleeping_callbacks() {
     let (service, worker) = prepare();
     let probe = probe(3, true);
-    let source = service.dispatch.create_source(probe.clone());
+    let source = service.dispatch.register_provider(probe.clone());
     service.dispatch.notify(&source);
     service.notification_waker().wake_by_ref();
     let running = service.clone();
@@ -204,7 +204,7 @@ fn normal_worker_consumes_prestart_demand_and_sleeping_callbacks() {
 fn normal_worker_wake_before_actual_park_is_not_lost() {
     let (service, worker) = prepare();
     let probe = probe(1, false);
-    let source = service.dispatch.create_source(probe.clone());
+    let source = service.dispatch.register_provider(probe.clone());
     let running = service.clone();
     let producer = service.clone();
     let published = source.clone();
@@ -251,7 +251,7 @@ fn normal_worker_rechecks_after_spurious_wake() {
     until(|| parks.load(Ordering::Acquire) >= 2);
     let unchanged = service.workers.lock().pool.state(worker) == phase;
     let probe = probe(1, false);
-    let source = service.dispatch.create_source(probe.clone());
+    let source = service.dispatch.register_provider(probe.clone());
     service.dispatch.notify(&source);
     service.notification_waker().wake_by_ref();
     until(|| probe.completed.load(Ordering::Acquire) == 1);
@@ -267,7 +267,7 @@ fn normal_worker_rechecks_after_spurious_wake() {
 #[def_test]
 fn normal_worker_retained_demand_progresses_while_callback_sleeps() {
     let cpu = khal::percpu::this_cpu_id();
-    let service = NormalService::new(
+    let service = TaskContextService::new(
         cpu,
         NonZeroUsize::new(3).unwrap(),
         kalloc_types::AllocFlags::NOWAIT,
@@ -295,7 +295,7 @@ fn normal_worker_retained_demand_progresses_while_callback_sleeps() {
     });
     let probe = probe(2, false);
     probe.hold_first.store(true, Ordering::Release);
-    let source = service.dispatch.create_source(probe.clone());
+    let source = service.dispatch.register_provider(probe.clone());
     service.dispatch.notify(&source);
     service.notification_waker().wake_by_ref();
     until(|| probe.completed.load(Ordering::Acquire) == 1);
@@ -345,7 +345,7 @@ fn normal_prepared_notification_wakes_remote_worker_with_irqs_masked() {
         )
     });
     let probe = probe(1, false);
-    let source = service.dispatch.create_source(probe.clone());
+    let source = service.dispatch.register_provider(probe.clone());
     let dispatch = service.dispatch.clone();
     let published = source.clone();
     let notification = service.notification_waker();
@@ -370,7 +370,7 @@ fn normal_prepared_notification_wakes_remote_worker_with_irqs_masked() {
 /// Panics if a notification introduces a strong service ownership cycle.
 #[def_test]
 fn normal_notification_can_outlive_quiescent_service() {
-    let service = NormalService::<Arc<Probe>>::new(
+    let service = TaskContextService::<Arc<Probe>>::new(
         khal::percpu::this_cpu_id(),
         NonZeroUsize::new(1).unwrap(),
         kalloc_types::AllocFlags::NOWAIT,
@@ -413,7 +413,7 @@ fn fixed_tables_reject_invalid_flags_without_publishing_service() {
         Err(kerrno::KError::InvalidInput)
     ));
     assert!(matches!(
-        NormalService::<Arc<Probe>>::new(khal::percpu::this_cpu_id(), limit, invalid),
+        TaskContextService::<Arc<Probe>>::new(khal::percpu::this_cpu_id(), limit, invalid),
         Err(kerrno::KError::InvalidInput)
     ));
 }
@@ -431,14 +431,14 @@ impl Wake for ManagerWakeCount {
 #[def_test]
 fn normal_growth_notification_does_not_spin_when_capacity_is_full() {
     for limit in [1, 2] {
-        let service = NormalService::new(
+        let service = TaskContextService::new(
             khal::percpu::this_cpu_id(),
             NonZeroUsize::new(limit).unwrap(),
             kalloc_types::AllocFlags::NOWAIT,
         )
         .unwrap();
         let count = Arc::new(ManagerWakeCount(AtomicUsize::new(0)));
-        let source = service.dispatch.create_source(probe(1, false));
+        let source = service.dispatch.register_provider(probe(1, false));
         {
             let mut workers = service.workers.lock();
             let worker = workers.pool.reserve_worker().unwrap();
@@ -458,9 +458,9 @@ fn normal_growth_notification_does_not_spin_when_capacity_is_full() {
 #[def_test(serial)]
 fn cooperative_idle_worker_freezes_without_work_and_defers_new_demand_until_thaw() {
     let (service, worker) =
-        prepare_with_policy(khal::percpu::this_cpu_id(), NormalFreezePolicy::Cooperative);
+        prepare_with_policy(khal::percpu::this_cpu_id(), TaskContextFreezePolicy::Cooperative);
     let probe = probe(0, false);
-    let source = service.dispatch.create_source(probe.clone());
+    let source = service.dispatch.register_provider(probe.clone());
     let running = service.clone();
     let task = start(&service, move || running.run_worker(worker));
     until(|| task.state() == ktask::TaskState::Blocked);
@@ -485,12 +485,12 @@ fn cooperative_idle_worker_freezes_without_work_and_defers_new_demand_until_thaw
 #[def_test(serial)]
 fn cooperative_worker_confirms_only_after_claimed_callback_finishes() {
     let (service, worker) =
-        prepare_with_policy(khal::percpu::this_cpu_id(), NormalFreezePolicy::Cooperative);
+        prepare_with_policy(khal::percpu::this_cpu_id(), TaskContextFreezePolicy::Cooperative);
     let mut probe = probe(1, false);
     let gate = Arc::new(ktask::WaitQueue::new());
     Arc::get_mut(&mut probe).unwrap().hold_gate = Some(gate.clone());
     probe.hold_first.store(true, Ordering::Release);
-    let source = service.dispatch.create_source(probe.clone());
+    let source = service.dispatch.register_provider(probe.clone());
     service.dispatch.notify(&source);
     let running = service.clone();
     let task = start(&service, move || running.run_worker(worker));
@@ -552,9 +552,9 @@ fn smp_cooperative_workers_hold_work_on_distinct_cpus_and_resume_each_round() {
     }
     let mut fixtures = alloc::vec::Vec::new();
     for cpu in cpus {
-        let (service, worker) = prepare_with_policy(cpu, NormalFreezePolicy::Cooperative);
+        let (service, worker) = prepare_with_policy(cpu, TaskContextFreezePolicy::Cooperative);
         let probe = probe(1, false);
-        let source = service.dispatch.create_source(probe.clone());
+        let source = service.dispatch.register_provider(probe.clone());
         service.dispatch.notify(&source);
         let running = service.clone();
         let task = start(&service, move || running.run_worker(worker));

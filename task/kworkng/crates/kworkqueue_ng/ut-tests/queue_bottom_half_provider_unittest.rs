@@ -56,7 +56,7 @@ impl Fixture {
     }
 
     fn queue(&self, cpu: LogicalCpuId) -> Arc<Queue> {
-        Queue::with_dispatch(
+        Queue::with_provider(
             crate::service::PreparedQueue::new_with_flags(
                 QueueConfig::new_with_flags(
                     &[cpu],
@@ -68,7 +68,7 @@ impl Fixture {
                 kalloc_types::AllocFlags::NOWAIT,
             )
             .unwrap(),
-            |_| (self.service.dispatch(), self.service.notification_waker()),
+            |_, adapter| Some(self.service.bind_provider(adapter)),
         )
     }
 }
@@ -88,10 +88,10 @@ impl Drop for Fixture {
 fn exercise(priority: BottomHalfPriority, select_cpu: fn(LogicalCpuId) -> LogicalCpuId) {
     // Keep target selection and IRQ submissions on the same sender. Preparation
     // here is allocation-capable test setup, outside spinlocks and IRQ masking.
-    let sender = kspin::NoPreempt::new();
     let cpu = select_cpu(khal::percpu::this_cpu_id());
     let fixture = Fixture::new(cpu, priority);
     let queue = fixture.queue(cpu);
+    let sender = kspin::NoPreempt::new();
     let calls = AtomicUsize::new(0);
     {
         let works = pin!(core::array::from_fn::<_, 13, _>(|_| {

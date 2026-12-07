@@ -27,7 +27,7 @@ slice, preserving address, length and single ownership. No uninitialized slot
 is read or dropped as an Arc. Tests cover empty/partial/full prefix cleanup,
 successful transfer, invalid flags and preservation of storage and CPU order.
 
-Sources remain detached until normal submission. Binding can still allocate
+Providers remain detached until normal submission. Binding can still allocate
 infallible Arc owners and register weak diagnostics. Expired diagnostic entries
 are pruned later; cleanup does not promise directory rollback or panic recovery
 for running workers. The prefix guard is not a global OOM recovery mechanism.
@@ -65,7 +65,7 @@ Queue is exported through service.rs with flush and close_and_drain. These
 operations do not stop execution providers. Queue's implementation constructors
 are crate-private; service binding relies on trusted kernel integration code to
 validate readiness and complete CPU/category binding. Queue fields, partitions
-and source teardown internals remain private. Global default queues and safe
+and provider teardown internals remain private. Global default queues and safe
 owning wrappers are outside this crate and this PR's security scope.
 
 The public Work alias fixes the internal payload to Arc<Queue>; callers cannot
@@ -120,17 +120,17 @@ strict post-shutdown suppression is promised. A sampled warning can race later
 progress or queue destruction. This is an auxiliary warning, never recovery or
 proof that a queue is healthy. Diagnostic binding attaches records before
 queue exposure; the integrator must call inspect from task context only.
-Existing Work pinning, cancellation, flush and source-drain guarantees are unchanged.
+Existing Work pinning, cancellation, flush and provider-drain guarantees are unchanged.
 
-The service module exports opaque QueuePartitionSource and Execution types to
+The service module exports opaque QueueWorkAdapter and Execution types to
 the root integration crate. Safe external code cannot construct either directly;
-private Queue bindings create sources and protected claims create executions.
+private Queue bindings create providers and protected claims create executions.
 Providers retain the existing obligation to run each acquired execution through
 cleanup. The export neither owns Work nor changes its unsafe publication contract.
 The same module exports opaque Queue construction/drain and WaitError for root
 integration. Providers must supply a matching live dispatcher and IRQ-compatible
 notification for each allowed CPU, keep execution available through drain and
-detach sources before stopping services. Queue owns those source registrations;
+detach providers before stopping services. Queue owns those provider registrations;
 the provider owns execution lifetime. No safe production submission API is added.
 
 Covers src/service.rs, src/queue.rs, src/queue/**, src/work.rs, src/work/** and src/diagnostics/**.
@@ -138,7 +138,7 @@ Kernel unit tests exercise private state and real execution providers, not a
 production submission API. No raw user, device, network, file or FFI inputs are
 accepted. Trusted kernel inputs include configuration, callbacks, resource payloads,
 current-CPU sampling. Callback identity comes from ktask's current task.
-Prepared source bindings also trust the provider's CPU/category selection and kick:
+Prepared provider bindings also trust the provider's CPU/category selection and kick:
 it must be IRQ-compatible, retain only independent service state and never run a
 business callback inline. Public borrowed publication APIs remain unsafe.
 The public configuration constructor accepts kernel CPU IDs, policy and release
@@ -179,10 +179,10 @@ does not install production services or justify a remote wake/IRQ-allocation cla
 | Queue.sealed_colors and control color bits | Sleepable serializer owns cutoff/setup/reuse; atomic update preserves closure; admission and retirement never take this mutex |
 | ColorCompletion locals | One-shot independent receipts; all locals must be terminal before reuse; no Queue/Work back-reference or duplicated count |
 | CleanupWait and queue drain receipts | Waiter-owned receipts prepared before effects; allocation-free task wait validation; no Work/Queue back-reference |
-| queue/source.rs QueueSource | Partition-protected publication; weak Queue payload avoids cycles; only service kick leaves protection |
-| Immutable QueuePartition source binding and detach receipt | Retained through repeated shutdown; prepare receipts and validate context before closure, detach after work drain and wait outside management locks |
+| queue/provider.rs QueueProviderBinding | Partition-protected publication; weak Queue payload avoids cycles; only service kick leaves protection |
+| Immutable QueuePartition provider binding and detach receipt | Retained through repeated shutdown; prepare receipts and validate context before closure, detach after work drain and wait outside management locks |
 
-Execution no longer carries a temporary Queue/source borrow. Its private raw
+Execution no longer carries a temporary Queue/provider borrow. Its private raw
 terminal boundary also ends all shared Work cleanup calls before publishing idle.
 Partition finish accepts only the original raw state-lock projection and retains
 its independent partition owner. The lock acquisition call returns before the
@@ -216,11 +216,11 @@ provider internals are covered by their own crate security documents.
 | Retiming an ordinary occurrence is treated as cancellation | Lost future work or premature resource release | Retain accepted resources/owner in the same slot; end only old queueing/count/observer scope after unlink and allowance cleanup |
 | Failed retime removes old queueing or resets its deadline | Lost work, changed FIFO or stranded flush | Validate range, disable, closure and physical start before mutation; no recoverable failure remains after successful programming |
 | Waker/destructor reentry under management lock | Deadlock | Eliminate those calls under management locks |
-| Source reference retires before claimed callback | Dangling Work or Queue | External publication contract retains Work; running slot independently retains Queue; claim does not borrow source |
+| Provider reference retires before claimed callback | Dangling Work or Queue | External publication contract retains Work; running slot independently retains Queue; claim does not borrow provider |
 | Eligible Work is not serviced after cancellation/completion | Lost progress | Publish under the partition lock on every release, then kick unlocked; normal services use durable task waiting, while production activation remains pending |
 | Registration retains Queue strongly | Permanent reference cycle | Weak Queue in adapter; kick must not capture Queue/Work/registration |
 | Shutdown detaches before accepted Work drains | Lost execution progress | Detach only after all ordinary color receipts complete |
-| Concurrent shutdown observes unpublication but an inspection remains | Premature teardown | Every caller waits on the same permanent source receipt, covering inspection reference release |
+| Concurrent shutdown observes unpublication but an inspection remains | Premature teardown | Every caller waits on the same permanent provider receipt, covering inspection reference release |
 | Invalid context or direct self-wait | Hang / invalid scheduling | CompletionWait validates context; optional task comparison rejects Work flush/cancel/disable and own Queue flush/shutdown before effects; indirect dependencies remain excluded |
 | Reuse before a late old-color commit | Early return / teardown | Final admission sample stays under the partition guard; setup crosses every guard and holds the flush serializer until all visits finish |
 | Numeric slot reuse redirects an old waiter | Wait includes unrelated work or ends early | Retain immutable receipt Arcs, compare snapshot identity before effects, never reset/retarget receipts |
@@ -234,13 +234,13 @@ provider internals are covered by their own crate security documents.
 | Failure mode | Local/system effect | Response |
 | --- | --- | --- |
 | Invalid configuration, deadline or admission | Requested work is not accepted | Return a typed error before changing the arrangement |
-| Execution provider stops before drain | Accepted work and synchronous waiters cannot progress | Integrator must retain providers until queue drain and source detachment |
+| Execution provider stops before drain | Accepted work and synchronous waiters cannot progress | Integrator must retain providers until queue drain and provider detachment |
 | Callback or destructor fails to return | Work remains running; drain may wait indefinitely | No recovery or timeout guarantee; optional diagnostics are warning-only |
 | Preparation allocation fails | Kernel allocation failure | Defer OOM policy to the allocator; submission does not allocate |
 
 Audit checks: verify external pinned storage retention, partition-before-Work lock
 order, unlocked callbacks/destruction/notification, delayed physical timer drain,
-and provider lifetime through source detachment. These contracts do not establish
+and provider lifetime through provider detachment. These contracts do not establish
 end-to-end system acceptance before callers have been migrated.
 
 Timer-only placement retains its original partition but has no ordinary color.
@@ -257,7 +257,7 @@ borrowed captures, repeated cancel/reuse, validation failures and cancellation o
 running predecessor with a timer-side successor. They do not prove global
 system integration. Pending absolute retime tests
 cover ready/waiting withdrawal, observer boundaries, retained resources, timer-only
-adjustment, unchanged failure and claim-first behavior. Source notification probes
+adjustment, unchanged failure and claim-first behavior. Provider notification probes
 reacquire partition protection to check that withdrawal notifications are unlocked;
 observer waits now exercise the task-bound completion path rather than arbitrary Wakers.
 Private modify_after tests cover empty-slot acceptance, pending modification,

@@ -7,7 +7,7 @@ KBox slice. `new` uses KERNEL; `new_with_flags` permits explicit permissions.
 Neither constructor binds providers or registers diagnostic records. Dropping
 an unused preparation only releases its configuration and uninitialized storage.
 Binding consumes this opaque value, fills the table in config CPU order inside
-Arc::new_cyclic, and transfers the same allocation into Queue. Sources begin
+Arc::new_cyclic, and transfers the same allocation into Queue. Providers begin
 detached; construction does not notify providers or admit work.
 
 A private initialized-prefix guard releases initialized owners on early drop.
@@ -29,7 +29,7 @@ Zero limits, empty sets and unavailable CPUs are rejected before reservation.
 Sorting and duplicate detection follow reservation, so Allocation(NoMemory)
 can precede DuplicateCpu. KError converts through QueueConfigError::Allocation.
 Failure leaves the input unchanged and returns no configuration. System service
-preparation propagates this error before starting workers or registering sources.
+preparation propagates this error before starting workers or registering providers.
 Dynamic worker provisioning is unchanged.
 
 ## Inline Diagnostic Names
@@ -54,7 +54,7 @@ which may be the monitor, drops the record value. Weak references retain the
 Arc allocation, including inline name storage, until pruning or directory
 destruction releases the last weak owner; there is no separate name allocation.
 Tests cover empty and 31/32-byte ASCII names, multibyte boundaries, temporary
-source lifetime, and existing directory/partition destruction protocols.
+provider lifetime, and existing directory/partition destruction protocols.
 
 ## Scope And Ownership
 
@@ -64,14 +64,14 @@ allocate and require initialized, sleepable task context. It does not replace
 the existing system workqueue, create global services or supply owning wrappers.
 
 ```text
-integrator -> service::bind_queue -> Queue -> per-CPU QueuePartition
+integrator -> service::bind_queue_with_provider -> Queue -> per-CPU QueuePartition
                                               | waiting / ready / in-flight colors
 caller owns pinned Work <---------------------+ non-owning pending links
 caller owns DelayedWork -> ktask::Timer -> timer-to-queue transfer
-QueuePartitionSource -> kworkerpool_ng dispatcher -> claimed Execution
+QueueWorkAdapter -> kworkerpool_ng dispatcher -> claimed Execution
 ```
 
-Queue acquisition converts remaining ready demand into SourceRemainder. This is
+Queue acquisition converts remaining ready demand into ProviderRemainder. This is
 independent of whether an Execution was acquired: blocked waiting work is not
 ready demand, and release publishes a fresh notification when it becomes eligible.
 
@@ -129,11 +129,11 @@ A monitor reference can temporarily outlive partition destruction, but retains
 only plain diagnostic storage. The last Arc frees that storage; the next registry
 pass removes the weak slot. No explicit unregister, reader drain, GC extension,
 fair-turn state machine or retry timer exists. Shutdown still drains ordinary
-work and execution sources, not diagnostic allocations. A previously sampled
+work and execution providers, not diagnostic allocations. A previously sampled
 warning can race queue shutdown; it describes the observation, not a live handle.
 
 Disabling stall-check removes records and publication hooks. The opaque service
-API exports Directory and service::bind_queue_with_diagnostics for root wiring.
+API exports Directory and service::bind_queue_with_provider_and_diagnostics for root wiring.
 The latter copies the name and attaches a record to each partition during cyclic
 Queue construction, before any producer can see it. The integrator owns the
 directory and arranges optional task-context inspection; no monitor is installed here.
@@ -152,9 +152,10 @@ Configuration validates and owns a sorted boot-CPU subset and positive per-CPU
 release limit; it grants no execution capability. Provider readiness, category
 binding and diagnostics must be established before a runnable queue is exposed.
 The injected presence validator remains private. The service module exports
-opaque QueuePartitionSource and Execution types solely for root execution-service
+opaque QueueWorkAdapter and Execution types solely for root execution-service
 wiring. Their fields and constructors remain internal. service.rs exposes
-bind_queue and bind_queue_with_diagnostics as explicit integration functions;
+bind_queue_with_provider and bind_queue_with_provider_and_diagnostics as explicit integration
+functions;
 the corresponding Queue constructors are crate-private. Integrators must check
 provider readiness before using those functions.
 The actual Queue exposes submission, immutable config, flush and close_and_drain,
@@ -201,7 +202,7 @@ validates sleepable task context without allocation and waits infallibly after v
 owns prepared timer storage; ktime_types and kerrno supply its deadline/error types.
 ksync supplies
 the sleepable Queue flush setup mutex; submissions and completion never take it.
-kworkerpool_ng supplies the source dispatcher and acquisition/execution contracts;
+kworkerpool_ng supplies the provider dispatcher and acquisition/execution contracts;
 it does not depend on concrete management types.
 khal supplies current monotonic time for delayed delivery; khal and kirq also support
 cfg(unittest) real CPU/softirq integration tests. Execution-category selection
@@ -236,7 +237,7 @@ Remaining wait-resource allocations, counted from the current implementation:
 | DelayedWork flush | Always prepares two receipts and two Vec buffers: four allocations, even for idle Work. Physical-delivery retries reuse them. |
 | DelayedWork disable_sync/cancel_sync | Uses ordinary Work preparation above, then drains the timer; completion task waiting adds no allocation. |
 | Queue flush with P partitions | P receipt Arcs, one ColorCompletion Arc and two Vec buffers: P+3 allocations per call. Old receipt snapshots and progress-queue Arc clones do not allocate; full-ring retries reuse preparation. |
-| Queue close_and_drain with P partitions | 4P receipt Arcs plus two Vec buffers holding 4P entries each, and a third Vec for bound-source receipt Arcs. Vec growth can perform additional reallocations; source receipt clones do not allocate. Repeated shutdown still prepares these resources. |
+| Queue close_and_drain with P partitions | 4P receipt Arcs plus two Vec buffers holding 4P entries each, and a third Vec for bound-provider receipt Arcs. Vec growth can perform additional reallocations; provider receipt clones do not allocate. Repeated shutdown still prepares these resources. |
 | Queue preparation | One additional Arc allocation for the full-ring progress WaitQueue, shared by color observers; no per-wait allocation in its predicate wait. |
 
 Counts exclude allocator metadata, callbacks/destructors and unrelated queue/timer
@@ -427,32 +428,32 @@ actual parking, withdrawal, idle/context/closure handling and a remote timer IRQ
 held after ordinary publication but before timer-core clears Running. The latter
 uses a per-object test-only gate, never a global hook or a production state field.
 
-## Source Binding
+## Provider Binding
 
-Queue::with_dispatch prepares one QueueSource per allowed CPU using Arc::new_cyclic
+Queue::with_provider prepares one QueueProviderBinding per allowed CPU from a ProviderBinding using Arc::new_cyclic
 before exposing Queue. QueuePartition owns an immutable registration; its adapter holds only
 Weak<Queue> plus CPU identity. A dispatcher may be shared by multiple queues.
-Accepted Work slots, not idle sources, retain Queue. Runtime construction must bind
+Accepted Work slots, not idle providers, retain Queue. Runtime construction must bind
 the matching CPU/category and an IRQ-compatible, service-only Arc<Waker> that neither
 retains Queue/Work/registration nor invokes business work inline.
 
 Whenever release_waiting transfers eligible work, it publishes demand under the
-partition lock after all Work guards end. Dispatch only updates source state/list;
+partition lock after all Work guards end. Dispatch only updates provider state/list;
 it neither acquires management locks nor invokes provider code. Only an Arc<Waker>
 escapes for unlocked wake and release; RawWaker::clone is not called under protection.
 Acceptance, ready cancellation and running retirement all follow this path.
 
-Source acquisition upgrades Weak<Queue>, claims one ready occurrence and releases
+Provider acquisition upgrades Weak<Queue>, claims one ready occurrence and releases
 the temporary Queue reference. Execution carries a non-owning pointer and unique
 claim, not a borrow of that temporary reference. Unsafe publication requires external
 Work/captures to outlive execution; the running slot retains Queue until cleanup.
 Tests using safe unpartitioned admission retain a test-only borrowed guard.
-The dispatcher ends source inspection before invoking the acquired execution.
+The dispatcher ends provider inspection before invoking the acquired execution.
 
-No worker/BH runtime is created here. close_and_drain prepares source-detachment
+No worker/BH runtime is created here. close_and_drain prepares provider-detachment
 receipts and validates task context before closure, drains ordinary accounting, then detaches
-every bound source and waits for inspections/reference release. Concurrent callers
-share each source's permanent receipt; none may return merely because another caller
+every bound provider and waits for inspections/reference release. Concurrent callers
+share each provider's permanent receipt; none may return merely because another caller
 unpublished it. Immutable bindings live outside PartitionState so detach/notification
 never runs under the partition lock. Work publication still holds that lock.
 Diagnostic teardown and global service readiness remain integration gates.
@@ -461,7 +462,7 @@ CPU-bound manager/worker tasks. Tests cover IRQ-masked publication with max_acti
 refill, growth while a callback waits, and independent closure of queues sharing
 one service. They never manually claim work or drive manager passes. Each body
 drains its queues before releasing pinned Work/captures, then the fixture stops
-and joins the provider. The queue body now also drains source detachment; the fixture
+and joins the provider. The queue body now also drains provider detachment; the fixture
 itself is not global production registration. Diagnostics need no teardown join.
 The workerpool BH entry now validates actual softirq context/CPU and requests
 bounded continuation. Local integration tests bind real Work to a scoped kirq

@@ -15,17 +15,17 @@ use kspin::{SpinNoIrq, static_lock};
 use unittest::def_test;
 
 use super::*;
-use crate::{AcquiredExecution, SourceRemainder};
+use crate::{AcquiredExecution, ProviderRemainder};
 
 struct Probe {
     pending: AtomicUsize,
     completed: AtomicUsize,
 }
 
-impl PartitionWorkSource for Arc<Probe> {
+impl ExecutionProvider for Arc<Probe> {
     type Execution = Self;
 
-    fn acquire(&self) -> (Option<Self>, SourceRemainder) {
+    fn acquire(&self) -> (Option<Self>, ProviderRemainder) {
         match self
             .pending
             .fetch_update(Ordering::AcqRel, Ordering::Acquire, |n| n.checked_sub(1))
@@ -33,12 +33,12 @@ impl PartitionWorkSource for Arc<Probe> {
             Ok(n) => (
                 Some(self.clone()),
                 if n > 1 {
-                    SourceRemainder::More
+                    ProviderRemainder::More
                 } else {
-                    SourceRemainder::Empty
+                    ProviderRemainder::Empty
                 },
             ),
-            Err(_) => (None, SourceRemainder::Empty),
+            Err(_) => (None, ProviderRemainder::Empty),
         }
     }
 }
@@ -96,7 +96,7 @@ fn action() {
 fn bh_service_rejects_invalid_context_and_retains_budget_continuation() {
     let _cpu = kspin::NoPreempt::new();
     let cpu = khal::percpu::this_cpu_id();
-    let dispatch = PartitionDispatch::new();
+    let dispatch = ProviderDispatcher::new();
     let wake = Arc::new(CountWake(AtomicUsize::new(0)));
     let service = Arc::new(Service::with_dispatch(
         cpu,
@@ -108,7 +108,7 @@ fn bh_service_rejects_invalid_context_and_retains_budget_continuation() {
         pending: AtomicUsize::new(3),
         completed: AtomicUsize::new(0),
     });
-    let source = dispatch.create_source(probe.clone());
+    let source = dispatch.register_provider(probe.clone());
     dispatch.notify(&source);
     assert_eq!(service.run_pass(), Err(BottomHalfRunError::InvalidContext));
     {

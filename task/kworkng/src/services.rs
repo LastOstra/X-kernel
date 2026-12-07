@@ -13,12 +13,12 @@ use kirq::softirq::{self, SoftirqVec};
 use klazy::Once;
 use ktime_types::TimeSpan;
 use kworkerpool_ng::{
-    BottomHalfPrepareError, BottomHalfPriority, BottomHalfServices, NormalRuntimeError,
-    NormalServices,
+    BottomHalfPrepareError, BottomHalfPriority, BottomHalfServices, ProviderBinding,
+    TaskContextCpuRuntimeError, TaskContextServices,
 };
 use kworkqueue_ng::{
     CpuPolicy, QueueConfig, QueueConfigError,
-    service::{self, PreparedQueue, Queue, QueuePartitionSource},
+    service::{self, PreparedQueue, Queue, QueueWorkAdapter},
 };
 
 /// Callback execution context selected when creating an independent queue.
@@ -71,31 +71,26 @@ fn prepare_queue_with(
     }
     with_services(|services| {
         let services = services.ok_or(QueueCreateError::ServicesUnavailable)?;
-        // Validate complete coverage before constructing any source. CPU membership
+        // Validate complete coverage before constructing any provider. CPU membership
         // is immutable, so the subsequent lookup cannot lose a service.
         for &cpu in config.cpus() {
-            if services.binding(cpu, kind).is_none() {
+            if !services.has_service(cpu, kind) {
                 return Err(QueueCreateError::CpuUnavailable(cpu));
             }
         }
         let prepared = reserve(config)?;
-        let binding = |cpu| {
-            #[expect(
-                clippy::expect_used,
-                reason = "CG-021-no-panic-on-reachable-failure: The complete immutable CPU \
-                          service coverage was validated before binding the queue"
-            )]
-            services
-                .binding(cpu, kind)
-                .expect("validated service coverage")
-        };
+        let binder = |cpu, adapter| services.bind_provider(cpu, kind, adapter);
         #[cfg(feature = "stall-check")]
-        let queue =
-            service::bind_queue_with_diagnostics(prepared, name, &services.diagnostics, binding);
+        let queue = service::bind_queue_with_provider_and_diagnostics(
+            prepared,
+            name,
+            &services.diagnostics,
+            binder,
+        );
         #[cfg(not(feature = "stall-check"))]
         let queue = {
             let _ = name;
-            service::bind_queue(prepared, binding)
+            service::bind_queue_with_provider(prepared, binder)
         };
         Ok(queue)
     })
@@ -105,25 +100,32 @@ struct Services {
     defaults: [Arc<Queue>; 3],
     #[cfg(feature = "stall-check")]
     diagnostics: kworkqueue_ng::service::Directory,
-    normal: NormalServices<QueuePartitionSource>,
-    bottom_half: BottomHalfServices<QueuePartitionSource>,
+    task_context: TaskContextServices<QueueWorkAdapter>,
+    bottom_half: BottomHalfServices<QueueWorkAdapter>,
 }
 
 impl Services {
-    fn binding(
+    fn has_service(&self, cpu: LogicalCpuId, kind: ExecutionKind) -> bool {
+        match kind {
+            ExecutionKind::Normal => self.task_context.has_service(cpu),
+            ExecutionKind::BottomHalf(priority) => {
+                self.bottom_half.service(cpu, priority).is_some()
+            }
+        }
+    }
+
+    fn bind_provider(
         &self,
         cpu: LogicalCpuId,
         kind: ExecutionKind,
-    ) -> Option<(
-        Arc<kworkerpool_ng::PartitionDispatch<QueuePartitionSource>>,
-        Arc<core::task::Waker>,
-    )> {
+        provider: QueueWorkAdapter,
+    ) -> Option<ProviderBinding<QueueWorkAdapter>> {
         match kind {
-            ExecutionKind::Normal => self.normal.binding(cpu),
+            ExecutionKind::Normal => self.task_context.bind_provider(cpu, provider),
             ExecutionKind::BottomHalf(priority) => self
                 .bottom_half
                 .service(cpu, priority)
-                .map(|service| (service.dispatch(), service.notification_waker())),
+                .map(|service| service.bind_provider(provider)),
         }
     }
 
@@ -195,16 +197,16 @@ impl Services {
         budget: NonZeroUsize,
     ) -> Result<Self, InitError> {
         let bottom_half = BottomHalfServices::prepare(budget).map_err(InitError::BottomHalf)?;
-        let normal = NormalServices::start_with_policy(
+        let task_context = TaskContextServices::start_with_policy(
             limit,
             idle_for,
-            kworkerpool_ng::NormalFreezePolicy::Cooperative,
+            kworkerpool_ng::TaskContextFreezePolicy::Cooperative,
         )
         .map_err(InitError::Normal)?;
         #[cfg(feature = "stall-check")]
         let diagnostics = kworkqueue_ng::service::Directory::new();
         let create = |prepared, name, kind| {
-            let binding = |cpu| match kind {
+            let binder = |cpu, adapter| match kind {
                 ExecutionKind::Normal =>
                 {
                     #[expect(
@@ -213,7 +215,11 @@ impl Services {
                                   bottom-half startup covers every CPU in the same boot CPU \
                                   configuration"
                     )]
-                    normal.binding(cpu).expect("normal boot CPU coverage")
+                    Some(
+                        task_context
+                            .bind_provider(cpu, adapter)
+                            .expect("task-context boot CPU coverage"),
+                    )
                 }
                 ExecutionKind::BottomHalf(priority) => {
                     #[expect(
@@ -225,15 +231,20 @@ impl Services {
                     let service = bottom_half
                         .service(cpu, priority)
                         .expect("BH boot CPU coverage");
-                    (service.dispatch(), service.notification_waker())
+                    Some(service.bind_provider(adapter))
                 }
             };
             #[cfg(feature = "stall-check")]
-            let queue = service::bind_queue_with_diagnostics(prepared, name, &diagnostics, binding);
+            let queue = service::bind_queue_with_provider_and_diagnostics(
+                prepared,
+                name,
+                &diagnostics,
+                binder,
+            );
             #[cfg(not(feature = "stall-check"))]
             let queue = {
                 let _ = name;
-                service::bind_queue(prepared, binding)
+                service::bind_queue_with_provider(prepared, binder)
             };
             queue
         };
@@ -255,7 +266,7 @@ impl Services {
             defaults,
             #[cfg(feature = "stall-check")]
             diagnostics,
-            normal,
+            task_context,
             bottom_half,
         })
     }
@@ -318,7 +329,7 @@ pub enum InitError {
     /// BH preparation rejected the execution context or CPU configuration.
     BottomHalf(BottomHalfPrepareError),
     /// Threaded service preparation failed, including an invalid idle interval.
-    Normal(NormalRuntimeError),
+    Normal(TaskContextCpuRuntimeError),
     /// Another initialization already published the kernel-lifetime services.
     AlreadyInitialized,
     /// At least one required BH action belongs to another provider.
@@ -331,7 +342,7 @@ impl From<KError> for InitError {
     }
 }
 
-/// Starts normal services and installs both BH entries for every boot CPU.
+/// Starts task-context services and installs both BH entries for every boot CPU.
 ///
 /// Called by kernel startup in sleepable task context after the boot CPU map,
 /// scheduler, timer and softirq providers are initialized on every present CPU,
@@ -341,7 +352,7 @@ impl From<KError> for InitError {
 /// manager entries are allocated with KERNEL permissions.
 ///
 /// `limit` bounds worker tasks per CPU. `idle_for` is the positive worker idle
-/// retirement interval. `budget` bounds BH source inspections per dispatch pass,
+/// retirement interval. `budget` bounds BH provider inspections per dispatch pass,
 /// not callback time. Default queue release limits come from Kconfig and are
 /// independent of these execution-service parameters.
 ///
@@ -354,9 +365,9 @@ impl From<KError> for InitError {
 /// initialization or occupied BH actions. A failed candidate stops its own
 /// prepared workers without changing existing services/actions. Default access
 /// stays unready unless an earlier initialization succeeded. Fixed worker-table or manager entry
-/// allocation failure returns `InitError::Normal(NormalRuntimeError::NoMemory)`
+/// allocation failure returns `InitError::Normal(TaskContextCpuRuntimeError::NoMemory)`
 /// after joined rollback. Fixed-table layout overflow returns
-/// `InitError::Normal(NormalRuntimeError::Allocation(InvalidInput))`.
+/// `InitError::Normal(TaskContextCpuRuntimeError::Allocation(InvalidInput))`.
 /// CPU-set reservation failure returns
 /// `InitError::Configuration(QueueConfigError::Allocation(_))` before any worker
 /// is started. Partition reservation returns `InitError::QueueAllocation` before
@@ -450,7 +461,7 @@ fn install_with_actions(
                   waits"
     )]
     retired
-        .normal
+        .task_context
         .stop()
         .expect("registration rollback remains sleepable");
     drop(retired);

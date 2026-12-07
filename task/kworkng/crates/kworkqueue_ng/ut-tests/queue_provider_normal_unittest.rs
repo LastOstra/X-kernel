@@ -11,16 +11,21 @@ use core::sync::atomic::AtomicBool;
 use kalloc_types::KBox;
 use kcpu_id_map::KCpuMaskExt;
 use ktask::future::PreparedTaskWait;
-use kworkerpool_ng::NormalServices;
+use kworkerpool_ng::{ProviderDispatcher, TaskContextFreezePolicy, TaskContextServices};
 
 use super::*;
 
 fn with_normal_service<R>(
     cpu: LogicalCpuId,
     limit: NonZeroUsize,
-    body: impl FnOnce(Arc<PartitionDispatch<QueuePartitionSource>>, Arc<Waker>) -> R,
+    body: impl FnOnce(Arc<ProviderDispatcher<QueueWorkAdapter>>, Arc<Waker>) -> R,
 ) -> R {
-    let services = NormalServices::start(limit, ktime_types::TimeSpan::from_millis(10)).unwrap();
+    let services = TaskContextServices::start_with_policy(
+        limit,
+        ktime_types::TimeSpan::from_millis(10),
+        TaskContextFreezePolicy::KeepRunning,
+    )
+    .unwrap();
     let (dispatch, kick) = services.binding(cpu).unwrap();
     let result = body(dispatch, kick);
     services.stop().unwrap();
@@ -193,10 +198,10 @@ fn normal_callback_rejects_own_synchronous_stop() {
 fn queue(
     cpu: LogicalCpuId,
     max_active: usize,
-    dispatch: &Arc<PartitionDispatch<QueuePartitionSource>>,
+    dispatch: &Arc<ProviderDispatcher<QueueWorkAdapter>>,
     kick: &Arc<Waker>,
 ) -> Arc<Queue> {
-    Queue::with_dispatch(
+    with_dispatch(
         crate::service::PreparedQueue::new_with_flags(
             QueueConfig::new_with_flags(
                 &[cpu],
@@ -225,7 +230,7 @@ fn normal_callback_rejects_own_queue_shutdown() {
         let receipt = queue
             .partition(cpu)
             .unwrap()
-            .source_detachment_completion()
+            .provider_detachment_completion()
             .unwrap();
         let calls = AtomicUsize::new(0);
         let work = pin!(Work::with_callback(|| {

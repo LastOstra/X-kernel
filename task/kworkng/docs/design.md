@@ -39,8 +39,8 @@ still allocates Arc owners and optional diagnostics under the existing fatal
 OOM policy; this is not whole-path fallibility or dynamic-worker recovery.
 
 Fixed worker-table and manager entry preparation can return
-`InitError::Normal(NormalRuntimeError::NoMemory)`. Unrepresentable table capacity
-returns `InitError::Normal(NormalRuntimeError::Allocation(InvalidInput))`.
+`InitError::Normal(TaskContextCpuRuntimeError::NoMemory)`. Unrepresentable table capacity
+returns `InitError::Normal(TaskContextCpuRuntimeError::Allocation(InvalidInput))`.
 Normal services join previously started CPU runtimes before returning; no registry
 or softirq action has been published. Startup uses KERNEL allocation permissions
 and requires sleepable context without locks needed by reclaim, I/O or filesystem
@@ -85,7 +85,7 @@ accounting and execution scheduling belong to the two subordinate crates.
 
 ```text
 runtime::init
-  -> Services: NormalServices + BottomHalfServices + three default Queues
+  -> Services: TaskContextServices + BottomHalfServices + three default Queues
   -> atomic Tasklet/High action registration
   -> SERVICES: Once<Services> publishes complete readiness
 
@@ -253,7 +253,7 @@ return and normal providers to remain available. No panic/unwind recovery exists
 
 ## Queue Shutdown And Delayed Work
 
-Private queue closure drains ordinary accepted work and source inspections but
+Private queue closure drains ordinary accepted work and provider inspections but
 does not stop shared services or other queues. Before closure, callers must stop
 producers and drain every delayed object, including timer-only arrangements.
 `DelayedWorkHandle::shutdown` provides that drain for owned objects. Dropping an

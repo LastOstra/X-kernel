@@ -17,13 +17,13 @@ use crate::work::{
 impl Queue {
     /// Closes admission and waits for all existing ordinary color obligations.
     ///
-    /// Includes source detachment, but not provider stop. Diagnostic references
+    /// Includes provider detachment, but not provider stop. Diagnostic references
     /// retain only observation data and need no shutdown join.
     /// The caller must already stop delayed producers and drain their timers.
     /// Optional diagnostics reject a callback waiting on its own Queue. Context validation
     /// applies even if already closed/empty. All preparation precedes closure;
     /// repeated/concurrent callers retain independent Work receipts and wait on
-    /// the same permanent source receipts using task-owned completion waits.
+    /// the same permanent provider receipts using task-owned completion waits.
     ///
     /// # Errors
     /// Returns context or self-wait errors before closure.
@@ -39,7 +39,7 @@ impl Queue {
         let mut prepared = Vec::new();
         let mut source_receipts = Vec::new();
         for partition in self.partitions.iter() {
-            if let Some(receipt) = partition.source_detachment_completion() {
+            if let Some(receipt) = partition.provider_detachment_completion() {
                 source_receipts.push(receipt);
             }
         }

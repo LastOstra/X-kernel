@@ -211,7 +211,7 @@
 //! kworkng::runtime::init(
 //!     NonZeroUsize::new(4).unwrap(),  // Maximum normal workers per CPU.
 //!     TimeSpan::from_secs(30),        // Idle worker retirement interval.
-//!     NonZeroUsize::new(32).unwrap(), // BH source-inspection budget per pass.
+//!     NonZeroUsize::new(32).unwrap(), // BH provider-inspection budget per pass.
 //! )
 //! .unwrap();
 //! ```
@@ -267,7 +267,7 @@ pub mod benchmarks;
 /// Before workers exist, audited primary startup may use
 /// [`runtime::init_finalization_preparation`] after allocator/per-CPU/IRQ-lock setup.
 pub mod runtime {
-    pub use kworkerpool_ng::{BottomHalfPrepareError, NormalRuntimeError};
+    pub use kworkerpool_ng::{BottomHalfPrepareError, TaskContextCpuRuntimeError};
 
     pub use crate::{
         finalize::init_preparation as init_finalization_preparation,

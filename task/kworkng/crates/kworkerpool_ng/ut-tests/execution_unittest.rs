@@ -15,19 +15,19 @@ use kspin::SpinNoIrq;
 use unittest::{assert, assert_eq, def_test};
 
 use crate::{
-    SourceRemainder,
-    dispatch::{PartitionDispatch, PartitionSource},
-    execution::{AcquiredExecution, PartitionWorkSource},
+    ProviderRemainder,
+    dispatch::{ProviderDispatcher, ProviderRegistration},
+    execution::{AcquiredExecution, ExecutionProvider},
 };
 
-struct TestSource(KBox<dyn Fn() -> (Option<TestExecution>, SourceRemainder) + Send + Sync>);
+struct TestSource(KBox<dyn Fn() -> (Option<TestExecution>, ProviderRemainder) + Send + Sync>);
 
 struct TestExecution(KBox<dyn FnMut() + Send>);
 
-impl PartitionWorkSource for TestSource {
+impl ExecutionProvider for TestSource {
     type Execution = TestExecution;
 
-    fn acquire(&self) -> (Option<Self::Execution>, SourceRemainder) {
+    fn acquire(&self) -> (Option<Self::Execution>, ProviderRemainder) {
         self.0()
     }
 }
@@ -40,14 +40,14 @@ impl AcquiredExecution for TestExecution {
 
 #[def_test]
 fn empty_source_counts_as_a_turn_and_does_not_hide_other_sources() {
-    let dispatch = PartitionDispatch::new();
+    let dispatch = ProviderDispatcher::new();
     assert!(!dispatch.run_one_turn());
     let runs = Arc::new(AtomicUsize::new(0));
-    let empty = dispatch.create_source(TestSource(
-        KBox::new_nowait(|| (None, SourceRemainder::Empty)).unwrap(),
+    let empty = dispatch.register_provider(TestSource(
+        KBox::new_nowait(|| (None, ProviderRemainder::Empty)).unwrap(),
     ));
     let counter = runs.clone();
-    let ready = dispatch.create_source(TestSource(
+    let ready = dispatch.register_provider(TestSource(
         KBox::new_nowait(move || {
             let counter = counter.clone();
             (
@@ -57,7 +57,7 @@ fn empty_source_counts_as_a_turn_and_does_not_hide_other_sources() {
                     })
                     .unwrap(),
                 )),
-                SourceRemainder::Empty,
+                ProviderRemainder::Empty,
             )
         })
         .unwrap(),
@@ -73,11 +73,11 @@ fn empty_source_counts_as_a_turn_and_does_not_hide_other_sources() {
 
 #[def_test]
 fn source_turn_is_finished_before_execution_enters_callback() {
-    let dispatch = PartitionDispatch::new();
+    let dispatch = ProviderDispatcher::new();
     let weak = Arc::downgrade(&dispatch);
     let runs = Arc::new(AtomicUsize::new(0));
     let counter = runs.clone();
-    let source = dispatch.create_source(TestSource(
+    let source = dispatch.register_provider(TestSource(
         KBox::new_nowait(move || {
             // Reentry also proves acquire does not hold the service lock.
             core::assert!(weak.upgrade().unwrap().begin_inspection().is_none());
@@ -91,12 +91,12 @@ fn source_turn_is_finished_before_execution_enters_callback() {
                         dispatch
                             .begin_inspection()
                             .unwrap()
-                            .finish(SourceRemainder::Empty);
+                            .finish(ProviderRemainder::Empty);
                         counter.fetch_add(1, Ordering::Relaxed);
                     })
                     .unwrap(),
                 )),
-                SourceRemainder::More,
+                ProviderRemainder::More,
             )
         })
         .unwrap(),
@@ -109,19 +109,19 @@ fn source_turn_is_finished_before_execution_enters_callback() {
 
 #[def_test]
 fn notification_inside_empty_acquire_survives_turn_completion() {
-    let dispatch = PartitionDispatch::new();
+    let dispatch = ProviderDispatcher::new();
     let weak = Arc::downgrade(&dispatch);
-    let locator = Arc::new(SpinNoIrq::new(Weak::<PartitionSource<TestSource>>::new()));
+    let locator = Arc::new(SpinNoIrq::new(Weak::<ProviderRegistration<TestSource>>::new()));
     let saved = locator.clone();
     let calls = Arc::new(AtomicUsize::new(0));
     let counter = calls.clone();
-    let source = dispatch.create_source(TestSource(
+    let source = dispatch.register_provider(TestSource(
         KBox::new_nowait(move || {
             if counter.fetch_add(1, Ordering::Relaxed) == 0 {
                 let source = saved.lock().upgrade().unwrap();
                 weak.upgrade().unwrap().notify(&source);
             }
-            (None, SourceRemainder::Empty)
+            (None, ProviderRemainder::Empty)
         })
         .unwrap(),
     ));
@@ -135,13 +135,13 @@ fn notification_inside_empty_acquire_survives_turn_completion() {
 
 #[def_test]
 fn retained_empty_demand_does_not_make_a_single_turn_loop() {
-    let dispatch = PartitionDispatch::new();
+    let dispatch = ProviderDispatcher::new();
     let calls = Arc::new(AtomicUsize::new(0));
     let counter = calls.clone();
-    let source = dispatch.create_source(TestSource(
+    let source = dispatch.register_provider(TestSource(
         KBox::new_nowait(move || {
             counter.fetch_add(1, Ordering::Relaxed);
-            (None, SourceRemainder::More)
+            (None, ProviderRemainder::More)
         })
         .unwrap(),
     ));
@@ -153,21 +153,21 @@ fn retained_empty_demand_does_not_make_a_single_turn_loop() {
     dispatch
         .begin_inspection()
         .unwrap()
-        .finish(SourceRemainder::Empty);
+        .finish(ProviderRemainder::Empty);
     assert!(!dispatch.run_one_turn());
 }
 
 #[def_test]
 fn bounded_pass_stops_on_empty_list_and_counts_empty_demand() {
-    let dispatch = PartitionDispatch::new();
+    let dispatch = ProviderDispatcher::new();
     let budget = NonZeroUsize::new(3).unwrap();
     assert!(!dispatch.run_bounded_pass(budget));
     let calls = Arc::new(AtomicUsize::new(0));
     let counter = calls.clone();
-    let source = dispatch.create_source(TestSource(
+    let source = dispatch.register_provider(TestSource(
         KBox::new_nowait(move || {
             counter.fetch_add(1, Ordering::Relaxed);
-            (None, SourceRemainder::More)
+            (None, ProviderRemainder::More)
         })
         .unwrap(),
     ));
@@ -181,11 +181,11 @@ fn bounded_pass_stops_on_empty_list_and_counts_empty_demand() {
 
 #[def_test]
 fn bounded_pass_preserves_rotation_across_budget_exits() {
-    let dispatch = PartitionDispatch::new();
+    let dispatch = ProviderDispatcher::new();
     let trace = Arc::new(AtomicUsize::new(0));
     for id in 1..=2 {
         let trace = trace.clone();
-        let source = dispatch.create_source(TestSource(
+        let source = dispatch.register_provider(TestSource(
             KBox::new_nowait(move || {
                 let trace = trace.clone();
                 (
@@ -196,7 +196,7 @@ fn bounded_pass_preserves_rotation_across_budget_exits() {
                         })
                         .unwrap(),
                     )),
-                    SourceRemainder::More,
+                    ProviderRemainder::More,
                 )
             })
             .unwrap(),
@@ -211,13 +211,13 @@ fn bounded_pass_preserves_rotation_across_budget_exits() {
 
 #[def_test]
 fn empty_turn_exhausts_budget_without_consuming_next_callback() {
-    let dispatch = PartitionDispatch::new();
+    let dispatch = ProviderDispatcher::new();
     let calls = Arc::new(AtomicUsize::new(0));
-    let empty = dispatch.create_source(TestSource(
-        KBox::new_nowait(|| (None, SourceRemainder::Empty)).unwrap(),
+    let empty = dispatch.register_provider(TestSource(
+        KBox::new_nowait(|| (None, ProviderRemainder::Empty)).unwrap(),
     ));
     let counter = calls.clone();
-    let ready = dispatch.create_source(TestSource(
+    let ready = dispatch.register_provider(TestSource(
         KBox::new_nowait(move || {
             let counter = counter.clone();
             (
@@ -227,7 +227,7 @@ fn empty_turn_exhausts_budget_without_consuming_next_callback() {
                     })
                     .unwrap(),
                 )),
-                SourceRemainder::Empty,
+                ProviderRemainder::Empty,
             )
         })
         .unwrap(),
@@ -243,13 +243,13 @@ fn empty_turn_exhausts_budget_without_consuming_next_callback() {
 
 #[def_test]
 fn final_callback_notification_is_retained_for_next_pass() {
-    let dispatch = PartitionDispatch::new();
+    let dispatch = ProviderDispatcher::new();
     let weak = Arc::downgrade(&dispatch);
-    let next = dispatch.create_source(TestSource(
-        KBox::new_nowait(|| (None, SourceRemainder::Empty)).unwrap(),
+    let next = dispatch.register_provider(TestSource(
+        KBox::new_nowait(|| (None, ProviderRemainder::Empty)).unwrap(),
     ));
     let next_source = next.clone();
-    let source = dispatch.create_source(TestSource(
+    let source = dispatch.register_provider(TestSource(
         KBox::new_nowait(move || {
             let weak = weak.clone();
             let next = next_source.clone();
@@ -260,7 +260,7 @@ fn final_callback_notification_is_retained_for_next_pass() {
                     })
                     .unwrap(),
                 )),
-                SourceRemainder::Empty,
+                ProviderRemainder::Empty,
             )
         })
         .unwrap(),
@@ -285,14 +285,14 @@ impl Drop for DropCount {
 
 #[def_test]
 fn owned_execution_outlives_last_source_reference_and_cleans_up_once() {
-    let dispatch = PartitionDispatch::new();
+    let dispatch = ProviderDispatcher::new();
     let source_drops = Arc::new(AtomicUsize::new(0));
     let execution_drops = Arc::new(AtomicUsize::new(0));
     let runs = Arc::new(AtomicUsize::new(0));
     let source_lifetime = DropCount(source_drops.clone());
     let cleanup = execution_drops.clone();
     let counter = runs.clone();
-    let source = dispatch.create_source(TestSource(
+    let source = dispatch.register_provider(TestSource(
         KBox::new_nowait(move || {
             let source_drops = source_lifetime.0.clone();
             let mut execution_lifetime = Some(DropCount(cleanup.clone()));
@@ -306,7 +306,7 @@ fn owned_execution_outlives_last_source_reference_and_cleans_up_once() {
                     })
                     .unwrap(),
                 )),
-                SourceRemainder::Empty,
+                ProviderRemainder::Empty,
             )
         })
         .unwrap(),
@@ -336,16 +336,16 @@ impl Drop for BorrowedSource<'_> {
     }
 }
 
-impl<'a> PartitionWorkSource for BorrowedSource<'a> {
+impl<'a> ExecutionProvider for BorrowedSource<'a> {
     type Execution = BorrowedExecution<'a>;
 
-    fn acquire(&self) -> (Option<Self::Execution>, SourceRemainder) {
+    fn acquire(&self) -> (Option<Self::Execution>, ProviderRemainder) {
         (
             Some(BorrowedExecution {
                 runs: self.runs,
                 source_drops: self.source_drops,
             }),
-            SourceRemainder::Empty,
+            ProviderRemainder::Empty,
         )
     }
 }
@@ -362,8 +362,8 @@ impl AcquiredExecution for BorrowedExecution<'_> {
 fn borrowed_execution_survives_source_retirement_while_external_owner_lives() {
     let runs = AtomicUsize::new(0);
     let source_drops = AtomicUsize::new(0);
-    let dispatch = PartitionDispatch::new();
-    let source = dispatch.create_source(BorrowedSource {
+    let dispatch = ProviderDispatcher::new();
+    let source = dispatch.register_provider(BorrowedSource {
         runs: &runs,
         source_drops: &source_drops,
     });

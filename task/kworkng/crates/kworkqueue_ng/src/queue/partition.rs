@@ -18,7 +18,7 @@ use kcpu_id_map::LogicalCpuId;
 use kspin::SpinNoIrq;
 use pending::{PendingList, PendingNode};
 
-use super::{freeze::FreezeProgress, source::QueueSource};
+use super::{freeze::FreezeProgress, provider::QueueProviderBinding};
 use crate::{
     queue::{Queue, submission::SubmitError},
     work::{
@@ -42,7 +42,7 @@ pub(crate) struct QueuePartition {
     state: SpinNoIrq<PartitionState>,
     in_flight: QueueInFlight,
     max_active: NonZeroUsize,
-    source: Option<QueueSource>,
+    provider: Option<QueueProviderBinding>,
 }
 
 /// A changed routing snapshot requires retry, not a caller-visible rejection.
@@ -95,7 +95,7 @@ impl QueuePartition {
     pub(super) fn with_source(
         cpu_id: LogicalCpuId,
         max_active: NonZeroUsize,
-        source: Option<QueueSource>,
+        provider: Option<QueueProviderBinding>,
     ) -> Self {
         Self {
             cpu_id,
@@ -112,7 +112,7 @@ impl QueuePartition {
             }),
             in_flight: QueueInFlight::new(),
             max_active,
-            source,
+            provider,
         }
     }
 
@@ -134,15 +134,17 @@ impl QueuePartition {
     }
 
     /// Obtain the shared one-shot receipt before queue closure changes state.
-    pub(super) fn source_detachment_completion(&self) -> Option<Arc<kcompletion::Completion>> {
-        self.source.as_ref().map(QueueSource::detachment_completion)
+    pub(super) fn provider_detachment_completion(&self) -> Option<Arc<kcompletion::Completion>> {
+        self.provider
+            .as_ref()
+            .map(QueueProviderBinding::detachment_completion)
     }
 
     /// Call unlocked after admission closure and ordinary work drain. The binding
     /// remains immutable so concurrent shutdown callers share the same receipt.
     pub(super) fn detach_source(&self) {
-        if let Some(source) = &self.source {
-            source.detach();
+        if let Some(provider) = &self.provider {
+            provider.detach();
         }
     }
 
@@ -314,7 +316,7 @@ impl QueuePartition {
         if released == 0 {
             return None;
         }
-        self.source.as_ref().map(QueueSource::publish)
+        self.provider.as_ref().map(QueueProviderBinding::publish)
     }
 
     /// Observes a sealed batch after crossing this partition's admission barrier.
@@ -405,7 +407,7 @@ impl QueuePartition {
     /// Claims this partition's ready occurrence without charging allowance again.
     ///
     /// A stale route or unreleased occurrence has no effect. The returned execution
-    /// runs only after the provider has also released its source inspection locks.
+    /// runs only after the provider has also released its provider inspection locks.
     /// This test-only entry bypasses FIFO for controlled lifecycle schedules;
     /// providers must use Queue::claim_with_demand instead.
     ///
@@ -438,7 +440,7 @@ impl QueuePartition {
     /// Claims the earliest released Work; blocked successors remain waiting.
     ///
     /// The returned execution is already running, with allowance charged and its
-    /// node removed. Run it after ending provider source inspection. No callback,
+    /// node removed. Run it after ending provider provider inspection. No callback,
     /// payload destruction or notification occurs under the partition lock.
     /// Returns None when no released Work is available.
     ///
@@ -538,7 +540,7 @@ impl QueuePartition {
             if partition.ready.is_empty() {
                 None
             } else {
-                self.source.as_ref().map(QueueSource::publish)
+                self.provider.as_ref().map(QueueProviderBinding::publish)
             }
         });
         #[cfg(feature = "stall-check")]

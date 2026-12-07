@@ -4,41 +4,45 @@
 
 //! CPU-bound normal and bottom-half execution services for prepared work.
 //!
-//! Implement [`PartitionWorkSource`] and [`AcquiredExecution`] to connect queue
-//! management. Start [`NormalServices`] after task/timer initialization, or prepare
+//! Implement [`ExecutionProvider`] and [`AcquiredExecution`] to connect queue
+//! management. Start [`TaskContextServices`] after task/timer initialization, or prepare
 //! [`BottomHalfServices`] before installing the corresponding softirq actions.
-//! Publish demand through [`PartitionDispatch::notify`] before invoking the
-//! matching prepared notification. Source preparation allocates; notification and
+//! Publish demand through [`ProviderDispatcher::notify`] before invoking the
+//! matching prepared notification. Provider preparation allocates; notification and
 //! inspection reuse that storage. Worker growth runs in manager task context.
 //!
 //! These are implementation contracts, not business workqueue APIs. Integrators
-//! own global registration/readiness and must drain sources before stopping the
-//! services. Source detachment is distinct from acquired callback completion.
+//! own global registration/readiness and must drain providers before stopping the
+//! services. Provider detachment is distinct from acquired callback completion.
 //!
 //! ```no_run
 //! use core::num::NonZeroUsize;
 //!
 //! use ktime_types::TimeSpan;
-//! use kworkerpool_ng::{AcquiredExecution, NormalServices, PartitionWorkSource, SourceRemainder};
+//! use kworkerpool_ng::{
+//!     AcquiredExecution, ExecutionProvider, ProviderRemainder, TaskContextFreezePolicy,
+//!     TaskContextServices,
+//! };
 //! struct IdleSource;
 //! struct Execution;
 //! impl AcquiredExecution for Execution {
 //!     fn run(self) {}
 //! }
-//! impl PartitionWorkSource for IdleSource {
+//! impl ExecutionProvider for IdleSource {
 //!     type Execution = Execution;
 //!
-//!     fn acquire(&self) -> (Option<Execution>, SourceRemainder) {
-//!         (None, SourceRemainder::Empty)
+//!     fn acquire(&self) -> (Option<Execution>, ProviderRemainder) {
+//!         (None, ProviderRemainder::Empty)
 //!     }
 //! }
 //! // In sleepable context, after task/timer initialization on every boot CPU.
-//! let services = NormalServices::<IdleSource>::start(
+//! let services = TaskContextServices::<IdleSource>::start_with_policy(
 //!     NonZeroUsize::new(2).unwrap(),
 //!     TimeSpan::from_millis(100),
+//!     TaskContextFreezePolicy::KeepRunning,
 //! )
 //! .unwrap();
-//! // No sources were published, so the detached services can be stopped directly.
+//! // No providers were published, so the detached services can be stopped directly.
 //! services.stop().unwrap();
 //! ```
 
@@ -71,13 +75,17 @@ mod dispatch;
 mod execution;
 
 // Cross-crate implementation contracts; the kworkng facade does not re-export them.
-pub use dispatch::{PartitionDispatch, PartitionSource};
-pub use execution::{AcquiredExecution, PartitionWorkSource, SourceRemainder};
-mod source_detachment;
+pub use dispatch::ProviderBinding;
+#[doc(hidden)]
+pub use dispatch::{ProviderDispatcher, ProviderRegistration};
+pub use execution::{AcquiredExecution, ExecutionProvider, ProviderRemainder};
+mod provider_detachment;
 
-mod source;
+mod provider;
 
-mod normal;
-pub use normal::{NormalFreezePolicy, NormalRuntimeError, NormalServices};
+mod task_context;
+pub use task_context::{
+    TaskContextConfig, TaskContextCpuRuntimeError, TaskContextFreezePolicy, TaskContextServices,
+};
 mod pool;
 mod worker;

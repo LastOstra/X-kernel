@@ -5,15 +5,14 @@
 //! Execution-provider construction contracts, separate from caller-owned Queue APIs.
 
 use alloc::sync::Arc;
-use core::task::Waker;
 
 use kcpu_id_map::LogicalCpuId;
-use kworkerpool_ng::PartitionDispatch;
+use kworkerpool_ng::ProviderBinding;
 
 #[cfg(feature = "stall-check")]
 pub use crate::diagnostics::Directory;
 pub use crate::{
-    queue::{PreparedQueue, Queue, QueuePartitionSource},
+    queue::{PreparedQueue, Queue, QueueWorkAdapter},
     work::{execution::Execution, wait::WaitError},
 };
 
@@ -43,35 +42,31 @@ pub unsafe fn prepare_retiring_work(
     work
 }
 
-/// Binds all allowed CPUs to matching execution-category providers before exposure.
-/// Call in sleepable task context; retain providers through ordinary drain and source
-/// detachment. Kicks must be IRQ-compatible and retain no Queue/Work. This does not
-/// initialize providers or certify subsystem readiness.
-/// Consumes reserved partition storage without allocating a second table.
-/// Nested Arc allocations retain the fatal allocator policy.
+/// Binds all allowed CPUs through execution-service provider binders.
+///
+/// The binder receives the queue-specific provider payload and returns an opaque
+/// [`ProviderBinding`]; the queue never sees the dispatcher. The binding owns the
+/// persistent registration and notification capability.
 ///
 /// # Panics
-/// Propagates provider closure panics and fatal kernel allocation failures.
-pub fn bind_queue(
+/// Propagates binder panics and fatal kernel allocation failures.
+pub fn bind_queue_with_provider(
     prepared: PreparedQueue,
-    service: impl FnMut(LogicalCpuId) -> (Arc<PartitionDispatch<QueuePartitionSource>>, Arc<Waker>),
+    bind: impl FnMut(LogicalCpuId, QueueWorkAdapter) -> Option<ProviderBinding<QueueWorkAdapter>>,
 ) -> Arc<Queue> {
-    Queue::with_dispatch(prepared, service)
+    Queue::with_provider(prepared, bind)
 }
 
 /// Binds execution and named per-CPU diagnostics before exposing a queue.
-/// Has the same context, notification and provider lifetime contract as bind_queue.
-/// Copies a UTF-8 name prefix of at most 31 bytes inline during preparation;
-/// the directory retains weak records, not Queue. Names need not be unique.
 ///
 /// # Panics
-/// Propagates provider closure panics and fatal kernel allocation failures.
+/// Propagates binder panics and fatal kernel allocation failures.
 #[cfg(feature = "stall-check")]
-pub fn bind_queue_with_diagnostics(
+pub fn bind_queue_with_provider_and_diagnostics(
     prepared: PreparedQueue,
     name: &str,
     directory: &Directory,
-    service: impl FnMut(LogicalCpuId) -> (Arc<PartitionDispatch<QueuePartitionSource>>, Arc<Waker>),
+    bind: impl FnMut(LogicalCpuId, QueueWorkAdapter) -> Option<ProviderBinding<QueueWorkAdapter>>,
 ) -> Arc<Queue> {
-    Queue::with_dispatch_and_diagnostics(prepared, name, directory, service)
+    Queue::with_provider_and_diagnostics(prepared, name, directory, bind)
 }

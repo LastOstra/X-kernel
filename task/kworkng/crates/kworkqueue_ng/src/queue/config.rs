@@ -43,7 +43,7 @@ impl From<KError> for QueueConfigError {
 /// Immutable CPU selection and per-CPU release limit for a future queue.
 ///
 /// This is configuration, not an initialized service: constructing it does not
-/// register sources or diagnostics, create workers, or accept tasks. A future
+/// register providers or diagnostics, create workers, or accept tasks. A future
 /// queue constructor must also check execution-provider readiness and category.
 #[derive(Debug)]
 pub struct QueueConfig {

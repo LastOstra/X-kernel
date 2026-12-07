@@ -2,10 +2,10 @@
 // Copyright 2025 KylinSoft Co., Ltd. <https://www.kylinos.cn/>
 // See LICENSES for license details.
 
-//! Payload-free acknowledgement of source inspection AND reference retirement.
+//! Payload-free acknowledgement of provider inspection AND reference retirement.
 //! Dispatch state stops new selection; this control tracks references still being
 //! released outside that lock, which can overlap later inspections. It contains
-//! no source, Queue or dispatcher reference, so final payload release can precede
+//! no provider, Queue or dispatcher reference, so final payload release can precede
 //! acknowledgement. Lock order is dispatch -> this control, never the reverse.
 
 use alloc::sync::Arc;
@@ -13,24 +13,24 @@ use alloc::sync::Arc;
 use kcompletion::Completion;
 use kspin::SpinNoIrq;
 
-struct SourceDetachState {
+struct ProviderDetachState {
     // Includes unlocked reference release after the inspection logic returns.
     outstanding_inspections: usize,
     // The first detach has removed and released the dispatcher's queued reference.
     is_detached: bool,
 }
 
-/// Completes source detachment after all inspection references have been retired.
+/// Completes provider detachment after all inspection references have been retired.
 /// This does not track acquired Work callbacks or publisher-owned references.
-pub(super) struct SourceDetachment {
-    state: SpinNoIrq<SourceDetachState>,
+pub(super) struct ProviderDetachment {
+    state: SpinNoIrq<ProviderDetachState>,
     completion: Arc<Completion>,
 }
 
-impl SourceDetachment {
+impl ProviderDetachment {
     pub(super) fn new() -> Arc<Self> {
         Arc::new(Self {
-            state: SpinNoIrq::new(SourceDetachState {
+            state: SpinNoIrq::new(ProviderDetachState {
                 outstanding_inspections: 0,
                 is_detached: false,
             }),
@@ -42,17 +42,17 @@ impl SourceDetachment {
         self.completion.clone()
     }
 
-    /// Called with dispatch protection, before a selected source can escape.
+    /// Called with dispatch protection, before a selected provider can escape.
     pub(super) fn begin_inspection(&self) {
         let mut state = self.state.lock();
-        assert!(!state.is_detached, "inspection after source detachment");
+        assert!(!state.is_detached, "inspection after provider detachment");
         state.outstanding_inspections = state
             .outstanding_inspections
             .checked_add(1)
             .expect("inspection count overflow");
     }
 
-    /// Called unlocked, after the inspection has returned/released its source Arc.
+    /// Called unlocked, after the inspection has returned/released its provider Arc.
     pub(super) fn finish_inspection(&self) {
         let wake = {
             let mut state = self.state.lock();
@@ -69,11 +69,11 @@ impl SourceDetachment {
     }
 
     /// Only the first detach transition owner calls this, after locked removal
-    /// and unlocked reference release. Source state already forbids new begins.
+    /// and unlocked reference release. Provider state already forbids new begins.
     pub(super) fn mark_detached(&self) {
         let wake = {
             let mut state = self.state.lock();
-            assert!(!state.is_detached, "duplicate source detachment");
+            assert!(!state.is_detached, "duplicate provider detachment");
             state.is_detached = true;
             (state.outstanding_inspections == 0).then(|| self.completion.complete_all_defer_wake())
         };

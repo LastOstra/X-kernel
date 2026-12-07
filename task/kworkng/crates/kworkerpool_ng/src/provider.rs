@@ -2,14 +2,14 @@
 // Copyright 2025 KylinSoft Co., Ltd. <https://www.kylinos.cn/>
 // See LICENSES for license details.
 
-//! Retained demand for one queue/CPU source.
+//! Retained demand for one registered execution provider.
 //!
-//! Queued means the service should inspect a SOURCE, not that a Work is running.
+//! Queued means the service should inspect a provider, not that a Work is running.
 //! Idle does not prove that the queue is empty or callbacks have completed.
 //! A notice during inspection survives even when that inspection reports no work.
 //! Inspection must end before any acquired callback runs.
 //!
-//! The dispatcher protects these transitions and source-list membership
+//! The dispatcher protects these transitions and provider-list membership
 //! with one IRQ-safe lock. Each returned insertion/removal decision must be applied
 //! under that same lock. Inspection of management happens after releasing it.
 //! These methods do not allocate, lock, wake, retain Queue or call business code.
@@ -19,13 +19,13 @@
 //! The first detach owns accounting closure; repeated detach must not acknowledge
 //! completion ahead of unlocked reference release. InspectingDetached preserves an
 //! outstanding inspection turn until finish. Detached alone is not a quiescence
-//! receipt: independent source retirement must cover outstanding access/release.
+//! receipt: independent provider retirement must cover outstanding access/release.
 
-use crate::SourceRemainder;
+use crate::ProviderRemainder;
 
-/// Service inspection state, separate from Work pending/running and cleanup.
+/// Provider readiness state, separate from Work pending/running and cleanup.
 #[derive(Debug, Eq, PartialEq)]
-pub(super) enum PartitionDispatchState {
+pub(super) enum ProviderState {
     Idle,
     Queued,
     Inspecting,
@@ -34,13 +34,13 @@ pub(super) enum PartitionDispatchState {
     Detached,
 }
 
-impl PartitionDispatchState {
+impl ProviderState {
     /// Starts an association without requesting inspection.
     pub(super) const fn new() -> Self {
         Self::Idle
     }
 
-    /// Retains demand; true requires one source-list insertion under the same lock.
+    /// Retains demand; true requires one provider-list insertion under the same lock.
     pub(super) fn notify(&mut self) -> bool {
         match self {
             Self::Idle => {
@@ -57,12 +57,16 @@ impl PartitionDispatchState {
         }
     }
 
-    /// Reserves one listed source's inspection turn, coupled with list removal.
+    /// Reserves one listed provider's inspection turn, coupled with list removal.
     ///
     /// # Panics
-    /// Panics unless this source is Queued.
+    /// Panics unless this provider is Queued.
     pub(super) fn begin_inspection(&mut self) {
-        assert_eq!(*self, Self::Queued, "source is not available for selection");
+        assert_eq!(
+            *self,
+            Self::Queued,
+            "provider is not available for selection"
+        );
         *self = Self::Inspecting;
     }
 
@@ -72,14 +76,14 @@ impl PartitionDispatchState {
     /// notice so it cannot create perpetual demand. Detached turns never requeue.
     ///
     /// # Panics
-    /// Panics unless this source has an outstanding inspection turn.
-    pub(super) fn finish_inspection(&mut self, remainder: SourceRemainder) -> bool {
+    /// Panics unless this provider has an outstanding inspection turn.
+    pub(super) fn finish_inspection(&mut self, remainder: ProviderRemainder) -> bool {
         if *self == Self::InspectingDetached {
             *self = Self::Detached;
             return false;
         }
         let needs_requeue = match self {
-            Self::Inspecting => remainder == SourceRemainder::More,
+            Self::Inspecting => remainder == ProviderRemainder::More,
             Self::InspectingNotified => true,
             #[expect(
                 clippy::panic,
@@ -87,7 +91,7 @@ impl PartitionDispatchState {
                           started by begin_inspection, and notices or detach keep that turn in an \
                           inspecting state"
             )]
-            _ => panic!("source has no selection to finish"),
+            _ => panic!("provider has no selection to finish"),
         };
         *self = if needs_requeue {
             Self::Queued
@@ -120,4 +124,4 @@ impl PartitionDispatchState {
     }
 }
 
-unittest::path_mod_test!(source_unittest, "../ut-tests/source_unittest.rs");
+unittest::path_mod_test!(provider_unittest, "../ut-tests/provider_unittest.rs");

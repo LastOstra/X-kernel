@@ -21,10 +21,11 @@ use kirq::{
     },
 };
 use kspin::{NoPreempt, SpinNoIrq, static_lock};
-use kworkerpool_ng::{BottomHalfRunError, BottomHalfService, PartitionDispatch};
+use kworkerpool_ng::{BottomHalfRunError, BottomHalfService, ProviderDispatcher};
 use unittest::def_test;
 
-use super::super::QueuePartitionSource;
+use super::super::QueueWorkAdapter;
+use super::with_dispatch;
 use crate::{
     queue::{
         Queue,
@@ -33,10 +34,10 @@ use crate::{
     work::Work,
 };
 
-type Service = BottomHalfService<QueuePartitionSource>;
+type Service = BottomHalfService<QueueWorkAdapter>;
 const VECTOR: SoftirqVec = SoftirqVec::IrqPoll;
 
-#[path = "queue_source_bottom_half_provider_unittest.rs"]
+#[path = "queue_bottom_half_provider_unittest.rs"]
 mod provider;
 
 fn install_action(action: softirq::SoftirqAction) -> ScopedSoftirqAction {
@@ -106,8 +107,8 @@ impl Wake for LocalKick {
 
 fn prepare(max_active: usize, kick: Arc<Waker>) -> (Arc<Queue>, Arc<Service>) {
     let cpu = khal::percpu::this_cpu_id();
-    let dispatch = PartitionDispatch::new();
-    let queue = Queue::with_dispatch(
+    let dispatch = ProviderDispatcher::new();
+    let queue = with_dispatch(
         crate::service::PreparedQueue::new_with_flags(
             QueueConfig::new_with_flags(
                 &[cpu],
@@ -240,7 +241,7 @@ fn bh_service_rejects_task_hardirq_and_wrong_cpu_before_claim() {
         let _irq = kirq::context::test_support::ScopedHardIrqContext::enter();
         assert_eq!(service.run_pass(), Err(BottomHalfRunError::InvalidContext));
     }
-    let dispatch = PartitionDispatch::new();
+    let dispatch = ProviderDispatcher::new();
     let wrong = kworkerpool_ng::test_support::bottom_half_service(
         kcpu_id_map::LogicalCpuId::new(cpu.as_usize() + 1),
         NonZeroUsize::new(1).unwrap(),

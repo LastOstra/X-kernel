@@ -11,7 +11,7 @@ use kcpu_id_map::LogicalCpuId;
 
 use super::{BottomHalfPriority, BottomHalfService};
 
-/// Preparation failures before any action or source is published.
+/// Preparation failures before any action or provider is published.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum PrepareError {
     /// Preparation requires a sleepable task context.
@@ -23,7 +23,7 @@ pub enum PrepareError {
 /// Owns complete normal/high pairs for the immutable, sorted boot CPU set.
 /// No partial set escapes; detached preparation can be dropped without a drain.
 /// Before later publication, integration must establish handler ownership and
-/// retain these services through all producers, sources and active BH passes.
+/// retain these services through all producers, providers and active BH passes.
 /// This collection neither installs actions nor declares global readiness.
 pub struct BottomHalfServices<S> {
     cpus: Vec<[BottomHalfService<S>; 2]>,
@@ -48,7 +48,7 @@ impl<S> BottomHalfServices<S> {
     }
 
     /// The boot map supplies unique sorted CPUs. The factory must return the
-    /// matching detached service and must not publish handlers, sources or kicks.
+    /// matching detached service and must not publish handlers, providers or kicks.
     fn prepare_with(
         cpus: &[LogicalCpuId],
         mut prepare: impl FnMut(

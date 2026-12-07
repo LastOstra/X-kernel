@@ -5,7 +5,7 @@ Status: implemented; validation results and the existing UP test limitation foll
 Follow-up: diagnostic names now use inline 31-byte UTF-8 prefixes, as described
 in `crates/kworkqueue_ng/docs/design.md`. References below to name allocation
 describe the partition-migration baseline, not the current name representation.
-Record/source Arc allocations and diagnostic directory growth remain unchanged.
+Record/provider Arc allocations and diagnostic directory growth remain unchanged.
 
 ## Objective and scope
 
@@ -15,7 +15,7 @@ failure after default execution services have started. Queue routing,
 admission, dispatch and shutdown behavior remain unchanged.
 
 This proposal covers the fixed partition table, not dynamic workers,
-diagnostic names, partition/source `Arc` allocations, color completions,
+diagnostic names, partition/provider `Arc` allocations, color completions,
 or existing `Vec` allocations. It does not make queue creation wholly
 OOM-safe. Existing infallible allocations retain their fatal OOM policy.
 
@@ -59,9 +59,11 @@ Proposed interface shapes:
 PreparedQueue::new(config: QueueConfig) -> KResult<PreparedQueue>
 PreparedQueue::new_with_flags(config: QueueConfig, flags: AllocFlags)
     -> KResult<PreparedQueue>
-service::bind_queue(prepared: PreparedQueue, service: impl FnMut(...))
-    -> Arc<Queue>
-service::bind_queue_with_diagnostics(prepared: PreparedQueue, ...)
+service::bind_queue_with_provider(
+    prepared: PreparedQueue,
+    bind: impl FnMut(LogicalCpuId, QueueWorkAdapter) -> Option<ProviderBinding<QueueWorkAdapter>>,
+) -> Arc<Queue>
+service::bind_queue_with_provider_and_diagnostics(prepared: PreparedQueue, ...)
     -> Arc<Queue>
 ```
 
@@ -70,7 +72,7 @@ provider closure types and diagnostic parameters remain unchanged.
 Binding consumes the prepared object and never reserves another partition
 table. Do not retain a config-taking binding wrapper that allocates implicitly.
 Dropping an unused preparation releases its config and table, without
-creating sources, registering diagnostics, or stopping/joining workers.
+creating providers, registering diagnostics, or stopping/joining workers.
 
 `new` uses `KERNEL`: reclaim-safe, sleepable task context, outside IRQ,
 preemption-disabled and non-sleepable RCU regions, without locks needed by
@@ -108,8 +110,8 @@ their dispatch queues unchanged. Preserve the existing validation error
 precedence; do not reserve ahead of these checks.
 
 During binding, `Arc::new_cyclic` provides a `Weak<Queue>` to partition
-sources. `PartitionDispatch::create_source` creates detached sources; it
-does not notify, enqueue demand or execute work. No new source publication
+providers. `ProviderDispatcher::create_node` creates detached providers; it
+does not notify, enqueue demand or execute work. No new provider publication
 is permitted during construction. Diagnostic registration is different:
 the directory may expose weak records before the queue is returned.
 Do not claim that binding has no externally observable side effects.
@@ -129,7 +131,7 @@ and owns the initialized count; the storage owner outlives the guard.
 - Only a complete prefix may transfer storage through `assume_init`.
   Disarm the guard exactly once when transferring ownership; successful
   queue destruction subsequently drops every partition reference once.
-- A partial partition/source value not yet written remains an ordinary
+- A partial partition/provider value not yet written remains an ordinary
   local owner and is cleaned up normally. No partially initialized table
   or queue escapes the constructor.
 
@@ -156,7 +158,7 @@ error matches and all binding call sites before implementation is complete.
 
 ## Design review conclusions
 
-The following alternatives were rejected during source-based self-review:
+The following alternatives were rejected during provider-based self-review:
 
 | Alternative | Reason |
 | --- | --- |
@@ -231,4 +233,4 @@ The production graph selects `system` tests. Replaceable registry/action
 fixtures in services_unittest.rs were adapted but were not executed in these
 runs. Failure injection covers the production preparation seam, not global
 allocator OOM or nested Arc/name allocation failure. The unsafe prefix transfer
-was source-reviewed; no new Miri or panic-unwind run is claimed.
+was provider-reviewed; no new Miri or panic-unwind run is claimed.

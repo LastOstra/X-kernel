@@ -10,7 +10,7 @@ use ktask::completion::CompletionWait;
 
 use crate::work::observers::{CompletionObserver, PreparedObserver};
 
-/// Independent completion sources; no Queue, Work or reusable slot back-reference.
+/// Independent completion providers; no Queue, Work or reusable slot back-reference.
 pub(super) struct ColorCompletion {
     locals: Vec<Arc<CompletionObserver>>,
 }

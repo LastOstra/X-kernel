@@ -217,7 +217,7 @@ fn registration_rejects_invalid_normal_configuration() {
     let _high = ScopedSoftirqAction::clear(SoftirqVec::High);
     assert_eq!(
         crate::runtime::init(budget(), TimeSpan::ZERO, budget()),
-        Err(InitError::Normal(NormalRuntimeError::InvalidIdleInterval))
+        Err(InitError::Normal(TaskContextCpuRuntimeError::InvalidIdleInterval))
     );
     assert!(!is_ready());
     assert!(!softirq::is_softirq_open(SoftirqVec::Tasklet));
@@ -406,16 +406,16 @@ fn watchdog_observes_only_published_services() {
     // An unserviced source retains real backlog without blocking a worker or
     // disabling IRQs/preemption while inspecting the sleepable directory.
     let queue = with_services(|services| {
-        service::bind_queue_with_diagnostics(
+        service::bind_queue_with_provider_and_diagnostics(
             PreparedQueue::new(QueueConfig::new(&[cpu], CpuPolicy::CurrentCpu, 1).unwrap())
                 .unwrap(),
             "diagnostic-backlog",
             &services.unwrap().diagnostics,
-            |_| {
-                (
-                    kworkerpool_ng::PartitionDispatch::new(),
+            |_, adapter| {
+                Some(kworkerpool_ng::ProviderBinding::new_test(
+                    adapter,
                     Arc::new(core::task::Waker::noop().clone()),
-                )
+                ))
             },
         )
     });

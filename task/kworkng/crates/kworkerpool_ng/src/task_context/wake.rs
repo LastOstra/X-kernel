@@ -10,15 +10,15 @@ use alloc::{
 };
 use core::task::Waker;
 
-use super::NormalService;
+use super::TaskContextService;
 
-struct NormalWake<S>(Weak<NormalService<S>>);
+struct TaskContextWake<S>(Weak<TaskContextService<S>>);
 
-pub(super) fn prepare<S: Send + Sync + 'static>(owner: Weak<NormalService<S>>) -> Arc<Waker> {
-    Arc::new(Waker::from(Arc::new(NormalWake(owner))))
+pub(super) fn prepare<S: Send + Sync + 'static>(owner: Weak<TaskContextService<S>>) -> Arc<Waker> {
+    Arc::new(Waker::from(Arc::new(TaskContextWake(owner))))
 }
 
-impl<S: Send + Sync + 'static> Wake for NormalWake<S> {
+impl<S: Send + Sync + 'static> Wake for TaskContextWake<S> {
     fn wake(self: Arc<Self>) {
         self.wake_by_ref();
     }

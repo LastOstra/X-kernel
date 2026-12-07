@@ -13,10 +13,10 @@ impl Queue {
     /// Claims the CPU's earliest executable Work and samples remaining demand.
     ///
     /// The provider must already have an execution context for this CPU and finish
-    /// source inspection before running the returned capability. A missing CPU
+    /// provider inspection before running the returned capability. A missing CPU
     /// or empty ready list returns (None, false); waiting work is not ready demand.
     /// Closure does not revoke previously accepted work. This is not autonomous
-    /// scheduling; QueueSource publishes demand and returns independent kicks,
+    /// scheduling; QueueProviderBinding publishes demand and returns independent kicks,
     /// but runtime progress remains provider work. The bool is only a snapshot.
     ///
     /// # Panics

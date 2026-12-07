@@ -2,7 +2,7 @@
 // Copyright 2025 KylinSoft Co., Ltd. <https://www.kylinos.cn/>
 // See LICENSES for license details.
 
-//! Non-owning execution, consumed once after the provider finishes source inspection.
+//! Non-owning execution, consumed once after the provider finishes provider inspection.
 
 use alloc::sync::Arc;
 use core::{ptr::NonNull, task::Waker};
@@ -20,7 +20,7 @@ use crate::queue::partition::QueuePartition;
 /// with run; dropping/forgetting it does
 /// not cancel execution, complete observers or make another claim possible.
 /// The unsafe publisher must keep Work and all captures valid through the final
-/// access. Its lifetime is NOT derived from a temporary Queue/source borrow.
+/// access. Its lifetime is NOT derived from a temporary Queue/provider borrow.
 #[must_use = "a claimed execution must be run to completion"]
 pub struct Execution {
     work: NonNull<()>,
@@ -105,7 +105,7 @@ impl Execution {
 
     /// Runs Work's permanently bound callback and retires this occurrence once.
     ///
-    /// End source inspection and release provider/partition locks before calling.
+    /// End provider inspection and release provider/partition locks before calling.
     /// The callback and resource destruction run without Work protection. Running
     /// stays occupied through both. Copy all terminal metadata before clearing
     /// running: a later cancel_sync may observe idle and permit storage release
@@ -237,7 +237,7 @@ impl<T: Send, H: Fn() + Send + Sync> Work<T, H> {
     }
 
     // No Work borrow may cross notification: waking a waiter may free its owner,
-    // even if a still-active &self function would make no further source accesses.
+    // even if a still-active &self function would make no further provider accesses.
     fn complete_execution((finished, kick): (WorkSlot<Option<T>>, Option<Arc<Waker>>)) {
         if let Some(kick) = kick {
             kick.wake_by_ref();

@@ -12,6 +12,7 @@ use core::{
 };
 
 use kspin::SpinNoIrq;
+use kworkerpool_ng::{ProviderBinding, ProviderDispatcher};
 use unittest::def_test;
 
 use super::*;
@@ -23,9 +24,9 @@ use crate::{
     },
 };
 
-#[path = "queue_source_bottom_half_unittest.rs"]
+#[path = "queue_provider_bottom_half_unittest.rs"]
 mod bottom_half;
-#[path = "queue_source_normal_unittest.rs"]
+#[path = "queue_provider_normal_unittest.rs"]
 mod normal;
 
 /// Thaw republishes ready demand even after a provider consumed its stale hint.
@@ -66,7 +67,7 @@ fn shutdown_detaches_canceled_source_and_repeats() {
     let receipt = queue
         .partition(0.into())
         .unwrap()
-        .source_detachment_completion()
+        .provider_detachment_completion()
         .unwrap();
     // SAFETY: pinned Work stays live through synchronous cancellation and drain.
     unsafe { queue.submit(&work, Some(0.into()), || unreachable!()) }.unwrap();
@@ -128,7 +129,7 @@ fn concurrent_shutdowns_wait_for_source_inspection_retirement() {
     let receipt = queue
         .partition(0.into())
         .unwrap()
-        .source_detachment_completion()
+        .provider_detachment_completion()
         .unwrap();
     assert!(!receipt.is_completed());
     release.store(true, Ordering::Release);
@@ -163,17 +164,28 @@ fn config(max_active: usize) -> QueueConfig {
     .unwrap()
 }
 
+fn with_dispatch(
+    prepared: crate::service::PreparedQueue,
+    mut service: impl FnMut(LogicalCpuId) -> (Arc<ProviderDispatcher<QueueWorkAdapter>>, Arc<Waker>),
+) -> Arc<Queue> {
+    Queue::with_provider(prepared, |cpu, adapter| {
+        let (dispatch, kick) = service(cpu);
+        let registration = dispatch.register_provider(adapter);
+        Some(ProviderBinding::new(dispatch, registration, kick))
+    })
+}
+
 fn setup(
     max_active: usize,
 ) -> (
     Arc<Queue>,
-    Arc<PartitionDispatch<QueuePartitionSource>>,
+    Arc<ProviderDispatcher<QueueWorkAdapter>>,
     Arc<CountWake>,
 ) {
-    let dispatch = PartitionDispatch::new();
+    let dispatch = ProviderDispatcher::new();
     let wakes = Arc::new(CountWake(AtomicUsize::new(0)));
     let kick = Arc::new(Waker::from(wakes.clone()));
-    let queue = Queue::with_dispatch(
+    let queue = with_dispatch(
         crate::service::PreparedQueue::new_with_flags(
             config(max_active),
             kalloc_types::AllocFlags::NOWAIT,
@@ -274,9 +286,9 @@ fn blocked_successor_gets_a_fresh_notice_after_retirement() {
 #[def_test]
 fn concrete_claim_survives_source_and_queue_handle_release() {
     let queue = Queue::new(config(1));
-    let dispatch = PartitionDispatch::new();
+    let dispatch = ProviderDispatcher::new();
     let weak = Arc::downgrade(&queue);
-    let source = dispatch.create_source(QueuePartitionSource {
+    let source = dispatch.register_provider(QueueWorkAdapter {
         queue: weak.clone(),
         cpu: LogicalCpuId::new(0),
     });
@@ -337,7 +349,7 @@ fn canceled_last_work_leaves_only_harmless_stale_demand() {
 fn shared_dispatch_rotates_sources_and_drains_closed_queue() {
     let (first_queue, dispatch, wakes) = setup(1);
     let kick = Arc::new(Waker::from(wakes));
-    let second_queue = Queue::with_dispatch(
+    let second_queue = with_dispatch(
         crate::service::PreparedQueue::new_with_flags(config(1), kalloc_types::AllocFlags::NOWAIT)
             .unwrap(),
         |_| (dispatch.clone(), kick.clone()),
@@ -374,7 +386,7 @@ struct LockProbe {
 /// Panics on wrong-service publication, cross-CPU claim or duplicate execution.
 #[def_test]
 fn sparse_cpu_bindings_keep_demand_and_execution_separate() {
-    let dispatches = [PartitionDispatch::new(), PartitionDispatch::new()];
+    let dispatches = [ProviderDispatcher::new(), ProviderDispatcher::new()];
     let wakes = [
         Arc::new(CountWake(AtomicUsize::new(0))),
         Arc::new(CountWake(AtomicUsize::new(0))),
@@ -387,7 +399,7 @@ fn sparse_cpu_bindings_keep_demand_and_execution_separate() {
         |_| true,
     )
     .unwrap();
-    let queue = Queue::with_dispatch(
+    let queue = with_dispatch(
         crate::service::PreparedQueue::new_with_flags(config, kalloc_types::AllocFlags::NOWAIT)
             .unwrap(),
         |cpu| {
@@ -451,9 +463,9 @@ fn service_kicks_run_after_partition_unlock() {
         token: SpinNoIrq::new(Some(token)),
         calls: AtomicUsize::new(0),
     });
-    let dispatch = PartitionDispatch::new();
+    let dispatch = ProviderDispatcher::new();
     let kick = Arc::new(Waker::from(probe.clone()));
-    let queue = Queue::with_dispatch(
+    let queue = with_dispatch(
         crate::service::PreparedQueue::new_with_flags(config(1), kalloc_types::AllocFlags::NOWAIT)
             .unwrap(),
         |_| (dispatch.clone(), kick.clone()),

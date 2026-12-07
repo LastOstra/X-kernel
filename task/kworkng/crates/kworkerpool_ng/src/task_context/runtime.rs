@@ -5,6 +5,7 @@
 //! Initialization-side ownership of one manager task and its execution service.
 
 use alloc::sync::Arc;
+#[cfg(unittest)]
 use core::num::NonZeroUsize;
 
 use kalloc_types::AllocFlags;
@@ -13,9 +14,9 @@ use kerrno::KError;
 use ktask::future::PreparedTaskWait;
 use ktime_types::TimeSpan;
 
-use super::{
-    NormalFreezePolicy, NormalService, PartitionWorkSource, WorkerState, manager::WorkerManager,
-};
+#[cfg(unittest)]
+use super::TaskContextFreezePolicy;
+use super::{ExecutionProvider, TaskContextService, WorkerState, manager::WorkerManager};
 
 /// Preparation failures before starting or requesting termination of a service.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -55,16 +56,16 @@ pub(super) fn validate_idle_interval(idle_for: TimeSpan) -> Result<(), RuntimeEr
 }
 
 /// Retains the manager join handle independently of the manager's worker handles.
-/// Stop producers and drain/detach sources before stop; retain this owner until
+/// Stop producers and drain/detach providers before stop; retain this owner until
 /// stop completes. Drop does not block or stop tasks implicitly. Omitting stop
 /// leaves live kernel tasks, not dangling service storage. No global registration
 /// or ownership of concrete Work/Queue objects belongs here.
-pub(super) struct NormalRuntime<S> {
-    pub(super) service: Arc<NormalService<S>>,
-    task: ktask::KtaskRef,
+pub(super) struct TaskContextCpuRuntime<S> {
+    pub(super) shared: Arc<TaskContextService<S>>,
+    manager_task: ktask::KtaskRef,
 }
 
-impl<S: PartitionWorkSource + Send + Sync + 'static> NormalRuntime<S> {
+impl<S: ExecutionProvider + Send + Sync + 'static> TaskContextCpuRuntime<S> {
     /// Starts one CPU-bound service after boot CPU/task/timer initialization.
     /// Returns only after manager notification and a baseline worker wait exist.
     /// Requires sleepable context without locks needed by reclaim, I/O or
@@ -85,16 +86,29 @@ impl<S: PartitionWorkSource + Send + Sync + 'static> NormalRuntime<S> {
         limit: NonZeroUsize,
         idle_for: TimeSpan,
     ) -> Result<Self, RuntimeError> {
-        Self::start_with_policy(cpu, limit, idle_for, NormalFreezePolicy::KeepRunning)
+        Self::start_with_policy(cpu, limit, idle_for, TaskContextFreezePolicy::KeepRunning)
     }
 
+    #[cfg(unittest)]
     pub(super) fn start_with_policy(
         cpu: LogicalCpuId,
         limit: NonZeroUsize,
         idle_for: TimeSpan,
-        policy: NormalFreezePolicy,
+        policy: TaskContextFreezePolicy,
     ) -> Result<Self, RuntimeError> {
-        Self::start_with_policy_entry(cpu, limit, idle_for, policy, |manager, wake| {
+        let config = Arc::new(super::TaskContextConfig {
+            limit,
+            idle_for,
+            policy,
+        });
+        Self::start_with_config(cpu, config)
+    }
+
+    pub(super) fn start_with_config(
+        cpu: LogicalCpuId,
+        config: Arc<super::TaskContextConfig>,
+    ) -> Result<Self, RuntimeError> {
+        Self::start_with_config_entry(cpu, config, |manager, wake| {
             ktask::PreparedTaskEntry::new(move || manager.run_with_startup(Some(wake)))
                 .map_err(|_| RuntimeError::NoMemory)
         })
@@ -110,20 +124,17 @@ impl<S: PartitionWorkSource + Send + Sync + 'static> NormalRuntime<S> {
             core::task::Waker,
         ) -> Result<ktask::PreparedTaskEntry, RuntimeError>,
     ) -> Result<Self, RuntimeError> {
-        Self::start_with_policy_entry(
-            cpu,
+        let config = Arc::new(super::TaskContextConfig {
             limit,
             idle_for,
-            NormalFreezePolicy::KeepRunning,
-            prepare_entry,
-        )
+            policy: TaskContextFreezePolicy::KeepRunning,
+        });
+        Self::start_with_config_entry(cpu, config, prepare_entry)
     }
 
-    fn start_with_policy_entry(
+    fn start_with_config_entry(
         cpu: LogicalCpuId,
-        limit: NonZeroUsize,
-        idle_for: TimeSpan,
-        policy: NormalFreezePolicy,
+        config: Arc<super::TaskContextConfig>,
         prepare_entry: impl FnOnce(
             WorkerManager<S>,
             core::task::Waker,
@@ -133,10 +144,9 @@ impl<S: PartitionWorkSource + Send + Sync + 'static> NormalRuntime<S> {
         if kcpu_id_map::raw_cpu_id(cpu).is_none() {
             return Err(RuntimeError::CpuUnavailable);
         }
-        validate_idle_interval(idle_for)?;
-        let manager =
-            WorkerManager::new_with_policy(cpu, limit, idle_for, AllocFlags::KERNEL, policy)?;
-        let service = manager.service.clone();
+        validate_idle_interval(config.idle_for)?;
+        let service = TaskContextService::new_with_config(cpu, config, AllocFlags::KERNEL)?;
+        let manager = WorkerManager::new_with_service(service.clone(), AllocFlags::KERNEL)?;
         let wake = startup.waker();
         let entry = prepare_entry(manager, wake)?;
         let task = ktask::prepare_task(ktask::TaskInner::new_pidless_kthread_with_entry(
@@ -149,11 +159,14 @@ impl<S: PartitionWorkSource + Send + Sync + 'static> NormalRuntime<S> {
         while !service.is_ready() {
             startup.park();
         }
-        Ok(Self { service, task })
+        Ok(Self {
+            shared: service,
+            manager_task: task,
+        })
     }
 
     /// Requests whole-service termination and joins manager/timer/worker cleanup.
-    /// Idempotent after completion. Caller must exclude producers and finish source
+    /// Idempotent after completion. Caller must exclude producers and finish provider
     /// teardown first, and must not call from this manager or one of its workers.
     /// This does not close a Queue or cancel caller-owned delayed work.
     /// With Cooperative services, release every freeze guard covering these
@@ -169,13 +182,13 @@ impl<S: PartitionWorkSource + Send + Sync + 'static> NormalRuntime<S> {
         if !ktask::is_sleepable_context() {
             return Err(RuntimeError::InvalidContext);
         }
-        self.service.request_stop();
-        assert_eq!(self.task.join(), 0, "normal manager failed");
+        self.shared.request_stop();
+        assert_eq!(self.manager_task.join(), 0, "manager task failed");
         Ok(())
     }
 }
 
-impl<S> NormalService<S> {
+impl<S> TaskContextService<S> {
     pub(super) fn is_ready(&self) -> bool {
         let workers = self.workers.lock();
         !workers.stop_requested

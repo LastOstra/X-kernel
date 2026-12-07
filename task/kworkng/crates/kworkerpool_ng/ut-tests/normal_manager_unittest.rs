@@ -10,7 +10,7 @@ use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use unittest::def_test;
 
 use super::*;
-use crate::{AcquiredExecution, SourceRemainder};
+use crate::{AcquiredExecution, ProviderRemainder};
 
 struct Probe {
     pending: AtomicUsize,
@@ -20,10 +20,10 @@ struct Probe {
     manager_key: u64,
 }
 
-impl PartitionWorkSource for Arc<Probe> {
+impl ExecutionProvider for Arc<Probe> {
     type Execution = Arc<Probe>;
 
-    fn acquire(&self) -> (Option<Self::Execution>, SourceRemainder) {
+    fn acquire(&self) -> (Option<Self::Execution>, ProviderRemainder) {
         match self
             .pending
             .fetch_update(Ordering::AcqRel, Ordering::Acquire, |n| n.checked_sub(1))
@@ -31,12 +31,12 @@ impl PartitionWorkSource for Arc<Probe> {
             Ok(n) => (
                 Some(self.clone()),
                 if n > 1 {
-                    SourceRemainder::More
+                    ProviderRemainder::More
                 } else {
-                    SourceRemainder::Empty
+                    ProviderRemainder::Empty
                 },
             ),
-            Err(_) => (None, SourceRemainder::Empty),
+            Err(_) => (None, ProviderRemainder::Empty),
         }
     }
 }
@@ -96,15 +96,15 @@ fn stop(manager: &mut WorkerManager<Arc<Probe>>) {
 fn publish(
     manager: &WorkerManager<Arc<Probe>>,
     count: usize,
-) -> (Arc<Probe>, Arc<crate::PartitionSource<Arc<Probe>>>) {
+) -> (Arc<Probe>, Arc<crate::ProviderRegistration<Arc<Probe>>>) {
     publish_to(&manager.service, count, ktask::current().owner_key())
 }
 
 fn publish_to(
-    service: &NormalService<Arc<Probe>>,
+    service: &TaskContextService<Arc<Probe>>,
     count: usize,
     manager_key: u64,
-) -> (Arc<Probe>, Arc<crate::PartitionSource<Arc<Probe>>>) {
+) -> (Arc<Probe>, Arc<crate::ProviderRegistration<Arc<Probe>>>) {
     let probe = Arc::new(Probe {
         pending: AtomicUsize::new(count),
         entered: AtomicUsize::new(0),
@@ -112,7 +112,7 @@ fn publish_to(
         hold: AtomicBool::new(true),
         manager_key,
     });
-    let source = service.dispatch.create_source(probe.clone());
+    let source = service.dispatch.register_provider(probe.clone());
     service.dispatch.notify(&source);
     service.notification_waker().wake_by_ref();
     (probe, source)

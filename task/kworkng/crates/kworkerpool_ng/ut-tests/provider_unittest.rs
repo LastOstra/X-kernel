@@ -8,8 +8,8 @@ use core::{assert, assert_eq};
 
 use unittest::def_test;
 
-use super::PartitionDispatchState;
-use crate::SourceRemainder;
+use super::ProviderState;
+use crate::ProviderRemainder;
 
 /// Checks detach owns cleanup once and cannot requeue an outstanding inspection.
 ///
@@ -18,8 +18,8 @@ use crate::SourceRemainder;
 #[def_test]
 fn detach_from_every_live_state_is_terminal() {
     for phase in 0..4 {
-        for remainder in [SourceRemainder::Empty, SourceRemainder::More] {
-            let mut state = PartitionDispatchState::new();
+        for remainder in [ProviderRemainder::Empty, ProviderRemainder::More] {
+            let mut state = ProviderState::new();
             if phase >= 1 {
                 assert!(state.notify());
             }
@@ -33,10 +33,10 @@ fn detach_from_every_live_state_is_terminal() {
             assert_eq!(state.detach(), (false, false));
             assert!(!state.notify());
             if phase >= 2 {
-                assert_eq!(state, PartitionDispatchState::InspectingDetached);
+                assert_eq!(state, ProviderState::InspectingDetached);
                 assert!(!state.finish_inspection(remainder));
             }
-            assert_eq!(state, PartitionDispatchState::Detached);
+            assert_eq!(state, ProviderState::Detached);
             assert!(!state.notify());
             assert_eq!(state.detach(), (false, false));
         }
@@ -51,7 +51,7 @@ fn detach_from_every_live_state_is_terminal() {
 fn detach_interleavings_match_independent_model() {
     for word in 0..15625usize {
         let mut events = word;
-        let mut state = PartitionDispatchState::new();
+        let mut state = ProviderState::new();
         let mut has_demand = false;
         let mut is_inspecting = false;
         let mut is_detached = false;
@@ -76,9 +76,9 @@ fn detach_interleavings_match_independent_model() {
                     is_inspecting = false;
                     assert_eq!(
                         state.finish_inspection(if event == 3 {
-                            SourceRemainder::More
+                            ProviderRemainder::More
                         } else {
-                            SourceRemainder::Empty
+                            ProviderRemainder::Empty
                         }),
                         has_demand
                     );
@@ -94,19 +94,19 @@ fn detach_interleavings_match_independent_model() {
                 _ => break,
             }
             assert_eq!(
-                state == PartitionDispatchState::Queued,
+                state == ProviderState::Queued,
                 !is_detached && has_demand && !is_inspecting
             );
             assert_eq!(
-                state == PartitionDispatchState::Idle,
+                state == ProviderState::Idle,
                 !is_detached && !has_demand && !is_inspecting
             );
             assert_eq!(
-                state == PartitionDispatchState::InspectingDetached,
+                state == ProviderState::InspectingDetached,
                 is_detached && is_inspecting
             );
             assert_eq!(
-                state == PartitionDispatchState::Detached,
+                state == ProviderState::Detached,
                 is_detached && !is_inspecting
             );
         }
@@ -119,12 +119,12 @@ fn detach_interleavings_match_independent_model() {
 /// Panics if demand is lost, duplicated or retained after it has been consumed.
 #[def_test]
 fn duplicate_notifications_request_only_one_list_insertion() {
-    let mut state = PartitionDispatchState::new();
+    let mut state = ProviderState::new();
     assert!(state.notify());
     for _ in 0..16 {
         assert!(!state.notify());
     }
-    assert_eq!(state, PartitionDispatchState::Queued);
+    assert_eq!(state, ProviderState::Queued);
 }
 
 /// Checks retained source demand against a legal serialized event schedule.
@@ -133,18 +133,18 @@ fn duplicate_notifications_request_only_one_list_insertion() {
 /// Panics if demand is lost, duplicated or retained after it has been consumed.
 #[def_test]
 fn notification_during_empty_inspection_is_not_discarded() {
-    let mut state = PartitionDispatchState::new();
+    let mut state = ProviderState::new();
     assert!(state.notify());
     state.begin_inspection();
     for _ in 0..16 {
         assert!(!state.notify());
     }
-    assert!(state.finish_inspection(SourceRemainder::Empty));
-    assert_eq!(state, PartitionDispatchState::Queued);
+    assert!(state.finish_inspection(ProviderRemainder::Empty));
+    assert_eq!(state, ProviderState::Queued);
     // The extra notice buys another inspection, not a permanent busy flag.
     state.begin_inspection();
-    assert!(!state.finish_inspection(SourceRemainder::Empty));
-    assert_eq!(state, PartitionDispatchState::Idle);
+    assert!(!state.finish_inspection(ProviderRemainder::Empty));
+    assert_eq!(state, ProviderState::Idle);
 }
 
 /// Checks retained source demand against a legal serialized event schedule.
@@ -154,7 +154,7 @@ fn notification_during_empty_inspection_is_not_discarded() {
 #[def_test]
 fn either_order_of_notification_and_empty_finish_retains_demand_once() {
     for notify_first in [false, true] {
-        let mut state = PartitionDispatchState::new();
+        let mut state = ProviderState::new();
         assert!(state.notify());
         state.begin_inspection();
         let mut insertions = 0;
@@ -162,12 +162,12 @@ fn either_order_of_notification_and_empty_finish_retains_demand_once() {
             let needs_insertion = if is_notification {
                 state.notify()
             } else {
-                state.finish_inspection(SourceRemainder::Empty)
+                state.finish_inspection(ProviderRemainder::Empty)
             };
             insertions += usize::from(needs_insertion);
         }
         assert_eq!(insertions, 1);
-        assert_eq!(state, PartitionDispatchState::Queued);
+        assert_eq!(state, ProviderState::Queued);
     }
 }
 
@@ -178,16 +178,16 @@ fn either_order_of_notification_and_empty_finish_retains_demand_once() {
 #[def_test]
 fn remaining_backlog_requeues_with_or_without_a_concurrent_notice() {
     for notified in [false, true] {
-        let mut state = PartitionDispatchState::new();
+        let mut state = ProviderState::new();
         assert!(state.notify());
         state.begin_inspection();
         if notified {
             assert!(!state.notify());
         }
-        assert!(state.finish_inspection(SourceRemainder::More));
-        assert_eq!(state, PartitionDispatchState::Queued);
+        assert!(state.finish_inspection(ProviderRemainder::More));
+        assert_eq!(state, ProviderState::Queued);
         state.begin_inspection();
-        assert!(!state.finish_inspection(SourceRemainder::Empty));
+        assert!(!state.finish_inspection(ProviderRemainder::Empty));
     }
 }
 
@@ -197,16 +197,16 @@ fn remaining_backlog_requeues_with_or_without_a_concurrent_notice() {
 /// Panics if demand is lost, duplicated or retained after it has been consumed.
 #[def_test]
 fn independent_sources_do_not_share_notification_state() {
-    let mut first = PartitionDispatchState::new();
-    let mut second = PartitionDispatchState::new();
+    let mut first = ProviderState::new();
+    let mut second = ProviderState::new();
     assert!(first.notify());
     assert!(second.notify());
     first.begin_inspection();
     assert!(!first.notify());
     second.begin_inspection();
-    assert!(!second.finish_inspection(SourceRemainder::Empty));
-    assert!(first.finish_inspection(SourceRemainder::Empty));
-    assert_eq!(second, PartitionDispatchState::Idle);
+    assert!(!second.finish_inspection(ProviderRemainder::Empty));
+    assert!(first.finish_inspection(ProviderRemainder::Empty));
+    assert_eq!(second, ProviderState::Idle);
 }
 
 /// Checks retained source demand against a legal serialized event schedule.
@@ -220,7 +220,7 @@ fn bounded_legal_event_sequences_match_retained_demand_model() {
     // it has no knowledge of the implementation's dispatch variants.
     for word in 0..4096usize {
         let mut events = word;
-        let mut state = PartitionDispatchState::new();
+        let mut state = ProviderState::new();
         let mut has_demand = false;
         let mut is_inspecting = false;
         for _ in 0..6 {
@@ -240,9 +240,9 @@ fn bounded_legal_event_sequences_match_retained_demand_model() {
                 2 | 3 if is_inspecting => {
                     let has_more = event == 3;
                     let remainder = if has_more {
-                        SourceRemainder::More
+                        ProviderRemainder::More
                     } else {
-                        SourceRemainder::Empty
+                        ProviderRemainder::Empty
                     };
                     has_demand |= has_more;
                     is_inspecting = false;
@@ -251,11 +251,11 @@ fn bounded_legal_event_sequences_match_retained_demand_model() {
                 _ => break,
             }
             assert_eq!(
-                state == PartitionDispatchState::Queued,
+                state == ProviderState::Queued,
                 has_demand && !is_inspecting
             );
             assert_eq!(
-                state == PartitionDispatchState::Idle,
+                state == ProviderState::Idle,
                 !has_demand && !is_inspecting
             );
         }

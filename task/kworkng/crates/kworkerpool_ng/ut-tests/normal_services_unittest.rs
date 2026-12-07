@@ -7,14 +7,14 @@ use alloc::sync::Arc;
 use unittest::def_test;
 
 use super::*;
-use crate::SourceRemainder;
+use crate::ProviderRemainder;
 
 struct Empty;
-impl crate::PartitionWorkSource for Empty {
+impl crate::ExecutionProvider for Empty {
     type Execution = Empty;
 
-    fn acquire(&self) -> (Option<Empty>, SourceRemainder) {
-        (None, SourceRemainder::Empty)
+    fn acquire(&self) -> (Option<Empty>, ProviderRemainder) {
+        (None, ProviderRemainder::Empty)
     }
 }
 impl crate::AcquiredExecution for Empty {
@@ -29,6 +29,13 @@ fn limit() -> NonZeroUsize {
 fn idle() -> TimeSpan {
     TimeSpan::from_millis(10)
 }
+fn config() -> Arc<TaskContextConfig> {
+    Arc::new(TaskContextConfig {
+        limit: limit(),
+        idle_for: idle(),
+        policy: TaskContextFreezePolicy::KeepRunning,
+    })
+}
 fn cpus() -> Vec<LogicalCpuId> {
     let mut cpus = Vec::new();
     kcpu_id_map::for_each_present_logical_cpu(|_, cpu, _| cpus.push(cpu));
@@ -41,13 +48,13 @@ fn cpus() -> Vec<LogicalCpuId> {
 /// Panics on missing/misrouted services, partial stop or retained service ownership.
 #[def_test]
 fn normal_services_cover_boot_cpus_and_join_all() {
-    let services = NormalServices::<Empty>::start(limit(), idle()).unwrap();
+    let services = TaskContextServices::<Empty>::start_with_policy(limit(), idle(), TaskContextFreezePolicy::KeepRunning).unwrap();
     let present = cpus();
     assert_eq!(services.runtimes.len(), present.len());
     let weak: Vec<_> = services
         .runtimes
         .iter()
-        .map(|runtime| Arc::downgrade(&runtime.service))
+        .map(|runtime| Arc::downgrade(&runtime.shared))
         .collect();
     for &cpu in &present {
         let service = services.service(cpu).unwrap();
@@ -86,25 +93,25 @@ fn normal_services_cover_boot_cpus_and_join_all() {
 #[def_test]
 fn normal_services_roll_back_each_failed_startup_prefix() {
     let present = cpus();
-    let unrelated = NormalRuntime::<Empty>::start(present[0], limit(), idle()).unwrap();
+    let unrelated = TaskContextCpuRuntime::<Empty>::start(present[0], limit(), idle()).unwrap();
     for failed in 0..present.len() {
         let mut weak = Vec::new();
         let mut attempted = 0;
-        let result = NormalServices::start_with(&present, |cpu| {
+        let result = TaskContextServices::start_with(&present, config(), |cpu| {
             let index = attempted;
             attempted += 1;
             if index == failed {
                 return Err(RuntimeError::CpuUnavailable);
             }
-            let runtime = NormalRuntime::<Empty>::start(cpu, limit(), idle())?;
-            weak.push(Arc::downgrade(&runtime.service));
+            let runtime = TaskContextCpuRuntime::<Empty>::start(cpu, limit(), idle())?;
+            weak.push(Arc::downgrade(&runtime.shared));
             Ok(runtime)
         });
         assert!(matches!(result, Err(RuntimeError::CpuUnavailable)));
         assert_eq!(attempted, failed + 1);
         assert_eq!(weak.len(), failed);
         assert!(weak.iter().all(|service| service.upgrade().is_none()));
-        assert!(unrelated.service.is_ready());
+        assert!(unrelated.shared.is_ready());
     }
     unrelated.stop().unwrap();
 }
@@ -115,14 +122,14 @@ fn normal_services_join_started_prefix_on_entry_no_memory() {
     for failed in 0..present.len() {
         let mut observed = Vec::new();
         let mut attempted = 0;
-        let result = NormalServices::start_with(&present, |cpu| {
+        let result = TaskContextServices::start_with(&present, config(), |cpu| {
             let index = attempted;
             attempted += 1;
             if index == failed {
                 return Err(RuntimeError::NoMemory);
             }
-            let runtime = NormalRuntime::<Empty>::start(cpu, limit(), idle())?;
-            observed.push(Arc::downgrade(&runtime.service));
+            let runtime = TaskContextCpuRuntime::<Empty>::start(cpu, limit(), idle())?;
+            observed.push(Arc::downgrade(&runtime.shared));
             Ok(runtime)
         });
         assert!(matches!(result, Err(RuntimeError::NoMemory)));
@@ -140,21 +147,21 @@ fn normal_services_join_started_prefix_on_entry_no_memory() {
 fn normal_services_reject_before_startup() {
     for idle_for in [TimeSpan::MAX, TimeSpan::from_secs(u64::MAX)] {
         assert!(matches!(
-            NormalServices::<Empty>::start(limit(), idle_for),
+            TaskContextServices::<Empty>::start_with_policy(limit(), idle_for, TaskContextFreezePolicy::KeepRunning),
             Err(RuntimeError::InvalidIdleInterval)
         ));
     }
     assert!(matches!(
-        NormalServices::<Empty>::start(limit(), TimeSpan::ZERO),
+        TaskContextServices::<Empty>::start_with_policy(limit(), TimeSpan::ZERO, TaskContextFreezePolicy::KeepRunning),
         Err(RuntimeError::InvalidIdleInterval)
     ));
     assert!(matches!(
-        NormalServices::<Empty>::start_with(&[], |_| unreachable!()),
+        TaskContextServices::<Empty>::start_with(&[], config(), |_| unreachable!()),
         Err(RuntimeError::CpuUnavailable)
     ));
     let _irq = kspin::NoPreemptIrqSave::new();
     assert!(matches!(
-        NormalServices::<Empty>::start(limit(), idle()),
+        TaskContextServices::<Empty>::start_with_policy(limit(), idle(), TaskContextFreezePolicy::KeepRunning),
         Err(RuntimeError::InvalidContext)
     ));
 }
@@ -162,20 +169,21 @@ fn normal_services_reject_before_startup() {
 #[def_test(serial)]
 fn public_normal_services_policy_is_explicit_and_default_remains_nonfreezable() {
     for policy in [
-        super::super::NormalFreezePolicy::KeepRunning,
-        super::super::NormalFreezePolicy::Cooperative,
+        super::super::TaskContextFreezePolicy::KeepRunning,
+        super::super::TaskContextFreezePolicy::Cooperative,
     ] {
-        let services = NormalServices::<Empty>::start_with_policy(limit(), idle(), policy).unwrap();
+        let services = TaskContextServices::<Empty>::start_with_policy(limit(), idle(), policy).unwrap();
+        assert_eq!(services.config().policy, policy);
         for runtime in &services.runtimes {
-            assert_eq!(runtime.service.freeze_policy, policy);
+            assert_eq!(runtime.shared.config.policy, policy);
         }
         services.stop().unwrap();
     }
-    let services = NormalServices::<Empty>::start(limit(), idle()).unwrap();
+    let services = TaskContextServices::<Empty>::start_with_policy(limit(), idle(), TaskContextFreezePolicy::KeepRunning).unwrap();
     for runtime in &services.runtimes {
         assert_eq!(
-            runtime.service.freeze_policy,
-            super::super::NormalFreezePolicy::KeepRunning
+            runtime.shared.config.policy,
+            super::super::TaskContextFreezePolicy::KeepRunning
         );
     }
     services.stop().unwrap();

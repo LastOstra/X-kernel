@@ -15,7 +15,7 @@ use core::{num::NonZeroUsize, task::Waker};
 
 use kcpu_id_map::LogicalCpuId;
 
-use crate::{PartitionDispatch, PartitionWorkSource};
+use crate::{ExecutionProvider, ProviderBinding, ProviderDispatcher};
 
 mod services;
 pub use services::{BottomHalfServices, PrepareError as BottomHalfPrepareError};
@@ -38,12 +38,12 @@ pub enum BottomHalfPriority {
 /// service per CPU/category and retain its entry while queues can use it.
 pub struct BottomHalfService<S> {
     cpu: LogicalCpuId,
-    dispatch: Arc<PartitionDispatch<S>>,
+    dispatch: Arc<ProviderDispatcher<S>>,
     budget: NonZeroUsize,
     kick: Arc<Waker>,
 }
 
-/// Rejection before any source selection or callback effect.
+/// Rejection before any provider selection or callback effect.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum BottomHalfRunError {
     /// Task, BH-disabled task or hardirq context cannot execute BH callbacks.
@@ -73,41 +73,66 @@ impl<S> BottomHalfService<S> {
         let kick = wake::prepare(cpu, priority)?;
         Ok(Self {
             cpu,
-            dispatch: PartitionDispatch::new(),
+            dispatch: ProviderDispatcher::new(),
             budget,
             kick,
         })
     }
 
-    /// Retains the dispatcher for a management source bound to this CPU/category.
+    /// Retains the dispatcher for a management provider bound to this CPU/category.
     ///
     /// Pair with this service's notification Waker, not another service's kick.
     /// Clones an existing Arc without allocating.
-    pub fn dispatch(&self) -> Arc<PartitionDispatch<S>> {
+    #[doc(hidden)]
+    pub fn dispatch(&self) -> Arc<ProviderDispatcher<S>> {
         self.dispatch.clone()
     }
 
     /// Retains a notification capability containing only CPU/category identity.
     ///
-    /// The Waker owns no service, Queue, Work or source registration. Cloning the
+    /// The Waker owns no service, Queue, Work or provider registration. Cloning the
     /// Arc does not allocate or call RawWaker::clone. The provider must keep its
     /// action/service alive until all producers and in-flight passes are drained.
+    #[doc(hidden)]
     pub fn notification_waker(&self) -> Arc<Waker> {
         self.kick.clone()
+    }
+
+    /// Registers one provider on this service and returns its dispatch binding.
+    ///
+    /// The caller does not need the dispatcher: publish/detach go through the
+    /// returned binding. Registration is persistent until detach/drop.
+    ///
+    /// # Context
+    /// Requires sleepable task context; registration allocates.
+    ///
+    /// # Panics
+    /// Panics if called outside sleepable task context.
+    pub fn bind_provider(&self, provider: S) -> ProviderBinding<S> {
+        assert!(
+            ktask::is_sleepable_context(),
+            "provider registration requires sleepable task context"
+        );
+        let registration = self.dispatch.register_provider(provider);
+        ProviderBinding::new(
+            self.dispatch.clone(),
+            registration,
+            self.notification_waker(),
+        )
     }
 
     /// Binds a prepared dispatcher to its local BH execution policy.
     ///
     /// Queue bindings must use this same dispatcher and service kick. The kick
     /// must durably request a later pass on cpu, including when called during a
-    /// pass; it must be IRQ-safe and retain no Work, Queue or source registration.
+    /// pass; it must be IRQ-safe and retain no Work, Queue or provider registration.
     /// It must not invoke business work inline. Prepare outside spinlocked/IRQ
     /// paths; construction does not publish readiness or install a handler.
     #[cfg(unittest)]
     pub(crate) fn with_dispatch(
         cpu: LogicalCpuId,
         budget: NonZeroUsize,
-        dispatch: Arc<PartitionDispatch<S>>,
+        dispatch: Arc<ProviderDispatcher<S>>,
         kick: Arc<Waker>,
     ) -> Self {
         Self {
@@ -119,11 +144,11 @@ impl<S> BottomHalfService<S> {
     }
 }
 
-impl<S: PartitionWorkSource> BottomHalfService<S> {
+impl<S: ExecutionProvider> BottomHalfService<S> {
     /// Executes a bounded pass in the provider's serial local softirq context.
     ///
     /// Holds no service/management lock across callbacks or continuation kicks.
-    /// The budget counts empty source inspections too, not time or callback
+    /// The budget counts empty provider inspections too, not time or callback
     /// duration. Providers must exclude recursive/concurrent local passes and
     /// callbacks must not sleep. This check validates context, not serialization.
     ///

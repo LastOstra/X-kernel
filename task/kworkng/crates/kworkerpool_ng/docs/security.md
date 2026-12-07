@@ -18,7 +18,7 @@ Boundaries are named by where control changes hands, not by directory.
 
 | ID | Boundary | What crosses it |
 | --- | --- | --- |
-| B-01 | trusted kernel caller → this crate's API | CPU ids, capacity limits, idle intervals, source payloads, and the request to notify, detach, start or stop |
+| B-01 | trusted kernel caller → this crate's API | CPU ids, capacity limits, idle intervals, provider payloads, and the request to notify, detach, start or stop |
 | B-02 | this crate → management-adapter code | `acquire` and `run` are caller-supplied implementations executed inside this crate's worker and bottom-half loops |
 | B-03 | interrupt system → a non-sleeping activation | `kirq` delivers a softirq action and `kipi` delivers a remote notification that enters `run_pass` |
 | B-04 | boot metadata → preparation | the immutable boot-CPU map from `kcpu-id-map` and identity/time from `khal` decide which CPUs get a service |
@@ -40,12 +40,12 @@ reference it was handed.
 
 | ID | Asset | Loss means |
 | --- | --- | --- |
-| A-01 | one source's dispatch state, list links and owner identity (`dispatch.rs`) | two workers inspecting one source, or a demand signal that vanishes |
-| A-02 | the dispatcher's source list (`PartitionDispatch::sources`) | corruption of the FIFO that bounds fairness between sources |
-| A-03 | detachment accounting and its completion receipt (`source_detachment.rs`) | teardown frees structures an inspection still reaches, or a receipt that can be reset |
+| A-01 | one provider's dispatch state, list links and owner identity (`dispatch.rs`) | two workers inspecting one provider, or a demand signal that vanishes |
+| A-02 | the dispatcher ready-provider list (`ProviderDispatcher::ready_providers`) | corruption of the FIFO that bounds fairness between providers |
+| A-03 | detachment accounting and its completion receipt (`provider_detachment.rs`) | teardown frees structures an inspection still reaches, or a receipt that can be reset |
 | A-04 | worker slot table, wakers and stop flag (`pool.rs`, `worker.rs`) | capacity double-assigned, or a wake lost with the only reference to a parked task |
-| A-05 | manager-owned task references (`normal/manager.rs`) | a task leaked, or a slot reused while its task is still running |
-| A-06 | service coverage across boot CPUs (`normal/services.rs`) | an accepted occurrence that no entity will ever run |
+| A-05 | manager-owned task references (`task_context/manager.rs`) | a task leaked, or a slot reused while its task is still running |
+| A-06 | service coverage across boot CPUs (`task_context/services.rs`) | an accepted occurrence that no entity will ever run |
 | A-07 | prepared bottom-half CPU and priority coverage (`bottom_half/services.rs`) | a domain that is accepted demand for but never entered |
 | A-08 | manager timer and prepared task waits | retirement that never fires, or a wake withdrawn while still needed |
 
@@ -56,12 +56,12 @@ network or filesystem data, so the entry-point surface is entirely a kernel-call
 
 | Entry point | Boundary | Why it is on the list |
 | --- | --- | --- |
-| `PartitionDispatch::new`, `create_source`, `notify`, `detach`, `detachment_completion` | B-01 | caller chooses the payload type and the source lifetime; `notify` runs in interrupt context |
-| `PartitionDispatch::begin_inspection`, `run_one_turn`, `run_bounded_pass` | B-01 | these enter caller code, so they are the point where B-02 is crossed |
-| `NormalServices::start`, `start_with_policy`, `stop`, `binding`, `service` | B-01, B-04 | caller supplies limit, idle interval and freeze policy; preparation reads the boot-CPU map |
-| `BottomHalfServices::prepare`, `BottomHalfService::run_pass`, `dispatch`, `notification_waker` | B-01, B-03 | an interrupt entry executes this crate's selection and a caller's callback |
-| `PartitionWorkSource::acquire`, `AcquiredExecution::run` | B-02 | implemented outside this crate and run inside its loops; see `T-04` and `T-14` |
-| `unsafe impl<S: Send + Sync> Sync for PartitionSource<S>` | B-01 | unsafety exported to every crate that shares a source across threads; see `T-13` |
+| `ProviderDispatcher::new`, `register_provider`, `notify`, `detach`, `detachment_completion` | B-01 | caller chooses the payload type and the provider lifetime; `notify` runs in interrupt context |
+| `ProviderDispatcher::begin_inspection`, `run_one_turn`, `run_bounded_pass` | B-01 | these enter caller code, so they are the point where B-02 is crossed |
+| `TaskContextServices::start_with_policy`, `stop`, `bind_provider`, `binding`, `service` | B-01, B-04 | caller supplies limit, idle interval and freeze policy; preparation reads the boot-CPU map |
+| `BottomHalfServices::prepare`, `BottomHalfService::run_pass`, `bind_provider`, `dispatch`, `notification_waker` | B-01, B-03 | an interrupt entry executes this crate's selection and a caller's callback |
+| `ExecutionProvider::acquire`, `AcquiredExecution::run` | B-02 | implemented outside this crate and run inside its loops; see `T-04` and `T-14` |
+| `unsafe impl<S: Send + Sync> Sync for ProviderRegistration<S>` | B-01 | unsafety exported to every crate that shares a provider across threads; see `T-13` |
 
 ## Unsafe Inventory
 
@@ -71,8 +71,8 @@ each block is this crate discharging it.
 
 | ID | Invariant |
 | --- | --- |
-| I-01 | Mutable access to a source's dispatch state happens only while that dispatcher's own `SpinNoIrq` sources lock is held |
-| I-02 | Before any such access, the source's `Weak` owner identity has been compared with the receiver, so the lock held is the lock that guards that source |
+| I-01 | Mutable access to a provider's dispatch state happens only while that dispatcher's own `SpinNoIrq` ready-queue lock is held |
+| I-02 | Before any such access, the provider's `Weak` owner identity has been compared with the receiver, so the lock held is the lock that guards that provider |
 | I-03 | A node reached by pointer was taken from that same list under that same lock, and the owning `Arc` keeps the allocation and its provenance alive for as long as the cursor exists |
 | I-04 | No reference derived from an `UnsafeCell` escapes the critical section that produced it |
 | I-05 | The payload is only shared, never mutated, through a shared reference, which is what `S: Send + Sync` buys |
@@ -81,13 +81,13 @@ each block is this crate discharging it.
 
 | Site | Operation | Invariant | Enforcement |
 | --- | --- | --- | --- |
-| `src/dispatch.rs`, `unsafe impl Sync for PartitionSource<S>` | declares the source safe to share | I-01, I-02, I-05 | the `// SAFETY:` comment above the impl enumerates all four conditions; state and links are private to the module, so no caller can reach them without going through the locking methods |
+| `src/dispatch.rs`, `unsafe impl Sync for ProviderRegistration<S>` | declares the provider safe to share | I-01, I-02, I-05 | the `// SAFETY:` comment above the impl enumerates all four conditions; state and links are private to the module, so no caller can reach them without going through the locking methods |
 | `src/dispatch.rs`, `notify` | mutable state access, then one list insertion under the same lock | I-01, I-02, I-04 | `assert_owns` runs first; the borrowed state is used inside a single `if` and not returned |
 | `src/dispatch.rs`, `detach` | cursor from `Arc::as_ptr`, and mutable state access | I-01, I-02, I-03, I-04 | identity check precedes both; membership in the protected `Queued` state is what proves the pointer is a node of this list; `Arc` ownership retains the node |
 | `src/dispatch.rs`, `begin_inspection` | mutable state access on a node just removed by the same locked section | I-01, I-02, I-04 | removal and access share one critical section, and the inspection holds the `Arc` it took out |
-| `src/dispatch.rs`, `finish_inspection` on the return path | mutable state access under the original dispatch lock | I-01, I-02, I-04 | the inspection borrows the dispatcher and the source `Arc` retains the allocation until the borrow ends |
-| `src/normal.rs`, the empty-slot initializer | `assume_init` on a boxed slice of optional slots | I-06 | every element is written with an empty value before the transfer, no callback runs, and no fallible step follows the reservation |
-| `src/normal/manager.rs`, timer start in the retirement path | starting a prepared timer | I-07 | the manager task is CPU-bound and sleepable, the timer is owned by it, and the handler only wakes a prepared task; the `// SAFETY:` comment at the block states the same |
+| `src/dispatch.rs`, `finish_inspection` on the return path | mutable state access under the original dispatch lock | I-01, I-02, I-04 | the inspection borrows the dispatcher and the provider `Arc` retains the allocation until the borrow ends |
+| `src/task_context.rs`, the empty-slot initializer | `assume_init` on a boxed slice of optional slots | I-06 | every element is written with an empty value before the transfer, no callback runs, and no fallible step follows the reservation |
+| `src/task_context/manager.rs`, timer start in the retirement path | starting a prepared timer | I-07 | the manager task is CPU-bound and sleepable, the timer is owned by it, and the handler only wakes a prepared task; the `// SAFETY:` comment at the block states the same |
 
 The intrusive adapter comes from the library's own macro, so the field-offset and list
 machinery is the vendored `intrusive-collections` implementation rather than hand-written
@@ -100,7 +100,7 @@ through the safe API.
 **T-01 — A demand signal is lost between an empty inspection and a park**
 - Threat event: A producer notifies while a worker is mid-inspection or between unlocking and sleeping, causing accepted demand to sit unattended.
 - Asset: A-01, A-04
-- Threat source: trusted-kernel-caller
+- Threat provider: trusted-kernel-caller
 - Trigger: notify arriving during an inspection whose claim came back empty, or after the protected phase was read but before the task blocked
 - Impact: High — stalled work with no error anywhere
 - Likelihood: n/a (enforced by invariant I-01 plus the park handshake)
@@ -108,11 +108,11 @@ through the safe API.
 - Verification: `notifications_coalesce_into_one_owned_list_node`, `notification_during_empty_inspection_is_not_discarded`, `either_order_of_notification_and_empty_finish_retains_demand_once`, `normal_worker_wake_before_actual_park_is_not_lost`, `normal_worker_rechecks_after_spurious_wake`
 - Status: Mitigated
 
-**T-02 — A source belonging to another dispatcher is handed to this one**
-- Threat event: A caller passes a source created by a different dispatcher, causing two lists to mutate one node.
+**T-02 — A provider belonging to another dispatcher is handed to this one**
+- Threat event: A caller passes a provider created by a different dispatcher, causing two lists to mutate one node.
 - Asset: A-01, A-02
-- Threat source: trusted-kernel-caller
-- Trigger: a source reference captured and passed to the wrong partition's dispatch
+- Threat provider: trusted-kernel-caller
+- Trigger: a provider reference captured and passed to the wrong partition's dispatch
 - Impact: Critical — memory corruption of the intrusive list
 - Likelihood: n/a (enforced by invariant I-02)
 - Mitigation: the `Weak` owner identity is compared before any state or list access, and an internal state or count contradiction panics rather than continuing
@@ -120,10 +120,10 @@ through the safe API.
 - Status: Needs investigation
 - Acceptance: the gap is a missing test, not a missing control. Owner: module owner. Re-review when the unittest harness can express an expected panic; track it with `D-05` in `docs/design.md`
 
-**T-03 — A detached source is reopened, or its receipt completes early**
-- Threat event: A late notification or a repeated detach re-registers a detached source, or completion is published while an inspection reference is still live, causing teardown to free reachable memory.
+**T-03 — A detached provider is reopened, or its receipt completes early**
+- Threat event: A late notification or a repeated detach re-registers a detached provider, or completion is published while an inspection reference is still live, causing teardown to free reachable memory.
 - Asset: A-02, A-03
-- Threat source: trusted-kernel-caller
+- Threat provider: trusted-kernel-caller
 - Trigger: notify or detach racing an in-flight inspection, or a caller attempting to complete the receipt itself
 - Impact: Critical — use-after-free of a node still inside a list
 - Likelihood: n/a (enforced by invariants I-01, I-03)
@@ -132,13 +132,13 @@ through the safe API.
 - Status: Mitigated
 
 **T-04 — An acquired execution borrows the temporary inspection reference**
-- Threat event: An adapter returns an execution that borrows the source it was handed, causing the callback to read freed management storage after the inspection retires.
+- Threat event: An adapter returns an execution that borrows the provider it was handed, causing the callback to read freed management storage after the inspection retires.
 - Asset: A-01, A-02
-- Threat source: malicious-callback
+- Threat provider: malicious-callback
 - Trigger: `acquire` capturing the inspection's temporary borrow instead of a self-sufficient value
 - Impact: Critical — dangling read inside a later callback
 - Likelihood: Low (requires a defective adapter)
-- Mitigation: the contract requires `Execution` to be valid after the inspection and its reference retire, and the dispatcher releases the inspection reference and finishes the source turn before the callback is entered, so a correct implementation cannot depend on it. No type-level enforcement exists
+- Mitigation: the contract requires `Execution` to be valid after the inspection and its reference retire, and the dispatcher releases the inspection reference and finishes the provider turn before the callback is entered, so a correct implementation cannot depend on it. No type-level enforcement exists
 - Verification: `owned_execution_outlives_last_source_reference_and_cleans_up_once`, `borrowed_execution_survives_source_retirement_while_external_owner_lives`, `final_source_payload_is_destroyed_before_inspection_acknowledgement`, `source_turn_is_finished_before_execution_enters_callback`
 - Status: Accepted with rationale
 - Acceptance: the property is a caller obligation across B-02; this crate's tests establish that the ordering is what the contract asks for, not that a caller obeys it. Owner: the integrating queue layer. Re-review if an adapter is ever added outside `kworkqueue_ng`
@@ -146,18 +146,18 @@ through the safe API.
 **T-05 — A callback, destructor or wake re-enters while a service lock is held**
 - Threat event: Caller code reached during a critical section takes the same lock or the reverse order, causing deadlock.
 - Asset: A-01, A-02, A-04
-- Threat source: trusted-kernel-caller
+- Threat provider: trusted-kernel-caller
 - Trigger: an adapter or payload destructor that notifies, detaches or acquires a worker lock
 - Impact: High — the CPU's capacity stops
 - Likelihood: n/a (enforced by invariant I-04 and the lock order)
-- Mitigation: claim, callback, payload destruction and wake delivery all run outside every service lock; the order dispatch → workers and dispatch → source completion is never reversed, which is what makes a re-entrant notify take a different, non-conflicting lock path
+- Mitigation: claim, callback, payload destruction and wake delivery all run outside every service lock; the order dispatch → workers and dispatch → provider completion is never reversed, which is what makes a re-entrant notify take a different, non-conflicting lock path
 - Verification: `unfinished_inspection_retries_without_duplicate_membership`, `overlapping_return_and_next_inspection_have_distinct_cleanup_duties`, `queued_and_selected_turns_keep_payload_until_unlocked_release`, `detach_after_state_finish_still_waits_for_reference_retirement`
 - Status: Mitigated
 
 **T-06 — A worker is activated before its phase is published, or a slot is reused while its task runs**
 - Threat event: The manager starts or recycles a slot whose state has not been made visible, causing two owners of one worker.
 - Asset: A-04, A-05
-- Threat source: interrupt/other-CPU
+- Threat provider: interrupt/other-CPU
 - Trigger: a race between reservation, task publication and exit reaping
 - Impact: High — capacity overflow past the fixed limit, or a task whose owner has been dropped
 - Likelihood: n/a (enforced by the slot state machine)
@@ -168,7 +168,7 @@ through the safe API.
 **T-07 — A sleeping callback is mistaken for an idle worker**
 - Threat event: Idle policy retires an entity that is still running a callback, causing work to be abandoned mid-flight.
 - Asset: A-04, A-05
-- Threat source: trusted-kernel-caller
+- Threat provider: trusted-kernel-caller
 - Trigger: a long callback while retirement is due
 - Impact: Critical — capacity removed underneath a running occurrence
 - Likelihood: n/a (enforced by the slot state machine)
@@ -179,7 +179,7 @@ through the safe API.
 **T-08 — A notification or stop request reaches a service that is not ready**
 - Threat event: A producer notifies a service whose runtimes were never established, or a bottom-half notification targets a CPU whose action is not installed, causing silently unattended demand.
 - Asset: A-06, A-07
-- Threat source: interrupt/other-CPU
+- Threat provider: interrupt/other-CPU
 - Trigger: early submission, hotplug, or an integrator that prepared without registering actions
 - Impact: High — accepted work that never runs
 - Likelihood: Low (requires an integration ordering error)
@@ -191,7 +191,7 @@ through the safe API.
 **T-09 — A bottom-half pass runs on the wrong CPU, in hardirq, or concurrently with itself**
 - Threat event: A caller or handler enters `run_pass` outside softirq context, on another CPU, or twice at once, causing two selections from one domain.
 - Asset: A-01, A-02, A-07
-- Threat source: interrupt/other-CPU
+- Threat provider: interrupt/other-CPU
 - Trigger: a hard interrupt preempting a softirq action, a waker installed on the wrong CPU, or a provider that does not serialize passes
 - Impact: Critical — concurrent mutation of one list, which breaks invariant I-01
 - Likelihood: n/a (enforced by runtime validation)
@@ -200,21 +200,21 @@ through the safe API.
 - Status: Accepted with rationale
 - Acceptance: the context and CPU checks are enforced here; the exclusion of two concurrent passes for one domain is the softirq provider's, which this crate cannot observe from inside. Owner: `kirq` action provider. Re-review if a second caller is permitted to enter a pass
 
-**T-10 — A stop or source request arrives before the manager is running**
+**T-10 — A stop or provider request arrives before the manager is running**
 - Threat event: The whole-service stop request or new demand is published while the manager task has not started, causing the request to be forgotten.
 - Asset: A-04, A-05, A-08
-- Threat source: trusted-kernel-caller
+- Threat provider: trusted-kernel-caller
 - Trigger: teardown racing start-up, or demand published during the first idle pass
 - Impact: High — a service that will not quiesce, or demand nobody serves
 - Likelihood: n/a (enforced by retained state)
-- Mitigation: the stop request and source demand are retained rather than signaled once, a positive recheck interval lets the manager observe worker exit, and a stop caller joins independently of the manager it is stopping
+- Mitigation: the stop request and provider demand are retained rather than signaled once, a positive recheck interval lets the manager observe worker exit, and a stop caller joins independently of the manager it is stopping
 - Verification: `manager_retains_stop_requested_before_startup`, `manager_consumes_demand_published_before_startup`, `normal_services_join_started_prefix_on_entry_no_memory`, `all_parked`, `manager_stopped_service_never_recreates_baseline`
 - Status: Mitigated
 
 **T-11 — The service is dropped instead of stopped, or stopped from its own worker**
 - Threat event: An owner releases the last reference expecting teardown, or a callback calls stop on the service running it, leaving live tasks or a self-join deadlock.
 - Asset: A-04, A-05, A-06
-- Threat source: trusted-kernel-caller
+- Threat provider: trusted-kernel-caller
 - Trigger: reliance on `Drop`, or a callback that stops its own service
 - Impact: High — tasks outlive their owner, or a join that never returns
 - Likelihood: Low (contract violation)
@@ -226,7 +226,7 @@ through the safe API.
 **T-12 — A callback never returns, or demand exceeds the fixed capacity**
 - Threat event: A caller's callback blocks forever, or sustained demand outgrows the slot limit, causing this CPU's capacity to stop.
 - Asset: A-04, A-07
-- Threat source: malicious-callback
+- Threat provider: malicious-callback
 - Trigger: defective callback logic, or demand above the configured limit
 - Impact: Medium — service unavailability, no corruption
 - Likelihood: Low (requires a defective caller)
@@ -236,33 +236,33 @@ through the safe API.
 - Acceptance: forced termination of a callback would require unwinding a stack this crate does not own, which is why `docs/requirements.md` lists it under non-promises. Owner: callback author. Re-review if cancellation or a rescuer entity is introduced
 
 **T-13 — The exported `Sync` claim is invalidated by a future edit**
-- Threat event: A maintainer adds mutable state to a source, or reads it outside the owner lock, making the exported `Sync` claim false while every caller keeps trusting it.
+- Threat event: A maintainer adds mutable state to a provider, or reads it outside the owner lock, making the exported `Sync` claim false while every caller keeps trusting it.
 - Asset: A-01
-- Threat source: trusted-kernel-caller
-- Trigger: a change to `PartitionSource` fields or to any method that touches them
+- Threat provider: trusted-kernel-caller
+- Trigger: a change to `ProviderRegistration` fields or to any method that touches them
 - Impact: Critical — data race across CPUs
 - Likelihood: Low (maintenance hazard rather than a runtime path)
 - Mitigation: the state and links fields are private to the module, all mutable access goes through the locking methods listed in the unsafe inventory, and the `// SAFETY:` comment enumerates each condition so an edit that breaks one has to be reconciled with it
 - Verification: review-only: module owner, 2026-12-03, as a code-review checklist item at `src/dispatch.rs`; no test can observe a claim about future code
 - Status: Accepted with rationale
-- Acceptance: the residual exposure is review discipline. Owner: module owner. Re-review on any change to the source's fields or to the locking methods
+- Acceptance: the residual exposure is review discipline. Owner: module owner. Re-review on any change to the provider's fields or to the locking methods
 
 **T-14 — The adapter traits state their obligations only in prose**
 - Threat event: An implementor treats `acquire` as allowed to block, to hold a management lock, or to return an execution that borrows the receiver, because the traits are safe traits and nothing rejects the implementation.
 - Asset: A-01, A-02
-- Threat source: malicious-callback
+- Threat provider: malicious-callback
 - Trigger: a second queue implementation written without reading the contract comments
 - Impact: Critical — the soundness of every claim in `T-01`, `T-04` and `T-05` depends on those obligations holding
 - Likelihood: Low today, since exactly one implementation exists in `kworkqueue_ng`
 - Mitigation: each obligation is written on the trait and the associated items, the inspection API gives the adapter no lock to hold, and this document names the boundary; there is deliberately no type-level enforcement
 - Verification: review-only: module owner, 2026-12-03. `execution_unittest.rs` models a defective-but-conformant adapter, not a contract-breaking one
 - Status: Needs investigation
-- Acceptance: not accepted yet. Declaring `PartitionWorkSource` an `unsafe trait` would move the obligation into `# Safety`, which `clippy::missing_safety_doc` then makes a reviewer's explicit act rather than a readable comment; the alternative is a lint that checks the returned type does not borrow the receiver. Owner: module owner with the queue-layer owner. Decide before a second implementation is written
+- Acceptance: not accepted yet. Declaring `ExecutionProvider` an `unsafe trait` would move the obligation into `# Safety`, which `clippy::missing_safety_doc` then makes a reviewer's explicit act rather than a readable comment; the alternative is a lint that checks the returned type does not borrow the receiver. Owner: module owner with the queue-layer owner. Decide before a second implementation is written
 
 **T-15 — A cooperative service acknowledges a freeze too early**
 - Threat event: A worker reports itself frozen while an occurrence is selected or a callback is running, causing the transaction to reason about device state that is mid-update.
 - Asset: A-04, A-05, A-08
-- Threat source: hardware-fault
+- Threat provider: hardware-fault
 - Trigger: a checkpoint placed inside a locked region or before cleanup, or an ordinary work wake treated as a freeze release
 - Impact: Critical — torn device state during suspend
 - Likelihood: n/a (enforced by checkpoint placement)
@@ -270,11 +270,11 @@ through the safe API.
 - Verification: `cooperative_worker_confirms_only_after_claimed_callback_finishes`, `cooperative_idle_worker_freezes_without_work_and_defers_new_demand_until_thaw`, `cooperative_manager_freezes_idle_and_defers_stop_until_thaw`, `default_idle_worker_does_not_implicitly_acknowledge_freezing`, `public_normal_services_policy_is_explicit_and_default_remains_nonfreezable`, `smp_cooperative_workers_hold_work_on_distinct_cpus_and_resume_each_round`
 - Status: Mitigated
 
-**T-16 — A cooperative set is bound to a source that needs a frozen task**
+**T-16 — A cooperative set is bound to a provider that needs a frozen task**
 - Threat event: A caller chooses the cooperative policy for a service whose callback waits on power-management, RTC or recovery work, which by then is frozen, causing the freeze to time out.
 - Asset: A-04, A-08
-- Threat source: trusted-kernel-caller
-- Trigger: policy selection by an integrator who has not audited every bound source
+- Threat provider: trusted-kernel-caller
+- Trigger: policy selection by an integrator who has not audited every bound provider
 - Impact: Medium — a suspend that fails and must be aborted, with no corruption
 - Likelihood: Medium (the mistake is easy to make and the failure appears far from its cause)
 - Mitigation: the policy is fixed for a whole prepared service set before publication, defaults stay non-freezing, there is no mutable per-queue switch and no inference from names, and the requirement is stated as a caller precondition
@@ -297,7 +297,7 @@ through the safe API.
 
 Recoverable conditions are typed: `RuntimeError` for start-up and stop on the normal side,
 `BottomHalfPrepareError` for preparation, and `BottomHalfRunError` for a pass rejected before
-any work is acquired. Internal contradictions are not recoverable: a foreign source identity,
+any work is acquired. Internal contradictions are not recoverable: a foreign provider identity,
 an impossible state transition, or a conservation count that disagrees panics, and panics from
 the adapter, the callback, payload cleanup or a waker propagate without recovery.
 
@@ -351,17 +351,17 @@ upstream deferred finaliser has released a task stack.
 | T-10 | manager retention tests | Mitigated | module owner; on any change to stop signalling |
 | T-11 | stop scoping and rejection tests | Accepted with rationale | service owner; if an asynchronous teardown API is added |
 | T-12 | capacity and budget tests | Accepted with rationale | callback author; if cancellation or a rescuer is added |
-| T-13 | review-only checklist at `src/dispatch.rs` | Accepted with rationale | module owner; on any change to the source fields or locking methods |
+| T-13 | review-only checklist at `src/dispatch.rs` | Accepted with rationale | module owner; on any change to the provider fields or locking methods |
 | T-14 | review-only; one conformant adapter exists | Needs investigation | module owner with the queue-layer owner; decide before a second implementation |
 | T-15 | cooperative freeze tests including the default-policy rejection | Mitigated | module owner; on any change to checkpoint placement |
 | T-16 | default policy tests | Accepted with rationale | integrator choosing the policy; if a dependency declaration appears |
 
-Reviewer checklist for this crate, in the order it should be applied: audit the source
+Reviewer checklist for this crate, in the order it should be applied: audit the provider
 ownership identity check, every state and list transition, closure and count conservation, the
 dispatch-before-worker lock order, what runs unlocked, the start-up rollback path, and the
 task and timer drain. Tests exercise both pure transitions and real task lifecycles, so
 system readiness, concrete work lifetime, and the no-allocation behaviour of a real interrupt
 acceptance path are integration responsibilities rather than claims this crate can establish.
-Two additions for the next reviewer: confirm that no new field was added to a source without
+Two additions for the next reviewer: confirm that no new field was added to a provider without
 reconciling the `// SAFETY:` comment (`T-13`), and confirm that the adapter traits still have
 only one implementation while `T-14` remains open.

@@ -9,39 +9,39 @@ use core::sync::atomic::{AtomicUsize, Ordering};
 
 use unittest::{assert, assert_eq, def_test};
 
-use crate::{SourceRemainder, dispatch::PartitionDispatch};
+use crate::{ProviderRemainder, dispatch::ProviderDispatcher};
 
 #[path = "dispatch_detach_unittest.rs"]
 mod detach;
 
 #[def_test]
 fn notifications_coalesce_into_one_owned_list_node() {
-    let dispatch = PartitionDispatch::new();
-    let source = dispatch.create_source(7);
+    let dispatch = ProviderDispatcher::new();
+    let source = dispatch.register_provider(7);
     for _ in 0..16 {
         dispatch.notify(&source);
     }
     let turn = dispatch.begin_inspection().unwrap();
-    assert_eq!(*turn.source(), 7);
+    assert_eq!(*turn.adapter(), 7);
     assert!(dispatch.begin_inspection().is_none());
-    turn.finish(SourceRemainder::Empty);
+    turn.finish(ProviderRemainder::Empty);
     assert!(dispatch.begin_inspection().is_none());
 }
 
 #[def_test]
 fn empty_inspection_and_notification_retain_exactly_one_next_turn() {
     for notify_first in [true, false] {
-        let dispatch = PartitionDispatch::new();
-        let source = dispatch.create_source(7);
+        let dispatch = ProviderDispatcher::new();
+        let source = dispatch.register_provider(7);
         dispatch.notify(&source);
         let turn = dispatch.begin_inspection().unwrap();
         if notify_first {
             for _ in 0..8 {
                 dispatch.notify(&source);
             }
-            turn.finish(SourceRemainder::Empty);
+            turn.finish(ProviderRemainder::Empty);
         } else {
-            turn.finish(SourceRemainder::Empty);
+            turn.finish(ProviderRemainder::Empty);
             for _ in 0..8 {
                 dispatch.notify(&source);
             }
@@ -49,7 +49,7 @@ fn empty_inspection_and_notification_retain_exactly_one_next_turn() {
         dispatch
             .begin_inspection()
             .unwrap()
-            .finish(SourceRemainder::Empty);
+            .finish(ProviderRemainder::Empty);
         assert!(dispatch.begin_inspection().is_none());
     }
 }
@@ -57,8 +57,8 @@ fn empty_inspection_and_notification_retain_exactly_one_next_turn() {
 #[def_test]
 fn unfinished_inspection_retries_without_duplicate_membership() {
     for notified in [true, false] {
-        let dispatch = PartitionDispatch::new();
-        let source = dispatch.create_source(1);
+        let dispatch = ProviderDispatcher::new();
+        let source = dispatch.register_provider(1);
         dispatch.notify(&source);
         let turn = dispatch.begin_inspection().unwrap();
         if notified {
@@ -68,54 +68,54 @@ fn unfinished_inspection_retries_without_duplicate_membership() {
         dispatch
             .begin_inspection()
             .unwrap()
-            .finish(SourceRemainder::Empty);
+            .finish(ProviderRemainder::Empty);
         assert!(dispatch.begin_inspection().is_none());
     }
 }
 
 #[def_test]
 fn busy_source_returns_to_tail_and_empty_source_does_not_hide_next() {
-    let dispatch = PartitionDispatch::new();
-    let first = dispatch.create_source(1);
-    let second = dispatch.create_source(2);
+    let dispatch = ProviderDispatcher::new();
+    let first = dispatch.register_provider(1);
+    let second = dispatch.register_provider(2);
     dispatch.notify(&first);
     dispatch.notify(&second);
     let turn = dispatch.begin_inspection().unwrap();
-    assert_eq!(*turn.source(), 1);
-    turn.finish(SourceRemainder::More);
+    assert_eq!(*turn.adapter(), 1);
+    turn.finish(ProviderRemainder::More);
     let turn = dispatch.begin_inspection().unwrap();
-    assert_eq!(*turn.source(), 2);
-    turn.finish(SourceRemainder::Empty);
+    assert_eq!(*turn.adapter(), 2);
+    turn.finish(ProviderRemainder::Empty);
     let turn = dispatch.begin_inspection().unwrap();
-    assert_eq!(*turn.source(), 1);
-    turn.finish(SourceRemainder::Empty);
+    assert_eq!(*turn.adapter(), 1);
+    turn.finish(ProviderRemainder::Empty);
     assert!(dispatch.begin_inspection().is_none());
 }
 
 #[def_test]
 fn independent_sources_can_be_inspected_without_selecting_one_twice() {
-    let dispatch = PartitionDispatch::new();
-    let first = dispatch.create_source(1);
-    let second = dispatch.create_source(2);
+    let dispatch = ProviderDispatcher::new();
+    let first = dispatch.register_provider(1);
+    let second = dispatch.register_provider(2);
     dispatch.notify(&first);
     dispatch.notify(&second);
     let one = dispatch.begin_inspection().unwrap();
     let two = dispatch.begin_inspection().unwrap();
     dispatch.notify(&first);
     assert!(dispatch.begin_inspection().is_none());
-    assert_eq!(*one.source(), 1);
-    assert_eq!(*two.source(), 2);
-    two.finish(SourceRemainder::Empty);
-    one.finish(SourceRemainder::Empty);
+    assert_eq!(*one.adapter(), 1);
+    assert_eq!(*two.adapter(), 2);
+    two.finish(ProviderRemainder::Empty);
+    one.finish(ProviderRemainder::Empty);
     dispatch
         .begin_inspection()
         .unwrap()
-        .finish(SourceRemainder::Empty);
+        .finish(ProviderRemainder::Empty);
     assert!(dispatch.begin_inspection().is_none());
 }
 
 struct DropProbe {
-    dispatch: Weak<PartitionDispatch<DropProbe>>,
+    dispatch: Weak<ProviderDispatcher<DropProbe>>,
     drops: Arc<AtomicUsize>,
 }
 
@@ -131,9 +131,9 @@ impl Drop for DropProbe {
 
 #[def_test]
 fn queued_and_selected_turns_keep_payload_until_unlocked_release() {
-    let dispatch = PartitionDispatch::new();
+    let dispatch = ProviderDispatcher::new();
     let drops = Arc::new(AtomicUsize::new(0));
-    let source = dispatch.create_source(DropProbe {
+    let source = dispatch.register_provider(DropProbe {
         dispatch: Arc::downgrade(&dispatch),
         drops: drops.clone(),
     });
@@ -143,20 +143,20 @@ fn queued_and_selected_turns_keep_payload_until_unlocked_release() {
     assert!(weak.upgrade().is_some());
     let turn = dispatch.begin_inspection().unwrap();
     assert_eq!(drops.load(Ordering::Relaxed), 0);
-    turn.finish(SourceRemainder::More);
+    turn.finish(ProviderRemainder::More);
     assert!(weak.upgrade().is_some());
     dispatch
         .begin_inspection()
         .unwrap()
-        .finish(SourceRemainder::Empty);
+        .finish(ProviderRemainder::Empty);
     assert!(weak.upgrade().is_none());
     assert_eq!(drops.load(Ordering::Relaxed), 1);
 }
 
 #[def_test]
 fn idle_association_has_no_dispatcher_owned_payload() {
-    let dispatch = PartitionDispatch::new();
-    let source = dispatch.create_source(1);
+    let dispatch = ProviderDispatcher::new();
+    let source = dispatch.register_provider(1);
     let weak = Arc::downgrade(&source);
     drop(source);
     assert!(weak.upgrade().is_none());
@@ -165,9 +165,9 @@ fn idle_association_has_no_dispatcher_owned_payload() {
 
 #[def_test]
 fn dropping_private_dispatcher_releases_queued_nodes_without_a_cycle() {
-    let dispatch = PartitionDispatch::new();
+    let dispatch = ProviderDispatcher::new();
     let drops = Arc::new(AtomicUsize::new(0));
-    let source = dispatch.create_source(DropProbe {
+    let source = dispatch.register_provider(DropProbe {
         dispatch: Arc::downgrade(&dispatch),
         drops: drops.clone(),
     });

@@ -36,17 +36,19 @@ fn bound_queue_reports_name_and_releases_records() {
         kalloc_types::AllocFlags::NOWAIT,
     )
     .unwrap();
-    let dispatch = kworkerpool_ng::PartitionDispatch::new();
-    let queue = Queue::with_dispatch_and_diagnostics(
+    let dispatch = kworkerpool_ng::ProviderDispatcher::new();
+    let queue = Queue::with_provider_and_diagnostics(
         crate::service::PreparedQueue::new_with_flags(config, kalloc_types::AllocFlags::NOWAIT)
             .unwrap(),
         "bound",
         &directory,
-        |_| {
-            (
+        |_, adapter| {
+            let registration = dispatch.register_provider(adapter);
+            Some(kworkerpool_ng::ProviderBinding::new(
                 dispatch.clone(),
+                registration,
                 Arc::new(core::task::Waker::noop().clone()),
-            )
+            ))
         },
     );
     let weak = Arc::downgrade(&queue);

@@ -2,7 +2,7 @@
 // Copyright 2025 KylinSoft Co., Ltd. <https://www.kylinos.cn/>
 // See LICENSES for license details.
 
-//! Private normal workers and their shared manager notification state.
+//! Private task-context workers and their shared manager notification state.
 
 use alloc::sync::Arc;
 use core::{num::NonZeroUsize, task::Waker};
@@ -12,11 +12,12 @@ use kcpu_id_map::LogicalCpuId;
 use kerrno::KResult;
 use kspin::SpinNoIrq;
 use ktask::future::PreparedTaskWait;
-pub use runtime::RuntimeError as NormalRuntimeError;
-pub use services::NormalServices;
+use ktime_types::TimeSpan;
+pub use runtime::RuntimeError as TaskContextCpuRuntimeError;
+pub use services::TaskContextServices;
 
 use crate::{
-    AcquiredExecution, PartitionDispatch, PartitionWorkSource, pool::WorkerPool,
+    AcquiredExecution, ExecutionProvider, ProviderBinding, ProviderDispatcher, pool::WorkerPool,
     worker::WorkerState,
 };
 
@@ -25,20 +26,20 @@ mod runtime;
 mod services;
 mod wake;
 
-/// Cooperative PM participation for one complete normal-worker service set.
+/// Cooperative PM participation for one complete task-context worker service set.
 /// This policy is fixed before task publication, not changed by queue aliases.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum NormalFreezePolicy {
+pub enum TaskContextFreezePolicy {
     /// Existing behavior: no loop checkpoints; PM must exempt and separately
     /// quiesce these tasks, or freezing them will time out.
     KeepRunning,
     /// Managers and workers confirm freezes at unlocked loop/idle boundaries.
-    /// Use only for dedicated sources whose callbacks and cleanup finish without
+    /// Use only for dedicated providers whose callbacks and cleanup finish without
     /// other frozen tasks. PM/RTC/recovery work must use separate services.
     Cooperative,
 }
 
-impl NormalFreezePolicy {
+impl TaskContextFreezePolicy {
     #[expect(
         clippy::expect_used,
         reason = "CG-021-no-panic-on-reachable-failure: provider loop runs in its initialized \
@@ -67,17 +68,24 @@ impl NormalFreezePolicy {
     }
 }
 
-/// Source demand and worker parking use dispatch -> workers lock order.
-/// Runtime references remain owned by the preparing manager, not by this service.
-pub(crate) struct NormalService<S> {
-    cpu: LogicalCpuId,
-    dispatch: Arc<PartitionDispatch<S>>,
-    workers: SpinNoIrq<NormalWorkers>,
-    notification: Arc<Waker>,
-    freeze_policy: NormalFreezePolicy,
+/// Immutable configuration shared by every CPU in one service set.
+pub struct TaskContextConfig {
+    pub limit: NonZeroUsize,
+    pub idle_for: TimeSpan,
+    pub policy: TaskContextFreezePolicy,
 }
 
-struct NormalWorkers {
+/// Provider demand and worker parking use dispatch -> workers lock order.
+/// Runtime references remain owned by the preparing manager, not by this service.
+pub(crate) struct TaskContextService<S> {
+    cpu: LogicalCpuId,
+    config: Arc<TaskContextConfig>,
+    dispatch: Arc<ProviderDispatcher<S>>,
+    workers: SpinNoIrq<TaskContextWorkers>,
+    notification: Arc<Waker>,
+}
+
+struct TaskContextWorkers {
     pool: WorkerPool,
     // Task-bound waits cannot be prepared before the corresponding task starts.
     // These weak-task wakers are installed before that slot becomes Available.
@@ -86,7 +94,7 @@ struct NormalWorkers {
     stop_requested: bool,
 }
 
-impl<S: Send + Sync + 'static> NormalService<S> {
+impl<S: Send + Sync + 'static> TaskContextService<S> {
     /// Prepares fixed tables before cyclic service construction. Flags constrain
     /// only these tables; existing Arc and notification allocations are unchanged.
     #[cfg(unittest)]
@@ -95,29 +103,43 @@ impl<S: Send + Sync + 'static> NormalService<S> {
         limit: NonZeroUsize,
         flags: AllocFlags,
     ) -> KResult<Arc<Self>> {
-        Self::new_with_policy(cpu, limit, flags, NormalFreezePolicy::KeepRunning)
+        Self::new_with_policy(cpu, limit, flags, TaskContextFreezePolicy::KeepRunning)
     }
 
+    #[cfg(unittest)]
     fn new_with_policy(
         cpu: LogicalCpuId,
         limit: NonZeroUsize,
         flags: AllocFlags,
-        freeze_policy: NormalFreezePolicy,
+        freeze_policy: TaskContextFreezePolicy,
+    ) -> KResult<Arc<Self>> {
+        let config = Arc::new(TaskContextConfig {
+            limit,
+            idle_for: TimeSpan::from_millis(1),
+            policy: freeze_policy,
+        });
+        Self::new_with_config(cpu, config, flags)
+    }
+
+    pub(crate) fn new_with_config(
+        cpu: LogicalCpuId,
+        config: Arc<TaskContextConfig>,
+        flags: AllocFlags,
     ) -> KResult<Arc<Self>> {
         assert!(kcpu_id_map::raw_cpu_id(cpu).is_some(), "invalid worker CPU");
-        let pool = WorkerPool::new(limit, flags)?;
-        let wakers = empty_slots(limit, flags)?;
+        let pool = WorkerPool::new(config.limit, flags)?;
+        let wakers = empty_slots(config.limit, flags)?;
         Ok(Arc::new_cyclic(|owner| Self {
             cpu,
-            dispatch: PartitionDispatch::new(),
-            workers: SpinNoIrq::new(NormalWorkers {
+            config,
+            dispatch: ProviderDispatcher::new(),
+            workers: SpinNoIrq::new(TaskContextWorkers {
                 pool,
                 wakers,
                 manager_waker: None,
                 stop_requested: false,
             }),
             notification: wake::prepare(owner.clone()),
-            freeze_policy,
         }))
     }
 }
@@ -132,8 +154,8 @@ fn empty_slots<T>(limit: NonZeroUsize, flags: AllocFlags) -> KResult<KBox<[Optio
     Ok(unsafe { storage.assume_init() })
 }
 
-impl<S> NormalService<S> {
-    /// Independent notification capability; producers publish source demand first.
+impl<S> TaskContextService<S> {
+    /// Independent notification capability; producers publish provider demand first.
     /// The runtime owner must retain this service while accepted demand exists.
     pub(crate) fn notification_waker(&self) -> Arc<Waker> {
         self.notification.clone()
@@ -170,7 +192,7 @@ impl<S> NormalService<S> {
         }
     }
 
-    /// Whole-provider teardown request after producers stop and sources drain.
+    /// Whole-provider teardown request after producers stop and providers drain.
     /// The request survives manager startup; it does not stop a single Queue.
     pub(crate) fn request_stop(&self) {
         let wake = {
@@ -195,9 +217,9 @@ impl<S> NormalService<S> {
     }
 }
 
-impl<S: PartitionWorkSource> NormalService<S> {
+impl<S: ExecutionProvider> TaskContextService<S> {
     /// Enter only from the prepared CPU-bound worker task for this reserved slot.
-    /// Preparation allocates once; source acquisition, execution and parking do not
+    /// Preparation allocates once; provider acquisition, execution and parking do not
     /// allocate here. The task returns only after a manager requests retirement.
     pub(crate) fn run_worker(&self, worker: usize) {
         self.run_worker_before_park(worker, || {});
@@ -217,9 +239,9 @@ impl<S: PartitionWorkSource> NormalService<S> {
             workers.pool.worker_started(worker);
         }
         loop {
-            // No source inspection, execution payload or worker lock survives
+            // No provider inspection, execution payload or worker lock survives
             // this boundary. Claimed callbacks finish before the next checkpoint.
-            self.freeze_policy.checkpoint();
+            self.config.policy.checkpoint();
             // A spurious task wake is not service availability. Recheck the
             // protected phase; only demand or retirement may end logical parking.
             let mut became_parked = false;
@@ -250,14 +272,14 @@ impl<S: PartitionWorkSource> NormalService<S> {
             }
             if matches!(phase, WorkerState::Parked { .. }) {
                 before_park();
-                self.freeze_policy.park(&mut wait);
+                self.config.policy.park(&mut wait);
                 continue;
             }
             let Some(inspection) = self.dispatch.begin_inspection() else {
                 self.workers.lock().pool.finish_selection(worker, false);
                 continue;
             };
-            let (execution, remainder) = inspection.source().acquire();
+            let (execution, remainder) = inspection.adapter().acquire();
             inspection.finish(remainder);
             self.workers
                 .lock()

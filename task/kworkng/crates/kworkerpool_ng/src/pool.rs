@@ -5,7 +5,7 @@
 //! Normal service worker capacity, adapted from the production worker pool.
 //!
 //! This is owner-local state, not a running pool or wake protocol. The normal
-//! service protects it together with source/availability decisions. No task
+//! service protects it together with provider/availability decisions. No task
 //! creation, activation, wake, park, destruction or callback is performed here.
 
 use core::num::NonZeroUsize;
@@ -56,7 +56,7 @@ impl WorkerPool {
             == 2
     }
 
-    /// Earliest policy deadline when no source demand exists. The same baseline
+    /// Earliest policy deadline when no provider demand exists. The same baseline
     /// predicate is used by request_retirement; this does not authorize retirement.
     /// Deadlines beyond timer range are omitted, never clamped to an earlier time.
     /// Such workers remain available for demand; later activity can recheck age.
@@ -79,7 +79,7 @@ impl WorkerPool {
             .min()
     }
 
-    /// Shared growth predicate for source notification and manager reservation.
+    /// Shared growth predicate for provider notification and manager reservation.
     /// A startup/selection context can still serve demand; Occupied cannot.
     pub(crate) fn needs_worker(&self, has_demand: bool) -> bool {
         if self.reserved_workers == self.workers.len() {
@@ -100,7 +100,7 @@ impl WorkerPool {
     }
 
     /// Manager-only search; reserve before releasing protection to prepare a task.
-    /// Saturation has no effects and does not discard any source demand.
+    /// Saturation has no effects and does not discard any provider demand.
     pub(crate) fn reserve_worker(&mut self) -> Option<usize> {
         if self.reserved_workers == self.workers.len() {
             return None;
@@ -136,7 +136,7 @@ impl WorkerPool {
         true
     }
 
-    /// Source inspection has returned, without invoking the acquired callback.
+    /// Provider inspection has returned, without invoking the acquired callback.
     pub(crate) fn finish_selection(&mut self, worker: usize, has_execution: bool) {
         let next = if has_execution {
             WorkerState::Occupied
@@ -172,7 +172,7 @@ impl WorkerPool {
         true
     }
 
-    /// Manager-only idle-policy decision. The owner must first reconcile source
+    /// Manager-only idle-policy decision. The owner must first reconcile provider
     /// demand; an available/parked baseline is kept even if all other workers are
     /// occupied. No task exits and no capacity is returned by this operation.
     ///
@@ -204,7 +204,7 @@ impl WorkerPool {
     }
 
     /// Caller established idle policy or whole-service quiescent teardown under
-    /// source protection. Queue shutdown must never use this baseline bypass.
+    /// provider protection. Queue shutdown must never use this baseline bypass.
     pub(crate) fn retire_parked_worker(&mut self, worker: usize) {
         assert!(matches!(self.workers[worker], WorkerState::Parked { .. }));
         self.workers[worker] = WorkerState::Retiring;

@@ -12,7 +12,7 @@
 //! `docs/security.md` for ownership and context contracts. System-wide service
 //! registration and safe owning wrappers belong to the integration layer.
 //!
-//! Start with [`QueueConfig::new`] and [`service::bind_queue`] after preparing
+//! Start with [`QueueConfig::new`] and [`service::bind_queue_with_provider`] after preparing
 //! matching execution providers. For example, in sleepable task context, given
 //! a live normal queue and with no concurrent producers:
 //!

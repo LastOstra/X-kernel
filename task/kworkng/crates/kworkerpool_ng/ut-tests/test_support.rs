@@ -9,7 +9,7 @@ use core::{num::NonZeroUsize, task::Waker};
 
 use kcpu_id_map::LogicalCpuId;
 
-use crate::{BottomHalfService, PartitionDispatch, SourceRemainder};
+use crate::{BottomHalfService, ProviderDispatcher, ProviderRemainder};
 
 /// Holds a queued source inspection while the test schedules concurrent teardown.
 ///
@@ -18,14 +18,14 @@ use crate::{BottomHalfService, PartitionDispatch, SourceRemainder};
 /// # Panics
 /// Panics if no source is queued or the body panics.
 pub fn with_source_inspection<S, R>(
-    dispatch: &PartitionDispatch<S>,
+    dispatch: &ProviderDispatcher<S>,
     body: impl FnOnce() -> R,
 ) -> R {
     let inspection = dispatch
         .begin_inspection()
         .expect("test needs queued source");
     let result = body();
-    inspection.finish(SourceRemainder::Empty);
+    inspection.finish(ProviderRemainder::Empty);
     result
 }
 
@@ -37,7 +37,7 @@ pub fn with_source_inspection<S, R>(
 pub fn bottom_half_service<S>(
     cpu: LogicalCpuId,
     budget: NonZeroUsize,
-    dispatch: Arc<PartitionDispatch<S>>,
+    dispatch: Arc<ProviderDispatcher<S>>,
     kick: Arc<Waker>,
 ) -> BottomHalfService<S> {
     BottomHalfService::with_dispatch(cpu, budget, dispatch, kick)

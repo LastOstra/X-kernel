@@ -12,12 +12,12 @@ use kspin::SpinNoIrq;
 use ktask::completion::CompletionWait;
 use unittest::{assert, assert_eq, def_test};
 
-use crate::{SourceRemainder, dispatch::PartitionDispatch, source::PartitionDispatchState};
+use crate::{ProviderRemainder, dispatch::ProviderDispatcher, provider::ProviderState};
 
 #[def_test]
 fn only_detach_transition_owner_can_publish_completion() {
     for queued in [true, false] {
-        let mut state = PartitionDispatchState::new();
+        let mut state = ProviderState::new();
         if queued {
             assert!(state.notify());
         }
@@ -30,8 +30,8 @@ fn only_detach_transition_owner_can_publish_completion() {
 
 #[def_test]
 fn idle_detach_receipt_is_durable_and_late_notices_do_not_reopen_source() {
-    let dispatch = PartitionDispatch::new();
-    let source = dispatch.create_source(0usize);
+    let dispatch = ProviderDispatcher::new();
+    let source = dispatch.register_provider(0usize);
     let done = source.detachment_completion();
     assert!(!done.is_completed());
     dispatch.detach(&source);
@@ -49,8 +49,8 @@ fn idle_detach_receipt_is_durable_and_late_notices_do_not_reopen_source() {
 #[def_test]
 fn queued_detach_removes_exact_head_middle_or_tail() {
     for removed in 0..3 {
-        let dispatch = PartitionDispatch::new();
-        let sources = core::array::from_fn::<_, 3, _>(|id| dispatch.create_source(id));
+        let dispatch = ProviderDispatcher::new();
+        let sources = core::array::from_fn::<_, 3, _>(|id| dispatch.register_provider(id));
         for source in &sources {
             dispatch.notify(source);
         }
@@ -60,8 +60,8 @@ fn queued_detach_removes_exact_head_middle_or_tail() {
         dispatch.notify(&sources[removed]);
         for id in (0..3).filter(|id| *id != removed) {
             let turn = dispatch.begin_inspection().unwrap();
-            assert_eq!(*turn.source(), id);
-            turn.finish(SourceRemainder::Empty);
+            assert_eq!(*turn.adapter(), id);
+            turn.finish(ProviderRemainder::Empty);
         }
         assert!(dispatch.begin_inspection().is_none());
     }
@@ -70,8 +70,8 @@ fn queued_detach_removes_exact_head_middle_or_tail() {
 #[def_test]
 fn detach_waits_for_inspection_and_ignores_backlog_notices_and_drop_retry() {
     for disposition in 0..3 {
-        let dispatch = PartitionDispatch::new();
-        let source = dispatch.create_source(1);
+        let dispatch = ProviderDispatcher::new();
+        let source = dispatch.register_provider(1);
         let done = source.detachment_completion();
         dispatch.notify(&source);
         let turn = dispatch.begin_inspection().unwrap();
@@ -82,8 +82,8 @@ fn detach_waits_for_inspection_and_ignores_backlog_notices_and_drop_retry() {
         assert!(!done.is_completed());
         assert!(dispatch.begin_inspection().is_none());
         match disposition {
-            0 => turn.finish(SourceRemainder::Empty),
-            1 => turn.finish(SourceRemainder::More),
+            0 => turn.finish(ProviderRemainder::Empty),
+            1 => turn.finish(ProviderRemainder::More),
             _ => drop(turn),
         }
         assert!(done.is_completed());
@@ -94,8 +94,8 @@ fn detach_waits_for_inspection_and_ignores_backlog_notices_and_drop_retry() {
 #[def_test]
 fn detachment_wakes_after_unlock_exactly_once_in_both_finish_orders() {
     for finish_first in [true, false] {
-        let dispatch = PartitionDispatch::new();
-        let source = dispatch.create_source(0usize);
+        let dispatch = ProviderDispatcher::new();
+        let source = dispatch.register_provider(0usize);
         let done = source.detachment_completion();
         let waiter = ktask::spawn({
             let (dispatch, done) = (dispatch.clone(), done.clone());
@@ -110,12 +110,12 @@ fn detachment_wakes_after_unlock_exactly_once_in_both_finish_orders() {
         dispatch.notify(&source);
         let turn = dispatch.begin_inspection().unwrap();
         if finish_first {
-            turn.finish(SourceRemainder::Empty);
+            turn.finish(ProviderRemainder::Empty);
             dispatch.detach(&source);
         } else {
             dispatch.detach(&source);
             assert_eq!(waiter.state(), ktask::TaskState::Blocked);
-            turn.finish(SourceRemainder::Empty);
+            turn.finish(ProviderRemainder::Empty);
         }
         dispatch.detach(&source);
         assert!(done.is_completed());
@@ -125,12 +125,12 @@ fn detachment_wakes_after_unlock_exactly_once_in_both_finish_orders() {
 
 #[def_test]
 fn detach_after_state_finish_still_waits_for_reference_retirement() {
-    let dispatch = PartitionDispatch::new();
-    let source = dispatch.create_source(1);
+    let dispatch = ProviderDispatcher::new();
+    let source = dispatch.register_provider(1);
     let done = source.detachment_completion();
     dispatch.notify(&source);
     let turn = dispatch.begin_inspection().unwrap();
-    turn.finish_with_release_hook(SourceRemainder::Empty, || {
+    turn.finish_with_release_hook(ProviderRemainder::Empty, || {
         dispatch.detach(&source);
         dispatch.detach(&source);
         core::assert!(!done.is_completed());
@@ -140,15 +140,15 @@ fn detach_after_state_finish_still_waits_for_reference_retirement() {
 
 #[def_test]
 fn overlapping_return_and_next_inspection_have_distinct_cleanup_duties() {
-    let dispatch = PartitionDispatch::new();
-    let source = dispatch.create_source(1);
+    let dispatch = ProviderDispatcher::new();
+    let source = dispatch.register_provider(1);
     let done = source.detachment_completion();
     dispatch.notify(&source);
     let turn = dispatch.begin_inspection().unwrap();
-    turn.finish_with_release_hook(SourceRemainder::More, || {
+    turn.finish_with_release_hook(ProviderRemainder::More, || {
         let next = dispatch.begin_inspection().unwrap();
         dispatch.detach(&source);
-        next.finish(SourceRemainder::Empty);
+        next.finish(ProviderRemainder::Empty);
         core::assert!(!done.is_completed());
     });
     assert!(done.is_completed());
@@ -168,10 +168,10 @@ impl Drop for InspectDrop {
 
 #[def_test]
 fn final_source_payload_is_destroyed_before_inspection_acknowledgement() {
-    let dispatch = PartitionDispatch::new();
+    let dispatch = ProviderDispatcher::new();
     let drops = Arc::new(AtomicUsize::new(0));
     let receipt = Arc::new(SpinNoIrq::new(None));
-    let source = dispatch.create_source(InspectDrop {
+    let source = dispatch.register_provider(InspectDrop {
         receipt: receipt.clone(),
         drops: drops.clone(),
     });
@@ -182,7 +182,7 @@ fn final_source_payload_is_destroyed_before_inspection_acknowledgement() {
     dispatch.detach(&source);
     drop(source);
     assert_eq!(drops.load(Ordering::Relaxed), 0);
-    turn.finish(SourceRemainder::Empty);
+    turn.finish(ProviderRemainder::Empty);
     assert_eq!(drops.load(Ordering::Relaxed), 1);
     assert!(done.is_completed());
 }

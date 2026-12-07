@@ -3,7 +3,7 @@
 ## Positioning
 
 `kworkerpool_ng` is called by `kworkqueue_ng`, which implements the two contracts this crate
-defines (`PartitionWorkSource`, `AcquiredExecution`) and owns everything about admission,
+defines (`ExecutionProvider`, `AcquiredExecution`) and owns everything about admission,
 cancellation and flushing. `entry` links this crate so the kernel binary can establish the
 services during early initialisation. No driver or filesystem depends on this crate directly;
 ordinary callers reach it through the queue layer.
@@ -15,16 +15,17 @@ ordinary callers reach it through the queue layer.
 | `kirq` | effective softirq context and local notification |
 | `kipi` | allocation-free remote notification for bottom-half domains |
 | `intrusive-collections` | Arc-owned intrusive list membership |
-| `kcompletion` | source-detachment receipts |
+| `kcompletion` | provider-detachment receipts |
 | `ktime-types` | monotonic deadlines for idle retirement |
 | `kcpu-id-map`, `khal` | boot-CPU identity and per-CPU time |
 | `kalloc-types`, `kerrno`, `kbuild-config` | allocation flags, error type, stack size |
 | `unittest` | kernel test registration |
 
-All modules are private; the crate root re-exports the dispatcher and source types, the
-acquisition and execution traits, the normal and bottom-half services, and their error types.
+All modules are private; the crate root re-exports the dispatcher and provider types, the
+acquisition and execution traits, the task-context and bottom-half services, and their error
+types.
 Under `cfg(unittest)`, `test_support` adds two fixtures consumed by queue-core integration
-tests: a held source inspection and a local bottom-half service binding.
+tests: a held provider inspection and a local bottom-half service binding.
 
 What callers need and what counts as satisfied lives in `docs/requirements.md`
 (`IR-01`…`IR-08`, `AR-01`…`AR-09`, `SR-01`…`SR-11`). This document does not restate that
@@ -35,17 +36,17 @@ argument; every design decision below names the requirement it serves.
 | File | Responsibility |
 | --- | --- |
 | `src/lib.rs` | visibility boundary and re-exports |
-| `src/dispatch.rs` | source list membership, retained demand, claim and finish |
-| `src/source.rs` | per-source dispatch state and detachment accounting hooks |
-| `src/source_detachment.rs` | completion receipt once inspection references retire |
+| `src/dispatch.rs` | provider list membership, retained demand, claim and finish |
+| `src/provider.rs` | per-provider dispatch state and detachment accounting hooks |
+| `src/provider_detachment.rs` | completion receipt once inspection references retire |
 | `src/execution.rs` | the two contracts between the management layer and execution |
 | `src/pool.rs` | fixed worker slot table, occupancy and wake decisions |
 | `src/worker.rs` | one worker slot's state and retained task reference |
-| `src/normal.rs` | normal service set, worker acquisition, parking, prepared notification |
-| `src/normal/wake.rs` | the prepared notification handed to producers |
-| `src/normal/manager.rs` | task creation and reaping, idle retirement, deadline wake, freeze checkpoints |
-| `src/normal/runtime.rs` | per-CPU runtime join, startup and stop |
-| `src/normal/services.rs` | joined startup and stop across boot CPUs |
+| `src/task_context.rs` | task-context service set, worker acquisition, parking, prepared notification |
+| `src/task_context/wake.rs` | the prepared notification handed to producers |
+| `src/task_context/manager.rs` | task creation and reaping, idle retirement, deadline wake, freeze checkpoints |
+| `src/task_context/runtime.rs` | per-CPU runtime join, startup and stop |
+| `src/task_context/services.rs` | joined startup and stop across boot CPUs |
 | `src/bottom_half.rs` | CPU and priority bound bottom-half dispatch and its pass |
 | `src/bottom_half/wake.rs` | prepared bottom-half notification, local and remote |
 | `src/bottom_half/services.rs` | preparation of both priorities on every boot CPU |
@@ -61,33 +62,33 @@ entity, and an execution entity never decides whether work is accepted.
                   │    ▲                 │                      │
                   │    └─────────────────┘                      │
                   ▼                     ▼                       ▼
-           [source list]         [slot table]          [occurrence cleanup]
+           [provider list]         [slot table]          [occurrence cleanup]
 
    legend:  ──▶  handoff of a claim or of work    ┄▶  demand signal, no work runs
-            ▲──  source returned for another turn (requeue at the FIFO tail)
+            ▲──  provider returned for another turn (requeue at the FIFO tail)
 ```
 
-The dispatcher owns one FIFO list of sources per domain per CPU and the dispatch state of
-each source; a demand signal either inserts the source once or coalesces into the state
+The dispatcher owns one ready queue of providers per domain per CPU and the dispatch state of
+each provider; a demand signal either inserts the provider once or coalesces into the state
 already recorded. An execution entity — a normal worker task or one bottom-half activation —
 asks the dispatcher for at most one ready occurrence, receives a consumable value, and runs
-it outside every service lock. Returning the source to the list happens before the callback
-runs, so a callback that blocks cannot hold the dispatcher or delay the next source.
+it outside every service lock. Returning the provider to the list happens before the callback
+runs, so a callback that blocks cannot hold the dispatcher or delay the next provider.
 
 | Component | Purpose | Key interfaces | Location |
 | --- | --- | --- | --- |
-| contracts | the only place management and execution meet | `PartitionWorkSource`, `AcquiredExecution`, `SourceRemainder` | `execution.rs` |
-| dispatcher | retain demand, order inspections, hand out one claim at a time | `PartitionDispatch`, `PartitionSource` | `dispatch.rs`, `source.rs`, `source_detachment.rs` |
-| normal capacity | sleeping execution entities whose count follows demand | `NormalServices`, `NormalFreezePolicy`, `NormalRuntimeError` | `normal.rs`, `normal/*`, `pool.rs`, `worker.rs` |
+| contracts | the only place management and execution meet | `ExecutionProvider`, `AcquiredExecution`, `ProviderRemainder` | `execution.rs` |
+| dispatcher | retain demand, order inspections, hand out one claim at a time | `ProviderDispatcher`, `ProviderRegistration`, `ProviderBinding` | `dispatch.rs`, `provider.rs`, `provider_detachment.rs` |
+| task-context capacity | sleeping execution entities whose count follows demand | `TaskContextServices`, `TaskContextFreezePolicy`, `TaskContextCpuRuntimeError` | `task_context.rs`, `task_context/*`, `pool.rs`, `worker.rs` |
 | non-sleeping capacity | bounded activations on the interrupt return path | `BottomHalfServices`, `BottomHalfService`, `BottomHalfPriority`, `BottomHalfPrepareError`, `BottomHalfRunError` | `bottom_half.rs`, `bottom_half/*` |
 
-One inspection yields at most one occurrence plus a `SourceRemainder` snapshot: `More`
-retains the source for another turn, `Empty` records that no further eligible demand was
+One inspection yields at most one occurrence plus a `ProviderRemainder` snapshot: `More`
+retains the provider for another turn, `Empty` records that no further eligible demand was
 observed at that instant. Either value can accompany an acquired execution or an empty
 attempt, and concurrent signals are retained independently, so `Empty` is not a drained
 queue. Occupancy of an execution entity derives only from the optional execution, never from
-the remainder. The adapter prepares a source, publishes demand, then invokes the matching
-prepared waker; an acquired execution must remain valid independently of the temporary source
+the remainder. The adapter prepares a provider, publishes demand, then invokes the matching
+prepared waker; an acquired execution must remain valid independently of the temporary provider
 reference handed back during inspection.
 
 ## Execution Context and Calling Constraints
@@ -97,17 +98,17 @@ reference handed back during inspection.
 | notify (demand signal) | yes | yes | yes | no |
 | claim and run on sleeping capacity | worker task only | no | no | no |
 | claim and run on non-sleeping capacity | no | yes | no; the handler only notifies | no |
-| register or detach a source | yes, before the source is notified | no | no | no |
+| register or detach a provider | yes, before the provider is notified | no | no | no |
 | start or stop the service | yes, during early initialisation | no | no | no |
 
-Allocation is confined by context: registering a source and preparing a service allocate in
+Allocation is confined by context: registering a provider and preparing a service allocate in
 task context; after that, notify, selection, finish, detach and notification delivery allocate
 nothing. A worker grows capacity only inside the manager task. Adapter and callback behaviour
 is the caller's responsibility, recorded as preconditions in `docs/requirements.md`.
 
 Early boot before the task, timer and interrupt providers are initialised is unsupported, as
 are NMI and CPU hotplug. A bottom-half activation validates softirq context and the target
-CPU before selecting a source, so a hard interrupt that preempts softirq is rejected with
+CPU before selecting a provider, so a hard interrupt that preempts softirq is rejected with
 `BottomHalfRunError::InvalidContext` rather than executed as a bottom half. Normal callbacks
 may sleep; bottom-half callbacks may not. A prepared bottom-half waker carries only the CPU
 and priority: with preemption disabled, local delivery raises the softirq and remote delivery
@@ -117,7 +118,7 @@ initialised and enabled with actions installed, so presence in the CPU map is no
 
 ## State Machines
 
-`PartitionDispatchState` is protected together with list membership by the owning
+`ProviderState` is protected together with list membership by the owning
 dispatcher's `SpinNoIrq` lock. Every row is a transition, not a description.
 
 | State | Event | Result |
@@ -134,9 +135,9 @@ dispatcher's `SpinNoIrq` lock. Every row is a transition, not a description.
 | InspectingDetached | finish | Detached, never requeued |
 | Detached, InspectingDetached | notify or detach | no new demand, no second closure |
 
-Each queued source owns an `Arc` transferred to its inspection. Finishing returns remaining
+Each queued provider owns an `Arc` transferred to its inspection. Finishing returns remaining
 demand to the FIFO tail before the acquired execution is consumed, and dropping an unfinished
-inspection requests another turn unless the source detached. Detachment completion is a
+inspection requests another turn unless the provider detached. Detachment completion is a
 two-condition gate rather than a state: accounting closed, and zero outstanding inspections,
 where a reference released outside the dispatch lock still counts.
 
@@ -160,7 +161,7 @@ started from.
 
 The fixed positive slot limit counts every non-empty state, so growth reserves before it
 allocates. The manager grows when no slot is reserved yet, which is the start-up baseline, or
-when demand has no usable worker and a slot is available. Saturation retains source demand
+when demand has no usable worker and a slot is available. Saturation retains provider demand
 instead of refusing anything. Excess idle workers retire while one idle baseline remains, and
 an occupied worker never retires. An idle deadline outside the timer range is omitted, leaving
 the worker usable rather than lost.
@@ -169,7 +170,7 @@ the worker usable rather than lost.
 
 ### Start-up, complete coverage or nothing
 
-1. `NormalServices::start_with_policy` validates context, boot-CPU identity and the idle
+1. `TaskContextServices::start_with_policy` validates context, boot-CPU identity and the idle
    interval before touching any state.
 2. Per CPU, three fixed boxed slices are reserved: worker states, optional task wakers, and
    optional task references. Failure here drops the prepared locals with no worker slot
@@ -182,8 +183,9 @@ the worker usable rather than lost.
    that reclaim, I/O or filesystem callbacks need. The task constructor consumes the entry
    without reboxing.
 5. Each per-CPU runtime starts in order. A recoverable failure stops and joins the
-   successful prefix, so no partial service collection is published. `start` keeps the
-   `KeepRunning` freeze policy; `Cooperative` is opt-in.
+   successful prefix, so no partial service collection is published. There is no
+   implicit freeze-policy default; each service set passes `TaskContextFreezePolicy`,
+   and `kworkng` currently passes `Cooperative`.
 6. Bottom-half preparation creates both priorities on every boot CPU without registering
    actions, and releases all detached storage on failure. Absent boot CPUs report
    `BottomHalfPrepareError::CpuUnavailable`; transport failures stay inside notification
@@ -191,7 +193,7 @@ the worker usable rather than lost.
 
 ### Steady state, one sleeping worker
 
-1. Freeze checkpoint at the top of the loop. No source inspection, execution payload or
+1. Freeze checkpoint at the top of the loop. No provider inspection, execution payload or
    worker lock survives this boundary, and a previously claimed callback has already returned.
 2. Under `dispatch.with_demand` the worker takes the worker lock and reads its protected
    phase: `Retiring` returns from the task, present demand wakes the worker and begins
@@ -200,7 +202,7 @@ the worker usable rather than lost.
 3. Parking happens outside both locks through the prepared task wait, which retains a wake
    arriving between unlocking and sleeping. A spurious wake is not availability, so the loop
    rechecks the protected phase.
-4. Selection pops one queued source, the claim runs with no dispatch lock held and no
+4. Selection pops one queued provider, the claim runs with no dispatch lock held and no
    callback executing, and finishing requeues according to the remainder.
 5. Selection is completed under the worker lock, then the service kicks: requeued demand can
    wake another worker before this callback sleeps.
@@ -222,8 +224,8 @@ finaliser has already released the task stack.
 ### Non-sleeping activation
 
 A pass validates softirq context and the CPU it was prepared for, then runs at most the
-configured number of source turns and returns whether the source list is still non-empty
-afterwards. A turn counts a source inspection, including an empty claim, so the budget bounds
+configured number of provider turns and returns whether the provider list is still non-empty
+afterwards. A turn counts a provider inspection, including an empty claim, so the budget bounds
 empty scans as well as work. A callback runs inside its turn and never spans a turn boundary.
 Remaining demand requests another activation through the prepared waker, and a producer that
 races an empty exit supplies its own notification. The provider serialises passes, and the
@@ -233,8 +235,8 @@ propagate; there is no recovery and no implicit completion of an abandoned claim
 
 ### Stop, joined and repeatable
 
-Producers stop, acquired executions drain, sources detach and their receipts are awaited
-before `NormalServices::stop`. Stop joins managers and workers, drains manager timers, and may
+Producers stop, acquired executions drain, providers detach and their receipts are awaited
+before `TaskContextServices::stop`. Stop joins managers and workers, drains manager timers, and may
 be called repeatedly. Calling it from an owned worker or manager task is rejected by the
 context check before any stop effect. Dropping the service collection does not stop live
 tasks, so an explicit joined stop is required, and bottom-half owners must outlive all
@@ -244,19 +246,19 @@ does not stop a single queue.
 ## Concurrency Model
 
 Two locks, both `SpinNoIrq`, and one order that is never reversed: **dispatch → workers**, or
-**dispatch → source completion**. A worker reads the demand flag through the dispatcher and
-only then takes the worker lock (`normal.rs:224-243`); nothing takes the worker lock and then
+**dispatch → provider completion**. A worker reads the demand flag through the dispatcher and
+only then takes the worker lock (`task_context.rs:224-243`); nothing takes the worker lock and then
 reaches for the dispatcher.
 
 | Phase | Locks held | Allocation | Callback may run |
 | --- | --- | --- | --- |
 | notify | dispatch | none | no |
-| selection, which pops one queued source | dispatch | none | no |
+| selection, which pops one queued provider | dispatch | none | no |
 | claim | none | none | no |
 | finish, which requeues | dispatch | none | no |
 | callback and payload cleanup | none | adapter's choice | yes |
 | park or wake of a worker | workers, then none across the sleep | none | no |
-| source detach and receipt | dispatch, then source completion | none after preparation | no |
+| provider detach and receipt | dispatch, then provider completion | none after preparation | no |
 
 The only atomic in the crate is the intrusive list link (`AtomicLink`, `dispatch.rs:58`).
 Membership is mutated exclusively under the dispatch lock; the link is atomic because the
@@ -269,30 +271,30 @@ Two hazards are handled explicitly. A wake arriving between unlocking and sleepi
 by the prepared task wait, so a parked worker cannot lose a notification, and a spurious wake
 is not treated as availability because the loop rechecks the protected phase before selecting.
 Reentrancy is refused at the boundary rather than reasoned about: a worker asserts the CPU it
-was created for (`normal.rs:205`), and a bottom-half pass rejects a hard interrupt that
+was created for (`task_context.rs:205`), and a bottom-half pass rejects a hard interrupt that
 preempts softirq instead of running it as a bottom half.
 
 Hot-path costs follow from one choice: the worker slot table is fixed and positive, so a
 producer's notify neither allocates nor scans, at the cost of a worker scan bounded by the
 configured slot count and cold idle maintenance that can be quadratic in that count.
-Saturation retains source demand instead of refusing a submission.
+Saturation retains provider demand instead of refusing a submission.
 
-Unsafe code in this crate is concentrated in the dispatcher: four accesses of a source's
+Unsafe code in this crate is concentrated in the dispatcher: four accesses of a provider's
 state through its `UnsafeCell` under the dispatch lock, one cursor built from an `Arc`
-pointer, and one `unsafe impl Sync` for the source type. Two further blocks exist outside the
+pointer, and one `unsafe impl Sync` for the provider type. Two further blocks exist outside the
 dispatcher, in the normal service's initialised-storage read and in the manager's timer start.
 The invariant each relies on, and the evidence that discharges it, are recorded in
 `docs/security.md`.
 
 ## Resource Lifecycle
 
-A source is registered once and owned by the dispatcher as an `Arc`. The source carries a
+A provider is registered once and owned by the dispatcher as an `Arc`. The provider carries a
 `Weak` back-reference to its dispatcher (`dispatch.rs:57,112`) and every entry point first
 compares that identity against the receiver (`dispatch.rs:138`), which both rejects a foreign
-source and prevents a strong reference cycle. When a source is selected, the queued `Arc`
+provider and prevents a strong reference cycle. When a provider is selected, the queued `Arc`
 transfers to the inspection; finishing returns remaining demand to the FIFO tail before the
 acquired execution is consumed, and dropping an unfinished inspection requests another turn
-unless the source has detached.
+unless the provider has detached.
 
 Detachment closes accounting once and completes its receipt when two conditions hold: the
 accounting is closed, and no inspection reference is outstanding, where a reference being
@@ -301,11 +303,11 @@ published under the lock, then an owning deferred wake is taken and tasks are wo
 unlocking. Callers wait through the allocation-free completion-wait adapter, with no poll
 registration, and must never complete or reset the receipt themselves. Detachment does not
 wait for acquired executions or publisher-held references, so queue shutdown has to drain
-accepted work separately. Source controls and receipt references still allocate at setup.
+accepted work separately. Provider controls and receipt references still allocate at setup.
 
 Worker capacity is owned in three parts to keep the graph acyclic: the manager task
 exclusively owns worker task references, the service owns the capacity table and the weak-task
-wakers (`normal/wake.rs:15-17`), and a worker closure retains the service rather than manager
+wakers (`task_context/wake.rs:15-17`), and a worker closure retains the service rather than manager
 ownership. Each CPU reserves three fixed boxed slices — worker states, optional wakers,
 optional task references — which replace only the final boxed-slice owners, not general vector
 storage. A failure drops the prepared locals before any slot is admitted, and a layout
@@ -316,7 +318,7 @@ Retirement has two paths that are not interchangeable. The idle policy retires a
 worker only while another idle worker remains, so the service never reaches zero capacity on
 its own; the whole-service teardown path retires without that condition, and queue shutdown
 must not use it, because a queue that stopped by detaching would otherwise lose the capacity
-its remaining sources still need.
+its remaining providers still need.
 
 Published task exit permits slot reuse. It does not assert that the upstream deferred
 finaliser has already released the task stack, which is the task layer's contract to make, not
@@ -343,7 +345,7 @@ Dates are the commits in which the decision landed, not the date this document w
   One kernel task per work item - Bad because the task count becomes unbounded and locality is
   lost.
 - Consequences: Good: notify neither allocates nor scans, and admission is O(1). Bad:
-  saturation is absorbed as retained source demand rather than relieved by growth, a worker
+  saturation is absorbed as retained provider demand rather than relieved by growth, a worker
   scan is bounded by the slot count, and cold idle maintenance can be quadratic in it. The
   reference count, stack and task-wait allocations on the growth path stay infallible.
 - Confirmation: `pool_unittest.rs::check_capacity`,
@@ -355,15 +357,15 @@ Dates are the commits in which the decision landed, not the date this document w
 - Status: accepted
 - Date: 2026-09-25 (`1532f845c`, !856)
 - Context: `SR-03` requires the signal to be allocation-free and `SR-06` requires work left at
-  a bound to be retained. A signal arriving while a source is being inspected must neither
+  a bound to be retained. A signal arriving while a provider is being inspected must neither
   insert a second list node nor be dropped.
-- Decision: We will record the signal in the source's own state under the dispatch lock and
+- Decision: We will record the signal in the provider's own state under the dispatch lock and
   requeue unconditionally at finish, even when the claim was empty.
 - Alternatives considered: Requeue immediately on notify - Bad because it breaks FIFO rotation
-  and lets one source starve the others. A per-worker event flag - Bad because it doubles the
+  and lets one provider starve the others. A per-worker event flag - Bad because it doubles the
   state that has to stay consistent and needs a second lock.
-- Consequences: Good: one list node per source, and an empty claim with a pending signal still
-  produces a turn. Bad: `SourceRemainder::Empty` can no longer be read as "the queue is
+- Consequences: Good: one list node per provider, and an empty claim with a pending signal still
+  produces a turn. Bad: `ProviderRemainder::Empty` can no longer be read as "the queue is
   drained", which is stated in `Architecture`.
 - Confirmation: `notifications_coalesce_into_one_owned_list_node`,
   `duplicate_notifications_request_only_one_list_insertion`,
@@ -376,14 +378,14 @@ Dates are the commits in which the decision landed, not the date this document w
 - Date: 2026-09-25 (`1532f845c`, !856)
 - Context: `SR-05`, `SR-06` and `AR-05` bound an activation rather than an item, because an
   item's duration belongs to the caller.
-- Decision: We will run at most the configured number of source turns per activation, count a
-  turn even when the claim is empty, and request another activation while the source list
+- Decision: We will run at most the configured number of provider turns per activation, count a
+  turn even when the claim is empty, and request another activation while the provider list
   remains non-empty.
 - Alternatives considered: A time-based bound - Bad because enforcing it would mean interrupting
   a running callback whose stack this crate does not own. An unbounded drain - Bad because one
-  long source then monopolises the path every device on that CPU shares.
+  long provider then monopolises the path every device on that CPU shares.
 - Consequences: Good: the shared path has a per-activation ceiling that holds even when many
-  sources are empty. Bad: a burst of empty sources consumes budget without executing anything,
+  providers are empty. Bad: a burst of empty providers consumes budget without executing anything,
   which is the price of bounding scans rather than work.
 - Confirmation: `bounded_pass_stops_on_empty_list_and_counts_empty_demand`,
   `bounded_pass_preserves_rotation_across_budget_exits`,
@@ -396,7 +398,7 @@ Dates are the commits in which the decision landed, not the date this document w
 - Context: `SR-07` requires urgent work to be reached without waiting on a bulk backlog, and
   `AR-06` records why ordering inside one domain is insufficient.
 - Decision: We will prepare both priorities on every boot CPU as separate services, each with
-  its own dispatcher, source list and turn budget, while the integrator owns vector
+  its own dispatcher, provider list and turn budget, while the integrator owns vector
   registration. Normal priority maps to the tasklet level and high priority to the interrupt
   level.
 - Alternatives considered: One domain with ordering by importance - Bad because a queue position
@@ -410,24 +412,24 @@ Dates are the commits in which the decision landed, not the date this document w
 ### D-05 Weak owner identity checked at every entry point
 - Status: accepted
 - Date: 2026-09-25 (`1532f845c`, !856)
-- Context: `SR-04` requires one handoff per occurrence. A source handed to the wrong dispatcher
+- Context: `SR-04` requires one handoff per occurrence. A provider handed to the wrong dispatcher
   would let two dispatchers claim the same occurrence.
-- Decision: We will store a `Weak` back-reference to the owning dispatcher in each source and
-  compare its pointer identity before any operation on the source.
+- Decision: We will store a `Weak` back-reference to the owning dispatcher in each provider and
+  compare its pointer identity before any operation on the provider.
 - Alternatives considered: A strong reference back to the dispatcher - Bad because it forms a
-  cycle and queued sources would never be released. A global handle table - Bad because it
+  cycle and queued providers would never be released. A global handle table - Bad because it
   allocates on notify and introduces an identifier space of its own.
-- Consequences: Good: no cycle, no allocation, and a foreign source panics instead of corrupting
+- Consequences: Good: no cycle, no allocation, and a foreign provider panics instead of corrupting
   a list. Bad: the check is a panic, so a mismatch is a programming error rather than a
   recoverable outcome.
 - Confirmation: `dropping_private_dispatcher_releases_queued_nodes_without_a_cycle`. The
-  foreign-source rejection itself has no test: it is the assertion at `dispatch.rs:138`,
+  foreign-provider rejection itself has no test: it is the assertion at `dispatch.rs:138`,
   covered by review only.
 
 ### D-06 Detachment receipt as a permanent completion, woken after unlock
 - Status: accepted
 - Date: 2026-09-25 (`1532f845c`, !856)
-- Context: `SR-12` requires removing a source to reach a point where no in-progress
+- Context: `SR-12` requires removing a provider to reach a point where no in-progress
   inspection can still reach it, without waiting for a callback, and `AR-10` fixes the
   boundary of that promise to inspection reachability only.
 - Decision: We will count outstanding inspections including references released outside the
@@ -437,7 +439,7 @@ Dates are the commits in which the decision landed, not the date this document w
   and adds a second lifetime to manage. Waiting under the dispatch lock - Bad because the
   callback path takes that lock, so it deadlocks.
 - Consequences: Good: one permanent completion state, no re-registration, and late notices
-  cannot reopen a detached source. Bad: the receipt does not cover acquired executions or
+  cannot reopen a detached provider. Bad: the receipt does not cover acquired executions or
   publisher-held references, so the caller still has to drain accepted work.
 - Confirmation: `detach_waits_for_inspection_and_ignores_backlog_notices_and_drop_retry`,
   `detachment_wakes_after_unlock_exactly_once_in_both_finish_orders`,
@@ -481,7 +483,7 @@ Dates are the commits in which the decision landed, not the date this document w
   Bad because it changes behaviour silently.
 - Consequences: Good: `KeepRunning` services keep ordinary parking and shared kernel defaults
   are unchanged, and a cooperative worker never acknowledges a freeze mid-selection or
-  mid-callback. Bad: only dedicated sources qualify, so a callback that needs other frozen tasks
+  mid-callback. Bad: only dedicated providers qualify, so a callback that needs other frozen tasks
   to finish makes the coordinator time out, and power-management, RTC and recovery work must use
   separate service sets. The cooperative manager retains its timer and worker references while
   frozen, and stop or join must occur after thaw.
@@ -529,15 +531,15 @@ Dates are the commits in which the decision landed, not the date this document w
 - Status: accepted
 - Date: 2026-09-25 (`1532f845c`, !856)
 - Context: test-only, so it serves no requirement id. The contract fixtures must observe
-  destruction before return and exactly-once cleanup after a source's final release, without
+  destruction before return and exactly-once cleanup after a provider's final release, without
   changing production ownership.
-- Decision: We will keep erased source and execution callbacks in boxed owners allocated with the
+- Decision: We will keep erased provider and execution callbacks in boxed owners allocated with the
   nowait flag, consume the execution wrapper when it calls its mutable callback, and take the
   drop probe from an option inside the callback.
 - Alternatives considered: Allocating fixtures with the reclaim-safe flag - Bad because the
   fixture would exercise a different allocation path from the one under test. Recording the
   probe outside the callback - Bad because it cannot prove destruction happened before return.
-- Consequences: Good: fixture allocations remain fatal on failure and production source ownership
+- Consequences: Good: fixture allocations remain fatal on failure and production provider ownership
   and worker admission are untouched. Bad: this constrains test code only, and does not make
   nested allocations, task preparation or later callbacks safe in atomic context.
 - Confirmation: `execution_unittest.rs`, and the two fixtures exported by
@@ -571,5 +573,5 @@ management layer's integration tests, and do not exercise hotplug, which is out 
 | --- | --- | --- |
 | 2026-09-25 | Initial services: dispatcher, normal capacity and bottom-half capacity (`1532f845c`, !856) | — |
 | 2026-11-12 | Cooperative freeze policy added (`28c7f6354`, !1341) | — |
-| 2026-12-03 | Restructured to the four-lane standard. The two change-log sections that opened this file became `D-07` and `D-11`; motivation moved to `docs/requirements.md`; caller-facing non-promises moved to its `Limitations` and `Non-Goals`; the stage note about the legacy workqueue was dropped as process state; every claim about a lock, a state or a drop path was re-checked against the source, which corrected two overstatements - the deferred task-stack release belongs to the task layer, and the intrusive link's atomicity is a library requirement rather than a lock-free handoff | — |
+| 2026-12-03 | Restructured to the four-lane standard. The two change-log sections that opened this file became `D-07` and `D-11`; motivation moved to `docs/requirements.md`; caller-facing non-promises moved to its `Limitations` and `Non-Goals`; the stage note about the legacy workqueue was dropped as process state; every claim about a lock, a state or a drop path was re-checked against the provider, which corrected two overstatements - the deferred task-stack release belongs to the task layer, and the intrusive link's atomicity is a library requirement rather than a lock-free handoff | — |
 | 2026-12-03 | Reconciled with `docs/requirements.md` 1.1: `D-06` cites `SR-12` instead of a stop precondition, `Resource Lifecycle` records that the idle policy keeps one idle entity while whole-service teardown deliberately bypasses it, and "turn allowance" was renamed to "turn budget" to stop colliding with the queue layer's in-progress limit. | WeiKang Guo |

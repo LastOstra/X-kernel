@@ -5,13 +5,13 @@
 //! Queue ownership, immutable configuration and common admission control.
 
 use alloc::sync::{Arc, Weak};
-use core::{mem::MaybeUninit, num::NonZeroUsize, sync::atomic::AtomicUsize, task::Waker};
+use core::{mem::MaybeUninit, num::NonZeroUsize, sync::atomic::AtomicUsize};
 
 use kalloc_types::{AllocFlags, KBox};
 use kcpu_id_map::LogicalCpuId;
 use kerrno::KResult;
 use ksync::Mutex;
-use kworkerpool_ng::PartitionDispatch;
+use kworkerpool_ng::ProviderBinding;
 
 mod api;
 mod color;
@@ -22,9 +22,9 @@ mod execution;
 mod flush;
 mod freeze;
 pub(crate) mod partition;
+mod provider;
 mod routing;
 mod shutdown;
-mod source;
 mod submission;
 
 use color::ColorCompletion;
@@ -32,8 +32,8 @@ pub use config::{CpuPolicy, QueueConfig, QueueConfigError};
 use control::COLOR_COUNT;
 pub use freeze::{FrozenQueue, QueueFreezeCancellation, QueueFreezeError};
 use partition::QueuePartition;
-pub use source::QueuePartitionSource;
-use source::QueueSource;
+use provider::QueueProviderBinding;
+pub use provider::QueueWorkAdapter;
 pub use submission::SubmitError;
 
 /// Owns a validated configuration and uninitialized partition storage.
@@ -169,52 +169,64 @@ impl Queue {
         )
     }
 
-    /// Bind every allowed CPU before exposure. Providers supply matching CPU/category
-    /// services and IRQ-compatible kicks that retain no Queue/Work/registration.
-    /// This is internal construction, not runtime readiness or public initialization.
-    /// Call in sleepable task context. Retain live providers until ordinary drain
-    /// and source detachment finish; Queue does not start or stop execution services.
+    /// Bind every allowed CPU before exposure, using the execution-service binder.
+    ///
+    /// The binder receives the queue-specific provider payload and returns the
+    /// opaque binding; callers never see the dispatcher. Each binding owns its
+    /// persistent registration and notification capability.
     ///
     /// # Panics
-    /// Propagates provider closure panics and fatal kernel allocation failures.
-    pub(crate) fn with_dispatch(
+    /// Propagates binder panics and fatal kernel allocation failures. Panics if
+    /// the binder returns None for a configured queue CPU.
+    pub(crate) fn with_provider(
         prepared: PreparedQueue,
-        mut service: impl FnMut(
+        mut bind: impl FnMut(
             LogicalCpuId,
-        ) -> (Arc<PartitionDispatch<QueuePartitionSource>>, Arc<Waker>),
+            QueueWorkAdapter,
+        ) -> Option<ProviderBinding<QueueWorkAdapter>>,
     ) -> Arc<Self> {
         Self::prepare(
             prepared,
             |queue, cpu| {
-                let (dispatch, kick) = service(cpu);
-                Some(QueueSource::new(queue.clone(), cpu, dispatch, kick))
+                let adapter = QueueWorkAdapter::new(queue.clone(), cpu);
+                let provider = bind(cpu, adapter).map(QueueProviderBinding::new);
+                assert!(
+                    provider.is_some(),
+                    "provider binder must cover every queue CPU"
+                );
+                provider
             },
             |partition| partition,
         )
     }
 
     /// Binds execution and named per-CPU diagnostics before exposing the queue.
-    /// Has the same context/provider lifetime contract as [`Self::with_dispatch`].
+    /// Has the same context/provider lifetime contract as [`Self::with_provider`].
     /// The directory retains only weak diagnostic records, never this queue.
-    /// Names are copied inline during preparation as UTF-8 prefixes of at most
-    /// 31 bytes. They are diagnostic labels, not unique queue identifiers.
     ///
     /// # Panics
-    /// Propagates provider closure panics and fatal kernel allocation failures.
+    /// Propagates binder panics and fatal kernel allocation failures. Panics if
+    /// the binder returns None for a configured queue CPU.
     #[cfg(feature = "stall-check")]
-    pub(crate) fn with_dispatch_and_diagnostics(
+    pub(crate) fn with_provider_and_diagnostics(
         prepared: PreparedQueue,
         name: &str,
         directory: &crate::diagnostics::Directory,
-        mut service: impl FnMut(
+        mut bind: impl FnMut(
             LogicalCpuId,
-        ) -> (Arc<PartitionDispatch<QueuePartitionSource>>, Arc<Waker>),
+            QueueWorkAdapter,
+        ) -> Option<ProviderBinding<QueueWorkAdapter>>,
     ) -> Arc<Self> {
         Self::prepare(
             prepared,
             |queue, cpu| {
-                let (dispatch, kick) = service(cpu);
-                Some(QueueSource::new(queue.clone(), cpu, dispatch, kick))
+                let adapter = QueueWorkAdapter::new(queue.clone(), cpu);
+                let provider = bind(cpu, adapter).map(QueueProviderBinding::new);
+                assert!(
+                    provider.is_some(),
+                    "provider binder must cover every queue CPU"
+                );
+                provider
             },
             |partition| {
                 let record = directory.register(name, partition.cpu_id());
@@ -225,7 +237,7 @@ impl Queue {
 
     fn prepare(
         prepared: PreparedQueue,
-        mut source: impl FnMut(&Weak<Self>, LogicalCpuId) -> Option<QueueSource>,
+        mut provider: impl FnMut(&Weak<Self>, LogicalCpuId) -> Option<QueueProviderBinding>,
         mut decorate: impl FnMut(QueuePartition) -> QueuePartition,
     ) -> Arc<Self> {
         let PreparedQueue { config, storage } = prepared;
@@ -235,7 +247,7 @@ impl Queue {
                 Arc::new(decorate(QueuePartition::with_source(
                     cpu,
                     NonZeroUsize::new(config.max_active()).expect("validated positive allowance"),
-                    source(queue, cpu),
+                    provider(queue, cpu),
                 )))
             }),
             config,

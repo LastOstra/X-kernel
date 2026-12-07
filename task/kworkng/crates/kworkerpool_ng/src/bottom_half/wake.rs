@@ -2,7 +2,7 @@
 // Copyright 2025 KylinSoft Co., Ltd. <https://www.kylinos.cn/>
 // See LICENSES for license details.
 
-//! Prepared notification identity, independent of service and source lifetime.
+//! Prepared notification identity, independent of service and provider lifetime.
 
 use alloc::{sync::Arc, task::Wake};
 use core::task::Waker;
@@ -49,7 +49,7 @@ impl Wake for BottomHalfWake {
                 BottomHalfPriority::High => kipi::notify_highpri_bottom_half(self.cpu),
             };
             // Preparation validated the immutable boot map. Failure here is an
-            // invariant violation, not a recoverable loss of accepted source demand.
+            // invariant violation, not a recoverable loss of accepted provider demand.
             result.expect("prepared BH target remains present without CPU hotplug");
         }
     }

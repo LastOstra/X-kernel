@@ -6,7 +6,7 @@
 
 use ktime_types::MonotonicInstant;
 
-/// Protected by the owning normal service together with its source demand.
+/// Protected by the owning normal service together with its provider demand.
 /// Occupied includes sleeping callbacks and resource cleanup. Only Parked owns
 /// an idle timestamp; waking discards it rather than retaining stale idle age.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]

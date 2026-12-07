@@ -5,27 +5,31 @@
 //! Normal-service lifecycle, durable management waits and prepared deadline timer.
 
 use alloc::sync::Arc;
+#[cfg(unittest)]
 use core::num::NonZeroUsize;
 
 use kalloc_types::{AllocFlags, KBox};
-use kcpu_id_map::{KCpuMask, KCpuMaskExt, LogicalCpuId};
+#[cfg(unittest)]
+use kcpu_id_map::LogicalCpuId;
+use kcpu_id_map::{KCpuMask, KCpuMaskExt};
 use kerrno::KResult;
 use ktask::future::PreparedTaskWait;
 use ktime_types::{MonotonicInstant, TimeSpan};
 
-use super::{NormalFreezePolicy, NormalService, PartitionWorkSource, WorkerState};
+#[cfg(unittest)]
+use super::TaskContextFreezePolicy;
+use super::{ExecutionProvider, TaskContextService, WorkerState};
 
 /// Sole manager-side owner of task references for one prepared normal service.
 /// Exclusive access serializes creation/reaping; no asynchronous slot commands
 /// escape this owner. The provider runs this owner in a CPU-bound manager task.
 pub(crate) struct WorkerManager<S> {
-    pub(super) service: Arc<NormalService<S>>,
+    pub(super) service: Arc<TaskContextService<S>>,
     tasks: KBox<[Option<ktask::KtaskRef>]>,
-    idle_for: TimeSpan,
     is_stopping: bool,
 }
 
-impl<S: PartitionWorkSource + Send + Sync + 'static> WorkerManager<S> {
+impl<S: ExecutionProvider + Send + Sync + 'static> WorkerManager<S> {
     /// Reserves fixed metadata before any task preparation or worker admission.
     /// Caller must satisfy flags' context contract; nested Arc policy is unchanged.
     #[cfg(unittest)]
@@ -35,21 +39,39 @@ impl<S: PartitionWorkSource + Send + Sync + 'static> WorkerManager<S> {
         idle_for: TimeSpan,
         flags: AllocFlags,
     ) -> KResult<Self> {
-        Self::new_with_policy(cpu, limit, idle_for, flags, NormalFreezePolicy::KeepRunning)
+        Self::new_with_policy(
+            cpu,
+            limit,
+            idle_for,
+            flags,
+            TaskContextFreezePolicy::KeepRunning,
+        )
     }
 
+    #[cfg(unittest)]
     pub(super) fn new_with_policy(
         cpu: LogicalCpuId,
         limit: NonZeroUsize,
         idle_for: TimeSpan,
         flags: AllocFlags,
-        freeze_policy: NormalFreezePolicy,
+        freeze_policy: TaskContextFreezePolicy,
     ) -> KResult<Self> {
-        assert!(idle_for > TimeSpan::ZERO, "idle interval must be positive");
-        Ok(Self {
-            service: NormalService::new_with_policy(cpu, limit, flags, freeze_policy)?,
-            tasks: super::empty_slots(limit, flags)?,
+        let config = Arc::new(super::TaskContextConfig {
+            limit,
             idle_for,
+            policy: freeze_policy,
+        });
+        let service = TaskContextService::new_with_config(cpu, config, flags)?;
+        Self::new_with_service(service, flags)
+    }
+
+    pub(super) fn new_with_service(
+        service: Arc<TaskContextService<S>>,
+        flags: AllocFlags,
+    ) -> KResult<Self> {
+        Ok(Self {
+            tasks: super::empty_slots(service.config.limit, flags)?,
+            service,
             is_stopping: false,
         })
     }
@@ -84,7 +106,7 @@ impl<S: PartitionWorkSource + Send + Sync + 'static> WorkerManager<S> {
             workers.manager_waker = Some(wait.waker());
         }
         loop {
-            self.service.freeze_policy.checkpoint();
+            self.service.config.policy.checkpoint();
             let stop_requested = self.service.workers.lock().stop_requested;
             if stop_requested && !self.is_stopping {
                 self.stop_if_idle();
@@ -107,9 +129,9 @@ impl<S: PartitionWorkSource + Send + Sync + 'static> WorkerManager<S> {
                 timer.cancel_sync();
                 timer_needs_cancel = false;
             }
-            // Source/idle/stop changes after the pass deliver a durable task wake.
+            // Provider/idle/stop changes after the pass deliver a durable task wake.
             // An earlier wake is consumed here rather than lost before sleeping.
-            self.service.freeze_policy.park(&mut wait);
+            self.service.config.policy.park(&mut wait);
         }
         // Exclude further timer delivery before withdrawing the task-bound waker.
         drop(timer);
@@ -128,7 +150,9 @@ impl<S: PartitionWorkSource + Send + Sync + 'static> WorkerManager<S> {
             if has_demand {
                 return None;
             }
-            workers.pool.next_idle_deadline(self.idle_for)
+            workers
+                .pool
+                .next_idle_deadline(self.service.config.idle_for)
         })
     }
 
@@ -167,7 +191,7 @@ impl<S: PartitionWorkSource + Send + Sync + 'static> WorkerManager<S> {
             self.tasks[worker] = Some(task);
             self.service.workers.lock().pool.worker_prepared(worker);
             // Activation may run the worker immediately. Do not overwrite its
-            // phase afterwards, even if the source backlog disappeared meantime.
+            // phase afterwards, even if the provider backlog disappeared meantime.
             ktask::activate_task(self.tasks[worker].as_ref().unwrap());
         }
         for worker in 0..self.tasks.len() {
@@ -176,7 +200,10 @@ impl<S: PartitionWorkSource + Send + Sync + 'static> WorkerManager<S> {
                     return None;
                 }
                 let mut workers = self.service.workers.lock();
-                if workers.pool.request_retirement(worker, now, self.idle_for) {
+                if workers
+                    .pool
+                    .request_retirement(worker, now, self.service.config.idle_for)
+                {
                     Some(workers.wakers[worker].as_ref().unwrap().clone())
                 } else {
                     None
@@ -203,7 +230,7 @@ impl<S: PartitionWorkSource + Send + Sync + 'static> WorkerManager<S> {
     }
 
     /// Whole-service teardown only, never Queue shutdown. The provider must have
-    /// stopped producers and drained/detached sources. Refuses without effects
+    /// stopped producers and drained/detached providers. Refuses without effects
     /// while startup, selection or execution remains. After success, run passes
     /// until is_stopped; no live runtime resource is destroyed under protection.
     pub(crate) fn stop_if_idle(&mut self) -> bool {
