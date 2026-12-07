@@ -69,3 +69,26 @@ CLAUDE.md
 
 # Local validation and scratch data; keep on disk but never track.
 /.scratch/
+
+# Local Linux kernel files
+/fs/filesystems/linux/
+/fs/filesystems/linux/*
+
+# Local kext4 test files
+/fs/filesystems/kext4/ext4_cve_retest_kit/
+/fs/filesystems/kext4/starry-test-harness/
+
+# filebench cross-build intermediates (final binary filebench-aarch64 is kept)
+/fs/filesystems/kext4/test/filebench/build/
+/fs/filesystems/kext4/test/filebench/filebench-src/
+/fs/filesystems/kext4/test/filebench/patches/
+
+# Linux baseline runner intermediates: the temporary initramfs (busybox + ext4/jbd2
+# .ko modules) is rebuilt from the harness on every run, so only the parsed results
+# (results.json, fio-raw.json, serial.log, per-workload logs) are worth keeping.
+/fs/filesystems/kext4/test/results/**/initramfs-work/
+/fs/filesystems/kext4/test/results/**/*.cpio.gz
+
+# Disk image backups such as disk.img.bak-fio; the `*.img` rule above does not
+# match them because the filename no longer ends in `.img`.
+*.img.*
