@@ -626,6 +626,14 @@ The table retains exclusive access while the callback runs. Partial-leaf ranges
 are rejected before invoking it; an earlier updated prefix still requires the
 normal synchronous retirement boundary on failure.
 
+## User mapping count boundary
+
+User mapping counts account for published leaves while the page-table owner
+still holds the backing. They grant no capability to inspect page contents.
+The handler checks metadata coverage before accounting for raw mappings, and
+borrowed roots do not change the counts. Allocation or comparison failures
+before publication leave counts unchanged.
+
 ## Owned-subtree exit unmapping
 
 `unmap_all_owned` consumes the table's valid descriptor hierarchy rather than an

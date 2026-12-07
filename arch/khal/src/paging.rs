@@ -59,6 +59,14 @@ impl PagingHandler for PagingHandlerImpl {
             .map_err(|_| page_table::PtError::NoMemory)
     }
 
+    fn update_user_mapping_count(
+        previous: Option<PhysAddr>,
+        current: Option<PhysAddr>,
+        page_count: usize,
+    ) {
+        kalloc::update_user_mapping_count(previous, current, page_count);
+    }
+
     fn alloc_frame_raw() -> Option<PhysAddr> {
         assert!(
             kalloc::is_page_allocator_ready(),

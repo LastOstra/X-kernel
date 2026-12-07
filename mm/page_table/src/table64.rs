@@ -352,13 +352,32 @@ impl<M: PagingMetaData, PTE: PageTableEntry, H: PagingHandler> PageTable64<M, PT
         crate::walk_page_table!(self, vaddr, table_of, next_table, ref)
     }
 
+    fn tracked_user_mapping(&self, entry: &PTE) -> Option<PhysAddr> {
+        if self.is_kernel || !entry.is_present() {
+            return None;
+        }
+        let flags = entry.flags();
+        (flags.contains(PagingFlags::USER)
+            && !flags.intersects(PagingFlags::DEVICE | PagingFlags::UNCACHED))
+        .then(|| entry.paddr())
+    }
+
+    fn account_leaf_change(&self, previous: &PTE, current: &PTE, size_bytes: usize) {
+        let previous = self.tracked_user_mapping(previous);
+        let current = self.tracked_user_mapping(current);
+        if previous != current {
+            H::update_user_mapping_count(previous, current, size_bytes / PAGE_SIZE_4K);
+        }
+    }
+
     fn dealloc_entry(&self, entry: &PTE, level: usize) {
         if entry.is_unused() {
             return;
         }
         if level == M::LEVELS - 1 || entry.is_huge() {
+            let bytes = 1usize << (12 + 9 * (M::LEVELS - 1 - level));
+            self.account_leaf_change(entry, &PTE::EMPTY, bytes);
             if entry.is_managed() {
-                let bytes = 1usize << (12 + 9 * (M::LEVELS - 1 - level));
                 // SAFETY: This inactive owned subtree is being destroyed once,
                 // after required hardware retirement. Borrowed roots are skipped
                 // by Drop and copy_from rejects live managed destination leaves.
@@ -717,7 +736,10 @@ impl<'a, M: PagingMetaData, PTE: PageTableEntry, H: PagingHandler> PageTableMut<
         if !entry.is_unused() {
             return Err(PtError::AlreadyMapped);
         }
-        *entry = PageTableEntry::new_page(paddr.align_down(page_size), flags, page_size.is_huge());
+        let replacement = PTE::new_page(paddr.align_down(page_size), flags, page_size.is_huge());
+        *entry = replacement;
+        self.inner
+            .account_leaf_change(&PTE::EMPTY, &replacement, page_size as usize);
         // The entry was verified unused above, so architectures that cannot
         // cache a translation for an invalid entry need no invalidation here;
         // they only owe the other walkers an ordered entry write, which
@@ -793,6 +815,8 @@ impl<'a, M: PagingMetaData, PTE: PageTableEntry, H: PagingHandler> PageTableMut<
         // exact transfer; publishing it does not acquire another reference.
         let _transfer = H::mapping_reference_into_raw(reference);
         *entry = replacement;
+        self.inner
+            .account_leaf_change(&PTE::EMPTY, &replacement, size as usize);
         if M::INVALID_TO_VALID_NEEDS_TLBI {
             self.flush_leaf(vaddr, size);
         } else {
@@ -928,6 +952,9 @@ impl<'a, M: PagingMetaData, PTE: PageTableEntry, H: PagingHandler> PageTableMut<
             let _transfer = H::mapping_reference_into_raw(reference);
             *entry = replacement;
         }
+        let updated_entry = *entry;
+        self.inner
+            .account_leaf_change(&old_entry, &updated_entry, size as usize);
         self.flush_leaf(vaddr, size);
         self.retire_mapping_reference(old_entry, size as usize);
         Ok(current)
@@ -980,6 +1007,9 @@ impl<'a, M: PagingMetaData, PTE: PageTableEntry, H: PagingHandler> PageTableMut<
             entry.set_paddr(paddr);
             entry.set_flags(flags, size.is_huge());
         }
+        let updated_entry = *entry;
+        self.inner
+            .account_leaf_change(&old_entry, &updated_entry, size as usize);
         self.flush_leaf(vaddr, size);
         if flags.is_empty() {
             self.retire_mapping_reference(old_entry, size as usize);
@@ -1055,6 +1085,9 @@ impl<'a, M: PagingMetaData, PTE: PageTableEntry, H: PagingHandler> PageTableMut<
             entry.set_paddr(paddr);
             entry.set_flags(flags, size.is_huge());
         }
+        let updated_entry = *entry;
+        self.inner
+            .account_leaf_change(&old_entry, &updated_entry, size as usize);
         self.flush_leaf(vaddr, size);
         if flags.is_empty() {
             self.retire_mapping_reference(old_entry, size as usize);
@@ -1101,6 +1134,9 @@ impl<'a, M: PagingMetaData, PTE: PageTableEntry, H: PagingHandler> PageTableMut<
         } else {
             entry.set_flags(flags, size.is_huge());
         }
+        let updated_entry = *entry;
+        self.inner
+            .account_leaf_change(&old_entry, &updated_entry, size as usize);
         self.flush_leaf(vaddr, size);
         if flags.is_empty() {
             self.retire_mapping_reference(old_entry, size as usize);
@@ -1126,16 +1162,16 @@ impl<'a, M: PagingMetaData, PTE: PageTableEntry, H: PagingHandler> PageTableMut<
             return Err(PtError::InvalidAddress);
         }
         let (entry, size) = self.get_entry_mut(vaddr)?;
-        if !entry.is_present() {
+        let previous = *entry;
+        if !previous.is_present() {
             return Err(PtError::NotMapped);
         }
-        let paddr = entry.paddr();
-        let flags = entry.flags();
-        let old_entry = *entry;
         entry.clear();
+        self.inner
+            .account_leaf_change(&previous, &PTE::EMPTY, size as usize);
         self.flush_leaf(vaddr, size);
-        self.retire_mapping_reference(old_entry, size as usize);
-        Ok((paddr, flags, size))
+        self.retire_mapping_reference(previous, size as usize);
+        Ok((previous.paddr(), previous.flags(), size))
     }
 
     /// Maps a contiguous region of virtual addresses to physical addresses.
@@ -1271,6 +1307,8 @@ impl<'a, M: PagingMetaData, PTE: PageTableEntry, H: PagingHandler> PageTableMut<
                     entry.clear();
                     self.flush = ToFlush::Full;
                     let size_bytes = 1usize << (12 + 9 * (M::LEVELS - 1 - level));
+                    self.inner
+                        .account_leaf_change(&old_entry, &PTE::EMPTY, size_bytes);
                     self.retire_mapping_reference(old_entry, size_bytes);
                 }
             } else if entry.is_table() {
@@ -1360,6 +1398,8 @@ impl<'a, M: PagingMetaData, PTE: PageTableEntry, H: PagingHandler> PageTableMut<
                     }
                     let old_entry = *entry;
                     entry.clear();
+                    self.inner
+                        .account_leaf_change(&old_entry, &PTE::EMPTY, page_size as usize);
                     self.flush_leaf(start.into(), page_size);
                     self.retire_mapping_reference(old_entry, page_size as usize);
                 } else if entry.is_table() {
@@ -1493,8 +1533,8 @@ impl<'a, M: PagingMetaData, PTE: PageTableEntry, H: PagingHandler> PageTableMut<
         );
         for i in start_idx..end_idx {
             let entry = &mut dst_table[i];
-            if !self.inner.borrowed_entries.set(i, true) && self.next_table(entry).is_ok() {
-                self.dealloc_tree(entry.paddr(), 1);
+            if !self.inner.borrowed_entries.set(i, true) {
+                self.inner.dealloc_entry(entry, 0);
             }
             *entry = src_table[i];
         }

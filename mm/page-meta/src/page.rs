@@ -43,6 +43,7 @@ pub enum UsageKind {
 /// an Unreferenced snapshot grants ownership. Representation remains private.
 pub struct PageMeta {
     references: AtomicUsize,
+    user_mappings: AtomicUsize,
     /// Offset from the allocation head, in pages. The page-meta table covers
     /// guest memory in 4 KiB units; 16 bits bound a single allocation to
     /// 65535 tail pages, which exceeds the allocator's supported order.
@@ -62,11 +63,37 @@ impl PageMeta {
     pub(crate) const fn new() -> Self {
         Self {
             references: AtomicUsize::new(0),
+            user_mappings: AtomicUsize::new(0),
             head_offset_pages: AtomicU16::new(0),
             usage_kind: AtomicU8::new(UsageKind::Global as u8),
             allocation_order_and_flags: AtomicU8::new(0),
             memcg: AtomicU32::new(0),
         }
+    }
+
+    /// Number of present ordinary user mappings of this base frame.
+    ///
+    /// Each leaf contributes once per covered frame. This diagnostic count
+    /// grants no ownership and may change while another address space mutates.
+    pub fn user_mapping_count(&self) -> usize {
+        self.user_mappings.load(Ordering::Relaxed)
+    }
+
+    /// Records a published user mapping while its backing remains live.
+    ///
+    /// The page-table owner serializes mutation of the leaf and balances this
+    /// operation with a removal before the frame can be returned to inventory.
+    pub fn add_user_mapping(&self) {
+        // Each mapping occupies a PTE in RAM, so the count fits in a usize.
+        self.user_mappings.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Removes one previously recorded user mapping of this frame.
+    ///
+    /// The page-table owner has removed the leaf and still retains its backing.
+    pub fn remove_user_mapping(&self) {
+        let previous = self.user_mappings.fetch_sub(1, Ordering::Relaxed);
+        debug_assert_ne!(previous, 0, "unbalanced user mapping removal");
     }
 
     pub(crate) fn mark_permanent(&mut self) {
@@ -136,7 +163,7 @@ const SPLITTING: usize = usize::MAX - 2;
 const MAX_REFERENCES: usize = usize::MAX - 3;
 
 #[cfg(target_pointer_width = "64")]
-const _: () = assert!(core::mem::size_of::<PageMeta>() == 16);
+const _: () = assert!(core::mem::size_of::<PageMeta>() == 24);
 
 /// Snapshot of the optional page-lifetime reference protocol.
 ///

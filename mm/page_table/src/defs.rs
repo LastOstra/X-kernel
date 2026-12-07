@@ -490,6 +490,18 @@ pub trait PagingHandler: Sized {
         Err(PtError::InvalidAddress)
     }
 
+    /// Accounts for changed present, cacheable user leaves in ordinary RAM.
+    ///
+    /// The exclusive table owner has committed the PTE change. Page-aligned
+    /// physical ranges cover `page_count` base frames and their backing is
+    /// still live. Raw-only handlers can leave this as a no-op.
+    fn update_user_mapping_count(
+        _previous: Option<PhysAddr>,
+        _current: Option<PhysAddr>,
+        _page_count: usize,
+    ) {
+    }
+
     /// Allocates a 4K-aligned physical frame.
     ///
     /// # Returns

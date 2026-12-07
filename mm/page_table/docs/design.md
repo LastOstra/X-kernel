@@ -711,6 +711,18 @@ no second lookup of that leaf is needed to apply the chosen permissions. Holes
 are skipped. Empty flags retire managed backing through the normal flush batch.
 A range cutting through a leaf is rejected before its policy or update runs.
 
+## User mapping counts
+
+The frame provider observes changes to present, cacheable user leaves in user
+page tables. Each leaf contributes one mapping per covered base frame. The
+provider looks up ordinary RAM and skips uncovered or permanently reserved
+frames. Kernel page tables and borrowed subtrees contribute no extra mappings.
+
+The update follows PTE publication under exclusive table access and precedes
+release of the old backing. A permission update with the same eligible
+physical range leaves its count unchanged. A removed translation no longer
+contributes to the count while its backing hold waits for TLB retirement.
+
 ## Owned-subtree exit teardown
 
 `PageTableMut::unmap_all_owned` traverses each owned descriptor subtree once,

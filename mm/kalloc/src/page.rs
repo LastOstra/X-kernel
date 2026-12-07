@@ -345,6 +345,43 @@ fn checked_page_count(num_pages: usize) -> AllocResult<()> {
     Ok(())
 }
 
+/// Returns the user mapping count for an ordinary RAM base frame.
+///
+/// Uncovered frames and permanent metadata storage have no count. The
+/// result is an observation and grants no hold on the allocation.
+pub fn user_mapping_count(paddr: PhysAddr) -> Option<usize> {
+    user_frame_metadata(paddr.as_usize() / PAGE_SIZE_4K)
+        .map(page_meta::PageMeta::user_mapping_count)
+}
+
+fn user_frame_metadata(pfn: usize) -> Option<&'static page_meta::PageMeta> {
+    page_meta::lookup(pfn).filter(|page| !page.is_permanent())
+}
+
+/// Records the change in ordinary user leaves after a page-table mutation.
+///
+/// The supplied page-aligned ranges remain backed throughout the update.
+/// The caller serializes the PTE change and supplies only the removed and
+/// installed user ranges, before it releases any backing for the old leaf.
+pub fn update_user_mapping_count(
+    previous: Option<PhysAddr>,
+    current: Option<PhysAddr>,
+    page_count: usize,
+) {
+    if let Some(paddr) = current {
+        let first_pfn = paddr.as_usize() / PAGE_SIZE_4K;
+        for page in (first_pfn..first_pfn + page_count).filter_map(user_frame_metadata) {
+            page.add_user_mapping();
+        }
+    }
+    if let Some(paddr) = previous {
+        let first_pfn = paddr.as_usize() / PAGE_SIZE_4K;
+        for page in (first_pfn..first_pfn + page_count).filter_map(user_frame_metadata) {
+            page.remove_user_mapping();
+        }
+    }
+}
+
 /// Allocates an uninitialized independently referenced base page.
 ///
 /// # Errors

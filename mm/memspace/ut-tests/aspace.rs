@@ -1113,6 +1113,38 @@ fn clear_removes_present_and_zapped_linear_mappings() {
 }
 
 #[def_test]
+fn user_mapcount_follows_explicit_linear_and_shared_vma_unmap() {
+    let start = VirtAddr::from_usize(0x4000);
+    let alias = start + PAGE_SIZE_4K;
+    let flags = MappingFlags::USER | MappingFlags::READ;
+    let mut aspace = MmSpace::new_empty_user(start, 2 * PAGE_SIZE_4K).unwrap();
+    let backing = map_shared(&mut aspace, start.as_usize(), PAGE_SIZE_4K, flags);
+    let paddr = aspace.page_table().query(start).unwrap().0;
+    assert_eq!(kalloc::user_mapping_count(paddr), Some(1));
+
+    aspace
+        .map_linear(alias, paddr, PAGE_SIZE_4K, flags)
+        .unwrap();
+    assert_eq!(kalloc::user_mapping_count(paddr), Some(2));
+
+    aspace.unmap(alias, PAGE_SIZE_4K).unwrap();
+    assert_eq!(kalloc::user_mapping_count(paddr), Some(1));
+    assert_eq!(
+        aspace.page_table().query(alias),
+        Err(PagingError::NotMapped)
+    );
+    assert_eq!(aspace.page_table().query(start).unwrap().0, paddr);
+
+    aspace.unmap(start, PAGE_SIZE_4K).unwrap();
+    assert_eq!(kalloc::user_mapping_count(paddr), Some(0));
+    assert_eq!(
+        aspace.page_table().query(start),
+        Err(PagingError::NotMapped)
+    );
+    drop(backing);
+}
+
+#[def_test]
 fn synchronous_invalidation_is_complete_after_mm_destruction() {
     let mm = Arc::new(Mutex::new(MmSpace::new_user_empty().unwrap()));
     let handle = mm.lock().invalidate_handle(&mm);
@@ -1639,10 +1671,20 @@ fn mprotect_restores_only_exclusive_private_pages_without_populating_holes() {
         assert!(parent.handle_page_fault(addr, PageFaultFlags::WRITE).is_resolved());
         parent.write(addr, &[byte]).unwrap();
     }
+    let original_first = parent.page_table().query(start).unwrap().0;
+    let shared = parent.page_table().query(second).unwrap().0;
+    assert_eq!(kalloc::user_mapping_count(original_first), Some(1));
+    assert_eq!(kalloc::user_mapping_count(shared), Some(1));
     let child = parent.try_clone().unwrap();
+    assert_eq!(kalloc::user_mapping_count(original_first), Some(2));
+    assert_eq!(kalloc::user_mapping_count(shared), Some(2));
+
     assert!(parent.handle_page_fault(start, PageFaultFlags::WRITE).is_resolved());
     let exclusive = parent.page_table().query(start).unwrap().0;
-    let shared = parent.page_table().query(second).unwrap().0;
+    assert_ne!(exclusive, original_first);
+    assert_eq!(kalloc::user_mapping_count(exclusive), Some(1));
+    assert_eq!(kalloc::user_mapping_count(original_first), Some(1));
+    assert_eq!(kalloc::user_mapping_count(shared), Some(2));
     parent.protect(start, PAGE_SIZE_4K, flags - MappingFlags::WRITE).unwrap();
     parent.protect(start, len, flags - MappingFlags::WRITE).unwrap();
     parent.protect(start, len, flags).unwrap();
@@ -1660,7 +1702,14 @@ fn mprotect_restores_only_exclusive_private_pages_without_populating_holes() {
     parent.write(second, &[0x44]).unwrap();
     child.lock().read(second, &mut byte).unwrap();
     assert_eq!(byte, [0x22]);
+    let second_copy = parent.page_table().query(second).unwrap().0;
+    assert_ne!(second_copy, shared);
+    assert_eq!(kalloc::user_mapping_count(second_copy), Some(1));
+    assert_eq!(kalloc::user_mapping_count(shared), Some(1));
+
     parent.unmap(start, len).unwrap();
+    assert_eq!(kalloc::user_mapping_count(original_first), Some(1));
+    assert_eq!(kalloc::user_mapping_count(shared), Some(1));
     let mut child = child.lock();
     child.protect(start, len, flags - MappingFlags::WRITE).unwrap();
     child.protect(start, len, flags).unwrap();
@@ -1732,10 +1781,22 @@ fn last_user_exit_removes_shared_ptes_without_destroying_another_mappings_data()
     let mut mm = MmSpace::new_empty_user(start, PAGE_SIZE_4K * 4).unwrap();
     map_shared(&mut mm, start.as_usize(), PAGE_SIZE_4K * 2, flags);
     mm.write(start, b"shared").unwrap();
+    let second = start + PAGE_SIZE_4K;
+    let paddr = mm.page_table().query(second).unwrap().0;
+    assert_eq!(kalloc::user_mapping_count(paddr), Some(1));
     let child = mm.try_clone().unwrap();
+    assert!(
+        child
+            .lock()
+            .handle_page_fault(second, PageFaultFlags::READ)
+            .is_resolved()
+    );
+    assert_eq!(child.lock().page_table().query(second).unwrap().0, paddr);
+    assert_eq!(kalloc::user_mapping_count(paddr), Some(2));
     let parent = Arc::new(Mutex::new(mm));
     drop(MmSpace::acquire_user(parent.clone()).unwrap());
     assert!(parent.lock().page_table().query(start).is_err());
+    assert_eq!(kalloc::user_mapping_count(paddr), Some(1));
     assert!(child.lock().handle_page_fault(start, PageFaultFlags::READ).is_resolved());
     let mut data = [0; 6];
     child.lock().read(start, &mut data).unwrap();

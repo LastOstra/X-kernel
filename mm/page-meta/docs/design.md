@@ -176,12 +176,17 @@ shared/mapped references to children.
 
 ## Layout and holder boundary
 
-`PageMeta` keeps an AtomicUsize counter, AtomicU32 relative head offset,
-AtomicU8 class, AtomicU8 order and the independent immutable permanent bool.
-A compile-time assertion requires 16 bytes on 64-bit targets; the public API does
-not promise field offsets. Boot storage is still reserved from the actual type
-size. The offset range is validated before admission, and direct field encoding
-is not exposed as a public tag or allocator policy.
+`PageMeta` keeps separate atomic counts for lifetime references and present user
+mappings. The allocation shape uses a 16-bit relative head offset and an 8-bit
+order and flags field. Usage kind and memory-cgroup ownership have their own
+fields. A 64-bit descriptor occupies 24 bytes, an increase of 2 MiB per GiB
+of tracked RAM. Boot storage is reserved from the actual type size.
+
+The user mapping count belongs to each base frame, including the tails of a
+compound allocation. Page-table owners account for their committed leaf
+changes before releasing the old backing. This count does not transfer
+ownership and does not include extra holds kept by caches, pins, or a TLB
+retirement batch. A concurrent reader observes a per-frame estimate.
 
 kalloc::PageRef stores the first descriptor and selected page count. It uses
 one independent hold per selected page or one compound hold. Its range length

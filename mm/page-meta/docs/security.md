@@ -114,9 +114,10 @@ kernel failure can still leak ownership. Neither this crate nor a count check
 proves provenance, unique raw consumption, allocation incarnation or hardware
 retirement. Invalid unsafe callers can corrupt the allocator despite state checks.
 
-Metadata stays 16 bytes on 64-bit targets by a compile-time assertion. Offset,
-order, class and count use separate atomic fields; no tagged pointer or count/
-offset union is decoded. The permanent flag is immutable after publication.
+Metadata occupies 24 bytes on 64-bit targets by a compile-time assertion.
+Mapping counts and lifetime counts use separate atomic fields. Mapping count
+updates require a leaf change with live backing and grant no right to read or
+release that backing. The permanent flag is immutable after publication.
 All UsageKind values come from typed admission; split preserves the original
 class and final accounting remains allocator-owned. Group admission, retirement
 and splitting touch every backing descriptor, so IRQ callers must bound their
