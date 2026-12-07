@@ -12,6 +12,7 @@ use alloc::sync::Arc;
 
 use kcred::{NamespaceId, UserNamespace, initial_user_namespace};
 use kspin::SpinNoIrq;
+pub use ktime_types::TimeNamespaceOffsets;
 use ktime_types::TimeSpec;
 
 /// Time namespace.

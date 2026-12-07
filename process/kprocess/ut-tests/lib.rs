@@ -5083,6 +5083,7 @@ fn test_timer_completion_is_bound_to_originating_runtime() {
             .set_posix_timer(
                 timer_id,
                 false,
+                Default::default(),
                 TimeSpan::from_nanos(1),
                 TimeSpan::from_nanos(1),
                 TimeSpan::ZERO,
@@ -5161,6 +5162,7 @@ fn test_ignored_periodic_timer_replays_with_accumulated_overruns() {
         .set_posix_timer(
             timer_id,
             false,
+            Default::default(),
             TimeSpan::from_nanos(1),
             TimeSpan::from_nanos(1),
             TimeSpan::ZERO,
@@ -5230,6 +5232,7 @@ fn test_distinct_posix_timers_deliver_the_same_standard_signal() {
             .set_posix_timer(
                 *timer_id,
                 false,
+                Default::default(),
                 TimeSpan::ZERO,
                 TimeSpan::from_nanos(1),
                 TimeSpan::ZERO,
@@ -5291,6 +5294,7 @@ fn test_timer_rearm_and_delete_cancel_pending_without_acknowledgement() {
                 .set_posix_timer(
                     timer_id,
                     false,
+                    Default::default(),
                     TimeSpan::ZERO,
                     TimeSpan::from_nanos(1),
                     TimeSpan::ZERO,
@@ -5430,6 +5434,7 @@ fn test_timer_dispatch_uses_captured_target_not_numeric_envelope() {
                 .set_posix_timer(
                     timer_id,
                     false,
+                    Default::default(),
                     TimeSpan::ZERO,
                     TimeSpan::from_nanos(1),
                     TimeSpan::ZERO,
