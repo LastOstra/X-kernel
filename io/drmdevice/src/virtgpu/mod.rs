@@ -338,24 +338,35 @@ impl Ioctl for DrmVirtgpuGetCaps {
     ) -> DrmResult<usize> {
         let gpu = gpu(dev)?;
         let info = capset_info(gpu, request.cap_set_id)?;
-        // `virtio_gpu_get_caps_ioctl`: a zero-size request is the capability
-        // query that reports the version and blob size back to userspace.
+        // X-Kernel accepts a zero-size request as a metadata-only query.
         if request.size == 0 {
             request.cap_set_ver = info.max_version;
             request.size = info.max_size;
             return Ok(0);
         }
-        if request.addr == 0
-            || request.cap_set_ver > info.max_version
-            || request.size > info.max_size
-        {
+        if request.addr == 0 || request.cap_set_ver > info.max_version {
             return Err(DrmError::InvalidInput);
         }
+        if info.max_size == 0 {
+            return Err(DrmError::Io);
+        }
+        let destination =
+            UserPtr::<u8>::from(usize::try_from(request.addr).map_err(|_| DrmError::InvalidInput)?);
+
+        // The device writes its capset independently of the caller's buffer
+        // size. Allocate for the device response, then copy the supported
+        // prefix as Linux does so newer callers can use older devices.
         let blob = gpu
-            .capset(request.cap_set_id, request.cap_set_ver, request.size)
-            .map_err(gpu_error)?;
-        let size = blob.len().min(request.size as usize);
-        UserPtr::<u8>::from(usize::try_from(request.addr).map_err(|_| DrmError::InvalidInput)?)
+            .capset(request.cap_set_id, request.cap_set_ver, info.max_size)
+            .map_err(|error| match error {
+                DriverError::NoMemory => DrmError::NoMemory,
+                error => gpu_error(error),
+            })?;
+        let size = blob
+            .len()
+            .min(info.max_size as usize)
+            .min(request.size as usize);
+        destination
             .write_vm_slice(&blob[..size])
             .map_err(|_| DrmError::BadAddress)?;
         request.size = size as u32;

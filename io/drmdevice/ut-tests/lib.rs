@@ -410,6 +410,7 @@ struct FakeBackend {
     flushed: AtomicUsize,
     fail_next_present: AtomicBool,
     fail_next_create: AtomicBool,
+    capset_gpu: Option<CapsetTestGpu>,
 }
 
 impl FakeBackend {
@@ -467,6 +468,12 @@ impl Backend for FakeBackend {
         }
     }
 
+    fn gpu(&self) -> Option<&dyn display::GpuCommand> {
+        self.capset_gpu
+            .as_ref()
+            .map(|gpu| gpu as &dyn display::GpuCommand)
+    }
+
     fn create_resource(
         &self,
         _id: ResourceId,
@@ -486,7 +493,8 @@ impl Backend for FakeBackend {
     }
 
     fn present(&self, id: ResourceId, rect: Rect, _host_rendered: bool) -> DrmResult<()> {
-        self.last_present_resource.store(id.raw(), Ordering::Relaxed);
+        self.last_present_resource
+            .store(id.raw(), Ordering::Relaxed);
         if self
             .fail_next_present
             .swap(false, core::sync::atomic::Ordering::Relaxed)
@@ -745,16 +753,10 @@ impl dmabuf::DmaBuf for ForeignExport {
     }
 
     fn window(&self) -> dmabuf::MappedWindow {
-        dmabuf::MappedWindow::new(
-            memaddr::PhysAddr::from(self.start),
-            self.len,
-        )
+        dmabuf::MappedWindow::new(memaddr::PhysAddr::from(self.start), self.len)
     }
 
-    fn attach(
-        &self,
-        importer: dmabuf::ImporterId,
-    ) -> kerrno::KResult<dmabuf::DmaBufAttachment> {
+    fn attach(&self, importer: dmabuf::ImporterId) -> kerrno::KResult<dmabuf::DmaBufAttachment> {
         self.attachments
             .fetch_add(1, core::sync::atomic::Ordering::Relaxed);
         Ok(dmabuf::DmaBufAttachment {
@@ -900,9 +902,7 @@ fn a_prime_export_accepts_the_read_write_flag() {
     const DRM_RDWR: u32 = 2;
 
     // The word Mesa passes: close-on-exec plus read/write.
-    assert!(crate::gem::prime_export_flags_valid(
-        DRM_CLOEXEC | DRM_RDWR
-    ));
+    assert!(crate::gem::prime_export_flags_valid(DRM_CLOEXEC | DRM_RDWR));
     assert!(crate::gem::prime_export_flags_valid(DRM_CLOEXEC));
     assert!(crate::gem::prime_export_flags_valid(DRM_RDWR));
     assert!(crate::gem::prime_export_flags_valid(0));
@@ -1052,6 +1052,192 @@ fn virtgpu_commands_need_a_device_that_negotiated_them() {
         Ioctl::handle(&dev, &file, 0, &mut map),
         Err(DrmError::InvalidInput),
         "an unknown handle maps nothing"
+    );
+}
+
+struct CapsetTestGpu {
+    advertised_size: u32,
+    payload: display::DriverResult<&'static [u8]>,
+    last_response_capacity: AtomicU32,
+}
+
+impl display::GpuCommand for CapsetTestGpu {
+    fn is_available(&self) -> bool {
+        true
+    }
+
+    fn capset_info(&self, index: u32) -> display::DriverResult<Option<display::CapsetInfo>> {
+        Ok((index == 0).then_some(display::CapsetInfo {
+            id: 2,
+            max_version: 1,
+            max_size: self.advertised_size,
+        }))
+    }
+
+    fn capset(&self, id: u32, version: u32, capacity: u32) -> display::DriverResult<Vec<u8>> {
+        if id != 2 || version != 0 {
+            // Distinguish an unexpected driver call from an ioctl validation error.
+            return Err(display::DriverError::BadState);
+        }
+        self.last_response_capacity
+            .store(capacity, Ordering::Relaxed);
+        self.payload.map(<[u8]>::to_vec)
+    }
+
+    fn create_context(&self, _: u32, _: &str, _: u32) -> display::DriverResult {
+        Err(display::DriverError::Unsupported)
+    }
+
+    fn destroy_context(&self, _: u32) -> display::DriverResult {
+        Err(display::DriverError::Unsupported)
+    }
+
+    fn create_resource_3d(&self, _: display::ResourceCreate3D) -> display::DriverResult {
+        Err(display::DriverError::Unsupported)
+    }
+
+    fn transfer_to_host_3d(&self, _: display::Transfer3D) -> display::DriverResult {
+        Err(display::DriverError::Unsupported)
+    }
+
+    fn transfer_from_host_3d(&self, _: display::Transfer3D) -> display::DriverResult {
+        Err(display::DriverError::Unsupported)
+    }
+
+    fn submit(&self, _: u32, _: display::GpuFenceId, _: &[u8]) -> display::DriverResult {
+        Err(display::DriverError::Unsupported)
+    }
+
+    fn attach_resource(&self, _: u32, _: u32) -> display::DriverResult {
+        Err(display::DriverError::Unsupported)
+    }
+
+    unsafe fn attach_backing(&self, _: u32, _: u64, _: u32) -> display::DriverResult {
+        Err(display::DriverError::Unsupported)
+    }
+
+    unsafe fn create_blob(
+        &self,
+        _: u32,
+        _: u32,
+        _: u32,
+        _: u32,
+        _: u64,
+        _: u64,
+        _: u64,
+        _: u32,
+    ) -> display::DriverResult {
+        Err(display::DriverError::Unsupported)
+    }
+}
+
+fn capset_test_device(
+    advertised_size: u32,
+    payload: display::DriverResult<&'static [u8]>,
+) -> (Arc<DrmDevice>, Arc<FakeBackend>) {
+    let backend = Arc::new(FakeBackend {
+        capset_gpu: Some(CapsetTestGpu {
+            advertised_size,
+            payload,
+            last_response_capacity: AtomicU32::new(0),
+        }),
+        ..Default::default()
+    });
+    (DrmDevice::new_with_backend(backend.clone()), backend)
+}
+
+#[def_test(user)]
+fn virtgpu_get_caps_copies_only_the_supported_prefix() {
+    use unittest_support::TestUserValue;
+
+    use crate::virtgpu::{DRM_COMMAND_BASE, DrmVirtgpuGetCaps, VIRTGPU_GET_CAPS};
+
+    const DEVICE_SIZE: usize = 1384;
+    const USER_SIZE: usize = 1408;
+    const CMD: u32 = iowr::<DrmVirtgpuGetCaps>(DRM_TYPE, DRM_COMMAND_BASE + VIRTGPU_GET_CAPS);
+    let payload = &[0x5c; DEVICE_SIZE];
+    let (dev, backend) = capset_test_device(DEVICE_SIZE as u32, Ok(payload));
+    let file = dev.open_file(MinorKind::Render).expect("open");
+
+    for capacity in [USER_SIZE, 1024] {
+        let output = TestUserValue::from_value([0xa5u8; USER_SIZE]).unwrap();
+        let request = TestUserValue::from_value(DrmVirtgpuGetCaps {
+            cap_set_id: 2,
+            addr: output.as_user_ptr() as u64,
+            size: capacity as u32,
+            ..Default::default()
+        })
+        .unwrap();
+        crate::ioctl::dispatch(&dev, &file, 0, CMD, request.as_user_ptr() as usize).unwrap();
+
+        let copied = capacity.min(DEVICE_SIZE);
+        assert_eq!(request.read().size, copied as u32);
+        let bytes = output.read();
+        assert_eq!(&bytes[..copied], &payload[..copied]);
+        assert!(bytes[copied..].iter().all(|&byte| byte == 0xa5));
+        assert_eq!(
+            backend
+                .capset_gpu
+                .as_ref()
+                .unwrap()
+                .last_response_capacity
+                .load(Ordering::Relaxed),
+            DEVICE_SIZE as u32
+        );
+    }
+}
+
+#[def_test(user)]
+fn virtgpu_get_caps_does_not_copy_unreceived_payload_bytes() {
+    use unittest_support::TestUserValue;
+
+    use crate::virtgpu::DrmVirtgpuGetCaps;
+
+    let payload = &[1, 2, 3];
+    let (dev, _) = capset_test_device(8, Ok(payload));
+    let file = dev.open_file(MinorKind::Render).expect("open");
+    let output = TestUserValue::from_value([0xa5u8; 12]).unwrap();
+    let mut request = DrmVirtgpuGetCaps {
+        cap_set_id: 2,
+        addr: output.as_user_ptr() as u64,
+        size: 12,
+        ..Default::default()
+    };
+    Ioctl::handle(&dev, &file, 0, &mut request).unwrap();
+    assert_eq!(request.size, payload.len() as u32);
+    let bytes = output.read();
+    assert_eq!(&bytes[..payload.len()], payload);
+    assert!(bytes[payload.len()..].iter().all(|&byte| byte == 0xa5));
+}
+
+#[def_test]
+fn virtgpu_get_caps_preserves_metadata_queries_and_reports_allocation_failure() {
+    use crate::virtgpu::DrmVirtgpuGetCaps;
+
+    let (dev, _) = capset_test_device(8, Err(display::DriverError::NoMemory));
+    let file = dev.open_file(MinorKind::Render).expect("open");
+    let mut request = DrmVirtgpuGetCaps {
+        cap_set_id: 2,
+        ..Default::default()
+    };
+    Ioctl::handle(&dev, &file, 0, &mut request).unwrap();
+    assert_eq!(request.cap_set_ver, 1);
+    assert_eq!(request.size, 8);
+
+    assert_eq!(
+        Ioctl::handle(&dev, &file, 0, &mut request),
+        Err(DrmError::InvalidInput)
+    );
+    request.addr = 1;
+    request.cap_set_ver = 2;
+    assert_eq!(
+        Ioctl::handle(&dev, &file, 0, &mut request),
+        Err(DrmError::InvalidInput)
+    );
+    request.cap_set_ver = 0;
+    assert_eq!(
+        Ioctl::handle(&dev, &file, 0, &mut request),
+        Err(DrmError::NoMemory)
     );
 }
 
@@ -2742,10 +2928,7 @@ fn a_dma_buf_descriptor_answers_seek_end_with_its_size() {
     );
     // Any other whence, or a non-zero offset, is EINVAL as in Linux.
     assert!(file.llseek(0, 1).is_err(), "SEEK_CUR is not supported");
-    assert!(
-        file.llseek(1, 2).is_err(),
-        "a non-zero offset is rejected"
-    );
+    assert!(file.llseek(1, 2).is_err(), "a non-zero offset is rejected");
 }
 
 /// A present must transfer the framebuffer's geometry, not its object's size.
@@ -2774,8 +2957,7 @@ fn a_windowed_present_transfers_the_framebuffer_geometry() {
         "the transfer width must be the framebuffer's, not the object's"
     );
     assert_eq!(
-        recorded as u32,
-        geometry.height,
+        recorded as u32, geometry.height,
         "the transfer height must be the framebuffer's, not the object's"
     );
     assert!(

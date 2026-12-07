@@ -96,6 +96,16 @@ fn test_gpu(early: bool, corrupt_id: Option<u32>) -> VirtIOGpu<FakeHal, Channel>
 }
 
 #[test]
+fn capset_response_length_must_fit_the_used_ring() {
+    let mut gpu = test_gpu(false, None);
+    gpu.has_virgl = true;
+
+    assert_eq!(gpu.get_capset(2, 0, 0), Err(Error::InvalidParam));
+    assert_eq!(gpu.get_capset(2, 0, u32::MAX), Err(Error::InvalidParam));
+    assert_eq!(gpu.channel().waits.get(), 0);
+}
+
+#[test]
 fn both_queues_handle_early_and_delayed_completion() {
     for early in [true, false] {
         let mut gpu = test_gpu(early, None);
