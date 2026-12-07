@@ -193,8 +193,9 @@ define_options! {
     TcpInfo(()),
     /// Seconds an idle connection waits before the first keep-alive probe.
     ///
-    /// This is applied to smoltcp's single keep-alive interval. Once keep-alive
-    /// has been enabled, updates are rejected with `EOPNOTSUPP`.
+    /// This is applied to smoltcp's single keep-alive interval. Callers can
+    /// change it before connecting, even after enabling keep-alive. An update
+    /// that may leave a live deadline unchanged returns `EOPNOTSUPP`.
     KeepIdle(u32),
     /// Seconds between keep-alive probes.
     ///

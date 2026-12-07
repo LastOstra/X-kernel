@@ -413,25 +413,26 @@ fn keepalive_uses_keepidle_as_transport_interval() {
 }
 
 #[def_test]
-fn keepalive_rejects_keepidle_change_after_enabling() {
+fn keepalive_updates_keepidle_after_enabling_before_connect() {
     let socket = TcpSocket::new();
     socket
         .set_option(SetSocketOption::KeepAlive(&true))
         .unwrap();
+    socket.set_option(SetSocketOption::KeepIdle(&45)).unwrap();
     assert_eq!(
-        socket.set_option(SetSocketOption::KeepIdle(&45)),
-        Err(KError::OperationNotSupported)
+        socket.with_smol_socket(|s| s.keep_alive()),
+        Some(Duration::from_secs(45))
     );
 
     let mut idle = 0_u32;
     socket
         .get_option(GetSocketOption::KeepIdle(&mut idle))
         .unwrap();
-    assert_eq!(idle, TCP_KEEPIDLE_DEFAULT_SECS);
+    assert_eq!(idle, 45);
 }
 
 #[def_test]
-fn keepalive_rejects_keepidle_change_after_disabling() {
+fn keepalive_preconnect_update_preserves_disabled_state_until_reenabled() {
     let socket = TcpSocket::new();
     socket
         .set_option(SetSocketOption::KeepAlive(&true))
@@ -439,15 +440,44 @@ fn keepalive_rejects_keepidle_change_after_disabling() {
     socket
         .set_option(SetSocketOption::KeepAlive(&false))
         .unwrap();
+    socket.set_option(SetSocketOption::KeepIdle(&45)).unwrap();
 
     let mut enabled = true;
     socket
         .get_option(GetSocketOption::KeepAlive(&mut enabled))
         .unwrap();
     assert!(!enabled);
+    assert_eq!(socket.with_smol_socket(|s| s.keep_alive()), None);
+    socket
+        .set_option(SetSocketOption::KeepAlive(&true))
+        .unwrap();
+    assert_eq!(
+        socket.with_smol_socket(|s| s.keep_alive()),
+        Some(Duration::from_secs(45))
+    );
+}
 
-    // smoltcp may still hold the deadline armed by the first enable, so a
-    // disable/re-enable cycle must not accept a new idle value.
+#[def_test]
+fn accepted_socket_keepidle_rejects_changes_after_enabling_keepalive() {
+    let address = Ipv4Address::new(127, 0, 0, 1).into();
+    // An accepted socket must remain ineligible even if its transport has closed.
+    let socket = TcpSocket::new_connected(
+        SOCKET_SET.add(new_tcp_socket()),
+        IpEndpoint::new(address, 40000),
+        IpEndpoint::new(address, 40001),
+        None,
+    );
+    socket.set_option(SetSocketOption::KeepIdle(&30)).unwrap();
+    socket
+        .set_option(SetSocketOption::KeepAlive(&true))
+        .unwrap();
+    assert_eq!(
+        socket.set_option(SetSocketOption::KeepIdle(&45)),
+        Err(KError::OperationNotSupported)
+    );
+    socket
+        .set_option(SetSocketOption::KeepAlive(&false))
+        .unwrap();
     assert_eq!(
         socket.set_option(SetSocketOption::KeepIdle(&45)),
         Err(KError::OperationNotSupported)
@@ -456,7 +486,14 @@ fn keepalive_rejects_keepidle_change_after_disabling() {
     socket
         .get_option(GetSocketOption::KeepIdle(&mut idle))
         .unwrap();
-    assert_eq!(idle, TCP_KEEPIDLE_DEFAULT_SECS);
+    assert_eq!(idle, 30);
+    socket
+        .set_option(SetSocketOption::KeepAlive(&true))
+        .unwrap();
+    assert_eq!(
+        socket.with_smol_socket(|s| s.keep_alive()),
+        Some(Duration::from_secs(30))
+    );
 }
 
 #[def_test]

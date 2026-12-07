@@ -11,9 +11,10 @@ use ktime_types::{NANOS_PER_SEC, TimeSpan};
 use linux_raw_sys::{
     general::timeval,
     net::{
-        AF_INET, AF_NETLINK, AF_UNIX, IPPROTO_IP, IPPROTO_TCP, IP_PKTINFO, IP_RECVFRAGSIZE,
-        SO_BINDTOIFINDEX, SO_DOMAIN, SO_SNDBUF, SO_PEERCRED, SO_PROTOCOL, SO_TYPE, SOCK_DGRAM, SOCK_RAW,
-        SOCK_STREAM, SOL_SOCKET, TCP_KEEPCNT, TCP_KEEPIDLE, TCP_KEEPINTVL, socklen_t,
+        AF_INET, AF_NETLINK, AF_UNIX, IP_PKTINFO, IP_RECVFRAGSIZE, IPPROTO_IP, IPPROTO_TCP,
+        SO_BINDTOIFINDEX, SO_DOMAIN, SO_KEEPALIVE, SO_PEERCRED, SO_PROTOCOL, SO_SNDBUF, SO_TYPE,
+        SOCK_DGRAM, SOCK_RAW, SOCK_STREAM, SOL_SOCKET, TCP_KEEPCNT, TCP_KEEPIDLE, TCP_KEEPINTVL,
+        socklen_t,
     },
 };
 use posix_types::UserPtr;
@@ -296,6 +297,7 @@ fn tcp_keepalive_options_round_trip_through_syscalls() {
     const VALUE_LEN: socklen_t = size_of::<u32>() as socklen_t;
 
     let fd = sys_socket(AF_INET, SOCK_STREAM, 0).unwrap() as i32;
+    let tcp_level = IPPROTO_TCP as u32;
     let value = TestUserValue::<u32>::new().unwrap();
     let mut optlen = TestUserValue::from_value(VALUE_LEN).unwrap();
     let optlen_ptr = UserPtr::from(optlen.as_user_ptr());
@@ -303,14 +305,14 @@ fn tcp_keepalive_options_round_trip_through_syscalls() {
 
     let mut get = |optname: u32| {
         optlen.write(VALUE_LEN);
-        sys_getsockopt(fd, IPPROTO_TCP as u32, optname, optval, optlen_ptr).unwrap();
+        sys_getsockopt(fd, tcp_level, optname, optval, optlen_ptr).unwrap();
         value.read()
     };
-    let set = |optname: u32, new_value: u32| {
+    let set = |level: u32, optname: u32, new_value: u32| {
         let input = TestUserValue::<u32>::from_value(new_value).unwrap();
         sys_setsockopt(
             fd,
-            IPPROTO_TCP as u32,
+            level,
             optname,
             UserPtr::from(input.as_user_ptr().cast::<u8>()).as_const(),
             VALUE_LEN,
@@ -321,15 +323,16 @@ fn tcp_keepalive_options_round_trip_through_syscalls() {
     assert_eq!(get(TCP_KEEPINTVL), 75);
     assert_eq!(get(TCP_KEEPCNT), 9);
 
-    assert_eq!(set(TCP_KEEPIDLE, 30), Ok(0));
-    assert_eq!(set(TCP_KEEPINTVL, 5), Ok(0));
-    assert_eq!(set(TCP_KEEPCNT, 2), Ok(0));
-    assert_eq!(get(TCP_KEEPIDLE), 30);
+    assert_eq!(set(SOL_SOCKET, SO_KEEPALIVE, 1), Ok(0));
+    assert_eq!(set(tcp_level, TCP_KEEPIDLE, 45), Ok(0));
+    assert_eq!(set(tcp_level, TCP_KEEPINTVL, 5), Ok(0));
+    assert_eq!(set(tcp_level, TCP_KEEPCNT, 2), Ok(0));
+    assert_eq!(get(TCP_KEEPIDLE), 45);
     assert_eq!(get(TCP_KEEPINTVL), 5);
     assert_eq!(get(TCP_KEEPCNT), 2);
 
     // An invalid value fails with EINVAL and does not clobber the old one.
-    assert_eq!(set(TCP_KEEPINTVL, 0), Err(KError::InvalidInput));
+    assert_eq!(set(tcp_level, TCP_KEEPINTVL, 0), Err(KError::InvalidInput));
     assert_eq!(get(TCP_KEEPINTVL), 5);
 
     close_socket(fd);

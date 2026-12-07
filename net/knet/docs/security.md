@@ -840,6 +840,13 @@ Protocol timers and deferred-close processing share an atomic deadline source. I
 The periodic sampling callback may only perform bounded deadline checks, wakeups, and IRQ-safe poller notifications. It must not acquire sleeping mutexes, allocate futures, or access the timer wheel.
 Expired IPv4 queues are consumed in batches according to `PollBudget::timer_events`.
 
+TCP keep-alive stores configuration and updates the transport under the
+socket-set mutex. An armed deadline can survive disabling `SO_KEEPALIVE`.
+`TCP_KEEPIDLE` updates on sockets with a possible pending deadline require an
+idle socket with a closed transport and no peer. Checking the socket state
+with the transport state keeps accepted sockets ineligible even after their
+transport closes. A rejected update leaves both interval values intact.
+
 ### 24. Link Configuration Ownership
 
 `NetDevice` owns the interface name, MTU, administrative state, and link snapshot. `DeviceRegistry` validates collection-wide link updates and maintains the aggregate MTU under the Router mutex. Registry mutations and any resulting Interface rebuild remain in the same Router critical section.
