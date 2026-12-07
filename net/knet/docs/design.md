@@ -1820,6 +1820,13 @@ knet manages listening sockets separately from accepted child connections. `List
 
 The listener table therefore snoops initial TCP packets, cleans up aborted children, and rechecks connections in the SYN queue whenever the network makes progress. Network events and protocol deadlines drive subsequent polling. Pending connections in the SYN queue do not themselves request continuous polling, avoiding busy loops before a protocol deadline expires.
 
+An idle TCP socket with a closed transport and no peer can set
+`TCP_KEEPIDLE` after `SO_KEEPALIVE`. The socket-set mutex serializes the
+check and interval update with transport startup. smoltcp retains the
+interval when connect resets the timer. On other sockets that may have a
+pending keep-alive deadline, changing `TCP_KEEPIDLE` returns `EOPNOTSUPP`.
+Disabling keep-alive on those sockets can leave the existing deadline armed.
+
 ### Unix Stream Waiters and Send Ordering
 
 A bidirectional Unix stream channel stores a separate `StreamEndpoint` for each end. Each endpoint uses atomics to track local read/write shutdown state and pending connection errors, while `StreamPollSets` maintains separate readable, writable, and connection-state waiter sets. `ListenerQueue` holds listener state and pending connections, notifying the endpoint's readable waiters when a connection request arrives.

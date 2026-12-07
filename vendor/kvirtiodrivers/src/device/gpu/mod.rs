@@ -11,7 +11,7 @@ use crate::hal::{BufferDirection, Dma, Hal, PhysAddr};
 use crate::queue::VirtQueue;
 use crate::transport::{InterruptStatus, Transport};
 use crate::{Error, Result, pages};
-use alloc::{vec, vec::Vec};
+use alloc::vec::Vec;
 use bitflags::bitflags;
 use core::cmp::min;
 use core::mem::size_of;
@@ -673,16 +673,24 @@ impl<H: Hal, T: GpuChannel> VirtIOGpu<H, T> {
 
     /// Retrieve capset data for a given capset ID and version.
     ///
-    /// `size` must be the capset's `capset_max_size` as returned by
-    /// [`get_capset_info`](Self::get_capset_info), bounded by the receive buffer.
-    /// Returns `Err` rather than panicking if `size` exceeds the buffer.
+    /// `size` is the nonzero `capset_max_size` returned by
+    /// [`get_capset_info`](Self::get_capset_info). The response header and
+    /// payload together must fit in the virtqueue's used length.
+    ///
+    /// Returns [`Error::InvalidParam`] for an invalid length and
+    /// [`Error::DmaError`] when the response storage cannot be allocated.
     pub fn get_capset(&mut self, capset_id: u32, version: u32, size: u32) -> Result<Vec<u8>> {
         self.require_virgl()?;
-        let mut extra_response = vec![0; size as usize];
-        // The response is a CtrlHeader (24 bytes) followed by the capset data,
-        // all written back into queue_buf_recv. `size` is only an upper bound:
-        // slice by the bytes the device actually wrote (`used_len`) so no
-        // stale receive-buffer bytes leak into the returned blob.
+        if size == 0 || size.checked_add(size_of::<CtrlHeader>() as u32).is_none() {
+            return Err(Error::InvalidParam);
+        }
+        let size_bytes = usize::try_from(size).map_err(|_| Error::InvalidParam)?;
+        let mut extra_response = Vec::new();
+        extra_response
+            .try_reserve_exact(size_bytes)
+            .map_err(|_| Error::DmaError)?;
+        extra_response.resize(size_bytes, 0);
+        // Return only the payload bytes the device reports having written.
         let (hdr, used_len): (CtrlHeader, usize) = self.request_with_extra_response(
             CmdGetCapset {
                 header: CtrlHeader::with_type(Command::GET_CAPSET),

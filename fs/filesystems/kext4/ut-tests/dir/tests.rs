@@ -5,6 +5,19 @@
 use unittest::def_test;
 
 use super::*;
+use crate::superblock::test_fixtures::recovery_test_filesystem;
+
+struct OneEntry(Option<Vec<u8>>);
+
+impl Ext4DirSink for OneEntry {
+    fn emit(&mut self, entry: Ext4DirEntryRef<'_>, _: Ext4DirPos) -> Ext4Result<bool> {
+        if self.0.is_some() {
+            return Ok(false);
+        }
+        self.0 = Some(Vec::from(entry.name_bytes()));
+        Ok(true)
+    }
+}
 
 #[def_test]
 fn unknown_dirent_file_type_scans_as_unknown() {
@@ -31,38 +44,38 @@ fn unknown_dirent_file_type_scans_as_unknown() {
 }
 
 #[def_test]
-fn non_boundary_start_position_is_invalid() {
-    let mut bytes = [0; 12];
-    put_u32(&mut bytes, 0x00, 2);
-    put_u16(&mut bytes, 0x04, 12);
-    bytes[0x06] = 1;
-    bytes[0x07] = 1;
-    bytes[0x08] = b'x';
+fn directory_stream_resumes_after_unlink_removes_the_saved_boundary() {
+    let (mut filesystem, _) = recovery_test_filesystem();
+    let root = filesystem.internal_iget(InodeNumber::new(2)).unwrap();
+    let timestamp = crate::Ext4Timestamp::new(1, 0);
+    let target = filesystem
+        .create_regular_file(&root, b"first", 0o644, 0, 0, timestamp)
+        .unwrap();
+    filesystem
+        .link(&root, b"removed", &target, timestamp)
+        .unwrap();
+    filesystem.link(&root, b"last", &target, timestamp).unwrap();
 
-    let mut emitted = false;
-    let error = scan_directory_block(&bytes, 4_096, 0, Ext4DirPos::new(1), 10, &mut |_| {
-        emitted = true;
-        Ok(true)
-    })
-    .expect_err("reject non-boundary directory position");
+    let first = filesystem.lookup(&root, "first").unwrap().unwrap();
+    let mut sink = OneEntry(None);
+    let cookie = filesystem
+        .read_dir_from(&root, Ext4DirPos::new(first.offset()), &mut sink)
+        .unwrap();
+    assert_eq!(sink.0.as_deref(), Some(b"first".as_slice()));
+    let removed = filesystem.lookup(&root, "removed").unwrap().unwrap();
+    assert_eq!(cookie.get(), removed.offset());
 
-    assert_eq!(error, Ext4Error::InvalidDirectoryPosition);
-    assert!(!emitted);
+    filesystem
+        .unlink(&root, b"removed", &target, timestamp)
+        .unwrap();
+    let mut sink = OneEntry(None);
+    let next = filesystem.read_dir_from(&root, cookie, &mut sink).unwrap();
+    assert_eq!(sink.0.as_deref(), Some(b"last".as_slice()));
+    assert!(next > cookie);
 }
 
 #[def_test]
-fn directory_stream_resumes_without_losing_entries_and_rejects_non_boundary() {
-    use crate::superblock::test_fixtures::recovery_test_filesystem;
-    struct OneEntry(Option<Vec<u8>>);
-    impl Ext4DirSink for OneEntry {
-        fn emit(&mut self, entry: Ext4DirEntryRef<'_>, _: Ext4DirPos) -> Ext4Result<bool> {
-            if self.0.is_some() {
-                return Ok(false);
-            }
-            self.0 = Some(Vec::from(entry.name_bytes()));
-            Ok(true)
-        }
-    }
+fn directory_stream_resumes_at_record_boundaries_and_stops_at_or_past_eof() {
     let (mut filesystem, _) = recovery_test_filesystem();
     let root = filesystem
         .internal_iget(crate::InodeNumber::new(2))
@@ -100,12 +113,15 @@ fn directory_stream_resumes_without_losing_entries_and_rejects_non_boundary() {
         position = next;
     }
     assert_eq!(resumed, expected);
-    let mut sink = OneEntry(None);
-    assert_eq!(
-        filesystem.read_dir_from(&root, Ext4DirPos::new(1), &mut sink),
-        Err(Ext4Error::InvalidDirectoryPosition)
-    );
-    assert!(sink.0.is_none());
+    for offset in [root.size(), root.size() + 1] {
+        let pos = Ext4DirPos::new(offset);
+        let mut sink = OneEntry(None);
+        assert_eq!(
+            filesystem.read_dir_from(&root, pos, &mut sink).unwrap(),
+            pos
+        );
+        assert!(sink.0.is_none());
+    }
 }
 
 fn put_u16(bytes: &mut [u8], offset: usize, value: u16) {

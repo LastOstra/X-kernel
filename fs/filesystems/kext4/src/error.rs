@@ -199,8 +199,6 @@ pub enum Ext4Error {
     InvalidDeviceBlockSize(usize),
     /// An I/O range exceeds the device or filesystem.
     OutOfBounds,
-    /// A directory stream position is not a valid ext4 record boundary.
-    InvalidDirectoryPosition,
     /// The superblock magic is not `0xEF53`.
     InvalidMagic(u16),
     /// The filesystem revision is not supported.
@@ -276,9 +274,6 @@ impl fmt::Display for Ext4Error {
                 write!(formatter, "invalid device block size: {size}")
             }
             Self::OutOfBounds => formatter.write_str("ext4 I/O range is out of bounds"),
-            Self::InvalidDirectoryPosition => {
-                formatter.write_str("invalid ext4 directory position")
-            }
             Self::InvalidMagic(magic) => write!(formatter, "invalid ext4 magic: {magic:#06x}"),
             Self::UnsupportedRevision(revision) => {
                 write!(formatter, "unsupported ext4 revision: {revision}")

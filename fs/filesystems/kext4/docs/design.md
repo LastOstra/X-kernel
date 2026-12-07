@@ -494,6 +494,10 @@ transaction; `s_head` is clean/unmount information and is not treated as the run
 The next append position is determined by the most recent persisted commit together with the in-memory mount state. FIFO checkpoint advances only the tail,
 and only when the last transaction completes does it zero start, write the clean head, and clear the ext4 `needs_recovery` flag.
 The ring-space computation always keeps one empty block, to avoid the head catching up to the tail and overwriting a descriptor that can still be replayed.
+Journal commit writes may be grouped into batches bounded by the transaction
+size and the 128 KiB write limit. If allocating the batch buffer fails, the
+writer submits one journal block at a time with the same wrap and flush rules.
+
 The first commit of a clean journal first persists and flushes a non-zero `s_start`, and only then writes the descriptor/data/commit;
 therefore, if power is lost between activation and the commit block, recovery identifies the journal as active and ignores the incomplete transaction,
 rather than wrongly skipping the scan as if the journal were empty.
@@ -926,6 +930,13 @@ the metadata change. Orlov top-level directory placement goes through a separate
 `s_def_hash_version` or `s_hash_unsigned`. KExt4 keeps the same boundary, so images with a LEGACY, TEA or HALF_MD4
 default version all get the same Orlov starting flex; this may change the directory placement of older KExt4, but it restores
 Linux allocator semantics and does not change the on-disk HTree format.
+
+Directory iteration uses a byte offset as its resume cookie. Each read uses
+the current directory layout and returns entries whose records start at or
+after that offset. A cookie at or beyond the current size yields EOF. Indexed
+directories visit leaves in logical block order, so a cookie inside an index
+node resumes at the next leaf. If a split moves entries across the cookie,
+the reader can miss or revisit those entries.
 
 The kext4 KVFS-layer callbacks for create, mkdir, mknod and symlink receive the `&Cred` of the same operation and first use
 `inode_init_owner()` to derive mode/UID/GID from the parent inode, `fsuid/fsgid` and the setgid inheritance rules,

@@ -210,9 +210,8 @@ impl TcpSocket {
     /// Enabling keep-alive on an established socket also arms smoltcp's first
     /// probe at `Instant::ZERO`, so that probe may be sent on the next poll
     /// instead of after `TCP_KEEPIDLE`; later probes use the recorded idle
-    /// interval. Live `TCP_KEEPIDLE` updates are therefore rejected by
-    /// [`Self::set_keep_idle_secs`] instead of accepting a value that would not
-    /// take effect.
+    /// interval. [`Self::set_keep_idle_secs`] lets callers set this option
+    /// before connecting while preserving any pending deadline on a live socket.
     fn apply_keep_alive(&self, enabled: bool) {
         self.with_smol_socket(|socket| {
             if enabled {
@@ -230,26 +229,32 @@ impl TcpSocket {
         });
     }
 
-    /// Stores `TCP_KEEPIDLE` before keep-alive is first enabled.
+    /// Stores `TCP_KEEPIDLE` before keep-alive is first enabled or the socket
+    /// starts connecting.
     ///
-    /// smoltcp only arms its keep-alive deadline when none is pending and
-    /// exposes no way to recalculate an existing one. Accepting a live update
-    /// would therefore silently keep the old interval. The rejection also
-    /// covers a later disable, because smoltcp can keep the old deadline armed
-    /// and a subsequent enable would otherwise reuse it. Keeping the recorded
-    /// value unchanged is intentional: `getsockopt` then still describes the
-    /// interval that the pending deadline was armed with, instead of reporting
-    /// a new value that will not take effect.
+    /// smoltcp resets the timer on connect and retains the configured interval.
+    /// It cannot recalculate a pending deadline on a live socket, and disabling
+    /// keep-alive may leave that deadline armed. Reject those changes before
+    /// updating either the transport interval or the value read by `getsockopt`.
     fn set_keep_idle_secs(&self, idle_secs: u32) -> KResult {
         self.with_smol_socket(|socket| {
-            if self.keep_alive_deadline_armed.load(Ordering::Relaxed)
-                || socket.keep_alive().is_some()
+            let is_keep_alive_enabled = socket.keep_alive().is_some();
+            // A socket in a connection transition or an accepted socket may
+            // have a closed transport too. Check both states under the lock
+            // that serializes the transport update with connect.
+            if (self.keep_alive_deadline_armed.load(Ordering::Relaxed) || is_keep_alive_enabled)
+                && (self.state() != State::Idle
+                    || socket.state() != smol::State::Closed
+                    || socket.remote_endpoint().is_some())
             {
                 return Err(KError::OperationNotSupported);
             }
             self.keep_alive
                 .idle_secs
                 .store(idle_secs, Ordering::Relaxed);
+            if is_keep_alive_enabled {
+                socket.set_keep_alive(Some(Duration::from_secs(u64::from(idle_secs))));
+            }
             Ok(())
         })
     }

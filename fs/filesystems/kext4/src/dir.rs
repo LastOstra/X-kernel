@@ -20,9 +20,8 @@ pub struct Ext4DirPos(u64);
 impl Ext4DirPos {
     /// Creates a directory position from a raw directory-file byte offset.
     ///
-    /// `read_dir_from` accepts offset zero, the logical end position, and
-    /// positions previously returned by directory streaming. Other offsets may
-    /// be rejected when they do not point at an ext4 directory record boundary.
+    /// Iteration resumes at the first live entry whose record starts at or
+    /// after this offset. An offset at or beyond the directory size yields EOF.
     pub const fn new(offset: u64) -> Self {
         Self(offset)
     }
@@ -212,10 +211,7 @@ impl Ext4SbInfo<'_> {
         if inode.kind() != InodeKind::Directory {
             return Err(Ext4Error::Unsupported(UnsupportedKind::InodeKind));
         }
-        if pos.get() > inode.size() {
-            return Err(Ext4Error::InvalidDirectoryPosition);
-        }
-        if pos.get() == inode.size() {
+        if pos.get() >= inode.size() {
             return Ok(());
         }
 
@@ -292,15 +288,6 @@ impl Ext4SbInfo<'_> {
             .ok_or(Ext4Error::Corrupt(CorruptKind::Truncated))?;
         let leaf_blocks = self.decode_htree_root_leaf_blocks(inode, root_bytes, block_count)?;
 
-        let pos_block = pos.get() / block_size_u64;
-        if pos_block != 0
-            && leaf_blocks
-                .binary_search(&u32::try_from(pos_block).map_err(|_| Ext4Error::Overflow)?)
-                .is_err()
-        {
-            return Err(Ext4Error::InvalidDirectoryPosition);
-        }
-
         if !scan_directory_block(
             root_bytes,
             block_size,
@@ -313,6 +300,7 @@ impl Ext4SbInfo<'_> {
         }
 
         let mut block = vec![0; block_size];
+        // Leaves are in logical block order. The cookie can also fall in an index node.
         for logical_block in leaf_blocks {
             let logical_block_u64 = u64::from(logical_block);
             let block_start = logical_block_u64
@@ -717,12 +705,9 @@ fn scan_directory_block(
         let next_offset = base_offset
             .checked_add(u64::try_from(next).map_err(|_| Ext4Error::Overflow)?)
             .ok_or(Ext4Error::Overflow)?;
-        if next_offset <= start_pos.get() {
+        if entry_offset < start_pos.get() {
             offset = next;
             continue;
-        }
-        if entry_offset < start_pos.get() {
-            return Err(Ext4Error::InvalidDirectoryPosition);
         }
         if entry.is_checksum_tail() {
             if next != bytes.len() {

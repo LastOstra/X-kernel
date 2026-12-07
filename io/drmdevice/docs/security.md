@@ -27,6 +27,11 @@ are copied with typed `UserPtr` helpers, ids are resolved in kernel-owned
 maps, and array copy-out is bounded by caller-provided capacity. The bound
 display handle is trusted kernel state supplied by devfs.
 
+The VirtIO GPU capset reply is device input. The transport checks that its
+advertised payload and response header fit in the wire length and allocates
+storage fallibly. DRM copies at most the received bytes, the device's
+advertised size and the caller's declared capacity.
+
 ## Unsafe code
 
 Hardware access is delegated through the

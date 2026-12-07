@@ -190,7 +190,6 @@ pub(super) fn into_vfs_err(error: Ext4Error) -> VfsError {
         | Ext4Error::InvalidBufferLength { .. }
         | Ext4Error::InvalidDeviceBlockSize(_)
         | Ext4Error::OutOfBounds
-        | Ext4Error::InvalidDirectoryPosition
         | Ext4Error::InvalidMagic(_)
         | Ext4Error::UnsupportedRevision(_) => LinuxError::EINVAL,
         Ext4Error::JournalBusy => LinuxError::EBUSY,

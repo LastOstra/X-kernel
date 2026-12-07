@@ -6,6 +6,8 @@
 
 use alloc::{sync::Arc, vec, vec::Vec};
 
+use kalloc_types::{AllocFlags, KBox};
+
 use crate::{
     Ext4Error, Ext4Result, FilesystemBlock,
     disk::checksum,
@@ -102,8 +104,8 @@ struct JournalWriteBatch<'a, W: JournalBlockWriter> {
     start: Option<JournalBlock>,
     next: JournalBlock,
     block_size: usize,
-    max_blocks: usize,
-    bytes: Vec<u8>,
+    buffer: Option<KBox<[u8]>>,
+    buffered_bytes: usize,
 }
 
 impl<'a, W: JournalBlockWriter> JournalWriteBatch<'a, W> {
@@ -111,22 +113,32 @@ impl<'a, W: JournalBlockWriter> JournalWriteBatch<'a, W> {
         superblock: &'a JournalSuperblock,
         writer: &'a W,
         start: JournalBlock,
+        journal_blocks: usize,
     ) -> Ext4Result<Self> {
         validate_start(superblock, start)?;
         let block_size =
             usize::try_from(superblock.block_size()).map_err(|_| Ext4Error::Overflow)?;
-        let max_blocks = (MAX_JOURNAL_WRITE_BYTES / block_size).max(1);
+        let max_blocks = (MAX_JOURNAL_WRITE_BYTES / block_size)
+            .max(1)
+            .min(journal_blocks);
         let capacity = max_blocks
             .checked_mul(block_size)
             .ok_or(Ext4Error::Overflow)?;
+        // Batching is optional. A commit must still proceed if the allocation
+        // for a contiguous write fails.
+        let buffer = if max_blocks > 1 {
+            KBox::new_slice_with_flags(0, capacity, AllocFlags::NOWAIT).ok()
+        } else {
+            None
+        };
         Ok(Self {
             superblock,
             writer,
             start: None,
             next: start,
             block_size,
-            max_blocks,
-            bytes: Vec::with_capacity(capacity),
+            buffer,
+            buffered_bytes: 0,
         })
     }
 
@@ -137,17 +149,24 @@ impl<'a, W: JournalBlockWriter> JournalWriteBatch<'a, W> {
                 actual: input.len(),
             });
         }
-        if self.bytes.is_empty() {
-            self.start = Some(self.next);
+        let current = self.next;
+        let Some(buffer) = &mut self.buffer else {
+            self.writer.write_journal_block(current, input)?;
+            self.next = next_log_block(self.superblock, current);
+            return Ok(());
+        };
+        if self.buffered_bytes == 0 {
+            self.start = Some(current);
         }
 
-        let current = self.next;
-        self.bytes.extend_from_slice(input);
+        let end = self.buffered_bytes + self.block_size;
+        buffer[self.buffered_bytes..end].copy_from_slice(input);
+        self.buffered_bytes = end;
         self.next = next_log_block(self.superblock, current);
 
-        let block_count = self.bytes.len() / self.block_size;
+        let buffer_full = end == buffer.len();
         let did_wrap = current.get().checked_add(1) == Some(self.superblock.max_blocks());
-        if block_count == self.max_blocks || did_wrap {
+        if buffer_full || did_wrap {
             self.flush()?;
         }
         Ok(())
@@ -159,14 +178,14 @@ impl<'a, W: JournalBlockWriter> JournalWriteBatch<'a, W> {
     }
 
     fn flush(&mut self) -> Ext4Result<()> {
-        let Some(start) = self.start else {
+        let (Some(start), Some(buffer)) = (self.start, &self.buffer) else {
             return Ok(());
         };
-        let block_count =
-            u32::try_from(self.bytes.len() / self.block_size).map_err(|_| Ext4Error::Overflow)?;
+        let block_count = u32::try_from(self.buffered_bytes / self.block_size)
+            .map_err(|_| Ext4Error::Overflow)?;
         self.writer
-            .write_journal_blocks(start, block_count, &self.bytes)?;
-        self.bytes.clear();
+            .write_journal_blocks(start, block_count, &buffer[..self.buffered_bytes])?;
+        self.buffered_bytes = 0;
         self.start = None;
         Ok(())
     }
@@ -452,7 +471,7 @@ pub(crate) fn write_journal_commit(
     let revoke_capacity = revoke_block_capacity(superblock, block_size)?;
     let revoked_blocks = commit.revoked_blocks()?;
     let checksum_seed = checksum::crc32c(u32::MAX, &superblock.uuid());
-    let mut batch = JournalWriteBatch::new(superblock, writer, start)?;
+    let mut batch = JournalWriteBatch::new(superblock, writer, start, total_journal_blocks)?;
     let mut offset = 0usize;
     while offset < blocks.len() {
         let remaining = blocks.len() - offset;

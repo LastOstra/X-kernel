@@ -9,6 +9,10 @@ homepage.workspace = true
 repository.workspace = true
 documentation.workspace = true
 
+[package.metadata.cargo-shear]
+# `unittest_support` is used by cfg(unittest) user-memory fixtures.
+ignored = ["unittest_support"]
+
 [dependencies]
 kcred.workspace = true
 bytemuck.workspace = true
@@ -32,6 +36,7 @@ memaddr.workspace = true
 posix-types.workspace = true
 macros.workspace = true
 unittest.workspace = true
+unittest_support.workspace = true
 
 [lints]
 workspace = true

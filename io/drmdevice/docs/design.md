@@ -394,6 +394,12 @@ reservation (`*_SYNC_FILE`) arrive through
 because their commands are implemented end to end. `DRM_CAP_CRTC_IN_VBLANK_EVENT`
 stays tied to a display that reports scanouts (G1), unchanged by this layer.
 
+For `DRM_IOCTL_VIRTGPU_GET_CAPS`, the device response buffer uses the size
+advertised by the device. A nonzero user buffer capacity limits only the copy:
+the ioctl reports the bytes copied and leaves the remaining user buffer
+unchanged. A zero capacity is X-Kernel's metadata query for the maximum capset
+version and size.
+
 ## Connector dimensions
 
 `GETCONNECTOR` reports `mm_width` and `mm_height` as zero (unknown). The
