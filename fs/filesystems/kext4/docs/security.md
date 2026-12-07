@@ -125,6 +125,9 @@ The relevant boundaries include:
 - the atime, mtime and ctime passed in by KVFS, and the representable range determined by the on-disk inode size/extra timestamp fields;
 - device write/flush failures during transaction commit, journal replay or checkpoint.
 
+Allocation failure for the optional journal write batch selects single-block writes.
+The fallback still reports device errors and preserves commit ordering.
+
 As checked, this crate uses `#![forbid(unsafe_code)]`, does not access MMIO/PIO directly, does not manage DMA
 ownership, and does not use FFI, inline assembly or architecture-specific raw interfaces.
 

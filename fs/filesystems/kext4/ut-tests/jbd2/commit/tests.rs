@@ -253,6 +253,29 @@ fn bounds_journal_write_batches() {
 }
 
 #[def_test]
+fn unbuffered_journal_writes_wrap_and_propagate_device_errors() {
+    let superblock = journal_superblock(1, 0, SEQUENCE);
+    let journal = TestJournal::new();
+    let last = JournalBlock::new(JOURNAL_BLOCKS - 1);
+    let first = superblock.first_log_block();
+    let data = [0x5a; BLOCK_SIZE];
+    let mut batch = JournalWriteBatch::new(&superblock, &journal, last, 2).unwrap();
+    // Exercise the fallback without exhausting the global allocator.
+    batch.buffer = None;
+
+    batch.push(&data).unwrap();
+    journal.fail_write_at(1);
+    assert_eq!(batch.push(&data), Err(Ext4Error::Device(DriverError::Io)));
+    assert_eq!(batch.next, first);
+
+    *journal.fail_write_at.borrow_mut() = None;
+    batch.push(&data).unwrap();
+    assert_eq!(batch.finish().unwrap(), JournalBlock::new(first.get() + 1));
+    assert_eq!(&*journal.write_order.borrow(), &[last, first]);
+    assert_eq!(journal.blocks.borrow().get(&first.get()).unwrap(), &data);
+}
+
+#[def_test]
 fn writes_v3_checksummed_transaction_that_replay_can_apply() {
     let superblock = journal_superblock(1, FEATURE_INCOMPAT_CSUM_V3, SEQUENCE);
     let journal = TestJournal::new();
