@@ -232,6 +232,21 @@ pub(super) fn qemu_mapc(icid: u16, target: u64) -> Result<(), QueueError> {
 }
 
 #[cfg(unittest)]
+pub(super) fn test_int(devid: u32, event: u32) -> bool {
+    let Some(runtime) = ITS_RUNTIME.get() else {
+        return false;
+    };
+    runtime
+        .queue
+        .lock()
+        .submit(&[
+            ItsCommand::int(devid, event),
+            ItsCommand::sync(runtime.sync_target),
+        ])
+        .is_ok()
+}
+
+#[cfg(unittest)]
 pub(super) fn qemu_creadr() -> Option<u64> {
     ITS_RUNTIME
         .get()
@@ -298,7 +313,7 @@ pub(super) fn lpi_flow(hwirq: usize) -> Option<IrqFlow> {
 static LPI_CHIP: kirq::FasteoiChip = kirq::FasteoiChip {
     mask: lpi_mask,
     unmask: lpi_unmask,
-    resend: kirq::FasteoiResend::HardwareOnly(lpi_no_retrigger),
+    resend: kirq::FasteoiResend::HardwareOnly(lpi_retrigger),
 };
 
 fn lpi_mask(desc: kirq::IrqDesc) {
@@ -347,10 +362,22 @@ fn send_inv(binding: LpiBinding) {
     }
 }
 
-fn lpi_no_retrigger(_desc: kirq::IrqDesc) -> bool {
-    // LPI pending is owned by the GICR pending table. Software must not
-    // fabricate a second message; hardware re-presents it after unmask.
-    false
+fn lpi_retrigger(desc: kirq::IrqDesc) -> bool {
+    let Some(runtime) = ITS_RUNTIME.get() else {
+        return false;
+    };
+    let binding = runtime.lpi_bindings.lock().get(desc.hwirq);
+    let Some(binding) = binding else {
+        return false;
+    };
+    runtime
+        .queue
+        .lock()
+        .submit(&[
+            ItsCommand::int(binding.devid, binding.event),
+            ItsCommand::sync(runtime.sync_target),
+        ])
+        .is_ok()
 }
 
 /// Failure from the adapter-facing ITS binding API.

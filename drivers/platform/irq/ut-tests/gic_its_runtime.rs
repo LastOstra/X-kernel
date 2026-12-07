@@ -60,3 +60,50 @@ fn qemu_its_mapc_mapd_and_creadr_advance_on_real_hardware() {
         assert!(super::free_event_id(event));
     }
 }
+
+#[def_test(serial)]
+fn qemu_lpi_same_event_delivers_twice_via_int() {
+    if runtime::registered() {
+        use alloc::sync::Arc;
+        use core::sync::atomic::{AtomicUsize, Ordering};
+
+        runtime::qemu_mapc(0, 0).unwrap();
+        let event = super::alloc_event_id().expect("event id");
+        super::bind(1, event, 0).expect("binding");
+        let hwirq = 8192 + event as usize;
+        let domain = super::registered_domain().expect("ITS domain").domain_id();
+        let desc = kirq::IrqDesc::new(hwirq, kirq::IrqTrigger::Unknown(0))
+            .with_controller(kirq::IrqController::Msi)
+            .with_domain(domain);
+        let virq = kirq::try_map(desc).expect("LPI map");
+        let count = Arc::new(AtomicUsize::new(0));
+        let observed = count.clone();
+        let handler: kirq::Handler = Arc::new(move |_| {
+            observed.fetch_add(1, Ordering::Relaxed);
+            kirq::IrqEvent::HANDLED
+        });
+        assert!(kirq::try_register_with_options(
+            virq,
+            handler,
+            kirq::IrqRegisterOptions::auto_enable(),
+        )
+        .expect("handler"));
+
+        for expected in 1..=2 {
+            assert!(runtime::test_int(1, event));
+            for _ in 0..100_000 {
+                if count.load(Ordering::Relaxed) >= expected {
+                    break;
+                }
+                core::hint::spin_loop();
+            }
+            for _ in 0..100_000 {
+                core::hint::spin_loop();
+            }
+        }
+        assert_eq!(count.load(Ordering::Relaxed), 2, "same event twice");
+        assert!(kirq::free_irq(virq).is_some());
+        super::teardown(1, event).expect("teardown");
+        assert!(super::free_event_id(event));
+    }
+}

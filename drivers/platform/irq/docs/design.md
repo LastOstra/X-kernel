@@ -1292,6 +1292,14 @@ The QEMU binding fixture explicitly emits MAPC for collection 0 and asserts a
 non-Stalled CREADR after MAPC, binding and teardown; each command's SYNC
 completion point is logged as `ITS: <step> SYNC complete creadr=...`.
 
+For a second delivery of the same event while the Line is running, Linux marks
+the ITS LPI with `irqd_set_resend_when_in_progress` (irq-gic-v3-its.c L3712)
+and `its_irq_retrigger` re-issues `GITS_CMD_INT` (L1850, L1841-L1842). Our
+`FasteoiResend::HardwareOnly(lpi_retrigger)` does the same: it submits
+`INT(devid,event)` + `SYNC` instead of a no-op. The QEMU fixture triggers the
+same event twice and requires the handler count to reach two; the second
+arrival may hit the running window, so the retrigger path is exercised.
+
 B2b deliberately does not choose a DISCARD/pending-table flow. The hardware has
 no per-line LPI mask register: masking an LPI needs the GICR LPI property table
 and `INVLPIR/INVALLR/SYNCR`, none of which this ticket builds. A no-op
